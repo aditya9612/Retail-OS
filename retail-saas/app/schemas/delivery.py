@@ -704,6 +704,14 @@ class DeliveryMethodUpdate(BaseModel):
     def check_active(cls, value: Any) -> Optional[bool]:
         return validate_strict_bool(value, field_name="is_active", required=False)
 
+    @model_validator(mode="after")
+    def check_non_empty_and_non_null_flags(self) -> "DeliveryMethodUpdate":
+        if not self.model_fields_set:
+            raise ValueError("At least one field must be provided to update delivery method")
+        if "is_active" in self.model_fields_set and self.is_active is None:
+            raise ValueError("is_active cannot be null; expected true or false")
+        return self
+
 
 class DeliveryMethodResponse(BaseModel):
     id: int
@@ -893,7 +901,7 @@ class DeliveryZoneListResponse(BaseModel):
     total: int = 0
 
 
-class DeliveryPartnerConnect(BaseModel):
+class DeliveryPartnerCreate(BaseModel):
     name: str = Field(..., description="Partner name between 2 and 100 characters")
     code: str = Field(..., description="Unique partner code (alphanumeric, underscores, hyphens)")
     description: str = Field(..., description="Meaningful description (required)")
@@ -958,6 +966,15 @@ class DeliveryPartnerConnect(BaseModel):
     def check_active(cls, value: Any) -> bool:
         res = validate_strict_bool(value, field_name="is_active", required=True)
         return res if res is not None else True
+
+    @model_validator(mode="after")
+    def validate_partner_credentials_business_logic(self) -> "DeliveryPartnerCreate":
+        if self.api_key and self.api_secret and self.api_key == self.api_secret:
+            raise ValueError("API key and API secret cannot be identical")
+        return self
+
+
+DeliveryPartnerConnect = DeliveryPartnerCreate
 
 
 class DeliveryPartnerUpdate(BaseModel):

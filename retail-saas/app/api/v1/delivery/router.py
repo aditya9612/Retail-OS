@@ -42,7 +42,7 @@ from app.schemas.delivery import (
     DeliveryZoneListResponse,
     DeliveryZoneResponse,
     DeliveryZoneUpdate,
-    DeliveryPartnerConnect,
+    DeliveryPartnerCreate,
     DeliveryPartnerListResponse,
     DeliveryPartnerResponse,
     DeliveryPartnerUpdate,
@@ -171,9 +171,10 @@ def get_delivery_stats(
     "/export",
     summary="Export Deliveries to Excel, CSV, or PDF",
     description=(
-        "Exports tenant delivery and shipment dispatch records as an analytical Excel workbook (.xlsx), "
-        "raw machine-readable CSV, or professional PDF report. Supports filtering by delivery status ('pending', "
-        "'assigned', 'out_for_delivery', 'delivered', 'cancelled'). Requires 'orders:read' permission."
+        "Exports tenant delivery and shipment dispatch records as a styled Excel workbook (.xlsx with highlighted headings), "
+        "structured UTF-8 CSV report (with report metadata, section headings, sanitized cells, and summary), "
+        "or professional PDF report. Supports filtering by delivery status ('pending', "
+        "'assigned', 'out_for_delivery', 'delivered', 'cancelled') and store_id. Requires 'delivery:read' permission."
     ),
     responses={
         200: {
@@ -235,7 +236,8 @@ def export_deliveries(
             buffer,
             media_type=media_type,
             headers={
-                "Content-Disposition": f"attachment; filename={filename}"
+                "Content-Disposition": f"attachment; filename={filename}",
+                "X-Content-Type-Options": "nosniff",
             },
         )
     except AppException as exc:
@@ -368,9 +370,45 @@ def create_delivery_method(
         )
 
 
+@router.get(
+    "/methods/{method_id}",
+    response_model=SingleDeliveryMethodResponse,
+    summary="Get Delivery Method",
+    description="Retrieves a single delivery method by ID for the authenticated tenant.",
+)
+def get_delivery_method(
+    method_id: int = Path(
+        ...,
+        gt=0,
+        description="Delivery method ID must be a positive integer",
+    ),
+    user: User = Depends(
+        require_permission("delivery:read")
+    ),
+    db: Session = Depends(get_db),
+):
+    try:
+        method = DeliveryService(db).get_method(
+            tenant_id=user.tenant_id,
+            method_id=method_id,
+        )
+        return SingleDeliveryMethodResponse(
+            success=True,
+            message="Delivery method retrieved successfully",
+            data=DeliveryMethodResponse.model_validate(method),
+        )
+    except AppException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.detail,
+        )
+
+
 @router.put(
     "/methods/{method_id}",
     response_model=SingleDeliveryMethodResponse,
+    summary="Update Delivery Method",
+    description="Updates delivery method fields including active/inactive status (`is_active`).",
 )
 def update_delivery_method(
     data: DeliveryMethodUpdate,
@@ -393,38 +431,6 @@ def update_delivery_method(
         return SingleDeliveryMethodResponse(
             success=True,
             message="Delivery method updated successfully",
-            data=DeliveryMethodResponse.model_validate(method),
-        )
-    except AppException as exc:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=exc.detail,
-        )
-
-
-@router.patch(
-    "/methods/{method_id}/toggle",
-    response_model=SingleDeliveryMethodResponse,
-)
-def toggle_delivery_method(
-    method_id: int = Path(
-        ...,
-        gt=0,
-        description="Delivery method ID must be a positive integer",
-    ),
-    user: User = Depends(
-        require_permission("delivery:update")
-    ),
-    db: Session = Depends(get_db),
-):
-    try:
-        method = DeliveryService(db).toggle_method(
-            tenant_id=user.tenant_id,
-            method_id=method_id,
-        )
-        return SingleDeliveryMethodResponse(
-            success=True,
-            message="Delivery method status toggled successfully",
             data=DeliveryMethodResponse.model_validate(method),
         )
     except AppException as exc:
@@ -527,6 +533,40 @@ def create_delivery_zone(
         return SingleDeliveryZoneResponse(
             success=True,
             message="Delivery zone created successfully",
+            data=DeliveryZoneResponse.model_validate(zone),
+        )
+    except AppException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.detail,
+        )
+
+
+@router.get(
+    "/zones/{zone_id}",
+    response_model=SingleDeliveryZoneResponse,
+    summary="Get Delivery Zone",
+    description="Retrieves a single delivery zone by ID for the authenticated tenant.",
+)
+def get_delivery_zone(
+    zone_id: int = Path(
+        ...,
+        gt=0,
+        description="Delivery zone ID must be a positive integer",
+    ),
+    user: User = Depends(
+        require_permission("delivery:read")
+    ),
+    db: Session = Depends(get_db),
+):
+    try:
+        zone = DeliveryService(db).get_zone(
+            tenant_id=user.tenant_id,
+            zone_id=zone_id,
+        )
+        return SingleDeliveryZoneResponse(
+            success=True,
+            message="Delivery zone retrieved successfully",
             data=DeliveryZoneResponse.model_validate(zone),
         )
     except AppException as exc:
@@ -648,12 +688,14 @@ def list_delivery_partners(
 
 
 @router.post(
-    "/partners/connect",
+    "/partners",
     response_model=SingleDeliveryPartnerResponse,
     status_code=status.HTTP_201_CREATED,
+    summary="Create Delivery Partner",
+    description="Creates a new delivery partner for the authenticated tenant.",
 )
-def connect_delivery_partner(
-    data: DeliveryPartnerConnect,
+def create_delivery_partner(
+    data: DeliveryPartnerCreate,
     user: User = Depends(require_permission("delivery:create")),
     db: Session = Depends(get_db),
 ):
@@ -664,7 +706,39 @@ def connect_delivery_partner(
         )
         return SingleDeliveryPartnerResponse(
             success=True,
-            message="Delivery partner connected successfully",
+            message="Delivery partner created successfully",
+            data=DeliveryPartnerResponse.model_validate(partner),
+        )
+    except AppException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.detail,
+        )
+
+
+@router.get(
+    "/partners/{partner_id}",
+    response_model=SingleDeliveryPartnerResponse,
+    summary="Get Delivery Partner",
+    description="Retrieves a single delivery partner by ID for the authenticated tenant.",
+)
+def get_delivery_partner(
+    partner_id: int = Path(
+        ...,
+        gt=0,
+        description="Delivery partner ID must be a positive integer",
+    ),
+    user: User = Depends(require_permission("delivery:read")),
+    db: Session = Depends(get_db),
+):
+    try:
+        partner = DeliveryService(db).get_partner(
+            tenant_id=user.tenant_id,
+            partner_id=partner_id,
+        )
+        return SingleDeliveryPartnerResponse(
+            success=True,
+            message="Delivery partner retrieved successfully",
             data=DeliveryPartnerResponse.model_validate(partner),
         )
     except AppException as exc:

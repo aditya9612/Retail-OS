@@ -1482,8 +1482,12 @@ def test_export_csv_success(tenant_a):
     assert resp.status_code == 200
     assert "text/csv" in resp.headers["content-type"]
     assert "deliveries.csv" in resp.headers.get("content-disposition", "")
+    assert resp.content.startswith(b"\xef\xbb\xbf")
     content_text = resp.text
-    assert "ID,Order Number,Status,Delivery Person,Tracking Number" in content_text
+    assert "DELIVERIES EXPORT REPORT" in content_text
+    assert "DELIVERY RECORDS" in content_text
+    assert "ID,Order Number,Status,Delivery Person,Tracking Number,Delivery Address,Delivered At,Created At" in content_text
+    assert "EXPORT SUMMARY" in content_text
     assert "Clark Kent" in content_text
     assert "TRK-SUPER-001" in content_text
 
@@ -1535,6 +1539,46 @@ def test_export_invalid_status(tenant_a, invalid_status):
     headers, _ = tenant_a
     resp = client.get(f"/api/v1/delivery/export?status={invalid_status}", headers=headers)
     assert resp.status_code == 422
+
+
+def test_export_csv_structured_format_sanitization_and_store_validation(tenant_a, tenant_b):
+    headers_a, user_a = tenant_a
+    headers_b, _ = tenant_b
+
+    # 1. Invalid store_id validation -> 422
+    for bad_store_id in ("0", "-3", "abc"):
+        res_bad = client.get(f"/api/v1/delivery/export?format=csv&store_id={bad_store_id}", headers=headers_a)
+        assert res_bad.status_code == 422
+
+    # 2. Non-existent or cross-tenant store_id -> 404
+    res_missing = client.get("/api/v1/delivery/export?format=csv&store_id=999999", headers=headers_a)
+    assert res_missing.status_code == 404
+
+    # 3. Empty data CSV still shows clear report structure and empty-state note
+    res_empty = client.get("/api/v1/delivery/export?format=csv", headers=headers_b)
+    assert res_empty.status_code == 200
+    assert "No delivery records found matching the selected filters." in res_empty.text
+    assert "EXPORT SUMMARY" in res_empty.text
+
+    # 4. Valid delivery CSV output with '-' placeholders for unset fields & summary counts
+    from app.services.delivery_service import DeliveryService
+    assert DeliveryService._sanitize_csv_cell("=CMD('calc')") == "'=CMD('calc')"
+    assert DeliveryService._sanitize_csv_cell("-") == "-"
+
+    order_id = create_order_for_tenant(headers_a, user_a)
+    post_res = client.post(
+        "/api/v1/delivery",
+        json={"order_id": order_id, "delivery_person": "Rahul Patil", "tracking_number": "TRK-CSV-100"},
+        headers=headers_a,
+    )
+    assert post_res.status_code in (200, 201), post_res.text
+    res_csv = client.get("/api/v1/delivery/export?format=csv", headers=headers_a)
+    assert res_csv.status_code == 200
+    assert "Rahul Patil" in res_csv.text
+    assert "TRK-CSV-100" in res_csv.text
+    assert ",-,-," in res_csv.text
+    assert "Total Deliveries,1" in res_csv.text
+    assert "Assigned,1" in res_csv.text
 
 
 # =====================================================================
@@ -1779,6 +1823,43 @@ def test_list_delivery_methods_filter_is_active(tenant_a):
     assert id_inact in ids_all
 
 
+def test_list_delivery_methods_descending_order_and_validation(tenant_a):
+    headers, _ = tenant_a
+    created_ids = []
+    for idx, active_flag in enumerate((True, False, True), start=1):
+        res = client.post(
+            "/api/v1/delivery/methods",
+            json={
+                "name": f"Ordered Courier {idx}",
+                "code": f"ORD_METH_{idx}",
+                "description": f"Ordered courier method {idx}",
+                "cost": 15.0 * idx,
+                "is_active": active_flag,
+            },
+            headers=headers,
+        )
+        assert res.status_code == 201, res.text
+        created_ids.append(res.json()["data"]["id"])
+
+    # 1. Default and explicit ?is_active=all return newest first (descending order)
+    for query in ("", "?is_active=all", "?is_active=true", "?is_active=false"):
+        resp = client.get(f"/api/v1/delivery/methods{query}", headers=headers)
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["data"]
+        returned_ids = [m["id"] for m in items]
+        assert returned_ids == sorted(returned_ids, reverse=True)
+        assert resp.json()["total"] == len(items)
+
+    # Specifically confirm newest created ID is first overall
+    all_items = client.get("/api/v1/delivery/methods?is_active=all", headers=headers).json()["data"]
+    assert [m["id"] for m in all_items] == list(reversed(created_ids))
+
+    # 2. Invalid is_active values return 422
+    for bad_filter in ("invalid", "string", "123", "maybe"):
+        bad_res = client.get(f"/api/v1/delivery/methods?is_active={bad_filter}", headers=headers)
+        assert bad_res.status_code == 422
+
+
 def test_update_delivery_method_success(tenant_a):
     headers, _ = tenant_a
     create_resp = client.post(
@@ -1920,7 +2001,7 @@ def test_update_delivery_method_invalid_id(tenant_a, invalid_id):
     assert resp.status_code == 422
 
 
-def test_toggle_delivery_method_success(tenant_a):
+def test_toggle_delivery_method_removed_and_status_updated_via_put(tenant_a):
     headers, _ = tenant_a
     create_resp = client.post(
         "/api/v1/delivery/methods",
@@ -1930,43 +2011,74 @@ def test_toggle_delivery_method_success(tenant_a):
     assert create_resp.status_code == 201
     method_id = create_resp.json()["data"]["id"]
 
-    # Toggle 1: True -> False
-    toggle_1 = client.patch(f"/api/v1/delivery/methods/{method_id}/toggle", headers=headers)
+    # 1. Duplicate PATCH /methods/{id}/toggle endpoint must be removed from OpenAPI & return 404/405
+    from app.main import app as fastapi_app
+    assert "/api/v1/delivery/methods/{method_id}/toggle" not in fastapi_app.openapi()["paths"]
+    removed_resp = client.patch(f"/api/v1/delivery/methods/{method_id}/toggle", headers=headers)
+    assert removed_resp.status_code in (404, 405)
+
+    # 2. Active/Inactive toggle handled via PUT /methods/{id}
+    toggle_1 = client.put(f"/api/v1/delivery/methods/{method_id}", json={"is_active": False}, headers=headers)
     assert toggle_1.status_code == 200
     assert toggle_1.json()["data"]["is_active"] is False
 
-    # Toggle 2: False -> True
-    toggle_2 = client.patch(f"/api/v1/delivery/methods/{method_id}/toggle", headers=headers)
+    toggle_2 = client.put(f"/api/v1/delivery/methods/{method_id}", json={"is_active": True}, headers=headers)
     assert toggle_2.status_code == 200
     assert toggle_2.json()["data"]["is_active"] is True
 
+    # 3. Validation: empty payload {} and invalid is_active values rejected with 422
+    assert client.put(f"/api/v1/delivery/methods/{method_id}", json={}, headers=headers).status_code == 422
+    for bad_active in (None, "", "true", "false", "string", 1, 0):
+        assert (
+            client.put(f"/api/v1/delivery/methods/{method_id}", json={"is_active": bad_active}, headers=headers).status_code
+            == 422
+        )
 
-def test_toggle_delivery_method_not_found_and_cross_tenant(tenant_a, tenant_b):
+
+def test_get_delivery_method_by_id_success_and_validation(tenant_a, tenant_b):
     headers_a, _ = tenant_a
     headers_b, _ = tenant_b
 
     create_resp = client.post(
         "/api/v1/delivery/methods",
-        json={"name": "Toggle Tenant A", "code": "TOG_T_A", "description": "Toggle description", "cost": 10.00},
+        json={
+            "name": "Same Day Express",
+            "code": "GET_METH_1",
+            "description": "Same day local courier",
+            "cost": 45.00,
+            "estimated_days": 1,
+            "is_active": True,
+        },
         headers=headers_a,
     )
     assert create_resp.status_code == 201
     method_id = create_resp.json()["data"]["id"]
 
-    # Non-existent ID
-    resp_404 = client.patch("/api/v1/delivery/methods/9999999/toggle", headers=headers_a)
-    assert resp_404.status_code == 404
+    # 1. OpenAPI route exists
+    from app.main import app as fastapi_app
+    assert "get" in fastapi_app.openapi()["paths"].get("/api/v1/delivery/methods/{method_id}", {})
 
-    # Cross-tenant ID
-    resp_cross = client.patch(f"/api/v1/delivery/methods/{method_id}/toggle", headers=headers_b)
-    assert resp_cross.status_code == 404
+    # 2. Valid GET returns 200 with exact fields (no duplicate keys)
+    get_resp = client.get(f"/api/v1/delivery/methods/{method_id}", headers=headers_a)
+    assert get_resp.status_code == 200
+    body = get_resp.json()
+    assert body["success"] is True
+    assert body["message"] == "Delivery method retrieved successfully"
+    data = body["data"]
+    assert data["id"] == method_id
+    assert data["name"] == "Same Day Express"
+    assert data["code"] == "GET_METH_1"
+    assert float(data["cost"]) == 45.00
+    assert data["estimated_days"] == 1
+    assert data["is_active"] is True
 
+    # 3. Non-existent ID & cross-tenant ID -> 404
+    assert client.get("/api/v1/delivery/methods/9999999", headers=headers_a).status_code == 404
+    assert client.get(f"/api/v1/delivery/methods/{method_id}", headers=headers_b).status_code == 404
 
-@pytest.mark.parametrize("invalid_id", [0, -1, "abc", 12.34])
-def test_toggle_delivery_method_invalid_id(tenant_a, invalid_id):
-    headers, _ = tenant_a
-    resp = client.patch(f"/api/v1/delivery/methods/{invalid_id}/toggle", headers=headers)
-    assert resp.status_code == 422
+    # 4. Invalid IDs -> 422
+    for bad_id in (0, -1, "abc", 12.34):
+        assert client.get(f"/api/v1/delivery/methods/{bad_id}", headers=headers_a).status_code == 422
 
 
 def test_delete_delivery_method_success(tenant_a):
@@ -1984,9 +2096,8 @@ def test_delete_delivery_method_success(tenant_a):
     assert del_resp.json()["success"] is True
     assert del_resp.json()["message"] == "Delivery method deleted successfully"
 
-    # Subsequent update / toggle / delete returns 404
+    # Subsequent update / delete returns 404
     assert client.put(f"/api/v1/delivery/methods/{method_id}", json={"name": "abc"}, headers=headers).status_code == 404
-    assert client.patch(f"/api/v1/delivery/methods/{method_id}/toggle", headers=headers).status_code == 404
     assert client.delete(f"/api/v1/delivery/methods/{method_id}", headers=headers).status_code == 404
 
 
@@ -2194,6 +2305,42 @@ def test_list_delivery_zones_filter_is_active(tenant_a):
     assert id_inact in ids_all
 
 
+def test_list_delivery_zones_descending_order_and_validation(tenant_a):
+    headers, _ = tenant_a
+    created_ids = []
+    for idx, active_flag in enumerate((True, False, True), start=1):
+        res = client.post(
+            "/api/v1/delivery/zones",
+            json={
+                "name": f"Ordered Zone {idx}",
+                "code": f"ORD_ZONE_{idx}",
+                "description": f"Ordered delivery zone {idx}",
+                "pincodes": [f"40000{idx}"],
+                "is_active": active_flag,
+            },
+            headers=headers,
+        )
+        assert res.status_code == 201, res.text
+        created_ids.append(res.json()["data"]["id"])
+
+    # 1. Default and filter queries return newest first (descending order)
+    for query in ("", "?is_active=all", "?is_active=true", "?is_active=false"):
+        resp = client.get(f"/api/v1/delivery/zones{query}", headers=headers)
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["data"]
+        returned_ids = [z["id"] for z in items]
+        assert returned_ids == sorted(returned_ids, reverse=True)
+        assert resp.json()["total"] == len(items)
+
+    all_items = client.get("/api/v1/delivery/zones?is_active=all", headers=headers).json()["data"]
+    assert [z["id"] for z in all_items] == list(reversed(created_ids))
+
+    # 2. Invalid is_active values return 422
+    for bad_filter in ("invalid", "string", "123", "maybe"):
+        bad_res = client.get(f"/api/v1/delivery/zones?is_active={bad_filter}", headers=headers)
+        assert bad_res.status_code == 422
+
+
 def test_update_delivery_zone_success(tenant_a):
     headers, _ = tenant_a
     create_resp = client.post(
@@ -2384,6 +2531,56 @@ def test_delete_delivery_zone_invalid_id(tenant_a, invalid_id):
     assert resp.status_code == 422
 
 
+def test_get_delivery_zone_by_id_success_and_validation(tenant_a, tenant_b):
+    headers_a, _ = tenant_a
+    headers_b, _ = tenant_b
+
+    create_resp = client.post(
+        "/api/v1/delivery/zones",
+        json={
+            "name": "Pune West Zone",
+            "code": "GET_ZONE_1",
+            "description": "Pune west local delivery zone",
+            "city": "Pune",
+            "state": "Maharashtra",
+            "pincodes": ["411001", "411038"],
+            "is_active": True,
+        },
+        headers=headers_a,
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    zone_id = create_resp.json()["data"]["id"]
+
+    # 1. OpenAPI route exists
+    from app.main import app as fastapi_app
+    zone_ops = fastapi_app.openapi()["paths"].get("/api/v1/delivery/zones/{zone_id}", {})
+    assert "get" in zone_ops
+    assert zone_ops["get"]["summary"] == "Get Delivery Zone"
+
+    # 2. Valid GET returns 200 with exact fields (no duplicate fields)
+    get_resp = client.get(f"/api/v1/delivery/zones/{zone_id}", headers=headers_a)
+    assert get_resp.status_code == 200
+    body = get_resp.json()
+    assert body["success"] is True
+    assert body["message"] == "Delivery zone retrieved successfully"
+    data = body["data"]
+    assert data["id"] == zone_id
+    assert data["name"] == "Pune West Zone"
+    assert data["code"] == "GET_ZONE_1"
+    assert data["city"] == "Pune"
+    assert data["state"] == "Maharashtra"
+    assert data["pincodes"] == ["411001", "411038"]
+    assert data["is_active"] is True
+
+    # 3. Non-existent ID & cross-tenant ID -> 404
+    assert client.get("/api/v1/delivery/zones/9999999", headers=headers_a).status_code == 404
+    assert client.get(f"/api/v1/delivery/zones/{zone_id}", headers=headers_b).status_code == 404
+
+    # 4. Invalid IDs -> 422
+    for bad_id in (0, -1, "abc", 12.34):
+        assert client.get(f"/api/v1/delivery/zones/{bad_id}", headers=headers_a).status_code == 422
+
+
 # ==============================================================================
 # PHASE 6: DELIVERY PARTNERS TESTS
 # ==============================================================================
@@ -2407,17 +2604,38 @@ def test_connect_delivery_partner_minimal(tenant_a):
         "code": "BLUEDART",
         "description": "Express logistics partner",
     }
-    resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+    resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
     assert resp.status_code == 201
     body = resp.json()
     assert body["success"] is True
-    assert body["message"] == "Delivery partner connected successfully"
+    assert body["message"] == "Delivery partner created successfully"
     partner = body["data"]
     assert partner["name"] == "BlueDart Express"
     assert partner["code"] == "BLUEDART"
     assert partner["is_active"] is True
     assert "api_key" not in partner
     assert "api_secret" not in partner
+
+    # Verify OpenAPI endpoint & summary renamed to Create Delivery Partner, and /partners/connect removed
+    from app.main import app as fastapi_app
+    paths = fastapi_app.openapi()["paths"]
+    assert "/api/v1/delivery/partners/connect" not in paths
+    assert paths["/api/v1/delivery/partners"]["post"]["summary"] == "Create Delivery Partner"
+    assert client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers).status_code in (404, 405)
+
+    # Identical api_key and api_secret rejected with 422
+    bad_creds = client.post(
+        "/api/v1/delivery/partners",
+        json={
+            "name": "Same Cred Partner",
+            "code": "SAME_CRED_1",
+            "description": "Partner with identical credentials",
+            "api_key": "identical_secret_key_123",
+            "api_secret": "identical_secret_key_123",
+        },
+        headers=headers,
+    )
+    assert bad_creds.status_code == 422
 
 
 def test_connect_delivery_partner_full(tenant_a):
@@ -2433,7 +2651,7 @@ def test_connect_delivery_partner_full(tenant_a):
         "tracking_url_template": "https://delhivery.com/track/{tracking_number}",
         "is_active": True,
     }
-    resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+    resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
     assert resp.status_code == 201
     partner = resp.json()["data"]
     assert partner["name"] == "Delhivery Logistics"
@@ -2454,10 +2672,10 @@ def test_connect_delivery_partner_duplicate_code_conflict(tenant_a):
         "code": "SHADOWFAX",
         "description": "Shadowfax logistics partner",
     }
-    resp1 = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+    resp1 = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
     assert resp1.status_code == 201
 
-    resp2 = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+    resp2 = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
     assert resp2.status_code == 409
     err = resp2.json()
     assert "already exists" in (err.get("message") or err.get("detail") or str(err))
@@ -2471,10 +2689,10 @@ def test_connect_delivery_partner_tenant_isolation(tenant_a, tenant_b):
         "code": "SHARED_COURIER",
         "description": "Shared courier partner description",
     }
-    resp_a = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers_a)
+    resp_a = client.post("/api/v1/delivery/partners", json=payload, headers=headers_a)
     assert resp_a.status_code == 201
 
-    resp_b = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers_b)
+    resp_b = client.post("/api/v1/delivery/partners", json=payload, headers=headers_b)
     assert resp_b.status_code == 201
 
     list_a = client.get("/api/v1/delivery/partners", headers=headers_a).json()["data"]
@@ -2512,7 +2730,7 @@ def test_connect_delivery_partner_validation_errors(tenant_a, field, value):
         "description": "Valid partner description",
     }
     payload[field] = value
-    resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+    resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
     assert resp.status_code == 422
 
 
@@ -2521,11 +2739,11 @@ def test_list_delivery_partners_filter_is_active(tenant_a):
     p_act = {"name": "Active Partner", "code": "ACT_PARTNER_1", "description": "Active partner description", "is_active": True}
     p_inact = {"name": "Inactive Partner", "code": "INACT_PARTNER_1", "description": "Inactive partner description", "is_active": False}
 
-    r1 = client.post("/api/v1/delivery/partners/connect", json=p_act, headers=headers)
+    r1 = client.post("/api/v1/delivery/partners", json=p_act, headers=headers)
     assert r1.status_code == 201
     id_act = r1.json()["data"]["id"]
 
-    r2 = client.post("/api/v1/delivery/partners/connect", json=p_inact, headers=headers)
+    r2 = client.post("/api/v1/delivery/partners", json=p_inact, headers=headers)
     assert r2.status_code == 201
     id_inact = r2.json()["data"]["id"]
 
@@ -2572,7 +2790,7 @@ def test_list_delivery_partners_filter_is_active_invalid_returns_422(tenant_a, i
 def test_update_delivery_partner_success(tenant_a):
     headers, _ = tenant_a
     create_resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Initial Partner", "code": "INIT_PARTNER", "description": "Initial partner description"},
         headers=headers,
     )
@@ -2611,7 +2829,7 @@ def test_update_delivery_partner_success(tenant_a):
 def test_update_delivery_partner_empty_body_rejected_with_422(tenant_a):
     headers, _ = tenant_a
     create_resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Partner For Empty Put", "code": "EMPTY_PUT_TEST", "description": "Partner description"},
         headers=headers,
     )
@@ -2630,13 +2848,13 @@ def test_update_delivery_partner_empty_body_rejected_with_422(tenant_a):
 def test_update_delivery_partner_duplicate_code_conflict(tenant_a):
     headers, _ = tenant_a
     r1 = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Partner One", "code": "PARTNER_ONE_CODE", "description": "Partner one desc"},
         headers=headers,
     )
     assert r1.status_code == 201
     r2 = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Partner Two", "code": "PARTNER_TWO_CODE", "description": "Partner two desc"},
         headers=headers,
     )
@@ -2679,7 +2897,7 @@ def test_update_delivery_partner_duplicate_code_conflict(tenant_a):
 def test_update_delivery_partner_validation_errors(tenant_a, field, value):
     headers, _ = tenant_a
     create_resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Partner For Validation", "code": "VAL_PARTNER_UPD", "description": "Validation partner description"},
         headers=headers,
     )
@@ -2699,7 +2917,7 @@ def test_update_delivery_partner_not_found_and_cross_tenant(tenant_a, tenant_b):
     headers_b, _ = tenant_b
 
     create_resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Tenant A Partner", "code": "T_A_PARTNER_UPD", "description": "Tenant A partner description"},
         headers=headers_a,
     )
@@ -2737,7 +2955,7 @@ def test_update_delivery_partner_invalid_id(tenant_a, invalid_id):
 def test_delete_delivery_partner_success(tenant_a):
     headers, _ = tenant_a
     create_resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Partner To Delete", "code": "DEL_PARTNER_1", "description": "Delete partner description"},
         headers=headers,
     )
@@ -2759,7 +2977,7 @@ def test_delete_delivery_partner_not_found_and_cross_tenant(tenant_a, tenant_b):
     headers_b, _ = tenant_b
 
     create_resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Delete Tenant A Partner", "code": "DEL_T_A_PARTNER", "description": "Delete tenant A partner description"},
         headers=headers_a,
     )
@@ -2780,6 +2998,59 @@ def test_delete_delivery_partner_invalid_id(tenant_a, invalid_id):
     headers, _ = tenant_a
     resp = client.delete(f"/api/v1/delivery/partners/{invalid_id}", headers=headers)
     assert resp.status_code == 422
+
+
+def test_get_delivery_partner_by_id_success_and_validation(tenant_a, tenant_b):
+    headers_a, _ = tenant_a
+    headers_b, _ = tenant_b
+
+    create_resp = client.post(
+        "/api/v1/delivery/partners",
+        json={
+            "name": "DTDC Express",
+            "code": "GET_PARTNER_1",
+            "description": "DTDC courier partner",
+            "contact_email": "ops@dtdc.example.com",
+            "contact_phone": "+919823456712",
+            "api_key": "dtdc_live_key_12345",
+            "api_secret": "dtdc_live_secret_67890",
+            "tracking_url_template": "https://dtdc.example.com/track/{tracking_number}",
+            "is_active": True,
+        },
+        headers=headers_a,
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    partner_id = create_resp.json()["data"]["id"]
+
+    # 1. OpenAPI route exists
+    from app.main import app as fastapi_app
+    partner_ops = fastapi_app.openapi()["paths"].get("/api/v1/delivery/partners/{partner_id}", {})
+    assert "get" in partner_ops
+    assert partner_ops["get"]["summary"] == "Get Delivery Partner"
+
+    # 2. Valid GET returns 200 with exact fields & no exposed credentials
+    get_resp = client.get(f"/api/v1/delivery/partners/{partner_id}", headers=headers_a)
+    assert get_resp.status_code == 200
+    body = get_resp.json()
+    assert body["success"] is True
+    assert body["message"] == "Delivery partner retrieved successfully"
+    data = body["data"]
+    assert data["id"] == partner_id
+    assert data["name"] == "DTDC Express"
+    assert data["code"] == "GET_PARTNER_1"
+    assert data["contact_email"] == "ops@dtdc.example.com"
+    assert data["contact_phone"] == "+919823456712"
+    assert data["is_active"] is True
+    assert "api_key" not in data
+    assert "api_secret" not in data
+
+    # 3. Non-existent ID & cross-tenant ID -> 404
+    assert client.get("/api/v1/delivery/partners/9999999", headers=headers_a).status_code == 404
+    assert client.get(f"/api/v1/delivery/partners/{partner_id}", headers=headers_b).status_code == 404
+
+    # 4. Invalid IDs -> 422
+    for bad_id in (0, -1, "abc", 12.34):
+        assert client.get(f"/api/v1/delivery/partners/{bad_id}", headers=headers_a).status_code == 422
 
 
 # ==============================================================================

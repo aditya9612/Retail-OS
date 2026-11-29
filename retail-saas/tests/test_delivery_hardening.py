@@ -411,7 +411,7 @@ def test_delivery_partners_phone_and_url_hardening(tenant_a):
         "phone_number",     # letters
     ]:
         resp = client.post(
-            "/api/v1/delivery/partners/connect",
+            "/api/v1/delivery/partners",
             json={
                 "name": "Bad Phone Partner",
                 "code": "BAD_PHONE_PART",
@@ -425,7 +425,7 @@ def test_delivery_partners_phone_and_url_hardening(tenant_a):
     # Valid Indian phones (both 10-digit and +91 formats)
     for idx, good_phone in enumerate(["9876543210", "+919876543210"]):
         resp = client.post(
-            "/api/v1/delivery/partners/connect",
+            "/api/v1/delivery/partners",
             json={
                 "name": f"Partner Phone {idx}",
                 "code": f"PART_PH_{idx}",
@@ -439,7 +439,7 @@ def test_delivery_partners_phone_and_url_hardening(tenant_a):
     # Invalid tracking URL template
     for bad_url in ["string", "null", "httptest", "ftp://carrier.com", "http://"]:
         resp = client.post(
-            "/api/v1/delivery/partners/connect",
+            "/api/v1/delivery/partners",
             json={
                 "name": "Bad URL Partner",
                 "code": "BAD_URL_PART",
@@ -522,7 +522,7 @@ def test_delivery_tenant_isolation_returns_404(tenant_a, tenant_b):
     zone_id = zone_resp.json()["data"]["id"]
 
     partner_resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         json={"name": "Tenant A Partner", "code": "T_A_ISOL_PART", "description": "Tenant A partner desc"},
         headers=headers_a,
     )
@@ -918,57 +918,57 @@ def test_delivery_partner_connect_hardening(tenant_a):
     for bad_email in ["---@PP.COM", "!@#$%", "pppp", "string", "12345"]:
         payload = dict(base_payload)
         payload["contact_email"] = bad_email
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad email: {bad_email}"
 
     # 2. Invalid contact phone rejected (e.g. 9 digits "600000000", dummy 10 digits "6000000000", "!@#$%", "pppp", "0000000000")
     for bad_phone in ["600000000", "6000000000", "7000000000", "9999999999", "6111111111", "12345", "!@#$%", "pppp", "0000000000", "5555555555"]:
         payload = dict(base_payload)
         payload["contact_phone"] = bad_phone
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad phone: {bad_phone}"
 
     # 3. Invalid name and code rejected (e.g. "00", "0000", "!@#$%", "pppp", "@#e0")
     for bad_name in ["00", "12345", "!@#$%", "pppp", "@#e0", "----", ""]:
         payload = dict(base_payload)
         payload["name"] = bad_name
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad name: {bad_name}"
 
     for bad_code in ["0000", "12345", "!@#$%", "pppp", "@#e0", "----", ""]:
         payload = dict(base_payload)
         payload["code"] = bad_code
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad code: {bad_code}"
 
     # 4. Invalid tracking url rejected (e.g. "https://0000", "https://----", "!@#$%", "string")
     for bad_url in ["https://0000", "https://----", "https://!@#$%", "string", "pppp", "http://1234"]:
         payload = dict(base_payload)
         payload["tracking_url_template"] = bad_url
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad tracking url: {bad_url}"
 
     # 5. Invalid description rejected (e.g. "0P", "!@#$%", "pppp", "@#e0")
     for bad_desc in ["0P", "!@#$%", "pppp", "@#e0", "----", ""]:
         payload = dict(base_payload)
         payload["description"] = bad_desc
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad description: {bad_desc}"
 
     # 6. Invalid API key and secret rejected (e.g. "0-0", "12345", "!@#$%", "pppp", "@#e0")
     for bad_cred in ["0-0", "12345", "!@#$%", "pppp", "@#e0", "------"]:
         payload = dict(base_payload)
         payload["api_key"] = bad_cred
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad api_key: {bad_cred}"
 
         payload = dict(base_payload)
         payload["api_secret"] = bad_cred
-        resp = client.post("/api/v1/delivery/partners/connect", json=payload, headers=headers)
+        resp = client.post("/api/v1/delivery/partners", json=payload, headers=headers)
         assert resp.status_code == 422, f"Expected 422 for bad api_secret: {bad_cred}"
 
     # 7. Valid partner connects successfully
-    resp_ok = client.post("/api/v1/delivery/partners/connect", json=base_payload, headers=headers)
+    resp_ok = client.post("/api/v1/delivery/partners", json=base_payload, headers=headers)
     assert resp_ok.status_code == 201
     partner = resp_ok.json()["data"]
     assert partner["name"] == "Delhivery Express"
@@ -998,7 +998,7 @@ def test_delivery_partner_connect_malformed_json_specifies_expected_value(tenant
 }'''
 
     resp = client.post(
-        "/api/v1/delivery/partners/connect",
+        "/api/v1/delivery/partners",
         content=malformed_body,
         headers=raw_headers,
     )
