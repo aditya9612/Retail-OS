@@ -723,6 +723,185 @@ def test_customer_retention_authoritative_status(reports_fixture):
     assert data["repeat_customers"] == 1  # Alice has 2 orders
     assert data["repeat_purchase_rate"] == 50.0  # 1 / 2 * 100
     assert data["retention_rate"] == 50.0  # 1 / 2 * 100 (active / total)
+    assert data["store_id"] is None
+
+
+def test_customer_retention_store_id_filter_and_validations(reports_fixture):
+    owner_headers = reports_fixture["owner_headers"]
+    manager_headers = reports_fixture["manager_headers"]
+    store1 = reports_fixture["store1"]
+    store2 = reports_fixture["store2"]
+
+    # 1. Owner filters by Store 1 (Alice has 1 order in Store 1, Bob has 0 orders)
+    r_s1 = client.get(
+        f"/api/v1/reports/customers/retention?store_id={store1.id}",
+        headers=owner_headers,
+    )
+    assert r_s1.status_code == 200, r_s1.text
+    d1 = r_s1.json()
+    assert d1["store_id"] == store1.id
+    assert d1["total_customers"] == 1
+    assert d1["active_customers"] == 1
+    assert d1["repeat_customers"] == 0
+    assert d1["repeat_purchase_rate"] == 0.0
+    assert d1["retention_rate"] == 100.0
+
+    # 2. Store with zero orders returns 0 counts safely
+    db = SessionLocal()
+    try:
+        empty_store = Store(
+            tenant_id=store1.tenant_id,
+            name="Empty Store",
+            code=f"EMP-{uuid.uuid4().hex[:4]}",
+        )
+        db.add(empty_store)
+        db.commit()
+        db.refresh(empty_store)
+        empty_store_id = empty_store.id
+    finally:
+        db.close()
+
+    r_empty = client.get(
+        f"/api/v1/reports/customers/retention?store_id={empty_store_id}",
+        headers=owner_headers,
+    )
+    assert r_empty.status_code == 200
+    d_empty = r_empty.json()
+    assert d_empty["store_id"] == empty_store_id
+    assert d_empty["total_customers"] == 0
+    assert d_empty["active_customers"] == 0
+    assert d_empty["repeat_customers"] == 0
+    assert d_empty["repeat_purchase_rate"] == 0.0
+    assert d_empty["retention_rate"] == 0.0
+
+    # 3. Store Manager omitting store_id is forced to assigned Store 1
+    r_mgr_default = client.get(
+        "/api/v1/reports/customers/retention",
+        headers=manager_headers,
+    )
+    assert r_mgr_default.status_code == 200
+    assert r_mgr_default.json()["store_id"] == store1.id
+    assert r_mgr_default.json()["total_customers"] == 1
+
+    # 4. Store Manager requesting foreign Store 2 gets 403 Forbidden
+    r_mgr_foreign = client.get(
+        f"/api/v1/reports/customers/retention?store_id={store2.id}",
+        headers=manager_headers,
+    )
+    assert r_mgr_foreign.status_code == 403
+
+    # 5. Owner requesting non-existent store_id gets 404 Not Found
+    r_not_found = client.get(
+        "/api/v1/reports/customers/retention?store_id=999999",
+        headers=owner_headers,
+    )
+    assert r_not_found.status_code == 404
+
+    # 6. Invalid non-positive store_id (0 or negative) gets 422
+    for bad_store_id in (0, -1):
+        r_bad = client.get(
+            f"/api/v1/reports/customers/retention?store_id={bad_store_id}",
+            headers=owner_headers,
+        )
+        assert r_bad.status_code == 422, r_bad.text
+
+    # 7. Export endpoint also honors store_id for customers_retention
+    r_exp = client.get(
+        f"/api/v1/reports/export?report_type=customers_retention&format=csv&store_id={store1.id}",
+        headers=owner_headers,
+    )
+    assert r_exp.status_code == 200
+    assert "Total Customers,1" in r_exp.text
+    assert "Repeat Customers,0" in r_exp.text
+    assert "Retention Rate,100.0%" in r_exp.text
+
+
+def test_customer_retention_date_range_filter_and_validations(reports_fixture):
+    owner_headers = reports_fixture["owner_headers"]
+    store1 = reports_fixture["store1"]
+    today = reports_fixture["today"]
+    today_str = str(today)
+
+    # 1. Reporting period matching today includes Alice's 2 orders (across stores)
+    r_today = client.get(
+        f"/api/v1/reports/customers/retention?start_date={today_str}&end_date={today_str}",
+        headers=owner_headers,
+    )
+    assert r_today.status_code == 200, r_today.text
+    d_today = r_today.json()
+    assert d_today["start_date"] == today_str
+    assert d_today["end_date"] == today_str
+    assert d_today["total_customers"] == 1
+    assert d_today["active_customers"] == 1
+    assert d_today["repeat_customers"] == 1
+    assert d_today["repeat_purchase_rate"] == 100.0
+    assert d_today["retention_rate"] == 100.0
+
+    # 2. Combined date range + store_id filter (Alice has 1 order in Store 1 today)
+    r_combo = client.get(
+        f"/api/v1/reports/customers/retention?start_date={today_str}&end_date={today_str}&store_id={store1.id}",
+        headers=owner_headers,
+    )
+    assert r_combo.status_code == 200
+    d_combo = r_combo.json()
+    assert d_combo["store_id"] == store1.id
+    assert d_combo["total_customers"] == 1
+    assert d_combo["repeat_customers"] == 0
+
+    # 3. Past reporting period with no orders returns 0 counts safely
+    past_start = str(today - timedelta(days=90))
+    past_end = str(today - timedelta(days=60))
+    r_past = client.get(
+        f"/api/v1/reports/customers/retention?start_date={past_start}&end_date={past_end}",
+        headers=owner_headers,
+    )
+    assert r_past.status_code == 200
+    d_past = r_past.json()
+    assert d_past["total_customers"] == 0
+    assert d_past["active_customers"] == 0
+    assert d_past["repeat_customers"] == 0
+    assert d_past["repeat_purchase_rate"] == 0.0
+    assert d_past["retention_rate"] == 0.0
+
+    # 4. Open-ended start_date or end_date only works cleanly
+    r_start_only = client.get(
+        f"/api/v1/reports/customers/retention?start_date={today_str}",
+        headers=owner_headers,
+    )
+    assert r_start_only.status_code == 200
+    assert r_start_only.json()["start_date"] == today_str
+    assert r_start_only.json()["end_date"] is None
+    assert r_start_only.json()["total_customers"] == 1
+
+    r_end_only = client.get(
+        f"/api/v1/reports/customers/retention?end_date={past_end}",
+        headers=owner_headers,
+    )
+    assert r_end_only.status_code == 200
+    assert r_end_only.json()["total_customers"] == 0
+
+    # 5. Invalid range (start_date > end_date) returns 400 Bad Request
+    r_bad_range = client.get(
+        f"/api/v1/reports/customers/retention?start_date={today_str}&end_date={past_end}",
+        headers=owner_headers,
+    )
+    assert r_bad_range.status_code == 400
+    assert "start_date must be before or equal to end_date" in r_bad_range.json()["detail"]
+
+    # 6. Malformed date string returns 422 Unprocessable Entity
+    r_bad_fmt = client.get(
+        "/api/v1/reports/customers/retention?start_date=not-a-date",
+        headers=owner_headers,
+    )
+    assert r_bad_fmt.status_code == 422
+
+    # 7. Export endpoint also honors start_date and end_date for customers_retention
+    r_exp = client.get(
+        f"/api/v1/reports/export?report_type=customers_retention&format=csv&start_date={past_start}&end_date={past_end}",
+        headers=owner_headers,
+    )
+    assert r_exp.status_code == 200
+    assert "Total Customers,0" in r_exp.text
 
 
 def test_customer_lifetime_value(reports_fixture):

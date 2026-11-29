@@ -1096,33 +1096,91 @@ class ReportService:
             "total_spend_all_customers": total_spend,
         }
 
-    def customers_retention(self, user_or_tenant: Union[User, int]) -> dict:
+    def customers_retention(
+        self,
+        user_or_tenant: Union[User, int],
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        store_id: Optional[int] = None,
+    ) -> dict:
         """
         Uses authoritative Customer.status == 'active'.
         Does not invent an unapproved rolling time window.
+        When store_id and/or start_date/end_date are provided, scopes retention
+        metrics to customers who have confirmed/delivered orders in that store
+        and/or reporting period.
         """
-        tenant_id, _ = self._resolve_tenant_and_store(user_or_tenant)
+        if start_date and end_date:
+            self._validate_date_range(start_date, end_date)
 
-        total_customers = (
-            self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id)
-            .scalar()
-            or 0
+        if store_id is not None and store_id <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="store_id must be a positive integer",
+            )
+
+        tenant_id, resolved_store_id = self._resolve_tenant_and_store(
+            user_or_tenant,
+            requested_store_id=store_id,
         )
-        active_customers = (
-            self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id, Customer.status == "active")
-            .scalar()
-            or 0
-        )
+
+        valid_statuses = [OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]
+        order_filters = [
+            Order.tenant_id == tenant_id,
+            Order.customer_id.isnot(None),
+            Order.status.in_(valid_statuses),
+        ]
+        if resolved_store_id is not None:
+            order_filters.append(Order.store_id == resolved_store_id)
+        if start_date is not None:
+            order_filters.append(Order.created_at >= datetime.combine(start_date, datetime.min.time()))
+        if end_date is not None:
+            order_filters.append(Order.created_at <= datetime.combine(end_date, datetime.max.time()))
+
+        is_scoped = resolved_store_id is not None or start_date is not None or end_date is not None
+        if is_scoped:
+            scoped_customers_subq = (
+                self.db.query(Order.customer_id)
+                .filter(*order_filters)
+                .distinct()
+                .subquery()
+            )
+            total_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(
+                    Customer.tenant_id == tenant_id,
+                    Customer.id.in_(self.db.query(scoped_customers_subq.c.customer_id)),
+                )
+                .scalar()
+                or 0
+            )
+            active_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(
+                    Customer.tenant_id == tenant_id,
+                    Customer.status == "active",
+                    Customer.id.in_(self.db.query(scoped_customers_subq.c.customer_id)),
+                )
+                .scalar()
+                or 0
+            )
+        else:
+            total_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(Customer.tenant_id == tenant_id)
+                .scalar()
+                or 0
+            )
+            active_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(Customer.tenant_id == tenant_id, Customer.status == "active")
+                .scalar()
+                or 0
+            )
 
         repeat_subq = (
             self.db.query(Order.customer_id)
-            .filter(
-                Order.tenant_id == tenant_id,
-                Order.customer_id.isnot(None),
-                Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
-            )
+            .filter(*order_filters)
             .group_by(Order.customer_id)
             .having(func.count(Order.id) > 1)
             .subquery()
@@ -1148,6 +1206,9 @@ class ReportService:
             "repeat_customers": repeat_customers,
             "repeat_purchase_rate": repeat_rate,
             "retention_rate": retention_rate,
+            "store_id": resolved_store_id,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
         }
 
     def customers_lifetime_value(
@@ -1701,9 +1762,21 @@ class ReportService:
             ]
 
         elif rtype == "customers_retention":
-            res = self.customers_retention(user)
+            res = self.customers_retention(
+                user,
+                start_date=data.start_date,
+                end_date=data.end_date,
+                store_id=data.store_id,
+            )
             title = "Customer Retention Report"
-            metadata = {"Generated": date.today().isoformat()}
+            metadata = {
+                "Generated": date.today().isoformat(),
+                "Store ID": res["store_id"] if res.get("store_id") is not None else "All Stores",
+            }
+            if res.get("start_date"):
+                metadata["Start Date"] = res["start_date"]
+            if res.get("end_date"):
+                metadata["End Date"] = res["end_date"]
             kpis = [
                 {"label": "Total Customers", "value": res["total_customers"]},
                 {"label": "Active Customers", "value": res["active_customers"]},

@@ -330,13 +330,31 @@ def get_customers_overview(
     response_model=CustomerRetentionResponse,
     tags=["Customer Reports"],
     summary="Customer Retention Analytics",
-    description="Customer retention rates, churn risk metrics, and repeat purchase cohort behavior over time.",
+    description="Customer retention rates, churn risk metrics, and repeat purchase cohort behavior over time. Optionally filter by `start_date`, `end_date`, and `store_id`.",
 )
 def get_customers_retention(
+    start_date: Optional[date] = Query(
+        default=None,
+        description="Optional reporting period start date (YYYY-MM-DD)",
+    ),
+    end_date: Optional[date] = Query(
+        default=None,
+        description="Optional reporting period end date (YYYY-MM-DD)",
+    ),
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional positive store ID to retrieve customer retention data for a specific store",
+    ),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
-    return ReportService(db).customers_retention(user_or_tenant=user)
+    return ReportService(db).customers_retention(
+        user_or_tenant=user,
+        start_date=start_date,
+        end_date=end_date,
+        store_id=store_id,
+    )
 
 
 @router.get(
