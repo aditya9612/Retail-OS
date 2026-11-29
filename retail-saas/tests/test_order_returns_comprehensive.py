@@ -181,13 +181,11 @@ def test_create_order_return_with_specific_items():
                 "order_item_id": item_1_id,
                 "quantity": 2,
                 "condition": "sellable",
-                "reason": "Customer changed mind",
             },
             {
                 "order_item_id": item_2_id,
                 "quantity": 1,
                 "condition": "damaged",
-                "reason": "Key switch broken",
             },
         ],
     }
@@ -204,6 +202,21 @@ def test_create_order_return_with_specific_items():
     assert len(data["items"]) == 2
     assert data["items"][0]["quantity"] == 2
     assert data["items"][1]["quantity"] == 1
+    assert "reason" not in data["items"][0]
+    assert "reason" not in data["items"][1]
+
+    # Duplicate reason inside items is rejected with 422
+    dup_reason_res = client.post(
+        "/api/v1/order-returns",
+        json={
+            "order_id": order_id,
+            "customer_id": customer_id,
+            "reason": "Defective item received",
+            "items": [{"order_item_id": item_1_id, "quantity": 1, "reason": "Duplicate"}],
+        },
+        headers=headers,
+    )
+    assert dup_reason_res.status_code == 422
 
 
 def test_create_order_return_auto_populates_all_items():
@@ -307,20 +320,110 @@ def test_update_and_lifecycle_workflow():
     assert res.status_code == 201
     return_id = res.json()["id"]
 
-    # 2. Update return fields
+    # 2. Update return fields (reason, remarks, return_type, items) while requested
+    item_1_id = ctx["item_1_id"]
+    item_2_id = ctx["item_2_id"]
     patch_res = client.patch(
         f"/api/v1/order-returns/{return_id}",
-        json={"reason": "Updated reason details", "remarks": "Updated remarks notes"},
+        json={
+            "reason": "Updated reason details",
+            "remarks": "Updated remarks notes",
+            "return_type": "store_credit",
+            "items": [
+                {"order_item_id": item_2_id, "quantity": 1, "condition": "defective"},
+            ],
+        },
         headers=headers,
     )
-    assert patch_res.status_code == 200
-    assert patch_res.json()["reason"] == "Updated reason details"
+    assert patch_res.status_code == 200, patch_res.text
+    updated = patch_res.json()
+    assert updated["reason"] == "Updated reason details"
+    assert updated["remarks"] == "Updated remarks notes"
+    assert updated["return_type"] == "store_credit"
+    assert Decimal(str(updated["total_amount"])) == Decimal("1500.00")
+    assert len(updated["items"]) == 1
+    assert updated["items"][0]["condition"] == "defective"
+    assert "reason" not in updated["items"][0]
+
+    # Can adjust quantity again on the same requested return without self-conflict
+    patch_qty_res = client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"items": [{"order_item_id": item_1_id, "quantity": 2, "condition": "sellable"}]},
+        headers=headers,
+    )
+    assert patch_qty_res.status_code == 200, patch_qty_res.text
+    assert Decimal(str(patch_qty_res.json()["total_amount"])) == Decimal("1000.00")
+
+    # Reject invalid / duplicate / gibberish payloads on PATCH
+    assert client.patch(f"/api/v1/order-returns/{return_id}", json={}, headers=headers).status_code == 400
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"reason": "ghjjjkjjkjj"},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"remarks": "hjbkjkjkjj"},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"return_type": "invalid_type"},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"items": []},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"items": [{"order_item_id": item_1_id, "quantity": 1, "condition": "broken"}]},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"items": [{"order_item_id": item_1_id, "quantity": 1, "reason": "Dup"}]},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={
+            "items": [
+                {"order_item_id": item_1_id, "quantity": 1},
+                {"order_item_id": item_1_id, "quantity": 1},
+            ]
+        },
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"order_id": order_id},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"items": [{"order_item_id": item_1_id, "quantity": 99}]},
+        headers=headers,
+    ).status_code == 400
 
     # 3. Approve return
     appr_res = client.post(f"/api/v1/order-returns/{return_id}/approve", headers=headers)
     assert appr_res.status_code == 200
     assert appr_res.json()["status"] == "approved"
     assert appr_res.json()["approved_at"] is not None
+
+    # After approval, return_type and items are locked (400), while reason/remarks can still update
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"return_type": "refund"},
+        headers=headers,
+    ).status_code == 400
+    assert client.patch(
+        f"/api/v1/order-returns/{return_id}",
+        json={"items": [{"order_item_id": item_2_id, "quantity": 1}]},
+        headers=headers,
+    ).status_code == 400
 
     # 4. Reject cannot be performed on approved return
     rej_res = client.post(

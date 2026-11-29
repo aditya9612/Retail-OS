@@ -35,6 +35,69 @@ class OrderReturnService:
     }
 
     @staticmethod
+    def _build_validated_return_items(
+        db: Session,
+        tenant_id: int,
+        order: Order,
+        items_in: list,
+        exclude_return_id: Optional[int] = None,
+    ) -> tuple[list[OrderReturnItem], Decimal]:
+        """Validate return items against order items and remaining returnable quantities."""
+        return_items: list[OrderReturnItem] = []
+        total_amount = Decimal("0.00")
+        order_items_map = {item.id: item for item in order.items} if order.items else {}
+
+        for item_in in items_in:
+            if item_in.order_item_id not in order_items_map:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Order item with ID {item_in.order_item_id} does not belong to order {order.id}",
+                )
+
+            order_item = order_items_map[item_in.order_item_id]
+
+            ret_qty_query = (
+                select(func.coalesce(func.sum(OrderReturnItem.quantity), 0))
+                .join(OrderReturn, OrderReturn.id == OrderReturnItem.order_return_id)
+                .where(
+                    OrderReturnItem.tenant_id == tenant_id,
+                    OrderReturnItem.order_item_id == item_in.order_item_id,
+                    OrderReturn.status.in_(["requested", "approved", "completed"]),
+                )
+            )
+            if exclude_return_id is not None:
+                ret_qty_query = ret_qty_query.where(OrderReturn.id != exclude_return_id)
+
+            already_returned = db.scalar(ret_qty_query) or 0
+            available_qty = order_item.quantity - already_returned
+            if item_in.quantity > available_qty:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Cannot return {item_in.quantity} units for order item {item_in.order_item_id}. "
+                        f"Only {max(0, available_qty)} units available for return."
+                    ),
+                )
+
+            item_total = Decimal(str(order_item.unit_price)) * Decimal(str(item_in.quantity))
+            total_amount += item_total
+
+            return_items.append(
+                OrderReturnItem(
+                    tenant_id=tenant_id,
+                    order_item_id=order_item.id,
+                    product_id=order_item.product_id,
+                    quantity=item_in.quantity,
+                    unit_price=order_item.unit_price,
+                    total_amount=item_total,
+                    condition=item_in.condition or "sellable",
+                    reason=None,
+                )
+            )
+
+        return return_items, total_amount
+
+    @staticmethod
     def create_return(
         db: Session,
         data: OrderReturnCreate,
@@ -96,53 +159,14 @@ class OrderReturnService:
         # Process return items
         return_items: list[OrderReturnItem] = []
         total_amount = Decimal("0.00")
-        order_items_map = {item.id: item for item in order.items} if order.items else {}
 
         if data.items and len(data.items) > 0:
-            for item_in in data.items:
-                if item_in.order_item_id not in order_items_map:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Order item with ID {item_in.order_item_id} does not belong to order {data.order_id}",
-                    )
-
-                order_item = order_items_map[item_in.order_item_id]
-
-                # Calculate already returned quantity for this item
-                already_returned = db.scalar(
-                    select(func.coalesce(func.sum(OrderReturnItem.quantity), 0))
-                    .join(OrderReturn, OrderReturn.id == OrderReturnItem.order_return_id)
-                    .where(
-                        OrderReturnItem.tenant_id == tenant_id,
-                        OrderReturnItem.order_item_id == item_in.order_item_id,
-                        OrderReturn.status.in_(["requested", "approved", "completed"]),
-                    )
-                ) or 0
-
-                available_qty = order_item.quantity - already_returned
-                if item_in.quantity > available_qty:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=(
-                            f"Cannot return {item_in.quantity} units for order item {item_in.order_item_id}. "
-                            f"Only {max(0, available_qty)} units available for return."
-                        ),
-                    )
-
-                item_total = Decimal(str(order_item.unit_price)) * Decimal(str(item_in.quantity))
-                total_amount += item_total
-
-                return_item = OrderReturnItem(
-                    tenant_id=tenant_id,
-                    order_item_id=order_item.id,
-                    product_id=order_item.product_id,
-                    quantity=item_in.quantity,
-                    unit_price=order_item.unit_price,
-                    total_amount=item_total,
-                    condition=item_in.condition or "sellable",
-                    reason=item_in.reason or data.reason.strip(),
-                )
-                return_items.append(return_item)
+            return_items, total_amount = OrderReturnService._build_validated_return_items(
+                db=db,
+                tenant_id=tenant_id,
+                order=order,
+                items_in=data.items,
+            )
         elif order.items and len(order.items) > 0:
             # Auto-populate all unreturned items from the order
             for order_item in order.items:
@@ -169,7 +193,7 @@ class OrderReturnService:
                         unit_price=order_item.unit_price,
                         total_amount=item_total,
                         condition="sellable",
-                        reason=data.reason.strip(),
+                        reason=None,
                     )
                     return_items.append(return_item)
 
@@ -314,10 +338,21 @@ class OrderReturnService:
                 detail=f"Return cannot be updated when status is '{order_return.status}'",
             )
 
-        if data.reason is None and data.remarks is None:
+        if (
+            data.reason is None
+            and data.remarks is None
+            and data.return_type is None
+            and data.items is None
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="At least one field is required for update",
+            )
+
+        if order_return.status != "requested" and (data.return_type is not None or data.items is not None):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot modify return_type or items when return status is '{order_return.status}'",
             )
 
         if data.reason is not None:
@@ -325,6 +360,29 @@ class OrderReturnService:
 
         if data.remarks is not None:
             order_return.remarks = data.remarks.strip()
+
+        if data.return_type is not None:
+            order_return.return_type = data.return_type
+
+        if data.items is not None:
+            order = order_return.order or db.scalar(
+                select(Order).where(Order.id == order_return.order_id, Order.tenant_id == tenant_id)
+            )
+            if not order:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Associated order {order_return.order_id} not found",
+                )
+            new_items, new_total = OrderReturnService._build_validated_return_items(
+                db=db,
+                tenant_id=tenant_id,
+                order=order,
+                items_in=data.items,
+                exclude_return_id=order_return.id,
+            )
+            order_return.items.clear()
+            order_return.items.extend(new_items)
+            order_return.total_amount = new_total
 
         return OrderReturnRepository.update(
             db,
@@ -691,7 +749,6 @@ class OrderReturnService:
                     unit_price=item.unit_price,
                     total_amount=item.total_amount,
                     condition=item.condition,
-                    reason=item.reason,
                 )
             )
 

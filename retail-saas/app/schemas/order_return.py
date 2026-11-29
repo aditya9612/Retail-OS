@@ -4,7 +4,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 
 class OrderReturnSlipMode(str, Enum):
@@ -30,12 +30,14 @@ VALID_RETURN_TYPES = [
 
 
 class OrderReturnItemCreate(BaseModel):
-    order_item_id: int = Field(
+    model_config = ConfigDict(extra="forbid")
+
+    order_item_id: StrictInt = Field(
         ...,
         gt=0,
         description="Order item ID must be a positive integer",
     )
-    quantity: int = Field(
+    quantity: StrictInt = Field(
         ...,
         gt=0,
         description="Quantity to return must be greater than zero",
@@ -44,20 +46,19 @@ class OrderReturnItemCreate(BaseModel):
         default="sellable",
         description="Condition of returned item: sellable, damaged, defective",
     )
-    reason: Optional[str] = Field(
-        default=None,
-        max_length=255,
-        description="Item-level return reason",
-    )
 
-    @field_validator("condition")
+    @field_validator("condition", mode="before")
     @classmethod
     def validate_condition(cls, value: Optional[str]) -> str:
-        if not value:
+        if value is None:
             return "sellable"
+        if not isinstance(value, str):
+            raise ValueError("Condition must be a string")
         val = value.strip().lower()
+        if not val:
+            raise ValueError("Condition cannot be empty or whitespace")
         if val not in {"sellable", "damaged", "defective"}:
-            return "sellable"
+            raise ValueError("Invalid condition. Allowed values: sellable, damaged, defective")
         return val
 
 
@@ -72,7 +73,6 @@ class OrderReturnItemResponse(BaseModel):
     unit_price: Decimal
     total_amount: Decimal
     condition: str
-    reason: Optional[str] = None
 
     model_config = {
         "from_attributes": True
@@ -140,20 +140,55 @@ def validate_return_text(
     if re.search(r"[-+*/=_./\\|@#$%^&*!~`?]{2,}", v):
         raise ValueError(f"{field_name} cannot contain consecutive special characters")
 
+    if re.search(r"(.)\1{3,}", v, re.IGNORECASE):
+        raise ValueError(f"{field_name} cannot consist of repetitive character sequences")
+
+    if re.search(r"[bcdfghjklmnpqrstvwxyz]{5,}", v, re.IGNORECASE):
+        raise ValueError(f"{field_name} contains invalid gibberish character sequence")
+
     if not re.fullmatch(r"[A-Za-z0-9\s,./#&'()\-:;!?]+", v):
         raise ValueError(f"{field_name} contains invalid characters")
 
     return v
 
 
+def validate_return_type_value(
+    value: Optional[str],
+    default_if_none: Optional[str] = None,
+) -> Optional[str]:
+    if value is None:
+        return default_if_none
+    if not isinstance(value, str):
+        raise ValueError("Return type must be a string")
+    val = value.strip().lower()
+    if not val:
+        raise ValueError("Return type cannot be empty or whitespace")
+    if val not in VALID_RETURN_TYPES:
+        raise ValueError(f"Invalid return type. Allowed values: {VALID_RETURN_TYPES}")
+    return val
+
+
+def validate_return_items_unique(
+    items: list[OrderReturnItemCreate],
+) -> list[OrderReturnItemCreate]:
+    seen_item_ids: set[int] = set()
+    for item in items:
+        if item.order_item_id in seen_item_ids:
+            raise ValueError(f"Duplicate order_item_id {item.order_item_id} in return items")
+        seen_item_ids.add(item.order_item_id)
+    return items
+
+
 class OrderReturnCreate(BaseModel):
-    order_id: int = Field(
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: StrictInt = Field(
         ...,
         gt=0,
         description="Order ID must be a positive integer",
     )
 
-    customer_id: int = Field(
+    customer_id: StrictInt = Field(
         ...,
         gt=0,
         description="Customer ID must be a positive integer",
@@ -193,20 +228,20 @@ class OrderReturnCreate(BaseModel):
     def validate_remarks(cls, value: str | None) -> str | None:
         return validate_return_text(value, "Remarks", min_length=3, max_length=500, required=False)
 
-
-    @field_validator("return_type")
+    @field_validator("return_type", mode="before")
     @classmethod
     def validate_return_type(cls, value: Optional[str]) -> str:
-        if not value:
-            return "refund"
-        val = value.strip().lower()
-        if val not in VALID_RETURN_TYPES:
-            raise ValueError(
-                f"Invalid return type. Allowed values: {VALID_RETURN_TYPES}"
-            )
-        return val
+        return validate_return_type_value(value, default_if_none="refund")  # type: ignore[return-value]
+
+    @field_validator("items")
+    @classmethod
+    def validate_items(cls, value: list[OrderReturnItemCreate]) -> list[OrderReturnItemCreate]:
+        return validate_return_items_unique(value)
+
 
 class OrderReturnUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     reason: Optional[str] = Field(
         default=None,
         min_length=3,
@@ -221,6 +256,17 @@ class OrderReturnUpdate(BaseModel):
         description="Return remarks must be 3-500 characters",
     )
 
+    return_type: Optional[str] = Field(
+        default=None,
+        description="Return type: refund, store_credit, or exchange",
+    )
+
+    items: Optional[list[OrderReturnItemCreate]] = Field(
+        default=None,
+        min_length=1,
+        description="Optional replacement list of items to return (at least 1 item when provided)",
+    )
+
     @field_validator("reason")
     @classmethod
     def validate_reason(cls, value: str | None) -> str | None:
@@ -230,6 +276,21 @@ class OrderReturnUpdate(BaseModel):
     @classmethod
     def validate_remarks(cls, value: str | None) -> str | None:
         return validate_return_text(value, "Remarks", min_length=3, max_length=500, required=False)
+
+    @field_validator("return_type", mode="before")
+    @classmethod
+    def validate_return_type(cls, value: Optional[str]) -> Optional[str]:
+        return validate_return_type_value(value, default_if_none=None)
+
+    @field_validator("items")
+    @classmethod
+    def validate_items(
+        cls,
+        value: Optional[list[OrderReturnItemCreate]],
+    ) -> Optional[list[OrderReturnItemCreate]]:
+        if value is None:
+            return None
+        return validate_return_items_unique(value)
 
 
 class OrderReturnStatusUpdate(BaseModel):
@@ -349,7 +410,6 @@ class OrderReturnSlipItem(BaseModel):
     unit_price: Decimal
     total_amount: Decimal
     condition: str
-    reason: Optional[str] = None
 
 
 class OrderReturnSlipResponse(BaseModel):
