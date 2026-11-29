@@ -683,3 +683,401 @@ def test_purchase_order_pdf_preview_and_download_modes(tenant_fixture):
     assert resp_dl.status_code == 200
     assert resp_dl.headers["content-type"] == "application/pdf"
     assert "attachment" in resp_dl.headers.get("content-disposition", "")
+
+
+def test_purchase_order_export_csv_excel_formatting_and_validation(tenant_fixture):
+    import csv
+    import io
+    import openpyxl
+
+    headers = tenant_fixture["headers"]
+    store_id = tenant_fixture["store_id"]
+    supplier_id = tenant_fixture["supplier_id"]
+    p1 = tenant_fixture["product_1_id"]
+
+    # Create a PO with shipping charges and discount (matching real-world subtotal + shipping scenario)
+    create_resp = client.post(
+        "/api/v1/purchase-orders",
+        json={
+            "supplier_id": supplier_id,
+            "store_id": store_id,
+            "invoice_number": f"INV-EXP-{uuid.uuid4().hex[:6].upper()}",
+            "shipping_charges": 190.00,
+            "discount_amount": 0.00,
+            "items": [{"product_id": p1, "quantity": 1, "unit_cost": 10000.00, "tax_rate": 0.00}],
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    po = create_resp.json()
+    po_id = po["id"]
+    assert Decimal(str(po["total_amount"])) == Decimal("10190.00")
+
+    # 1. Validation checks on path & query parameters
+    for bad_id in (0, -5):
+        r_bad_id = client.get(f"/api/v1/purchase-orders/{bad_id}/pdf", headers=headers)
+        assert r_bad_id.status_code == 422, r_bad_id.text
+
+    r_bad_fmt = client.get(f"/api/v1/purchase-orders/{po_id}/pdf?format=xml", headers=headers)
+    assert r_bad_fmt.status_code == 422, r_bad_fmt.text
+
+    r_bad_mode = client.get(f"/api/v1/purchase-orders/{po_id}/pdf?mode=invalid", headers=headers)
+    assert r_bad_mode.status_code == 422, r_bad_mode.text
+
+    r_missing = client.get("/api/v1/purchase-orders/999999/pdf?format=csv", headers=headers)
+    assert r_missing.status_code == 404, r_missing.text
+
+    # 2. CSV download: UTF-8 BOM, attachment disposition, complete summary breakdown
+    r_csv_dl = client.get(f"/api/v1/purchase-orders/{po_id}/pdf?format=csv&mode=download", headers=headers)
+    assert r_csv_dl.status_code == 200, r_csv_dl.text
+    assert r_csv_dl.content.startswith(b"\xef\xbb\xbf")
+    assert "text/csv" in r_csv_dl.headers["content-type"]
+    assert "attachment" in r_csv_dl.headers["content-disposition"]
+    assert r_csv_dl.headers.get("x-content-type-options") == "nosniff"
+
+    decoded_csv = r_csv_dl.content.decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(decoded_csv)))
+    flat_text = "\n".join(",".join(r) for r in rows)
+    assert "PURCHASE ORDER" in flat_text
+    assert "LINE ITEMS" in flat_text
+    assert "ORDER SUMMARY" in flat_text
+    assert "Shipping Charges (INR),190.00" in flat_text
+    assert "Grand Total (INR),10190.00" in flat_text
+
+    # 3. CSV preview: inline disposition
+    r_csv_prev = client.get(f"/api/v1/purchase-orders/{po_id}/pdf?format=csv&mode=preview", headers=headers)
+    assert r_csv_prev.status_code == 200
+    assert "inline" in r_csv_prev.headers["content-disposition"]
+
+    # 4. Excel export: highlighted headings, styled header fill, borders, complete summary
+    r_xlsx = client.get(f"/api/v1/purchase-orders/{po_id}/pdf?format=excel&mode=download", headers=headers)
+    assert r_xlsx.status_code == 200, r_xlsx.text
+    assert "attachment" in r_xlsx.headers["content-disposition"]
+    wb = openpyxl.load_workbook(io.BytesIO(r_xlsx.content))
+    ws = wb.active
+
+    assert ws["A1"].value == "PURCHASE ORDER"
+    assert ws["A1"].fill.start_color.rgb.endswith("6D28D9")
+    assert ws["A1"].font.bold is True
+
+    # Locate the LINE ITEMS column header row and verify purple highlight + white bold text
+    hdr_row_idx = None
+    for row_cells in ws.iter_rows(min_row=1, max_row=ws.max_row):
+        if row_cells[0].value == "S.No":
+            hdr_row_idx = row_cells[0].row
+            break
+    assert hdr_row_idx is not None
+    for col_idx in range(1, 10):
+        c = ws.cell(row=hdr_row_idx, column=col_idx)
+        assert c.fill.start_color.rgb.endswith("6D28D9")
+        assert c.font.bold is True
+        assert c.font.color.rgb.endswith("FFFFFF")
+
+    # Verify Grand Total row is highlighted and equals 10190.00
+    grand_row_idx = None
+    for r_idx in range(hdr_row_idx + 1, ws.max_row + 1):
+        if ws.cell(row=r_idx, column=7).value == "Grand Total (INR)":
+            grand_row_idx = r_idx
+            break
+    assert grand_row_idx is not None
+    assert ws.cell(row=grand_row_idx, column=9).value == 10190.0
+    assert ws.cell(row=grand_row_idx, column=9).fill.start_color.rgb.endswith("EDE9FE")
+    assert ws.cell(row=grand_row_idx, column=9).font.bold is True
+
+
+def test_purchase_order_export_csv_formula_sanitization():
+    from app.services.purchase_order_service import PurchaseOrderService
+
+    assert PurchaseOrderService._sanitize_csv_cell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0"
+    assert PurchaseOrderService._sanitize_csv_cell("+1+1") == "'+1+1"
+    assert PurchaseOrderService._sanitize_csv_cell("-100") == "'-100"
+    assert PurchaseOrderService._sanitize_csv_cell("@SUM(A1)") == "'@SUM(A1)"
+    assert PurchaseOrderService._sanitize_csv_cell("Normal Laptop") == "Normal Laptop"
+    assert PurchaseOrderService._sanitize_csv_cell(None) == ""
+
+
+def test_purchase_order_receive_schema_no_root_batch_expiry_and_validations(tenant_fixture):
+    from datetime import date, timedelta
+    from app.schemas.purchase_order import PurchaseOrderReceive, PurchaseOrderReceiveItem
+
+    # 1. Root-level duplicate batch_number & expiry_date removed from PurchaseOrderReceive
+    assert "batch_number" not in PurchaseOrderReceive.model_fields
+    assert "expiry_date" not in PurchaseOrderReceive.model_fields
+    assert "batch_number" in PurchaseOrderReceiveItem.model_fields
+    assert "expiry_date" in PurchaseOrderReceiveItem.model_fields
+
+    # OpenAPI schema also reflects removal of root fields
+    openapi_resp = client.get("/api/v1/openapi.json")
+    assert openapi_resp.status_code == 200
+    schemas = openapi_resp.json()["components"]["schemas"]
+    recv_props = schemas["PurchaseOrderReceive"]["properties"]
+    item_props = schemas["PurchaseOrderReceiveItem"]["properties"]
+    assert "batch_number" not in recv_props
+    assert "expiry_date" not in recv_props
+    assert "batch_number" in item_props
+    assert "expiry_date" in item_props
+
+    headers = tenant_fixture["headers"]
+    store_id = tenant_fixture["store_id"]
+    supplier_id = tenant_fixture["supplier_id"]
+    p1 = tenant_fixture["product_1_id"]
+
+    create_resp = client.post(
+        "/api/v1/purchase-orders",
+        json={
+            "supplier_id": supplier_id,
+            "store_id": store_id,
+            "invoice_number": f"INV-RCV-{uuid.uuid4().hex[:6].upper()}",
+            "items": [{"product_id": p1, "quantity": 5, "unit_cost": 100.00}],
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    po_id = create_resp.json()["id"]
+
+    # 2. Invalid path ID rejected with 422
+    r_bad_id = client.post("/api/v1/purchase-orders/0/receive", json={}, headers=headers)
+    assert r_bad_id.status_code == 422
+
+    # 3. Placeholder or pure numeric random batch_number rejected with 422
+    for bad_batch in ("null", "string", "test", "undefined", "12345", "8451248751", "5214875415", "----", "aaaa"):
+        r_bad_batch = client.post(
+            f"/api/v1/purchase-orders/{po_id}/receive",
+            json={"items": [{"product_id": p1, "quantity": 1, "batch_number": bad_batch}]},
+            headers=headers,
+        )
+        assert r_bad_batch.status_code == 422, f"Expected 422 for '{bad_batch}', got {r_bad_batch.status_code}"
+
+    # 4. Past expiry_date rejected with 422
+    past_date = str(date.today() - timedelta(days=1))
+    r_past_exp = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={"items": [{"product_id": p1, "quantity": 1, "expiry_date": past_date}]},
+        headers=headers,
+    )
+    assert r_past_exp.status_code == 422
+
+    # 5. Empty items list rejected with 422
+    r_empty = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={"items": []},
+        headers=headers,
+    )
+    assert r_empty.status_code == 422
+
+    # 6. Duplicate product_id in items rejected with 422
+    r_dup = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={
+            "items": [
+                {"product_id": p1, "quantity": 1},
+                {"product_id": p1, "quantity": 1},
+            ]
+        },
+        headers=headers,
+    )
+    assert r_dup.status_code == 422
+
+    # 7. Product not belonging to this PO rejected with 404
+    r_unknown_prod = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={"items": [{"product_id": 999999, "quantity": 1}]},
+        headers=headers,
+    )
+    assert r_unknown_prod.status_code == 404
+
+    # 8. Valid item-level batch_number and future expiry_date succeeds (200)
+    future_date = str(date.today() + timedelta(days=90))
+    r_ok_item = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={
+            "invoice_number": f"INV-DLV-{uuid.uuid4().hex[:6].upper()}",
+            "notes": "Partial delivery received",
+            "items": [
+                {
+                    "product_id": p1,
+                    "quantity": 2,
+                    "batch_number": "LOT-2026-NOV-01",
+                    "expiry_date": future_date,
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert r_ok_item.status_code == 200, r_ok_item.text
+    assert r_ok_item.json()["status"] == "partially_received"
+    assert r_ok_item.json()["total_received_quantity"] == 2
+    assert r_ok_item.json()["items"][0]["batch_number"] == "LOT-2026-NOV-01"
+    assert r_ok_item.json()["items"][0]["expiry_date"] == future_date
+    assert len(r_ok_item.json()["items"][0]["received_batches"]) == 1
+    assert r_ok_item.json()["items"][0]["received_batches"][0]["batch_number"] == "LOT-2026-NOV-01"
+
+    # 9. Receiving remaining balance without items succeeds for non-batch-tracked product (200)
+    r_ok_rest = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={"notes": "Remaining items received"},
+        headers=headers,
+    )
+    assert r_ok_rest.status_code == 200, r_ok_rest.text
+    assert r_ok_rest.json()["status"] == "received"
+    assert r_ok_rest.json()["remaining_quantity"] == 0
+
+
+def test_purchase_order_receive_respects_product_batch_and_expiry_tracking(tenant_fixture):
+    from datetime import date, timedelta
+
+    headers = tenant_fixture["headers"]
+    store_id = tenant_fixture["store_id"]
+    supplier_id = tenant_fixture["supplier_id"]
+
+    future_date = str(date.today() + timedelta(days=120))
+
+    # 1. Create a product with track_batch=True and track_expiry=True
+    prod_resp = client.post(
+        "/api/v1/products",
+        json={
+            "name": "Tracked Dairy Milk",
+            "sku": f"TRK-{uuid.uuid4().hex[:6].upper()}",
+            "selling_price": "80.00",
+            "cost_price": "50.00",
+            "track_batch": True,
+            "track_expiry": True,
+            "batch_number": "INIT-BATCH-01",
+            "expiry_date": future_date,
+        },
+        headers=headers,
+    )
+    assert prod_resp.status_code == 201, prod_resp.text
+    tracked_prod_id = prod_resp.json()["id"]
+
+    # 2. Create PO (batch_number is not needed at PO creation)
+    po_resp = client.post(
+        "/api/v1/purchase-orders",
+        json={
+            "supplier_id": supplier_id,
+            "store_id": store_id,
+            "items": [{"product_id": tracked_prod_id, "quantity": 4, "unit_cost": 50.00}],
+        },
+        headers=headers,
+    )
+    assert po_resp.status_code == 201, po_resp.text
+    po_id = po_resp.json()["id"]
+
+    # 3. Receiving without batch_number / items for batch-tracked product -> 400
+    r_missing_items = client.post(f"/api/v1/purchase-orders/{po_id}/receive", json={}, headers=headers)
+    assert r_missing_items.status_code == 400
+
+    r_missing_batch = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={"items": [{"product_id": tracked_prod_id, "quantity": 2, "expiry_date": future_date}]},
+        headers=headers,
+    )
+    assert r_missing_batch.status_code == 400
+
+    # 4. Receiving without expiry_date for expiry-tracked product -> 400
+    r_missing_exp = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={"items": [{"product_id": tracked_prod_id, "quantity": 2, "batch_number": "BATCH-TRK-01"}]},
+        headers=headers,
+    )
+    assert r_missing_exp.status_code == 400
+
+    # 5. Receiving with valid batch_number and expiry_date -> 200 and present in response
+    r_valid = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={
+            "items": [
+                {
+                    "product_id": tracked_prod_id,
+                    "quantity": 4,
+                    "batch_number": "BATCH-TRK-01",
+                    "expiry_date": future_date,
+                }
+            ]
+        },
+        headers=headers,
+    )
+    assert r_valid.status_code == 200, r_valid.text
+    item_out = r_valid.json()["items"][0]
+    assert item_out["batch_number"] == "BATCH-TRK-01"
+    assert item_out["expiry_date"] == future_date
+    assert item_out["received_batches"][0]["batch_number"] == "BATCH-TRK-01"
+
+
+def test_purchase_order_status_endpoint_blocks_duplicate_workflow_transitions_and_allows_draft_reopen(tenant_fixture):
+    headers = tenant_fixture["headers"]
+    store_id = tenant_fixture["store_id"]
+    supplier_id = tenant_fixture["supplier_id"]
+    p1 = tenant_fixture["product_1_id"]
+
+    # Create draft PO
+    create_resp = client.post(
+        "/api/v1/purchase-orders",
+        json={
+            "supplier_id": supplier_id,
+            "store_id": store_id,
+            "items": [{"product_id": p1, "quantity": 3, "unit_cost": 100.00}],
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    po_id = create_resp.json()["id"]
+
+    # 1. Invalid / duplicate workflow statuses & placeholders rejected with 422
+    for invalid_status in ("null", "string", "approved", "partially_received", "received", "cancelled", ""):
+        r_bad = client.patch(
+            f"/api/v1/purchase-orders/{po_id}/status",
+            json={"status": invalid_status},
+            headers=headers,
+        )
+        assert r_bad.status_code == 422, f"Expected 422 for '{invalid_status}', got {r_bad.status_code}: {r_bad.text}"
+
+    # 2. Invalid path IDs rejected with 422
+    assert client.patch("/api/v1/purchase-orders/0/status", json={"status": "draft"}, headers=headers).status_code == 422
+    assert client.post("/api/v1/purchase-orders/0/approve", json={}, headers=headers).status_code == 422
+    assert client.post("/api/v1/purchase-orders/0/cancel", json={"reason": "Supplier unavailable"}, headers=headers).status_code == 422
+
+    # 3. Same-status draft -> draft rejected with 409
+    r_same = client.patch(
+        f"/api/v1/purchase-orders/{po_id}/status",
+        json={"status": "draft"},
+        headers=headers,
+    )
+    assert r_same.status_code == 409
+
+    # 4. Approve via dedicated /approve endpoint
+    r_app = client.post(
+        f"/api/v1/purchase-orders/{po_id}/approve",
+        json={"notes": "Approved for dispatch"},
+        headers=headers,
+    )
+    assert r_app.status_code == 200
+    assert r_app.json()["status"] == "approved"
+    assert r_app.json()["approved_at"] is not None
+
+    # 5. Reopen unreceived approved PO back to draft via PATCH /status
+    r_reopen = client.patch(
+        f"/api/v1/purchase-orders/{po_id}/status",
+        json={"status": "draft"},
+        headers=headers,
+    )
+    assert r_reopen.status_code == 200, r_reopen.text
+    assert r_reopen.json()["status"] == "draft"
+    assert r_reopen.json()["approved_by_id"] is None
+    assert r_reopen.json()["approved_at"] is None
+
+    # 6. Partially received PO cannot be reverted to draft (409)
+    r_part = client.post(
+        f"/api/v1/purchase-orders/{po_id}/receive",
+        json={"items": [{"product_id": p1, "quantity": 1}]},
+        headers=headers,
+    )
+    assert r_part.status_code == 200
+    assert r_part.json()["status"] == "partially_received"
+
+    r_part_revert = client.patch(
+        f"/api/v1/purchase-orders/{po_id}/status",
+        json={"status": "draft"},
+        headers=headers,
+    )
+    assert r_part_revert.status_code == 409
