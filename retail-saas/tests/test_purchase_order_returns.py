@@ -302,11 +302,16 @@ def test_return_lifecycle_approve_and_complete_deducts_inventory(tenant_a):
     )
     ret_id = ret_resp.json()["id"]
 
-    # 1. Approve return
-    appr_resp = client.post(f"/api/v1/purchase-order-returns/{ret_id}/approve", headers=headers)
+    # 1. Approve return via unified PATCH /status
+    appr_resp = client.patch(
+        f"/api/v1/purchase-order-returns/{ret_id}/status",
+        json={"status": "approved"},
+        headers=headers,
+    )
     assert appr_resp.status_code == 200
     assert appr_resp.json()["status"] == "approved"
     assert appr_resp.json()["approved_at"] is not None
+    assert appr_resp.json()["approved_by_id"] is not None
 
     # Stock is not deducted yet in approved state
     db = SessionLocal()
@@ -318,8 +323,12 @@ def test_return_lifecycle_approve_and_complete_deducts_inventory(tenant_a):
     assert inv_mid.quantity == Decimal("40.0000")
     db.close()
 
-    # 2. Complete return
-    comp_resp = client.post(f"/api/v1/purchase-order-returns/{ret_id}/complete", headers=headers)
+    # 2. Complete return via unified PATCH /status
+    comp_resp = client.patch(
+        f"/api/v1/purchase-order-returns/{ret_id}/status",
+        json={"status": "completed"},
+        headers=headers,
+    )
     assert comp_resp.status_code == 200
     assert comp_resp.json()["status"] == "completed"
     assert comp_resp.json()["completed_at"] is not None
@@ -435,10 +444,10 @@ def test_reject_purchase_order_return_with_reason(tenant_a):
     )
     ret_id = ret_resp.json()["id"]
 
-    # Reject with explanation
-    rej_resp = client.post(
-        f"/api/v1/purchase-order-returns/{ret_id}/reject",
-        json={"rejection_reason": "Vendor return window of 7 days expired"},
+    # Reject with mandatory explanation via unified PATCH /status
+    rej_resp = client.patch(
+        f"/api/v1/purchase-order-returns/{ret_id}/status",
+        json={"status": "rejected", "rejection_reason": "Vendor return window of 7 days expired"},
         headers=headers,
     )
     assert rej_resp.status_code == 200
@@ -446,9 +455,14 @@ def test_reject_purchase_order_return_with_reason(tenant_a):
     assert rej_data["status"] == "rejected"
     assert rej_data["rejection_reason"] == "Vendor return window of 7 days expired"
     assert rej_data["rejected_at"] is not None
+    assert rej_data["rejected_by_id"] is not None
 
     # Cannot complete a rejected return
-    c_resp = client.post(f"/api/v1/purchase-order-returns/{ret_id}/complete", headers=headers)
+    c_resp = client.patch(
+        f"/api/v1/purchase-order-returns/{ret_id}/status",
+        json={"status": "completed"},
+        headers=headers,
+    )
     assert c_resp.status_code == 409
 
 
@@ -611,12 +625,19 @@ def test_returns_cross_tenant_isolation(tenant_a, tenant_b):
     get_b = client.get(f"/api/v1/purchase-order-returns/{ret_a_id}", headers=headers_b)
     assert get_b.status_code == 404
 
-    # Tenant B cannot approve Tenant A's return
-    appr_b = client.post(f"/api/v1/purchase-order-returns/{ret_a_id}/approve", headers=headers_b)
+    # Tenant B cannot update status of Tenant A's return
+    appr_b = client.patch(
+        f"/api/v1/purchase-order-returns/{ret_a_id}/status",
+        json={"status": "approved"},
+        headers=headers_b,
+    )
     assert appr_b.status_code == 404
 
-    # Tenant B cannot complete Tenant A's return
-    comp_b = client.post(f"/api/v1/purchase-order-returns/{ret_a_id}/complete", headers=headers_b)
+    comp_b = client.patch(
+        f"/api/v1/purchase-order-returns/{ret_a_id}/status",
+        json={"status": "completed"},
+        headers=headers_b,
+    )
     assert comp_b.status_code == 404
 
     # Tenant B cannot download Tenant A's PDF
@@ -784,7 +805,11 @@ def test_delete_purchase_order_return_lifecycle(tenant_a, tenant_b):
         headers=headers_a,
     )
     ret2_id = ret_resp2.json()["id"]
-    client.post(f"/api/v1/purchase-order-returns/{ret2_id}/reject", json={"reason": "Vendor rejected return request"}, headers=headers_a)
+    client.patch(
+        f"/api/v1/purchase-order-returns/{ret2_id}/status",
+        json={"status": "rejected", "rejection_reason": "Vendor rejected return request"},
+        headers=headers_a,
+    )
 
     # Delete rejected return -> 200 OK
     del_resp2 = client.delete(f"/api/v1/purchase-order-returns/{ret2_id}", headers=headers_a)
@@ -802,16 +827,252 @@ def test_delete_purchase_order_return_lifecycle(tenant_a, tenant_b):
         headers=headers_a,
     )
     ret3_id = ret_resp3.json()["id"]
-    client.post(f"/api/v1/purchase-order-returns/{ret3_id}/approve", headers=headers_a)
+    client.patch(
+        f"/api/v1/purchase-order-returns/{ret3_id}/status",
+        json={"status": "approved"},
+        headers=headers_a,
+    )
 
     # Delete approved return -> 409 Conflict
     del_resp3 = client.delete(f"/api/v1/purchase-order-returns/{ret3_id}", headers=headers_a)
     assert del_resp3.status_code == 409
 
     # Complete Return 3 (status: completed)
-    client.post(f"/api/v1/purchase-order-returns/{ret3_id}/complete", headers=headers_a)
+    client.patch(
+        f"/api/v1/purchase-order-returns/{ret3_id}/status",
+        json={"status": "completed"},
+        headers=headers_a,
+    )
 
     # Delete completed return -> 409 Conflict
     del_resp3_comp = client.delete(f"/api/v1/purchase-order-returns/{ret3_id}", headers=headers_a)
     assert del_resp3_comp.status_code == 409
+
+
+def test_purchase_order_return_pdf_header_footer_and_validation(tenant_a):
+    from datetime import datetime
+    from app.schemas.document_setting import BrandingContext
+    from app.services.document_renderer_service import DocumentRenderer
+
+    headers = tenant_a["headers"]
+    supplier_id = tenant_a["supplier_id"]
+    store_id = tenant_a["store_id"]
+    product_id = tenant_a["product_id"]
+
+    # Create PO, receive it, and create return for endpoint validation tests
+    po_resp = client.post(
+        "/api/v1/purchase-orders",
+        json={
+            "supplier_id": supplier_id,
+            "store_id": store_id,
+            "items": [{"product_id": product_id, "quantity": 5, "unit_cost": 120.00}],
+        },
+        headers=headers,
+    )
+    assert po_resp.status_code == 201
+    po_id = po_resp.json()["id"]
+    po_item_id = po_resp.json()["items"][0]["id"]
+    client.post(f"/api/v1/purchase-orders/{po_id}/receive", json={}, headers=headers)
+
+    ret_resp = client.post(
+        "/api/v1/purchase-order-returns",
+        json={
+            "purchase_order_id": po_id,
+            "reason": "Damaged goods packaging",
+            "items": [{"purchase_order_item_id": po_item_id, "quantity": 2}],
+        },
+        headers=headers,
+    )
+    assert ret_resp.status_code == 201
+    ret_id = ret_resp.json()["id"]
+
+    # 1. Path / query parameter validations
+    for bad_id in (0, -3):
+        r_bad = client.get(f"/api/v1/purchase-order-returns/{bad_id}/pdf", headers=headers)
+        assert r_bad.status_code == 422
+
+    assert client.get(f"/api/v1/purchase-order-returns/{ret_id}/pdf?format=xml", headers=headers).status_code == 422
+    assert client.get(f"/api/v1/purchase-order-returns/{ret_id}/pdf?mode=invalid", headers=headers).status_code == 422
+    assert client.get("/api/v1/purchase-order-returns/999999/pdf", headers=headers).status_code == 404
+
+    # 2. Rendered PDF contains proper header & footer without Rate (₹) glyph box or duplicate footer
+    pdf_resp = client.get(f"/api/v1/purchase-order-returns/{ret_id}/pdf?mode=download", headers=headers)
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.headers["content-type"] == "application/pdf"
+    assert b"DEBIT NOTE / VENDOR RETURN SLIP" in pdf_resp.content
+    assert b"Rate \\(INR\\)" in pdf_resp.content
+    assert b"Total \\(INR\\)" in pdf_resp.content
+    assert b"Debit Note / PO Return" in pdf_resp.content
+    assert b"Page 1 of 1" in pdf_resp.content
+
+    # 3. CSV export includes UTF-8 BOM, structured LINE ITEMS / SUMMARY sections, and mode support
+    csv_resp = client.get(f"/api/v1/purchase-order-returns/{ret_id}/pdf?format=csv", headers=headers)
+    assert csv_resp.status_code == 200
+    assert csv_resp.content.startswith(b"\xef\xbb\xbf")
+    assert "attachment" in csv_resp.headers["content-disposition"]
+    assert csv_resp.headers.get("x-content-type-options") == "nosniff"
+    csv_text = csv_resp.content.decode("utf-8-sig")
+    assert "DEBIT NOTE / VENDOR RETURN SLIP" in csv_text
+    assert "LINE ITEMS" in csv_text
+    assert "SUMMARY" in csv_text
+    assert "Total Debit Amount (INR)" in csv_text
+
+    csv_prev = client.get(f"/api/v1/purchase-order-returns/{ret_id}/pdf?format=csv&mode=preview", headers=headers)
+    assert csv_prev.status_code == 200
+    assert "inline" in csv_prev.headers["content-disposition"]
+
+    # 4. Excel export has highlighted Debit Note banner, RETURN DETAILS, RETURN LINE ITEMS headings, and highlighted total
+    import io
+    import openpyxl
+
+    xlsx_resp = client.get(f"/api/v1/purchase-order-returns/{ret_id}/pdf?format=excel", headers=headers)
+    assert xlsx_resp.status_code == 200
+    assert "attachment" in xlsx_resp.headers["content-disposition"]
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_resp.content))
+    ws = wb.active
+    assert ws["A1"].value == "DEBIT NOTE / VENDOR RETURN SLIP"
+    assert ws["A1"].fill.start_color.rgb.endswith("D97706")
+    assert ws["A1"].font.bold is True
+
+    hdr_row = next((r[0].row for r in ws.iter_rows(min_row=1, max_row=ws.max_row) if r[0].value == "S.No"), None)
+    assert hdr_row is not None
+    for col_i in range(1, 9):
+        c = ws.cell(row=hdr_row, column=col_i)
+        assert c.fill.start_color.rgb.endswith("D97706")
+        assert c.font.bold is True
+        assert c.font.color.rgb.endswith("FFFFFF")
+
+    tot_row = next((r for r in range(hdr_row + 1, ws.max_row + 1) if ws.cell(row=r, column=6).value == "Total Debit Amount (INR)"), None)
+    assert tot_row is not None
+    assert ws.cell(row=tot_row, column=8).fill.start_color.rgb.endswith("FEF3C7")
+    assert ws.cell(row=tot_row, column=8).font.bold is True
+
+    # 5. Multi-page Debit Note renderer: running header on page 2+ and single unified footer per page
+    branding = BrandingContext(
+        business_name="Maharashtra Mart Pvt Ltd",
+        address="Shop No. 12 & 13, Ground Floor, Laxmi Road, Pune, Maharashtra 411030",
+        phone="+91 98765 43210",
+        email="care@maharashtramart.in",
+        website="https://maharashtramart.in",
+        gstin="27ABCDE1234F1Z5",
+        show_gstin=True,
+        footer_text="Custom Debit Note Terms Footer",
+    )
+    many_items = [
+        {
+            "product_id": i,
+            "product_name": f"Wireless Mouse Model {i}",
+            "product_sku": f"SKU-M-{i:03d}",
+            "batch_number": f"LOT-2026-{i:03d}",
+            "item_reason": "Damaged seal",
+            "quantity": 1,
+            "unit_price": 250.0,
+            "total": 250.0,
+        }
+        for i in range(1, 36)
+    ]
+    dn_pdf = DocumentRenderer().render(
+        "debit_note",
+        {
+            "id": 99,
+            "return_number": "POR-20261126-000099",
+            "debit_note_number": "DN-20261126-099",
+            "purchase_order_number": "PO-MAIN-01-20261126-000001",
+            "created_at": datetime(2026, 11, 26, 12, 0),
+            "status": "completed",
+            "reason": "Transit damage",
+            "total_amount": 8750.0,
+            "store_name": "Pune Main Store",
+            "supplier_name": "Solapur Wholesale Distributors",
+            "items": many_items,
+        },
+        branding,
+    )
+    assert dn_pdf.startswith(b"%PDF-") and b"%%EOF" in dn_pdf
+    assert b"Page 1 of 2" in dn_pdf
+    assert b"Page 2 of 2" in dn_pdf
+    # Custom footer text appears once per page (2 pages -> exactly 2 occurrences, no duplicate _draw_footer)
+    assert dn_pdf.count(b"Custom Debit Note Terms Footer") == 2
+    assert b"Maharashtra Mart Pvt Ltd \x97 Debit Note / PO Return" in dn_pdf or b"Debit Note / PO Return" in dn_pdf
+
+
+def test_purchase_order_return_unified_status_and_removed_duplicate_apis(tenant_a):
+    headers = tenant_a["headers"]
+    supplier_id = tenant_a["supplier_id"]
+    store_id = tenant_a["store_id"]
+    product_id = tenant_a["product_id"]
+
+    # 1. Removed duplicate action routes must not appear in OpenAPI and must return 404/405
+    openapi_paths = client.get("/api/v1/openapi.json").json()["paths"]
+    assert "/api/v1/purchase-order-returns/{return_id}/approve" not in openapi_paths
+    assert "/api/v1/purchase-order-returns/{return_id}/reject" not in openapi_paths
+    assert "/api/v1/purchase-order-returns/{return_id}/complete" not in openapi_paths
+    assert "/api/v1/purchase-order-returns/{return_id}/status" in openapi_paths
+
+    po_resp = client.post(
+        "/api/v1/purchase-orders",
+        json={
+            "supplier_id": supplier_id,
+            "store_id": store_id,
+            "items": [{"product_id": product_id, "quantity": 10, "unit_cost": 100.00}],
+        },
+        headers=headers,
+    )
+    po_id = po_resp.json()["id"]
+    po_item_id = po_resp.json()["items"][0]["id"]
+    client.post(f"/api/v1/purchase-orders/{po_id}/receive", json={}, headers=headers)
+
+    ret_resp = client.post(
+        "/api/v1/purchase-order-returns",
+        json={
+            "purchase_order_id": po_id,
+            "reason": "Damaged goods packaging",
+            "items": [{"purchase_order_item_id": po_item_id, "quantity": 2}],
+        },
+        headers=headers,
+    )
+    assert ret_resp.status_code == 201
+    ret_id = ret_resp.json()["id"]
+
+    for removed_action in ("approve", "reject", "complete"):
+        r_gone = client.post(f"/api/v1/purchase-order-returns/{ret_id}/{removed_action}", headers=headers)
+        assert r_gone.status_code in (404, 405)
+
+    # 2. Invalid path ID and invalid/placeholder statuses rejected with 422
+    assert client.patch("/api/v1/purchase-order-returns/0/status", json={"status": "approved"}, headers=headers).status_code == 422
+    for bad_status in ("requested", "null", "string", "", "unknown"):
+        r_bad = client.patch(
+            f"/api/v1/purchase-order-returns/{ret_id}/status",
+            json={"status": bad_status},
+            headers=headers,
+        )
+        assert r_bad.status_code == 422, f"Expected 422 for status='{bad_status}', got {r_bad.status_code}"
+
+    # 3. Reject without rejection_reason or with garbage rejection_reason -> 422
+    assert client.patch(
+        f"/api/v1/purchase-order-returns/{ret_id}/status",
+        json={"status": "rejected"},
+        headers=headers,
+    ).status_code == 422
+
+    for bad_reason in ("null", "string", "12345", "ppppp", "   "):
+        assert client.patch(
+            f"/api/v1/purchase-order-returns/{ret_id}/status",
+            json={"status": "rejected", "rejection_reason": bad_reason},
+            headers=headers,
+        ).status_code == 422
+
+    # 4. Providing rejection_reason with 'approved' or 'completed' -> 422
+    assert client.patch(
+        f"/api/v1/purchase-order-returns/{ret_id}/status",
+        json={"status": "approved", "rejection_reason": "Should not be allowed"},
+        headers=headers,
+    ).status_code == 422
+
+    # 5. Direct requested -> completed transition blocked (409)
+    assert client.patch(
+        f"/api/v1/purchase-order-returns/{ret_id}/status",
+        json={"status": "completed"},
+        headers=headers,
+    ).status_code == 409
 
