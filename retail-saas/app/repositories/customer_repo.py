@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 from app.core.exceptions import AppException
@@ -49,17 +49,8 @@ def get_filtered_customers(
 
     if segment:
         seg_lower = segment.strip().lower()
-        if seg_lower == "vip":
-            query = query.filter(Customer.total_spend > 50000)
-        elif seg_lower == "active":
-            query = query.filter(func.lower(Customer.status) == "active")
-        elif seg_lower == "inactive":
-            query = query.filter(func.lower(Customer.status) == "inactive")
-        elif seg_lower == "new":
-            last_30_days = datetime.utcnow() - timedelta(days=30)
-            query = query.filter(Customer.created_at >= last_30_days)
-        elif seg_lower == "regular":
-            query = query.filter(func.lower(Customer.segment) == "regular")
+        if seg_lower in ("new", "regular", "vip", "inactive"):
+            query = query.filter(func.lower(Customer.segment) == seg_lower)
 
     query = query.order_by(Customer.id.desc())
 
@@ -103,32 +94,17 @@ def get_customer_stats(db: Session, tenant_id: int):
         .scalar()
     ) or 0
 
-    active_customers = (
-        db.query(func.count(Customer.id))
-        .filter(
-            Customer.tenant_id == tenant_id,
-            Customer.status == "active"
-        )
-        .scalar()
-    ) or 0
+    status_rows = (
+        db.query(func.lower(Customer.status), func.count(Customer.id))
+        .filter(Customer.tenant_id == tenant_id)
+        .group_by(func.lower(Customer.status))
+        .all()
+    )
+    status_counts = {str(st or "").strip().lower(): int(cnt) for st, cnt in status_rows}
 
-    inactive_customers = (
-        db.query(func.count(Customer.id))
-        .filter(
-            Customer.tenant_id == tenant_id,
-            Customer.status == "inactive"
-        )
-        .scalar()
-    ) or 0
-
-    blocked_customers = (
-        db.query(func.count(Customer.id))
-        .filter(
-            Customer.tenant_id == tenant_id,
-            Customer.status == "blocked"
-        )
-        .scalar()
-    ) or 0
+    active_customers = status_counts.get("active", 0)
+    inactive_customers = status_counts.get("inactive", 0)
+    blocked_customers = status_counts.get("blocked", 0)
 
     now = datetime.utcnow()
     start_of_month = datetime(now.year, now.month, 1)
@@ -142,37 +118,18 @@ def get_customer_stats(db: Session, tenant_id: int):
         .scalar()
     ) or 0
 
-    vip_customers = (
-        db.query(func.count(Customer.id))
-        .filter(
-            Customer.tenant_id == tenant_id,
-            or_(
-                Customer.segment == "vip",
-                Customer.total_spend > 50000,
-            ),
-        )
-        .scalar()
-    ) or 0
+    # Segments follow customers.segment directly (do not infer VIP from arbitrary spend thresholds)
+    segment_rows = (
+        db.query(func.lower(Customer.segment), func.count(Customer.id))
+        .filter(Customer.tenant_id == tenant_id)
+        .group_by(func.lower(Customer.segment))
+        .all()
+    )
+    segment_counts = {str(seg or "").strip().lower(): int(cnt) for seg, cnt in segment_rows}
 
-    regular_customers = (
-        db.query(func.count(Customer.id))
-        .filter(
-            Customer.tenant_id == tenant_id,
-            Customer.segment == "regular",
-            Customer.total_spend <= 50000,
-        )
-        .scalar()
-    ) or 0
-
-    new_customers = (
-        db.query(func.count(Customer.id))
-        .filter(
-            Customer.tenant_id == tenant_id,
-            Customer.segment == "new",
-            Customer.total_spend <= 50000,
-        )
-        .scalar()
-    ) or 0
+    vip_customers = segment_counts.get("vip", 0)
+    regular_customers = segment_counts.get("regular", 0)
+    new_customers = segment_counts.get("new", 0)
 
     total_revenue = (
         db.query(func.coalesce(func.sum(Order.total_amount), 0))

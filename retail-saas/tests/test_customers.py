@@ -327,6 +327,19 @@ def test_create_customer_birthday_validation(tenant_a):
     )
     assert resp_future.status_code == 422
 
+    # 6a. Yesterday, today, and underage (<18 years) birthdays rejected -> 422
+    today_str = date.today().isoformat()
+    yesterday_str = (date.today() - timedelta(days=1)).isoformat()
+    underage_str = (date.today().replace(year=date.today().year - 10)).isoformat()
+    for bad_recent in (today_str, yesterday_str, underage_str):
+        resp_recent = client.post(
+            "/api/v1/customers",
+            json={**base_payload, "phone": random_phone(), "birthday": bad_recent},
+            headers=headers,
+        )
+        assert resp_recent.status_code == 422, f"Expected 422 for '{bad_recent}', got {resp_recent.status_code}: {resp_recent.text}"
+        assert "18 years old" in resp_recent.text
+
     # 6b. Birthday 226 years ago (e.g. 1800-02-15 from user screenshot) or >120 years in the past rejected -> 422
     resp_ancient = client.post(
         "/api/v1/customers",
@@ -420,19 +433,67 @@ def test_list_customers_query_param_validation(tenant_a):
 def test_customer_stats(tenant_a):
     headers, _ = tenant_a
 
-    # Create customers
+    # Create customers across segments (2 VIP, 1 Regular with >50000 spend, 1 New)
     create_test_customer(headers, name="Stats Customer Alpha")
-    create_test_customer(headers, name="Stats Customer Beta")
+    for vip_name in ("Stats VIP Customer One", "Stats VIP Customer Two"):
+        vip_res = client.post(
+            "/api/v1/customers",
+            json={
+                "name": vip_name,
+                "phone": random_phone(),
+                "address": "Baner, Pune",
+                "segment": "vip",
+                "credit_limit": 5000.00,
+            },
+            headers=headers,
+        )
+        assert vip_res.status_code == 201, vip_res.text
+
+    reg_res = client.post(
+        "/api/v1/customers",
+        json={
+            "name": "Stats Regular High Spend",
+            "phone": random_phone(),
+            "address": "Aundh, Pune",
+            "segment": "regular",
+            "credit_limit": 5000.00,
+        },
+        headers=headers,
+    )
+    assert reg_res.status_code == 201, reg_res.text
+    reg_id = reg_res.json()["id"]
+
+    # Simulate high total_spend (> 50000) on a 'regular' customer; must NOT inflate vip_customers
+    from app.core.database import SessionLocal
+    from app.models.customer import Customer
+    db = SessionLocal()
+    try:
+        reg_obj = db.query(Customer).filter(Customer.id == reg_id).first()
+        reg_obj.total_spend = 120000
+        db.commit()
+    finally:
+        db.close()
 
     customers_resp = client.get("/api/v1/customers", headers=headers)
     customers_count = len(customers_resp.json())
+
+    vip_list_resp = client.get("/api/v1/customers", params={"segment": "vip"}, headers=headers)
+    assert vip_list_resp.status_code == 200
+    vip_list = vip_list_resp.json()
+
+    reg_list_resp = client.get("/api/v1/customers", params={"segment": "regular"}, headers=headers)
+    assert reg_list_resp.status_code == 200
+    reg_list = reg_list_resp.json()
 
     stats_resp = client.get("/api/v1/customers/stats", headers=headers)
     assert stats_resp.status_code == 200
     stats = stats_resp.json()
 
-    assert stats["total_customers"] == customers_count
-    assert stats["active_customers"] >= 2
+    assert stats["total_customers"] == customers_count == 4
+    assert stats["active_customers"] == 4
+    assert stats["vip_customers"] == len(vip_list) == 2
+    assert stats["regular_customers"] == len(reg_list) == 1
+    assert stats["new_customers"] == 1
     assert stats["active_customers"] + stats["inactive_customers"] + stats["blocked_customers"] == stats["total_customers"]
     assert stats["new_customers"] + stats["regular_customers"] + stats["vip_customers"] == stats["total_customers"]
 
@@ -443,129 +504,134 @@ def test_feedback_crud_and_tenant_isolation(tenant_a, tenant_b):
 
     cust_a = create_test_customer(headers_a, name="Feedback Cust A")
     cust_b = create_test_customer(headers_b, name="Feedback Cust B")
+    tenant_a_id = cust_a["tenant_id"]
+    tenant_b_id = cust_b["tenant_id"]
 
-    # Create feedback for customer A by Tenant A (Must not return 500!)
-    fb_resp = client.post(
+    # 0. Admin customer feedback endpoints (/feedback, /feedback/analytics, /feedback/{customer_id}) must NOT exist
+    from app.main import app as fastapi_app
+    from pydantic import ValidationError
+    from app.core.database import SessionLocal
+    from app.core.exceptions import AppException, ConflictException, NotFoundException
+    from app.schemas.customer import CustomerFeedbackCreate
+    from app.services.customer_service import CustomerService
+
+    openapi_paths = fastapi_app.openapi()["paths"]
+    assert "/api/v1/customers/feedback" not in openapi_paths
+    assert "/api/v1/customers/feedback/analytics" not in openapi_paths
+    assert "/api/v1/customers/feedback/{customer_id}" not in openapi_paths
+
+    removed_post = client.post(
         "/api/v1/customers/feedback",
         json={"customer_id": cust_a["id"], "rating": 5, "comments": "Excellent pos service"},
         headers=headers_a,
     )
-    assert fb_resp.status_code == 201, fb_resp.text
-    fb_data = fb_resp.json()
-    assert fb_data["customer_id"] == cust_a["id"]
-    assert fb_data["rating"] == 5
-    assert fb_data["comments"] == "Excellent pos service"
-    assert fb_data["feedback"] is None
+    assert removed_post.status_code in (404, 405)
+    assert client.get("/api/v1/customers/feedback", headers=headers_a).status_code in (404, 422)
+    assert client.get("/api/v1/customers/feedback/analytics", headers=headers_a).status_code == 404
+    assert client.get(f"/api/v1/customers/feedback/{cust_a['id']}", headers=headers_a).status_code == 404
 
-    # Create feedback where comments is empty/null and feedback is fulfilled
-    fb_null_comment_resp = client.post(
-        "/api/v1/customers/feedback",
-        json={
-            "customer_id": cust_a["id"],
-            "rating": 5,
-            "comments": "",
-            "suggestions": "Billing thoda fast kara",
-            "feedback": "Overall experience khup chan hota, parat nakki yein.",
-        },
-        headers=headers_a,
-    )
-    assert fb_null_comment_resp.status_code == 201, fb_null_comment_resp.text
-    fb_nc_data = fb_null_comment_resp.json()
-    assert fb_nc_data["comments"] is None, f"Expected comments to be null, got: {fb_nc_data['comments']}"
-    assert fb_nc_data["feedback"] == "Overall experience khup chan hota, parat nakki yein."
-    assert fb_nc_data["suggestions"] == "Billing thoda fast kara"
+    # 1. Customer feedback created via service (used by Storefront) & validated
+    db = SessionLocal()
+    try:
+        svc = CustomerService(db)
+        fb_obj = svc.create_feedback(
+            tenant_a_id,
+            CustomerFeedbackCreate(customer_id=cust_a["id"], rating=5, comments="Excellent pos service"),
+        )
+        assert fb_obj.customer_id == cust_a["id"]
+        assert fb_obj.rating == 5
+        assert fb_obj.comments == "Excellent pos service"
+        assert fb_obj.feedback is None
 
-    # 1. Feedback with ONLY rating (all 3 comments, feedback, suggestions empty/null) is accepted (201)
-    fb_rating_only_resp = client.post(
-        "/api/v1/customers/feedback",
-        json={
-            "customer_id": cust_a["id"],
-            "rating": 5,
-            "comments": "",
-            "suggestions": "",
-            "feedback": "",
-        },
-        headers=headers_a,
-    )
-    assert fb_rating_only_resp.status_code == 201, fb_rating_only_resp.text
-    ro_data = fb_rating_only_resp.json()
-    assert ro_data["comments"] is None
-    assert ro_data["feedback"] is None
-    assert ro_data["suggestions"] is None
-    assert ro_data["rating"] == 5
+        # Create feedback where comments is empty/null and feedback is provided
+        fb_nc = svc.create_feedback(
+            tenant_a_id,
+            CustomerFeedbackCreate(
+                customer_id=cust_a["id"],
+                rating=5,
+                comments="",
+                suggestions="Billing thoda fast kara",
+                feedback="Overall experience khup chan hota, parat nakki yein.",
+            ),
+        )
+        assert fb_nc.comments is None
+        assert fb_nc.feedback == "Overall experience khup chan hota, parat nakki yein."
+        assert fb_nc.suggestions == "Billing thoda fast kara"
 
-    # 2. Reject random junk / symbols spam in comments, feedback, or suggestions with 422
-    junk_samples = ["!@#$%", "13456", "ppppp", "----", "{{{}}}", "+++", "[[]]", "///", "|||", "\\\\\\"]
+        # Rating-only feedback (empty optional texts normalized to None)
+        fb_ro = svc.create_feedback(
+            tenant_a_id,
+            CustomerFeedbackCreate(
+                customer_id=cust_a["id"],
+                rating=5,
+                comments="",
+                suggestions="",
+                feedback="",
+            ),
+        )
+        assert fb_ro.comments is None
+        assert fb_ro.feedback is None
+        assert fb_ro.suggestions is None
+        assert fb_ro.rating == 5
+
+        # Cross-tenant customer rejected with 404 NotFoundException
+        with pytest.raises(NotFoundException):
+            svc.create_feedback(
+                tenant_b_id,
+                CustomerFeedbackCreate(customer_id=cust_a["id"], rating=4, comments="Cross tenant test"),
+            )
+
+        # Missing / invalid customer_id rejected with 422 AppException
+        with pytest.raises(AppException) as exc_missing:
+            svc.create_feedback(
+                tenant_a_id,
+                CustomerFeedbackCreate(customer_id=None, rating=5, comments="Missing customer id"),
+            )
+        assert exc_missing.value.status_code == 422
+
+        # Non-existent customer_id & non-existent invoice_id -> 404 NotFoundException
+        with pytest.raises(NotFoundException):
+            svc.create_feedback(
+                tenant_a_id,
+                CustomerFeedbackCreate(customer_id=999999, rating=5, comments="Non exist customer"),
+            )
+        with pytest.raises(NotFoundException):
+            svc.create_feedback(
+                tenant_a_id,
+                CustomerFeedbackCreate(customer_id=cust_a["id"], invoice_id=999999, rating=5, comments="Non exist invoice"),
+            )
+    finally:
+        db.close()
+
+    # 2. Reject random junk / symbols spam / boolean rating / negative IDs in CustomerFeedbackCreate
+    junk_samples = ["!@#$%", "13456", "ppppp", "----", "{{{}}}", "+++", "[[]]", "///", "|||", "\\\\\\", "null", "string"]
     for junk in junk_samples:
-        bad_fb = client.post(
-            "/api/v1/customers/feedback",
-            json={"customer_id": cust_a["id"], "rating": 5, "feedback": junk},
-            headers=headers_a,
+        with pytest.raises(ValidationError):
+            CustomerFeedbackCreate(customer_id=cust_a["id"], rating=5, feedback=junk)
+        with pytest.raises(ValidationError):
+            CustomerFeedbackCreate(customer_id=cust_a["id"], rating=5, comments=junk)
+        with pytest.raises(ValidationError):
+            CustomerFeedbackCreate(customer_id=cust_a["id"], rating=5, suggestions=junk)
+
+    for bad_rating in (True, False, 0, 6, 3.5, "abc"):
+        with pytest.raises(ValidationError):
+            CustomerFeedbackCreate(customer_id=cust_a["id"], rating=bad_rating, comments="Valid comment text")
+
+    with pytest.raises(ValidationError):
+        CustomerFeedbackCreate(customer_id=-5, rating=5, comments="Invalid id test")
+
+    # 3. Verify feedback persisted for Storefront / DB layer without Admin feedback endpoints
+    db = SessionLocal()
+    try:
+        from app.models.customer import CustomerFeedback
+        saved_count = (
+            db.query(CustomerFeedback)
+            .filter(CustomerFeedback.customer_id == cust_a["id"])
+            .count()
         )
-        assert bad_fb.status_code == 422, f"Failed to reject junk feedback '{junk}': {bad_fb.status_code}"
-
-        bad_comm = client.post(
-            "/api/v1/customers/feedback",
-            json={"customer_id": cust_a["id"], "rating": 5, "comments": junk},
-            headers=headers_a,
-        )
-        assert bad_comm.status_code == 422, f"Failed to reject junk comments '{junk}': {bad_comm.status_code}"
-
-        bad_sugg = client.post(
-            "/api/v1/customers/feedback",
-            json={"customer_id": cust_a["id"], "rating": 5, "suggestions": junk},
-            headers=headers_a,
-        )
-        assert bad_sugg.status_code == 422, f"Failed to reject junk suggestions '{junk}': {bad_sugg.status_code}"
-
-
-    # Tenant B cannot create feedback for Tenant A's customer
-    cross_resp = client.post(
-        "/api/v1/customers/feedback",
-        json={"customer_id": cust_a["id"], "rating": 4, "comments": "Cross tenant test"},
-        headers=headers_b,
-    )
-    assert cross_resp.status_code == 404
-
-    # Invalid customer_id (<= 0) rejected with 422
-    inv_resp = client.post(
-        "/api/v1/customers/feedback",
-        json={"customer_id": -5, "rating": 5, "comments": "Invalid id test"},
-        headers=headers_a,
-    )
-    assert inv_resp.status_code == 422
-
-    # Non-existent customer_id rejected with 404
-    non_exist_resp = client.post(
-        "/api/v1/customers/feedback",
-        json={"customer_id": 999999, "rating": 5, "comments": "Non exist customer"},
-        headers=headers_a,
-    )
-    assert non_exist_resp.status_code == 404
-
-    # Non-existent invoice_id rejected with 404
-    inv_invoice_resp = client.post(
-        "/api/v1/customers/feedback",
-        json={"customer_id": cust_a["id"], "invoice_id": 999999, "rating": 5, "comments": "Non exist invoice"},
-        headers=headers_a,
-    )
-    assert inv_invoice_resp.status_code == 404
-
-    # Get feedback by query: Tenant A sees customer A's feedback, Tenant B gets 404
-    get_a = client.get("/api/v1/customers/feedback", params={"customer_id": cust_a["id"]}, headers=headers_a)
-    assert get_a.status_code == 200
-    assert len(get_a.json()) >= 1
-
-    get_cross = client.get("/api/v1/customers/feedback", params={"customer_id": cust_a["id"]}, headers=headers_b)
-    assert get_cross.status_code == 404
-
-    # Get feedback by path: /feedback/{customer_id}
-    get_path_a = client.get(f"/api/v1/customers/feedback/{cust_a['id']}", headers=headers_a)
-    assert get_path_a.status_code == 200
-    assert len(get_path_a.json()) >= 1
-
-    get_path_b = client.get(f"/api/v1/customers/feedback/{cust_a['id']}", headers=headers_b)
-    assert get_path_b.status_code == 404
+        assert saved_count == 3
+    finally:
+        db.close()
 
 
 def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
@@ -580,7 +646,7 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
     # Credit wallet: response must include id, reference_no, remarks, amount, balance
     credit_payload = {
         "customer_id": cust["id"],
-        "amount": "500.00",
+        "amount": 500.0,
         "reference_no": ref_cr,
         "remarks": "Loyalty bonus credited",
     }
@@ -597,7 +663,7 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
     # Debit wallet: response must include id, reference_no, remarks, amount, updated balance
     debit_payload = {
         "customer_id": cust["id"],
-        "amount": "200.00",
+        "amount": 200.0,
         "reference_no": ref_db,
         "remarks": "Redeemed for bill",
     }
@@ -617,7 +683,7 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
     # Valid alphanumeric reference_no such as "REF12345" accepted
     valid_ref_payload = {
         "customer_id": cust["id"],
-        "amount": "150.00",
+        "amount": 150.0,
         "reference_no": f"REF{random.randint(10000, 99999)}",
         "remarks": "Alphanumeric ref credit",
     }
@@ -640,7 +706,7 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
     )
     assert res_debit_reason.status_code == 422, "Debit must reject 'reason' field"
 
-    # Customer ID validation: 0, negative, non-existing
+    # Customer ID validation: 0, negative, string, non-existing
     assert client.post(
         "/api/v1/customers/wallet/credit",
         json={**credit_payload, "customer_id": 0, "reference_no": f"REF{random.randint(10000, 99999)}"},
@@ -655,28 +721,28 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
 
     assert client.post(
         "/api/v1/customers/wallet/credit",
+        json={**credit_payload, "customer_id": str(cust["id"]), "reference_no": f"REF{random.randint(10000, 99999)}"},
+        headers=headers_a,
+    ).status_code == 422
+
+    assert client.post(
+        "/api/v1/customers/wallet/credit",
         json={**credit_payload, "customer_id": 999999, "reference_no": f"REF{random.randint(10000, 99999)}"},
         headers=headers_a,
     ).status_code == 404
 
-    # Amount validation: 0, negative, non-numeric
-    assert client.post(
-        "/api/v1/customers/wallet/credit",
-        json={**credit_payload, "amount": "0", "reference_no": f"REF{random.randint(10000, 99999)}"},
-        headers=headers_a,
-    ).status_code == 422
-
-    assert client.post(
-        "/api/v1/customers/wallet/credit",
-        json={**credit_payload, "amount": "-100.00", "reference_no": f"REF{random.randint(10000, 99999)}"},
-        headers=headers_a,
-    ).status_code == 422
-
-    assert client.post(
-        "/api/v1/customers/wallet/credit",
-        json={**credit_payload, "amount": "abc", "reference_no": f"REF{random.randint(10000, 99999)}"},
-        headers=headers_a,
-    ).status_code == 422
+    # Amount validation: 0, negative, string numbers ("500", "100.00"), boolean, non-numeric
+    for bad_amt in (0, -100.0, "500", "100.00", "0", "-100.00", "abc", True, False):
+        assert client.post(
+            "/api/v1/customers/wallet/credit",
+            json={**credit_payload, "amount": bad_amt, "reference_no": f"REF{random.randint(10000, 99999)}"},
+            headers=headers_a,
+        ).status_code == 422, f"Credit must reject amount={bad_amt!r}"
+        assert client.post(
+            "/api/v1/customers/wallet/debit",
+            json={**debit_payload, "amount": bad_amt, "reference_no": f"REF{random.randint(10000, 99999)}"},
+            headers=headers_a,
+        ).status_code == 422, f"Debit must reject amount={bad_amt!r}"
 
     # Alphabetic reference_no rejected (ABC, RANDOM, TEST, HELLO, string, abc, CR#12)
     for invalid_ref in ["ABC", "RANDOM", "TEST", "HELLO", "string", "abc", "CR#12"]:
@@ -690,7 +756,7 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
     # Empty reference_no rejected
     empty_ref = {
         "customer_id": cust["id"],
-        "amount": "100.00",
+        "amount": 100.0,
         "reference_no": "   ",
         "remarks": "Valid remarks",
     }
@@ -699,7 +765,7 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
     # Null reference_no rejected
     null_ref = {
         "customer_id": cust["id"],
-        "amount": "100.00",
+        "amount": 100.0,
         "reference_no": None,
         "remarks": "Valid remarks",
     }
@@ -709,32 +775,32 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
     ref_new = str(random.randint(10000000, 99999999))
     assert client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "100.00", "reference_no": ref_new, "remarks": ""},
+        json={"customer_id": cust["id"], "amount": 100.0, "reference_no": ref_new, "remarks": ""},
         headers=headers_a,
     ).status_code == 422
 
     assert client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "100.00", "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "   "},
+        json={"customer_id": cust["id"], "amount": 100.0, "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "   "},
         headers=headers_a,
     ).status_code == 422
 
     assert client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "100.00", "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": None},
+        json={"customer_id": cust["id"], "amount": 100.0, "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": None},
         headers=headers_a,
     ).status_code == 200
 
     assert client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "100.00", "reference_no": f"REF{random.randint(10000, 99999)}"},
+        json={"customer_id": cust["id"], "amount": 100.0, "reference_no": f"REF{random.randint(10000, 99999)}"},
         headers=headers_a,
     ).status_code == 200
 
     # Insufficient debit
     over_debit = {
         "customer_id": cust["id"],
-        "amount": "1000.00",
+        "amount": 1000.0,
         "reference_no": str(random.randint(10000000, 99999999)),
         "remarks": "Over limit",
     }
@@ -748,19 +814,64 @@ def test_wallet_credit_and_debit_response_and_validation(tenant_a, tenant_b):
 
 def test_birthday_endpoint_no_500(tenant_a):
     headers, _ = tenant_a
-    today = date.today().isoformat()
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    today_d = date.today()
+    yesterday_d = today_d - timedelta(days=1)
+    try:
+        today = today_d.replace(year=today_d.year - 25).isoformat()
+    except ValueError:
+        today = today_d.replace(year=today_d.year - 25, day=28).isoformat()
+    try:
+        yesterday = yesterday_d.replace(year=yesterday_d.year - 25).isoformat()
+    except ValueError:
+        yesterday = yesterday_d.replace(year=yesterday_d.year - 25, day=28).isoformat()
 
-    # Customer with birthday today
+    # Customer with birthday today (25 years ago)
     create_test_customer(headers, name="Birthday Boy", birthday=today)
-    # Customer with birthday yesterday
+    # Customer with birthday yesterday (25 years ago)
     create_test_customer(headers, name="Birthday Yesterday", birthday=yesterday)
 
+    # 1. Default (no params) -> today's IST birthdays only
     resp = client.get("/api/v1/customers/birthdays", headers=headers)
     assert resp.status_code == 200, resp.text
     b_customers = resp.json()
     assert isinstance(b_customers, list)
     assert any(c["name"] == "Birthday Boy" for c in b_customers)
+    assert not any(c["name"] == "Birthday Yesterday" for c in b_customers)
+
+    # 2. Month-only filter -> returns birthdays across that month
+    resp_month = client.get(f"/api/v1/customers/birthdays?month={today_d.month}", headers=headers)
+    assert resp_month.status_code == 200
+    assert isinstance(resp_month.json(), list)
+    assert any(c["name"] == "Birthday Boy" for c in resp_month.json())
+
+    # 3. Specific month + day with no matching customers -> clear dated empty message
+    empty_month = 1 if today_d.month != 1 else 2
+    empty_res = client.get(f"/api/v1/customers/birthdays?month={empty_month}&day=15", headers=headers)
+    assert empty_res.status_code == 200
+    empty_body = empty_res.json()
+    assert empty_body["success"] is True
+    assert empty_body["data"] == []
+    assert f"15/{empty_month:02d}" in empty_body["message"]
+
+    # 4. Day without month rejected with 422
+    day_only_res = client.get("/api/v1/customers/birthdays?day=23", headers=headers)
+    assert day_only_res.status_code == 422
+
+    # 5. Invalid calendar dates (e.g. Feb 30, Apr 31) and out-of-range values rejected with 422
+    for bad_query in (
+        "month=2&day=30",
+        "month=2&day=31",
+        "month=4&day=31",
+        "month=6&day=31",
+        "month=9&day=31",
+        "month=11&day=31",
+        "month=0",
+        "month=13",
+        "month=5&day=0",
+        "month=5&day=32",
+    ):
+        bad_res = client.get(f"/api/v1/customers/birthdays?{bad_query}", headers=headers)
+        assert bad_res.status_code == 422, f"Expected 422 for {bad_query}, got {bad_res.status_code}"
 
 
 def test_referrals_endpoint_no_500(tenant_a, tenant_b):
@@ -1001,15 +1112,15 @@ def test_update_customer_validation(tenant_a, tenant_b):
     assert resp_omit.json()["name"] == "Omit Birthday Name"
     assert resp_omit.json()["birthday"] == "1992-02-02"
 
-    # 5. Birthday valid past and today dates accepted
+    # 5. Birthday valid adult past date accepted; today/yesterday rejected
     resp_valid = client.put(f"/api/v1/customers/{cust['id']}", json={"birthday": "1995-05-15"}, headers=headers_a)
     assert resp_valid.status_code == 200
     assert resp_valid.json()["birthday"] == "1995-05-15"
 
     today_str = date.today().isoformat()
-    resp_today = client.put(f"/api/v1/customers/{cust['id']}", json={"birthday": today_str}, headers=headers_a)
-    assert resp_today.status_code == 200
-    assert resp_today.json()["birthday"] == today_str
+    yesterday_str = (date.today() - timedelta(days=1)).isoformat()
+    assert client.put(f"/api/v1/customers/{cust['id']}", json={"birthday": today_str}, headers=headers_a).status_code == 422
+    assert client.put(f"/api/v1/customers/{cust['id']}", json={"birthday": yesterday_str}, headers=headers_a).status_code == 422
 
     # 6. Birthday null, empty, whitespace clears to None
     resp_null = client.put(f"/api/v1/customers/{cust['id']}", json={"birthday": None}, headers=headers_a)
@@ -1286,20 +1397,7 @@ def test_customer_subresource_structured_empty_responses(tenant_a, tenant_b):
     assert "No orders found" in odata["message"]
     assert odata["data"] == []
 
-    # 2. Feedback: customer exists but 0 feedback -> structured no-data response
-    fb_path_resp = client.get(f"/api/v1/customers/feedback/{cid}", headers=headers_a)
-    assert fb_path_resp.status_code == 200, fb_path_resp.text
-    fb_data = fb_path_resp.json()
-    assert fb_data["success"] is True
-    assert "No feedback found" in fb_data["message"]
-    assert fb_data["data"] == []
-
-    # Query endpoint delegates to same logic
-    fb_query_resp = client.get("/api/v1/customers/feedback", params={"customer_id": cid}, headers=headers_a)
-    assert fb_query_resp.status_code == 200
-    assert fb_query_resp.json()["data"] == []
-
-    # 3. Wallet transactions: customer exists but 0 transactions -> structured no-data response
+    # 2. Wallet transactions: customer exists but 0 transactions -> structured no-data response
     wt_resp = client.get(f"/api/v1/customers/wallet/transactions/{cid}", headers=headers_a)
     assert wt_resp.status_code == 200, wt_resp.text
     wt_data = wt_resp.json()
@@ -1330,7 +1428,6 @@ def test_customer_subresource_structured_empty_responses(tenant_a, tenant_b):
     # Cross-tenant and non-existing checks for all sub-resources -> 404
     for endpoint in [
         f"/api/v1/customers/{cid}/orders",
-        f"/api/v1/customers/feedback/{cid}",
         f"/api/v1/customers/wallet/transactions/{cid}",
         f"/api/v1/customers/notes/{cid}",
         f"/api/v1/customers/{cid}/loyalty/history",
@@ -1340,7 +1437,6 @@ def test_customer_subresource_structured_empty_responses(tenant_a, tenant_b):
 
     for endpoint in [
         "/api/v1/customers/999999/orders",
-        "/api/v1/customers/feedback/999999",
         "/api/v1/customers/wallet/transactions/999999",
         "/api/v1/customers/notes/999999",
         "/api/v1/customers/999999/loyalty/history",
@@ -1359,7 +1455,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     for bad_ref in ["ABC", "RANDOM", "TEST", "HELLO", "string", "abc", "CR#1", "!@#$%", "   ", ""]:
         res = client.post(
             "/api/v1/customers/wallet/credit",
-            json={"customer_id": cust["id"], "amount": "100.00", "reference_no": bad_ref, "remarks": "Top-up balance"},
+            json={"customer_id": cust["id"], "amount": 100.0, "reference_no": bad_ref, "remarks": "Top-up balance"},
             headers=headers,
         )
         assert res.status_code == 422, f"Failed to reject bad reference_no: {bad_ref}"
@@ -1369,7 +1465,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
         ref_unique = f"{good_ref}_{random.randint(100, 999)}"
         res = client.post(
             "/api/v1/customers/wallet/credit",
-            json={"customer_id": cust["id"], "amount": "10.00", "reference_no": ref_unique, "remarks": "Top-up balance"},
+            json={"customer_id": cust["id"], "amount": 10.0, "reference_no": ref_unique, "remarks": "Top-up balance"},
             headers=headers,
         )
         assert res.status_code == 200, f"Failed to accept valid reference_no: {ref_unique}"
@@ -1379,7 +1475,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
         ref_temp = str(random.randint(10000000, 99999999))
         res = client.post(
             "/api/v1/customers/wallet/credit",
-            json={"customer_id": cust["id"], "amount": "100.00", "reference_no": ref_temp, "remarks": bad_remark},
+            json={"customer_id": cust["id"], "amount": 100.0, "reference_no": ref_temp, "remarks": bad_remark},
             headers=headers,
         )
         assert res.status_code == 422, f"Failed to reject bad remarks: {bad_remark}"
@@ -1387,7 +1483,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     # Remarks is optional per P1 schema: None is accepted
     res_none = client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "100.00", "reference_no": str(random.randint(10000000, 99999999)), "remarks": None},
+        json={"customer_id": cust["id"], "amount": 100.0, "reference_no": str(random.randint(10000000, 99999999)), "remarks": None},
         headers=headers,
     )
     assert res_none.status_code == 200
@@ -1395,7 +1491,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     # In debit: invalid remarks must fail with 422 BEFORE balance check (even if balance is 0)
     res_debit_bad_remark = client.post(
         "/api/v1/customers/wallet/debit",
-        json={"customer_id": cust["id"], "amount": "50000.00", "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "12345678"},
+        json={"customer_id": cust["id"], "amount": 50000.0, "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "12345678"},
         headers=headers,
     )
     assert res_debit_bad_remark.status_code == 422, "Invalid remarks should fail with 422 before insufficient balance"
@@ -1414,7 +1510,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
         ref_good = str(random.randint(10000000, 99999999))
         res_good = client.post(
             "/api/v1/customers/wallet/credit",
-            json={"customer_id": cust["id"], "amount": "10.00", "reference_no": ref_good, "remarks": remark},
+            json={"customer_id": cust["id"], "amount": 10.0, "reference_no": ref_good, "remarks": remark},
             headers=headers,
         )
         assert res_good.status_code == 200, f"Failed to accept valid remark: {remark}"
@@ -1424,7 +1520,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     long_ref_71 = "12345551414502450421155312556431256431205431205128946513264451326451324865132"
     res_long_ref = client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": long_ref_71, "remarks": "Wallet recharge"},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": long_ref_71, "remarks": "Wallet recharge"},
         headers=headers,
     )
     assert res_long_ref.status_code == 422, "Excessively long reference number must be rejected"
@@ -1432,7 +1528,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     # Reject reference number < 3 characters (e.g. '12')
     res_short_ref = client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": "12", "remarks": "Wallet recharge"},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": "12", "remarks": "Wallet recharge"},
         headers=headers,
     )
     assert res_short_ref.status_code == 422, "Reference number < 3 characters must be rejected"
@@ -1441,7 +1537,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     for num_remark in ["Order 123", "Cash 500", "Refund 1", "Bill no 456"]:
         res_num_remark = client.post(
             "/api/v1/customers/wallet/credit",
-            json={"customer_id": cust["id"], "amount": "1.00", "reference_no": str(random.randint(10000000, 99999999)), "remarks": num_remark},
+            json={"customer_id": cust["id"], "amount": 1.0, "reference_no": str(random.randint(10000000, 99999999)), "remarks": num_remark},
             headers=headers,
         )
         assert res_num_remark.status_code == 422, f"Remarks containing numbers must fail with 422: {num_remark}"
@@ -1449,7 +1545,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     # 3. Reject placeholder remarks 'NA' (from Image 1)
     res_na = client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": str(random.randint(10000000, 99999999)), "remarks": "NA"},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": str(random.randint(10000000, 99999999)), "remarks": "NA"},
         headers=headers,
     )
     assert res_na.status_code == 422, "Remarks placeholder 'NA' must be rejected"
@@ -1458,7 +1554,7 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     gibberish_smash = "fvygbhjnhgvftdszerxdtcfygubhugytfdrxtcfygvubhvgctdxrtcfyguhjnhbugvyftdrseaeszrdxtcfvgybhunjimjnihubgyvftcdrxsezxdrctfvgybhunjhgyftdxrctfvgbhuugyftdctfvgybhuuuuujinnnnnhugyfdxrfgybhu ybhu"
     res_smash = client.post(
         "/api/v1/customers/wallet/credit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": "123", "remarks": gibberish_smash},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": "123", "remarks": gibberish_smash},
         headers=headers,
     )
     assert res_smash.status_code == 422, "Excessively long/gibberish remarks must be rejected"
@@ -1466,28 +1562,28 @@ def test_wallet_remarks_and_reference_validation(tenant_a):
     # 5. Verify the EXACT same validations apply to DEBIT wallet (/api/v1/customers/wallet/debit)
     res_debit_long_ref = client.post(
         "/api/v1/customers/wallet/debit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": long_ref_71, "remarks": "Wallet debit"},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": long_ref_71, "remarks": "Wallet debit"},
         headers=headers,
     )
     assert res_debit_long_ref.status_code == 422, "Debit must reject long reference number"
 
     res_debit_num_remark = client.post(
         "/api/v1/customers/wallet/debit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "Debit 123"},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "Debit 123"},
         headers=headers,
     )
     assert res_debit_num_remark.status_code == 422, "Debit must reject remarks with numbers"
 
     res_debit_na = client.post(
         "/api/v1/customers/wallet/debit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "NA"},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": "NA"},
         headers=headers,
     )
     assert res_debit_na.status_code == 422, "Debit must reject NA placeholder remarks"
 
     res_debit_smash = client.post(
         "/api/v1/customers/wallet/debit",
-        json={"customer_id": cust["id"], "amount": "1.00", "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": gibberish_smash},
+        json={"customer_id": cust["id"], "amount": 1.0, "reference_no": f"REF{random.randint(10000, 99999)}", "remarks": gibberish_smash},
         headers=headers,
     )
     assert res_debit_smash.status_code == 422, "Debit must reject excessively long/gibberish remarks"
@@ -2389,31 +2485,32 @@ def test_create_customer_outstanding_balance_read_only_and_validation(tenant_a):
     )
     assert res_omitted.status_code == 201, res_omitted.text
     data_omitted = res_omitted.json()
+    assert isinstance(data_omitted["outstanding_balance"], (int, float))
+    assert not isinstance(data_omitted["outstanding_balance"], str)
     assert float(data_omitted["outstanding_balance"]) == 0.0
 
-    # 2. When outstanding_balance is explicitly passed as null, system records 0.00
-    res_null = client.post(
-        "/api/v1/customers",
-        json={**base_payload, "phone": random_phone(), "outstanding_balance": None},
-        headers=headers_a,
-    )
-    assert res_null.status_code == 201, res_null.text
-    data_null = res_null.json()
-    assert float(data_null["outstanding_balance"]) == 0.0
+    # 2. OpenAPI schema should exclude outstanding_balance from request and expose it as number in response
+    from app.main import app as fastapi_app
+    openapi_schemas = fastapi_app.openapi()["components"]["schemas"]
+    assert "outstanding_balance" not in openapi_schemas["CustomerCreate"]["properties"]
+    resp_ob_schema = openapi_schemas["CustomerResponse"]["properties"]["outstanding_balance"]
+    assert resp_ob_schema["type"] == "number"
+    assert resp_ob_schema["default"] == 0.0
 
-    # 3. When outstanding_balance is explicitly passed as 0 or 0.00, system records 0.00
-    res_zero = client.post(
-        "/api/v1/customers",
-        json={**base_payload, "phone": random_phone(), "outstanding_balance": 0.00},
-        headers=headers_a,
-    )
-    assert res_zero.status_code == 201, res_zero.text
-    assert float(res_zero.json()["outstanding_balance"]) == 0.0
-
-    # 4. Invalid random inputs for outstanding_balance rejected with 422
-    invalid_balances = [
+    # 3. Passing outstanding_balance in request body (including > credit_limit, 0, null, strings) is rejected with 422
+    rejected_balances = [
+        10000,
+        5000.01,
+        500,
+        0,
+        0.00,
+        None,
         "",
         "   ",
+        "0",
+        "0.00",
+        "100",
+        "500.50",
         "string",
         "null",
         "none",
@@ -2441,10 +2538,10 @@ def test_create_customer_outstanding_balance_read_only_and_validation(tenant_a):
         10000000,
     ]
 
-    for bad_bal in invalid_balances:
+    for bad_bal in rejected_balances:
         bad_req = {**base_payload, "phone": random_phone(), "outstanding_balance": bad_bal}
         bad_res = client.post("/api/v1/customers", json=bad_req, headers=headers_a)
-        assert bad_res.status_code == 422, f"Expected 422 for bad outstanding_balance '{bad_bal}', got {bad_res.status_code}: {bad_res.text}"
+        assert bad_res.status_code == 422, f"Expected 422 for outstanding_balance '{bad_bal}', got {bad_res.status_code}: {bad_res.text}"
 
 
 def test_customer_address_district_state_mismatch_blocked(tenant_a):

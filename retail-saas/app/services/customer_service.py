@@ -34,7 +34,6 @@ from app.repositories.customer_repo import (
 )
 from app.schemas.customer import (
     CustomerLedgerStatementResponse,
-    FeedbackAnalyticsResponse,
 )
 from app.services.excel_export_service import ExcelExportService
 from reportlab.lib import colors
@@ -124,6 +123,7 @@ class CustomerService:
                 raise ConflictException("GSTIN already exists")
 
         customer_data = data.model_dump()
+        customer_data.pop("outstanding_balance", None)
         if customer_data.get("email"):
             customer_data["email"] = str(customer_data["email"]).strip().lower()
 
@@ -131,6 +131,7 @@ class CustomerService:
             tenant_id=tenant_id,
             total_spend=0,
             loyalty_points=0,
+            outstanding_balance=Decimal("0.00"),
             **customer_data,
         )
 
@@ -389,12 +390,34 @@ class CustomerService:
         self.db.refresh(loyalty)
         return loyalty
 
+    _MONTH_MAX_DAYS: dict[int, int] = {
+        1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30,
+        7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
+    }
+
     def get_birthday_customers(
         self,
         tenant_id: int,
         month: Optional[int] = None,
         day: Optional[int] = None,
     ):
+        if day is not None and month is None:
+            raise AppException("Month is required when day is provided", status_code=422)
+
+        if month is not None:
+            if not isinstance(month, int) or isinstance(month, bool) or not (1 <= month <= 12):
+                raise AppException("Month must be an integer between 1 and 12", status_code=422)
+
+        if day is not None:
+            if not isinstance(day, int) or isinstance(day, bool) or not (1 <= day <= 31):
+                raise AppException("Day must be an integer between 1 and 31", status_code=422)
+            max_days = self._MONTH_MAX_DAYS[month]
+            if day > max_days:
+                raise AppException(
+                    f"Invalid calendar date: month {month} does not have {day} days",
+                    status_code=422,
+                )
+
         query = (
             self.db.query(Customer)
             .filter(
@@ -407,11 +430,21 @@ class CustomerService:
         if day is not None:
             query = query.filter(func.extract("day", Customer.birthday) == day)
 
-        customers = query.all()
+        customers = query.order_by(
+            func.extract("month", Customer.birthday).asc(),
+            func.extract("day", Customer.birthday).asc(),
+            Customer.id.desc(),
+        ).all()
         if not customers:
+            if month is not None and day is not None:
+                empty_msg = f"No customers with birthdays found for {day:02d}/{month:02d}"
+            elif month is not None:
+                empty_msg = f"No customers with birthdays found for month {month:02d}"
+            else:
+                empty_msg = "No customers with birthdays found"
             return {
                 "success": True,
-                "message": "No customers with birthdays found",
+                "message": empty_msg,
                 "data": [],
             }
         return customers
@@ -421,9 +454,24 @@ class CustomerService:
         tenant_id: int,
         data,
     ):
+        if (
+            data.customer_id is None
+            or not isinstance(data.customer_id, int)
+            or isinstance(data.customer_id, bool)
+            or data.customer_id <= 0
+        ):
+            raise AppException("Customer ID must be a positive integer", status_code=422)
+
         self.get_customer(tenant_id, data.customer_id)
 
         if data.invoice_id is not None:
+            if (
+                not isinstance(data.invoice_id, int)
+                or isinstance(data.invoice_id, bool)
+                or data.invoice_id <= 0
+            ):
+                raise AppException("Invoice ID must be a positive integer", status_code=422)
+
             invoice = (
                 self.db.query(Invoice)
                 .filter(
@@ -443,8 +491,19 @@ class CustomerService:
                 )
                 .first()
             )
-            if order and order.customer_id is not None and order.customer_id != data.customer_id:
+            if not order or order.customer_id is None or order.customer_id != data.customer_id:
                 raise AppException("Invoice does not belong to this customer")
+
+            existing_fb = (
+                self.db.query(CustomerFeedback.id)
+                .filter(
+                    CustomerFeedback.customer_id == data.customer_id,
+                    CustomerFeedback.invoice_id == data.invoice_id,
+                )
+                .first()
+            )
+            if existing_fb:
+                raise ConflictException("Feedback has already been submitted for this invoice")
 
         feedback = CustomerFeedback(
             customer_id=data.customer_id,
@@ -464,43 +523,6 @@ class CustomerService:
             raise
 
         return feedback
-
-    def get_feedback(
-        self,
-        tenant_id: int,
-        customer_id: int | None = None,
-        page: Optional[int] = None,
-        page_size: Optional[int] = None,
-    ):
-        if customer_id is not None:
-            self.get_customer(tenant_id, customer_id)
-
-        query = (
-            self.db.query(CustomerFeedback)
-            .join(Customer, Customer.id == CustomerFeedback.customer_id)
-            .filter(Customer.tenant_id == tenant_id)
-        )
-
-        if customer_id is not None:
-            query = query.filter(CustomerFeedback.customer_id == customer_id)
-
-        query = query.order_by(CustomerFeedback.created_at.desc())
-
-        if page is not None and page_size is not None:
-            query = query.offset((page - 1) * page_size).limit(page_size)
-        elif page_size is not None:
-            query = query.limit(page_size)
-
-        feedbacks = query.all()
-
-        if customer_id is not None and not feedbacks:
-            return {
-                "success": True,
-                "message": "No feedback found for this customer",
-                "data": [],
-            }
-
-        return feedbacks
 
     def get_wallet(
         self,
@@ -1656,55 +1678,6 @@ class CustomerService:
             total_debit=total_debit,
             total_credit=total_credit,
             entries=entries,
-        )
-
-    def get_feedback_analytics(
-        self,
-        tenant_id: int,
-        from_date: Optional[date] = None,
-        to_date: Optional[date] = None,
-    ) -> FeedbackAnalyticsResponse:
-        query = (
-            self.db.query(CustomerFeedback)
-            .join(Customer, Customer.id == CustomerFeedback.customer_id)
-            .filter(Customer.tenant_id == tenant_id)
-        )
-        if from_date:
-            query = query.filter(CustomerFeedback.created_at >= datetime.combine(from_date, datetime.min.time()))
-        if to_date:
-            query = query.filter(CustomerFeedback.created_at <= datetime.combine(to_date, datetime.max.time()))
-
-        feedbacks = query.all()
-        total = len(feedbacks)
-        if total == 0:
-            return FeedbackAnalyticsResponse(
-                success=True,
-                total_feedbacks=0,
-                average_rating=0.0,
-                rating_breakdown={"1": 0, "2": 0, "3": 0, "4": 0, "5": 0},
-                nps_score=0.0,
-            )
-
-        breakdown = {str(i): 0 for i in range(1, 6)}
-        for fb in feedbacks:
-            r_str = str(int(fb.rating))
-            if r_str in breakdown:
-                breakdown[r_str] += 1
-            else:
-                breakdown[r_str] = 1
-
-        avg_rating = round(sum(fb.rating for fb in feedbacks) / total, 2)
-        # Promoters: 4 & 5 stars, Detractors: 1 & 2 stars, Passives: 3 stars
-        promoters = sum(1 for fb in feedbacks if fb.rating >= 4)
-        detractors = sum(1 for fb in feedbacks if fb.rating <= 2)
-        nps = round(((promoters - detractors) / total) * 100, 2)
-
-        return FeedbackAnalyticsResponse(
-            success=True,
-            total_feedbacks=total,
-            average_rating=avg_rating,
-            rating_breakdown=breakdown,
-            nps_score=nps,
         )
 
     def delete_customer(
