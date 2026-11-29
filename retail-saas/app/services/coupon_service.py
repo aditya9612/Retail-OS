@@ -1,9 +1,10 @@
 import csv
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO, StringIO
 import secrets
-from typing import Union, Optional
+from typing import Any, Union, Optional
+from xml.sax.saxutils import escape
 
 from fastapi import status
 from reportlab.lib import colors
@@ -17,7 +18,9 @@ from app.core.exceptions import (
     NotFoundException,
 )
 from app.models.coupon import Coupon, CouponRedemption
+from app.models.customer import Customer
 from app.models.order import Order
+from app.models.store import Store
 from app.repositories.coupon_repo import CouponRepository
 from app.schemas.coupon import (
     ApplicableCouponItem,
@@ -29,6 +32,7 @@ from app.schemas.coupon import (
     CouponResponse,
     CouponUpdate,
 )
+from app.schemas.customer import validate_phone_number
 from app.services.excel_export_service import ExcelExportService
 
 
@@ -269,6 +273,82 @@ class CouponService:
         coupon.is_active = is_active
         return self.repo.update_status(coupon)
 
+    @staticmethod
+    def _normalize_phone_core(phone: Optional[str]) -> Optional[str]:
+        if phone is None:
+            return None
+        cleaned = phone.strip()
+        if cleaned.startswith("+91") and len(cleaned) == 13:
+            return cleaned[3:]
+        return cleaned
+
+    def _resolve_and_validate_customer_store(
+        self,
+        tenant_id: int,
+        customer_id: Optional[int] = None,
+        customer_phone: Optional[str] = None,
+        store_id: Optional[int] = None,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """Validate tenant store ownership, phone format, and customer_id/phone consistency."""
+        if store_id is not None:
+            if isinstance(store_id, bool) or not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store:
+                raise NotFoundException(f"Store with ID {store_id} not found")
+            if not store.is_active:
+                raise AppException("Store is inactive", status_code=422)
+
+        normalized_phone: Optional[str] = None
+        if customer_phone is not None:
+            try:
+                normalized_phone = validate_phone_number(customer_phone)
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+
+        resolved_customer_id = customer_id
+        if customer_id is not None:
+            if isinstance(customer_id, bool) or not isinstance(customer_id, int) or customer_id <= 0:
+                raise AppException("Customer ID must be a positive integer", status_code=422)
+            customer = (
+                self.db.query(Customer)
+                .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
+                .first()
+            )
+            if not customer:
+                raise NotFoundException(f"Customer with ID {customer_id} not found")
+            if (customer.status or "").lower() == "inactive":
+                raise AppException("Customer account is inactive", status_code=422)
+
+            if normalized_phone is not None:
+                if self._normalize_phone_core(normalized_phone) != self._normalize_phone_core(customer.phone):
+                    raise AppException(
+                        "Customer phone number does not match the customer record",
+                        status_code=422,
+                    )
+                normalized_phone = customer.phone
+            else:
+                normalized_phone = customer.phone
+        elif normalized_phone is not None:
+            core = self._normalize_phone_core(normalized_phone)
+            candidates = [core, f"+91{core}"] if core and len(core) == 10 else [normalized_phone]
+            matched_customer = (
+                self.db.query(Customer)
+                .filter(Customer.tenant_id == tenant_id, Customer.phone.in_(candidates))
+                .first()
+            )
+            if matched_customer:
+                if (matched_customer.status or "").lower() == "inactive":
+                    raise AppException("Customer account is inactive", status_code=422)
+                resolved_customer_id = matched_customer.id
+                normalized_phone = matched_customer.phone
+
+        return resolved_customer_id, normalized_phone
+
     def get_valid_coupon(
         self,
         tenant_id: int,
@@ -278,6 +358,13 @@ class CouponService:
         customer_phone: Optional[str] = None,
         store_id: Optional[int] = None,
     ) -> Coupon:
+        customer_id, customer_phone = self._resolve_and_validate_customer_store(
+            tenant_id=tenant_id,
+            customer_id=customer_id,
+            customer_phone=customer_phone,
+            store_id=store_id,
+        )
+
         code = coupon_code.strip().upper()
 
         coupon = self.repo.get_by_code(
@@ -603,57 +690,134 @@ class CouponService:
             coupons=[CouponResponse.model_validate(c) for c in created_coupons],
         )
 
+    _EXPORT_ALLOWED_FORMATS = {"excel", "csv", "pdf"}
+    _EXPORT_ALLOWED_STATUSES = {"all", "active", "expired", "inactive", "scheduled"}
+    _EXPORT_HEADERS = [
+        "Coupon Code",
+        "Description",
+        "Discount Type",
+        "Discount Value",
+        "Min Order (Rs)",
+        "Max Discount (Rs)",
+        "Usage Limit",
+        "Used Count",
+        "Per Customer Limit",
+        "Start Date",
+        "End Date",
+        "Status",
+    ]
+    _IST = timezone(timedelta(hours=5, minutes=30))
+
+    @classmethod
+    def _ist_now(cls) -> datetime:
+        return datetime.now(cls._IST)
+
+    @staticmethod
+    def _resolve_coupon_status_label(coupon: Coupon, today: date) -> str:
+        """Compute display status consistent with export status filters."""
+        if coupon.end_date < today:
+            return "Expired"
+        if not coupon.is_active:
+            return "Inactive"
+        if coupon.start_date > today:
+            return "Scheduled"
+        return "Active"
+
+    @staticmethod
+    def _sanitize_csv_cell(value: Any) -> Any:
+        """Neutralize CSV formula injection and strip null bytes."""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            cleaned = value.replace("\x00", "")
+            if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r") and cleaned != "-":
+                return f"'{cleaned}"
+            return cleaned
+        return value
+
+    @classmethod
+    def _validate_export_params(
+        cls,
+        format: Any,
+        status_filter: Any,
+    ) -> tuple[str, Optional[str]]:
+        if not isinstance(format, str):
+            raise AppException("Export format must be a string", status_code=422)
+        f_clean = format.strip().lower()
+        if not f_clean:
+            raise AppException("Export format cannot be empty or whitespace", status_code=422)
+        if f_clean not in cls._EXPORT_ALLOWED_FORMATS:
+            raise AppException(
+                f"Unsupported format: '{format}'. Supported formats are: excel, csv, pdf",
+                status_code=422,
+            )
+
+        normalized_status: Optional[str] = None
+        if status_filter is not None:
+            if not isinstance(status_filter, str):
+                raise AppException("Status filter must be a string", status_code=422)
+            s_clean = status_filter.strip().lower()
+            if not s_clean:
+                raise AppException("Status filter cannot be empty or whitespace", status_code=422)
+            if s_clean not in cls._EXPORT_ALLOWED_STATUSES:
+                raise AppException(
+                    f"Invalid status: '{status_filter}'. Allowed statuses are: active, expired, inactive, scheduled, all",
+                    status_code=422,
+                )
+            normalized_status = None if s_clean == "all" else s_clean
+
+        return f_clean, normalized_status
+
+    def _build_export_rows(
+        self,
+        coupons: list[Coupon],
+        today: date,
+    ) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        for c in coupons:
+            if c.discount_type == "fixed":
+                max_discount_val: Any = "N/A"
+            elif c.maximum_discount is not None:
+                max_discount_val = float(c.maximum_discount)
+            else:
+                max_discount_val = "No Limit"
+
+            per_customer_val: Any = (
+                c.usage_limit_per_customer if c.usage_limit_per_customer is not None else "Unlimited"
+            )
+            rows.append([
+                c.code,
+                c.description or "-",
+                c.discount_type.title(),
+                float(c.discount_value),
+                float(c.minimum_order_amount),
+                max_discount_val,
+                c.usage_limit,
+                c.used_count,
+                per_customer_val,
+                c.start_date.isoformat(),
+                c.end_date.isoformat(),
+                self._resolve_coupon_status_label(c, today),
+            ])
+        return rows
+
     def export_coupons(
         self,
         tenant_id: int,
         status: Optional[str] = None,
         format: str = "excel",
     ) -> tuple[BytesIO, str, str]:
-        coupons = self.repo.get_for_export(tenant_id, status=status)
-        today = date.today()
-        f_clean = format.strip().lower()
+        f_clean, normalized_status = self._validate_export_params(format, status)
+        now_ist = self._ist_now()
+        today = now_ist.date()
+
+        coupons = self.repo.get_for_export(tenant_id, status=normalized_status)
+        rows = self._build_export_rows(coupons, today)
 
         if f_clean == "excel":
-            headers = [
-                "ID",
-                "Coupon Code",
-                "Description",
-                "Discount Type",
-                "Discount Value",
-                "Min Order (Rs)",
-                "Max Discount (Rs)",
-                "Usage Limit",
-                "Used Count",
-                "Per Customer Limit",
-                "Start Date",
-                "End Date",
-                "Status",
-            ]
-            rows = []
-            for c in coupons:
-                cpn_status = (
-                    "Active"
-                    if (c.is_active and c.start_date <= today <= c.end_date)
-                    else ("Expired" if c.end_date < today else "Inactive")
-                )
-                rows.append([
-                    c.id,
-                    c.code,
-                    c.description or "",
-                    c.discount_type.title(),
-                    float(c.discount_value),
-                    float(c.minimum_order_amount),
-                    float(c.maximum_discount) if c.maximum_discount else "",
-                    c.usage_limit,
-                    c.used_count,
-                    c.usage_limit_per_customer or 1,
-                    c.start_date.isoformat(),
-                    c.end_date.isoformat(),
-                    cpn_status,
-                ])
             output = ExcelExportService().export_to_stream(
                 sheet_title="Coupons",
-                headers=headers,
+                headers=self._EXPORT_HEADERS,
                 rows=rows,
             )
             return (
@@ -662,77 +826,93 @@ class CouponService:
                 "coupons.xlsx",
             )
 
-        elif f_clean == "csv":
+        if f_clean == "csv":
             str_output = StringIO()
             writer = csv.writer(str_output)
-            writer.writerow([
-                "ID",
-                "Coupon Code",
-                "Description",
-                "Discount Type",
-                "Discount Value",
-                "Min Order (Rs)",
-                "Max Discount (Rs)",
-                "Usage Limit",
-                "Used Count",
-                "Per Customer Limit",
-                "Start Date",
-                "End Date",
-                "Status",
-            ])
-            for c in coupons:
-                cpn_status = (
-                    "Active"
-                    if (c.is_active and c.start_date <= today <= c.end_date)
-                    else ("Expired" if c.end_date < today else "Inactive")
-                )
-                writer.writerow([
-                    c.id,
-                    c.code,
-                    c.description or "",
-                    c.discount_type.title(),
-                    float(c.discount_value),
-                    float(c.minimum_order_amount),
-                    float(c.maximum_discount) if c.maximum_discount else "",
-                    c.usage_limit,
-                    c.used_count,
-                    c.usage_limit_per_customer or 1,
-                    c.start_date.isoformat(),
-                    c.end_date.isoformat(),
-                    cpn_status,
-                ])
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            writer.writerow(["COUPONS EXPORT REPORT"])
+            writer.writerow(["Status Filter", normalized_status.upper() if normalized_status else "ALL"])
+            writer.writerow(["Total Records", str(len(coupons))])
+            writer.writerow(["Exported At", now_ist.strftime("%Y-%m-%d %H:%M:%S IST")])
+            writer.writerow([])
+            writer.writerow(["COUPON RECORDS"])
+            writer.writerow(self._EXPORT_HEADERS)
+            if rows:
+                for row in rows:
+                    writer.writerow([self._sanitize_csv_cell(cell) for cell in row])
+            else:
+                writer.writerow(["No coupon records found matching the selected filters."])
+            writer.writerow([])
+            writer.writerow(["EXPORT SUMMARY"])
+            writer.writerow(["Total Coupons", len(coupons)])
+            status_labels = [self._resolve_coupon_status_label(c, today) for c in coupons]
+            for label in ("Active", "Scheduled", "Expired", "Inactive"):
+                writer.writerow([label, status_labels.count(label)])
+
+            bytes_output = BytesIO(str_output.getvalue().encode("utf-8-sig"))
             bytes_output.seek(0)
             return (
                 bytes_output,
-                "text/csv",
+                "text/csv; charset=utf-8",
                 "coupons.csv",
             )
 
-        elif f_clean == "pdf":
-            buffer = BytesIO()
-            doc = SimpleDocTemplate(
-                buffer,
-                pagesize=letter,
-                rightMargin=30,
-                leftMargin=30,
-                topMargin=30,
-                bottomMargin=30,
-            )
-            elements = []
-            styles = getSampleStyleSheet()
+        # PDF export
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(
+            buffer,
+            pagesize=letter,
+            rightMargin=28,
+            leftMargin=28,
+            topMargin=28,
+            bottomMargin=28,
+        )
+        elements = []
+        styles = getSampleStyleSheet()
 
-            title_style = ParagraphStyle(
-                name="CouponTitle",
-                parent=styles["Heading1"],
-                fontSize=18,
-                leading=22,
-                textColor=colors.HexColor("#1F497D"),
-                alignment=1,
-            )
-            elements.append(Paragraph("Coupons & Promotional Vouchers Report", title_style))
-            elements.append(Spacer(1, 15))
+        title_style = ParagraphStyle(
+            name="CouponTitle",
+            parent=styles["Heading1"],
+            fontSize=16,
+            leading=20,
+            textColor=colors.HexColor("#1F497D"),
+            alignment=1,
+        )
+        meta_style = ParagraphStyle(
+            name="CouponMeta",
+            parent=styles["Normal"],
+            fontSize=8.5,
+            leading=12,
+            textColor=colors.HexColor("#4B5563"),
+            alignment=1,
+        )
+        cell_style = ParagraphStyle(
+            name="CouponCell",
+            parent=styles["Normal"],
+            fontSize=7.5,
+            leading=9.5,
+            textColor=colors.HexColor("#111827"),
+            wordWrap="CJK",
+        )
+        cell_center_style = ParagraphStyle(
+            name="CouponCellCenter",
+            parent=cell_style,
+            alignment=1,
+        )
 
+        elements.append(Paragraph("Coupons & Promotional Vouchers Report", title_style))
+        elements.append(Spacer(1, 4))
+        filter_text = normalized_status.title() if normalized_status else "All"
+        elements.append(
+            Paragraph(
+                f"Status Filter: {escape(filter_text)} &nbsp;|&nbsp; Total Coupons: {len(coupons)} &nbsp;|&nbsp; Exported: {now_ist.strftime('%Y-%m-%d %H:%M IST')}",
+                meta_style,
+            )
+        )
+        elements.append(Spacer(1, 12))
+
+        if not coupons:
+            elements.append(Paragraph("No coupon records found matching the selected filters.", meta_style))
+        else:
             table_data = [[
                 "Code",
                 "Type",
@@ -740,53 +920,53 @@ class CouponService:
                 "Min Order",
                 "Limit",
                 "Used",
+                "Per Cust",
                 "Start Date",
                 "End Date",
                 "Status",
             ]]
             for c in coupons:
-                cpn_status = (
-                    "Active"
-                    if (c.is_active and c.start_date <= today <= c.end_date)
-                    else ("Expired" if c.end_date < today else "Inactive")
-                )
+                cpn_status = self._resolve_coupon_status_label(c, today)
                 val_str = f"{c.discount_value}%" if c.discount_type == "percentage" else f"Rs. {c.discount_value}"
+                per_cust = str(c.usage_limit_per_customer) if c.usage_limit_per_customer is not None else "Unlim."
                 table_data.append([
-                    c.code,
+                    Paragraph(escape(c.code), cell_style),
                     c.discount_type[:4].title(),
                     val_str,
                     f"Rs. {c.minimum_order_amount}",
                     str(c.usage_limit),
                     str(c.used_count),
+                    per_cust,
                     c.start_date.isoformat(),
                     c.end_date.isoformat(),
-                    cpn_status,
+                    Paragraph(escape(cpn_status), cell_center_style),
                 ])
 
-            t = Table(table_data, colWidths=[80, 50, 60, 65, 45, 45, 65, 65, 55])
+            t = Table(
+                table_data,
+                colWidths=[88, 38, 52, 58, 38, 36, 42, 62, 62, 52],
+                repeatRows=1,
+            )
             t.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F497D")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
-                ("TOPPADDING", (0, 0), (-1, 0), 6),
+                ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9FAFB")]),
             ]))
             elements.append(t)
-            doc.build(elements)
-            buffer.seek(0)
-            return (
-                buffer,
-                "application/pdf",
-                "coupons.pdf",
-            )
 
-        raise AppException(
-            f"Unsupported format: '{format}'. Supported formats are: excel, csv, pdf",
-            status_code=422,
+        doc.build(elements)
+        buffer.seek(0)
+        return (
+            buffer,
+            "application/pdf",
+            "coupons.pdf",
         )
 
     def get_applicable_coupons(
@@ -797,6 +977,12 @@ class CouponService:
         customer_phone: Optional[str] = None,
         store_id: Optional[int] = None,
     ) -> ApplicableCouponsResponse:
+        customer_id, customer_phone = self._resolve_and_validate_customer_store(
+            tenant_id=tenant_id,
+            customer_id=customer_id,
+            customer_phone=customer_phone,
+            store_id=store_id,
+        )
         active_coupons = self.repo.get_active_coupons(tenant_id)
         applicable_list: list[ApplicableCouponItem] = []
         locked_list: list[ApplicableCouponItem] = []

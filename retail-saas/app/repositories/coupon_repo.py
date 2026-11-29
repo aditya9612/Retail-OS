@@ -1,10 +1,17 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, noload
 
 from app.models.coupon import Coupon, CouponRedemption
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_today() -> date:
+    """Return the current calendar date in IST (UTC+05:30)."""
+    return datetime.now(IST).date()
 
 
 class CouponRepository:
@@ -225,18 +232,33 @@ class CouponRepository:
         tenant_id: int,
         status: Optional[str] = None,
     ) -> list[Coupon]:
-        today = date.today()
-        query = self.db.query(Coupon).filter(
-            Coupon.tenant_id == tenant_id,
-            Coupon.is_deleted == False,
+        """Return non-deleted tenant coupons for export with consistent descending order."""
+        today = _ist_today()
+        query = (
+            self.db.query(Coupon)
+            .options(noload(Coupon.store))
+            .filter(
+                Coupon.tenant_id == tenant_id,
+                Coupon.is_deleted == False,
+            )
         )
         if status == "active":
-            query = query.filter(Coupon.is_active == True, Coupon.start_date <= today, Coupon.end_date >= today)
+            query = query.filter(
+                Coupon.is_active.is_(True),
+                Coupon.start_date <= today,
+                Coupon.end_date >= today,
+            )
         elif status == "expired":
             query = query.filter(Coupon.end_date < today)
         elif status == "inactive":
-            query = query.filter(Coupon.is_active == False)
+            query = query.filter(
+                Coupon.is_active.is_(False),
+                Coupon.end_date >= today,
+            )
         elif status == "scheduled":
-            query = query.filter(Coupon.start_date > today)
+            query = query.filter(
+                Coupon.is_active.is_(True),
+                Coupon.start_date > today,
+            )
 
-        return query.order_by(Coupon.created_at.desc()).all()
+        return query.order_by(Coupon.created_at.desc(), Coupon.id.desc()).all()
