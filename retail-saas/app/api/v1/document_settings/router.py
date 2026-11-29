@@ -15,6 +15,7 @@ from app.models.store import Store
 from app.models.user import User
 from app.schemas.document_setting import (
     BrandingContext,
+    DocumentSettingFetchResponse,
     DocumentSettingResponse,
     DocumentSettingUpdate,
 )
@@ -47,14 +48,28 @@ def _require_tenant_id(user: User) -> int:
     return user.tenant_id
 
 
-@router.get("", response_model=Optional[DocumentSettingResponse])
+@router.get(
+    "",
+    response_model=DocumentSettingFetchResponse,
+    summary="Get Document Setting",
+    description=(
+        "Retrieves the configured DocumentSetting record for the authenticated tenant "
+        "(and optional store). Returns a structured response with `configured=false`, "
+        "`data=null`, and a clear message when settings have not been configured yet."
+    ),
+)
 def get_document_setting(
-    store_id: int | None = Query(default=None, gt=0),
+    store_id: int | None = Query(
+        default=None,
+        gt=0,
+        description="Optional positive Store ID to retrieve store-specific document settings",
+    ),
     user: User = Depends(require_settings_read),
     db: Session = Depends(get_db),
 ):
     """
-    Retrieves the raw DocumentSetting record for the authenticated tenant (and optional store).
+    Retrieves the configured DocumentSetting record for the authenticated tenant (and optional store),
+    or a clear structured empty response when no settings are configured yet.
     """
     tenant_id = _require_tenant_id(user)
     if store_id is not None:
@@ -70,7 +85,22 @@ def get_document_setting(
         tenant_id=tenant_id,
         store_id=store_id,
     )
-    return setting
+    if setting is None:
+        scope_label = f"store {store_id}" if store_id is not None else "this tenant"
+        return DocumentSettingFetchResponse(
+            configured=False,
+            message=f"No document settings configured for {scope_label}.",
+            store_id=store_id,
+            data=None,
+        )
+
+    scope_label = f"store {store_id}" if store_id is not None else "tenant"
+    return DocumentSettingFetchResponse(
+        configured=True,
+        message=f"Document settings retrieved successfully for {scope_label}.",
+        store_id=store_id,
+        data=setting,
+    )
 
 
 @router.get("/effective", response_model=BrandingContext)

@@ -40,10 +40,27 @@ def doc_settings_setup(unique_slug):
 
 def test_get_document_settings_initially_none(doc_settings_setup):
     headers = doc_settings_setup["headers"]
-    # Get raw setting before update -> returns None / 200 with null
+    store_id = doc_settings_setup["store_id"]
+
+    # Get raw setting before update -> returns structured empty response with clear message (not null)
     res = client.get("/api/v1/document-settings", headers=headers)
     assert res.status_code == 200
-    assert res.json() is None
+    body = res.json()
+    assert body is not None
+    assert body["configured"] is False
+    assert body["store_id"] is None
+    assert body["data"] is None
+    assert "no document settings configured" in body["message"].lower()
+
+    # Store-scoped query before configuration -> structured empty response mentioning store
+    store_res = client.get(f"/api/v1/document-settings?store_id={store_id}", headers=headers)
+    assert store_res.status_code == 200
+    store_body = store_res.json()
+    assert store_body is not None
+    assert store_body["configured"] is False
+    assert store_body["store_id"] == store_id
+    assert store_body["data"] is None
+    assert f"store {store_id}" in store_body["message"].lower()
 
 
 def test_get_effective_branding_defaults(doc_settings_setup):
@@ -267,5 +284,38 @@ def test_update_document_setting_invalid_store_id_returns_clean_404(doc_settings
     data = res.json()
     assert data["success"] is False
     assert "Store with ID 99999 not found for this tenant" in data["message"]
+
+
+def test_get_document_settings_configured_and_store_validation(doc_settings_setup):
+    headers = doc_settings_setup["headers"]
+    store_id = doc_settings_setup["store_id"]
+
+    # 1. Invalid store_id query params rejected with 422
+    for bad_store_id in ("0", "-5", "abc"):
+        bad_res = client.get(f"/api/v1/document-settings?store_id={bad_store_id}", headers=headers)
+        assert bad_res.status_code == 422
+
+    # 2. Non-existent store_id returns clean 404
+    missing_res = client.get("/api/v1/document-settings?store_id=999999", headers=headers)
+    assert missing_res.status_code == 404
+    assert "Store with ID 999999 not found for this tenant" in missing_res.json()["message"]
+
+    # 3. Configure store-level document settings -> GET returns configured=True + populated data
+    put_res = client.put(
+        f"/api/v1/document-settings?store_id={store_id}",
+        json={"business_name": "Store Configured Mart", "invoice_prefix": "STR-01"},
+        headers=headers,
+    )
+    assert put_res.status_code == 200
+
+    get_res = client.get(f"/api/v1/document-settings?store_id={store_id}", headers=headers)
+    assert get_res.status_code == 200
+    body = get_res.json()
+    assert body["configured"] is True
+    assert body["store_id"] == store_id
+    assert "retrieved successfully" in body["message"].lower()
+    assert body["data"] is not None
+    assert body["data"]["business_name"] == "Store Configured Mart"
+    assert body["data"]["invoice_prefix"] == "STR-01"
 
 
