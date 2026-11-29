@@ -42,6 +42,7 @@ class OrderStatus(str, Enum):
     SHIPPED = "shipped"
     DELIVERED = "delivered"
     CANCELLED = "cancelled"
+    PARTIALLY_RETURNED = "partially_returned"
     RETURNED = "returned"
     REFUNDED = "refunded"
 

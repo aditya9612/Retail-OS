@@ -43,6 +43,33 @@ PLACEHOLDER_VALUES = {
 }
 
 
+def validate_product_batch_number(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Batch number must be a string")
+    cleaned = v.strip()
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    forbidden = PLACEHOLDER_VALUES | {"abc", "dummy", "placeholder", "batch", "default"}
+    norm = re.sub(r"[-_\s/.]", "", lower)
+    if lower in forbidden or norm in forbidden:
+        raise ValueError(f"Batch number cannot be placeholder '{cleaned}'")
+    if len(cleaned) < 2 or len(cleaned) > 100:
+        raise ValueError("Batch number must be between 2 and 100 characters")
+    if cleaned.isdigit():
+        raise ValueError("Batch number cannot contain only numbers (use an alphanumeric code like BATCH-2026-01)")
+    if not re.search(r"[A-Za-z]", cleaned):
+        raise ValueError("Batch number must contain at least one alphabetic character")
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9\-_/.]*$", cleaned):
+        raise ValueError("Batch number contains invalid special characters")
+    alnum_only = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
+    if alnum_only and len(set(alnum_only.lower())) == 1 and len(alnum_only) > 1:
+        raise ValueError("Batch number cannot consist of repeating dummy characters")
+    return cleaned
+
+
 def validate_product_name(v: str) -> str:
     if v is None:
         raise ValueError("Product name cannot be null")
@@ -859,22 +886,17 @@ class ProductBase(BaseModel):
                 "SKU and Barcode cannot have the same value"
             )
 
+        if self.batch_number is not None:
+            batch_value = str(self.batch_number).strip()
+            if not batch_value:
+                self.batch_number = None
+            else:
+                self.batch_number = validate_product_batch_number(batch_value)
+
         if self.track_batch:
-            if (
-                not self.batch_number
-                or not str(self.batch_number).strip()
-            ):
+            if not self.batch_number:
                 raise ValueError(
                     "batch_number is required when track_batch is true"
-                )
-
-            batch_value = str(
-                self.batch_number
-            ).strip()
-
-            if batch_value.lower() in PLACEHOLDER_VALUES:
-                raise ValueError(
-                    f"Batch number cannot be placeholder '{batch_value}'"
                 )
 
         if self.track_expiry:
@@ -887,6 +909,10 @@ class ProductBase(BaseModel):
                 raise ValueError(
                     "expiry_date cannot be in the past"
                 )
+        elif self.expiry_date is not None and self.expiry_date < date.today():
+            raise ValueError(
+                "expiry_date cannot be in the past"
+            )
 
         return self
 
@@ -1255,14 +1281,7 @@ class ProductUpdate(BaseModel):
             )
 
         if self.batch_number is not None:
-            batch_value = str(
-                self.batch_number
-            ).strip()
-
-            if not batch_value or batch_value.lower() in PLACEHOLDER_VALUES:
-                raise ValueError(
-                    f"Batch number cannot be placeholder '{batch_value}'"
-                )
+            self.batch_number = validate_product_batch_number(self.batch_number)
 
         if self.expiry_date is not None:
             if self.expiry_date < date.today():

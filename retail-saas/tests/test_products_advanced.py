@@ -448,3 +448,52 @@ def test_generate_barcode_overwrite_protection(setup_product_data):
     new_bc = g_resp2.json()["barcode"]
     assert new_bc != initial_bc
     assert len(new_bc) == 13
+
+
+def test_product_batch_number_optional_when_untracked_and_validated_when_provided(setup_product_data):
+    t1 = setup_product_data["t1"]
+
+    # 1. Untracked product accepts null/omitted batch_number (201)
+    r_null = client.post(
+        "/api/v1/products",
+        json={
+            "name": "Untracked Coffee",
+            "sku": f"UNT-{uuid.uuid4().hex[:6].upper()}",
+            "selling_price": "199.00",
+            "track_batch": False,
+            "batch_number": None,
+        },
+        headers=t1["headers"],
+    )
+    assert r_null.status_code == 201, r_null.text
+    assert r_null.json()["batch_number"] is None
+
+    # 2. Untracked product still rejects placeholder or random numeric-only batch_number (422)
+    for bad_batch in ("null", "string", "5214875415", "8451248751"):
+        r_bad = client.post(
+            "/api/v1/products",
+            json={
+                "name": "Bad Batch Coffee",
+                "sku": f"BADB-{uuid.uuid4().hex[:6].upper()}",
+                "selling_price": "199.00",
+                "track_batch": False,
+                "batch_number": bad_batch,
+            },
+            headers=t1["headers"],
+        )
+        assert r_bad.status_code == 422, f"Expected 422 for '{bad_batch}', got {r_bad.status_code}: {r_bad.text}"
+
+    # 3. Valid alphanumeric batch_number succeeds (201)
+    r_ok = client.post(
+        "/api/v1/products",
+        json={
+            "name": "Valid Batch Coffee",
+            "sku": f"OKB-{uuid.uuid4().hex[:6].upper()}",
+            "selling_price": "199.00",
+            "track_batch": True,
+            "batch_number": "BATCH-2026-01",
+        },
+        headers=t1["headers"],
+    )
+    assert r_ok.status_code == 201, r_ok.text
+    assert r_ok.json()["batch_number"] == "BATCH-2026-01"
