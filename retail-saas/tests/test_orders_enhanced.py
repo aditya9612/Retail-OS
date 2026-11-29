@@ -1,11 +1,20 @@
 from decimal import Decimal
+from io import BytesIO
+import openpyxl
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import SessionLocal
+from app.core.security import create_access_token, get_password_hash
 from app.main import app
+from app.models.customer import Customer
 from app.models.delivery import Delivery
 from app.models.inventory import Inventory
+from app.models.order import Order
+from app.models.order_return import OrderReturn
+from app.models.role import Role
+from app.models.store import Store
+from app.models.user import User
 
 client = TestClient(app)
 
@@ -283,9 +292,120 @@ def test_orders_stats_endpoint(setup_pos_env):
     assert "total_orders" in stats
     assert "total_revenue" in stats
     assert "draft_orders" in stats
+    assert "pending_orders" in stats
     assert "confirmed_orders" in stats
+    assert "processing_orders" in stats
+    assert "shipped_orders" in stats
+    assert "completed_orders" in stats
     assert "cancelled_orders" in stats
+    assert "returned_orders" in stats
+    assert "partially_returned_orders" in stats
+    assert "refunded_orders" in stats
+    assert "other_orders" in stats
     assert "average_order_value" in stats
+
+
+def test_orders_stats_breakdown_matches_total_and_validations(setup_pos_env, db):
+    """GET /api/v1/orders/stats sums all lifecycle statuses to total_orders and computes net revenue."""
+    headers, store, _, _, _, _ = setup_pos_env
+    store_id = store["id"]
+    tenant_id = store["tenant_id"]
+
+    cust = Customer(
+        tenant_id=tenant_id,
+        name="Return Stats Customer",
+        phone="9822334488",
+        status="active",
+    )
+    db.add(cust)
+    db.flush()
+
+    statuses_and_amounts = [
+        ("draft", Decimal("100.00")),
+        ("pending", Decimal("200.00")),
+        ("confirmed", Decimal("300.00")),
+        ("processing", Decimal("400.00")),
+        ("shipped", Decimal("500.00")),
+        ("delivered", Decimal("600.00")),
+        ("cancelled", Decimal("700.00")),
+        ("partially_returned", Decimal("1000.00")),
+        ("returned", Decimal("800.00")),
+        ("refunded", Decimal("900.00")),
+    ]
+    partial_order = None
+    for idx, (st, amt) in enumerate(statuses_and_amounts, start=1):
+        ord_obj = Order(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            customer_id=cust.id,
+            order_number=f"ORD-STAT-{idx}",
+            status=st,
+            subtotal=amt,
+            total_amount=amt,
+        )
+        db.add(ord_obj)
+        if st == "partially_returned":
+            partial_order = ord_obj
+    db.flush()
+
+    db.add(
+        OrderReturn(
+            tenant_id=tenant_id,
+            order_id=partial_order.id,
+            customer_id=cust.id,
+            return_number="RET-STAT-1",
+            return_type="refund",
+            reason="Damaged item",
+            status="completed",
+            total_amount=Decimal("300.00"),
+            refund_amount=Decimal("300.00"),
+        )
+    )
+    db.commit()
+
+    resp = client.get(f"/api/v1/orders/stats?store_id={store_id}", headers=headers)
+    assert resp.status_code == 200, resp.text
+    stats = resp.json()
+
+    status_sum = (
+        stats["draft_orders"]
+        + stats["pending_orders"]
+        + stats["confirmed_orders"]
+        + stats["processing_orders"]
+        + stats["shipped_orders"]
+        + stats["completed_orders"]
+        + stats["cancelled_orders"]
+        + stats["partially_returned_orders"]
+        + stats["returned_orders"]
+        + stats["refunded_orders"]
+        + stats["other_orders"]
+    )
+    assert stats["total_orders"] == status_sum == 10
+    assert stats["draft_orders"] == 1
+    assert stats["pending_orders"] == 1
+    assert stats["confirmed_orders"] == 1
+    assert stats["processing_orders"] == 1
+    assert stats["shipped_orders"] == 1
+    assert stats["completed_orders"] == 1
+    assert stats["cancelled_orders"] == 1
+    assert stats["partially_returned_orders"] == 1
+    assert stats["returned_orders"] == 1
+    assert stats["refunded_orders"] == 1
+    assert stats["other_orders"] == 0
+
+    # Net Revenue counts confirmed(300)+processing(400)+shipped(500)+delivered(600)+(partially_returned(1000)-refund(300)) = 2500.00 / 5 = 500.00
+    assert Decimal(str(stats["total_revenue"])) == Decimal("2500.00")
+    assert Decimal(str(stats["average_order_value"])) == Decimal("500.00")
+
+    # Validation checks
+    assert client.get("/api/v1/orders/stats?store_id=0", headers=headers).status_code == 422
+    assert client.get("/api/v1/orders/stats?store_id=-5", headers=headers).status_code == 422
+    assert client.get("/api/v1/orders/stats?store_id=999999", headers=headers).status_code == 404
+    assert client.get(
+        "/api/v1/orders/stats",
+        params={"date_from": "2026-11-28T10:00:00", "date_to": "2026-11-20T10:00:00"},
+        headers=headers,
+    ).status_code == 422
 
 
 def test_order_receipt_endpoint(setup_pos_env):
@@ -312,71 +432,111 @@ def test_order_receipt_endpoint(setup_pos_env):
     assert "TOTAL AMOUNT" in receipt["formatted_receipt"]
     assert store["name"] in receipt["formatted_receipt"]
 
-    # Verify all 7 modes on /api/v1/orders/{order_id}/thermal
-    # 1. Preview mode (Default & explicit) -> 80mm PNG
-    prev_resp = client.get(f"/api/v1/orders/{order['id']}/thermal", headers=headers)
+    # Duplicate /thermal route is removed; /receipt handles all 7 modes + default JSON
+    openapi_paths = app.openapi().get("paths", {})
+    assert "/api/v1/orders/{order_id}/thermal" not in openapi_paths
+    assert "/api/v1/orders/{order_id}/receipt" in openapi_paths
+    assert client.get(f"/api/v1/orders/{order['id']}/thermal", headers=headers).status_code == 404
+    assert client.get("/api/v1/orders/0/receipt", headers=headers).status_code == 422
+
+    # Verify all 7 modes on /api/v1/orders/{order_id}/receipt
+    # 1. Preview mode -> 80mm PNG
+    prev_resp = client.get(f"/api/v1/orders/{order['id']}/receipt?mode=preview", headers=headers)
     assert prev_resp.status_code == 200
     assert "image/png" in prev_resp.headers["content-type"]
     assert prev_resp.content.startswith(b"\x89PNG")
 
-    prev_expl = client.get(f"/api/v1/orders/{order['id']}/thermal?mode=preview", headers=headers)
-    assert prev_expl.status_code == 200
-    assert "image/png" in prev_expl.headers["content-type"]
-    assert prev_expl.content.startswith(b"\x89PNG")
-
     # 2. View mode -> HTML with auto-print
-    view_resp = client.get(f"/api/v1/orders/{order['id']}/thermal?mode=view", headers=headers)
+    view_resp = client.get(f"/api/v1/orders/{order['id']}/receipt?mode=view", headers=headers)
     assert view_resp.status_code == 200
     assert "text/html" in view_resp.headers["content-type"]
     assert "window.print()" in view_resp.text
 
     # 3. Download mode -> ESC/POS text attachment
-    dl_resp = client.get(f"/api/v1/orders/{order['id']}/thermal?mode=download", headers=headers)
+    dl_resp = client.get(f"/api/v1/orders/{order['id']}/receipt?mode=download", headers=headers)
     assert dl_resp.status_code == 200
     assert "text/plain" in dl_resp.headers["content-type"]
     assert "attachment" in dl_resp.headers["content-disposition"]
     assert "TOTAL AMOUNT" in dl_resp.text
 
     # 4. PDF mode -> 80mm roll PDF
-    pdf_resp = client.get(f"/api/v1/orders/{order['id']}/thermal?mode=pdf", headers=headers)
+    pdf_resp = client.get(f"/api/v1/orders/{order['id']}/receipt?mode=pdf", headers=headers)
     assert pdf_resp.status_code == 200
     assert "application/pdf" in pdf_resp.headers["content-type"]
     assert pdf_resp.content.startswith(b"%PDF")
 
     # 5. HTML mode -> styled raw HTML
-    html_resp = client.get(f"/api/v1/orders/{order['id']}/thermal?mode=html", headers=headers)
+    html_resp = client.get(f"/api/v1/orders/{order['id']}/receipt?mode=html", headers=headers)
     assert html_resp.status_code == 200
     assert "text/html" in html_resp.headers["content-type"]
 
     # 6. JSON mode -> structured payload
-    json_resp = client.get(f"/api/v1/orders/{order['id']}/thermal?mode=json", headers=headers)
+    json_resp = client.get(f"/api/v1/orders/{order['id']}/receipt?mode=json", headers=headers)
     assert json_resp.status_code == 200
     assert json_resp.json()["order_id"] == order["id"]
 
     # 7. Text mode -> raw ESC/POS text stream
-    text_resp = client.get(f"/api/v1/orders/{order['id']}/thermal?mode=text", headers=headers)
+    text_resp = client.get(f"/api/v1/orders/{order['id']}/receipt?mode=text", headers=headers)
     assert text_resp.status_code == 200
     assert "text/plain" in text_resp.headers["content-type"]
     assert "TOTAL AMOUNT" in text_resp.text
 
 
-def test_orders_export_endpoint(setup_pos_env):
-    """GET /api/v1/orders/export provides streaming Excel and CSV downloads."""
-    headers, store, _, _, _, _ = setup_pos_env
+def test_orders_export_endpoint(setup_pos_env, db):
+    """GET /api/v1/orders/export exports Store Name (not ID) cleanly in Excel/CSV and enforces validations."""
+    headers, store, _, _, _, p2 = setup_pos_env
+
+    # Ensure at least one order exists (with formula-like note not breaking CSV / normal order present)
+    create_resp = client.post(
+        "/api/v1/orders",
+        json={
+            "store_id": store["id"],
+            "items": [{"product_id": p2["id"], "quantity": 1}],
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201, create_resp.text
 
     # 1. Excel export
     excel_resp = client.get("/api/v1/orders/export?format=excel", headers=headers)
     assert excel_resp.status_code == 200
     assert "application/vnd.openxmlformats" in excel_resp.headers["content-type"]
     assert "orders.xlsx" in excel_resp.headers["content-disposition"]
+    assert excel_resp.headers.get("x-content-type-options") == "nosniff"
     assert len(excel_resp.content) > 0
+
+    wb = openpyxl.load_workbook(BytesIO(excel_resp.content))
+    ws = wb.active
+    sheet_headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+    assert "Store ID" not in sheet_headers
+    assert "Store Name" in sheet_headers
+    store_col = sheet_headers.index("Store Name") + 1
+    assert ws.cell(row=2, column=store_col).value == store["name"]
 
     # 2. CSV export
     csv_resp = client.get("/api/v1/orders/export?format=csv", headers=headers)
     assert csv_resp.status_code == 200
     assert "text/csv" in csv_resp.headers["content-type"]
     assert "orders.csv" in csv_resp.headers["content-disposition"]
-    assert b"Order Number" in csv_resp.content
+    csv_text = csv_resp.content.decode("utf-8-sig")
+    assert "Order Number" in csv_text
+    assert "Store Name" in csv_text
+    assert "Store ID" not in csv_text
+    assert store["name"] in csv_text
+
+    # 3. Validation checks on format, status, order_type, store_id, date range
+    assert client.get("/api/v1/orders/export?format=pdf", headers=headers).status_code == 422
+    assert client.get("/api/v1/orders/export?format=%20%20", headers=headers).status_code == 422
+    assert client.get("/api/v1/orders/export?format=csv&status=invalid_stat", headers=headers).status_code == 422
+    assert client.get("/api/v1/orders/export?format=csv&order_type=invalid_type", headers=headers).status_code == 422
+    assert client.get("/api/v1/orders/export?format=csv&order_type=exchange", headers=headers).status_code == 200
+    assert client.get("/api/v1/orders/export?format=csv&store_id=0", headers=headers).status_code == 422
+    assert client.get("/api/v1/orders/export?format=csv&store_id=999999", headers=headers).status_code == 404
+    assert client.get(
+        "/api/v1/orders/export",
+        params={"format": "csv", "date_from": "2026-11-28T10:00:00", "date_to": "2026-11-20T10:00:00"},
+        headers=headers,
+    ).status_code == 422
 
 
 def test_list_orders_filtering_and_search(setup_pos_env):
@@ -403,4 +563,207 @@ def test_list_orders_filtering_and_search(setup_pos_env):
     status_resp = client.get("/api/v1/orders?status=draft", headers=headers)
     assert status_resp.status_code == 200
     assert all(o["status"] == "draft" for o in status_resp.json())
+
+
+def test_confirmed_orders_sync_on_delivery_and_store_scoping(setup_pos_env, db):
+    """Delivery lifecycle advances Order.status to delivered, list/stats counts match, and store users are scoped."""
+    headers, store, _, _, _, p2 = setup_pos_env
+    tenant_id = store["tenant_id"]
+    store_id = store["id"]
+
+    # Create and confirm an order with delivery
+    create_resp = client.post(
+        "/api/v1/orders",
+        json={
+            "store_id": store_id,
+            "order_type": "ecommerce",
+            "delivery_address": "MG Road, Pune 411001",
+            "items": [{"product_id": p2["id"], "quantity": 1}],
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    order_id = create_resp.json()["id"]
+
+    confirm_resp = client.post(f"/api/v1/orders/{order_id}/confirm", headers=headers)
+    assert confirm_resp.status_code == 200, confirm_resp.text
+    assert confirm_resp.json()["status"] == "confirmed"
+
+    # Both /orders/stats and /orders?status= CONFIRMED agree on 1 confirmed order
+    stats_before = client.get(f"/api/v1/orders/stats?store_id={store_id}", headers=headers).json()
+    list_before = client.get(f"/api/v1/orders?store_id={store_id}&status=%20CONFIRMED%20", headers=headers).json()
+    assert stats_before["confirmed_orders"] == len(list_before) == 1
+    assert stats_before["completed_orders"] == 0
+
+    delivery = db.query(Delivery).filter(Delivery.order_id == order_id, Delivery.tenant_id == tenant_id).first()
+    assert delivery is not None
+
+    # Advance delivery -> assigned -> out_for_delivery -> delivered
+    assert client.patch(f"/api/v1/delivery/{delivery.id}/status", json={"status": "assigned"}, headers=headers).status_code == 200
+    assert client.get(f"/api/v1/orders/stats?store_id={store_id}", headers=headers).json()["processing_orders"] == 1
+
+    assert client.patch(f"/api/v1/delivery/{delivery.id}/status", json={"status": "out_for_delivery"}, headers=headers).status_code == 200
+    assert client.get(f"/api/v1/orders/stats?store_id={store_id}", headers=headers).json()["shipped_orders"] == 1
+
+    assert client.patch(f"/api/v1/delivery/{delivery.id}/status", json={"status": "delivered"}, headers=headers).status_code == 200
+
+    stats_after = client.get(f"/api/v1/orders/stats?store_id={store_id}", headers=headers).json()
+    list_after_conf = client.get(f"/api/v1/orders?store_id={store_id}&status=confirmed", headers=headers).json()
+    assert stats_after["confirmed_orders"] == len(list_after_conf) == 0
+    assert stats_after["completed_orders"] == 1
+
+    # Validation checks on /orders list
+    assert client.get("/api/v1/orders?status=invalid_stat", headers=headers).status_code == 422
+    assert client.get(
+        "/api/v1/orders",
+        params={"date_from": "2026-11-28T10:00:00", "date_to": "2026-11-20T10:00:00"},
+        headers=headers,
+    ).status_code == 422
+
+    # Store-scoped user sees only their own store's orders/stats and gets 403 for other store
+    store2 = Store(tenant_id=tenant_id, name="Second Branch", is_active=True)
+    db.add(store2)
+    db.flush()
+    db.add(
+        Order(
+            tenant_id=tenant_id,
+            store_id=store2.id,
+            order_number="ORD-STORE2-1",
+            status="confirmed",
+            subtotal=Decimal("250.00"),
+            total_amount=Decimal("250.00"),
+        )
+    )
+    cashier_role = Role(
+        tenant_id=tenant_id,
+        name="store_cashier",
+        permissions=["orders:read"],
+    )
+    db.add(cashier_role)
+    db.flush()
+    store_user = User(
+        tenant_id=tenant_id,
+        store_id=store_id,
+        role_id=cashier_role.id,
+        email="store1.cashier@test.com",
+        password_hash=get_password_hash("Pass123!"),
+        full_name="Store 1 Cashier",
+        is_active=True,
+    )
+    db.add(store_user)
+    db.commit()
+    db.refresh(store_user)
+
+    scoped_token = create_access_token(
+        {
+            "sub": str(store_user.id),
+            "tenant_id": tenant_id,
+            "role": "store_cashier",
+            "store_id": store_id,
+        }
+    )
+    scoped_headers = {"Authorization": f"Bearer {scoped_token}"}
+
+    # Store-1 scoped stats omit store2's confirmed order even without store_id query param
+    scoped_stats = client.get("/api/v1/orders/stats", headers=scoped_headers)
+    assert scoped_stats.status_code == 200
+    assert scoped_stats.json()["confirmed_orders"] == 0
+    assert scoped_stats.json()["completed_orders"] == 1
+    # Admin sees store2's confirmed order
+    assert client.get("/api/v1/orders/stats", headers=headers).json()["confirmed_orders"] == 1
+    # Store-1 user requesting store2 gets 403
+    assert client.get(f"/api/v1/orders/stats?store_id={store2.id}", headers=scoped_headers).status_code == 403
+    assert client.get(f"/api/v1/orders?store_id={store2.id}", headers=scoped_headers).status_code == 403
+
+
+def test_update_order_variant_null_subtotal_recalc_and_validations(setup_pos_env, db):
+    """PATCH /api/v1/orders/{order_id} accepts JSON null variants, recalculates subtotal before discount, and validates fields."""
+    headers, store, p1, v1, _, p2 = setup_pos_env
+    store_id = store["id"]
+
+    # Create draft order with p2 (variant=None)
+    create_resp = client.post(
+        "/api/v1/orders",
+        json={
+            "store_id": store_id,
+            "items": [{"product_id": p2["id"], "quantity": 1, "unit_price": 500, "variant": None}],
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    order_id = create_resp.json()["id"]
+
+    # 1. PATCH with variant=None + variant_id auto-resolves variant_name, accepts same status="draft",
+    #    recalculates new subtotal BEFORE computing 10% discount (2 * 100 = 200 -> 10% discount = 20.00)
+    patch_ok = client.patch(
+        f"/api/v1/orders/{order_id}",
+        json={
+            "delivery_address": "MG Road, Pune",
+            "delivery_pincode": "411001",
+            "notes": "Updated draft order items",
+            "status": "draft",
+            "discount_amount": 10,
+            "items": [
+                {
+                    "product_id": p1["id"],
+                    "quantity": 2,
+                    "unit_price": 100,
+                    "discount": 0,
+                    "variant": None,
+                    "variant_id": v1["id"],
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert patch_ok.status_code == 200, patch_ok.text
+    updated = patch_ok.json()
+    assert updated["items"][0]["variant"] == v1["variant_name"]
+    assert updated["items"][0]["variant_id"] == v1["id"]
+    assert Decimal(str(updated["subtotal"])) == Decimal("200.00")
+    assert Decimal(str(updated["discount_amount"])) == Decimal("20.00")
+    assert updated["delivery_pincode"] == "411001"
+
+    # 2. PATCH with variant=None and no variant_id also succeeds cleanly
+    patch_null_var = client.patch(
+        f"/api/v1/orders/{order_id}",
+        json={
+            "items": [{"product_id": p2["id"], "quantity": 1, "unit_price": 100, "variant": None}],
+        },
+        headers=headers,
+    )
+    assert patch_null_var.status_code == 200, patch_null_var.text
+    assert patch_null_var.json()["items"][0]["variant"] is None
+
+    # 3. Quoted string "null" variant is rejected with 422
+    patch_str_null = client.patch(
+        f"/api/v1/orders/{order_id}",
+        json={
+            "items": [{"product_id": p1["id"], "quantity": 1, "unit_price": 100, "variant": "null", "variant_id": v1["id"]}],
+        },
+        headers=headers,
+    )
+    assert patch_str_null.status_code == 422
+
+    # 4. Empty items [], duplicate items, invalid pincode, different status, non-existent/mismatched variant_id, invalid order_id
+    assert client.patch(f"/api/v1/orders/{order_id}", json={"items": []}, headers=headers).status_code == 422
+    assert client.patch(
+        f"/api/v1/orders/{order_id}",
+        json={"items": [{"product_id": p2["id"], "quantity": 1}, {"product_id": p2["id"], "quantity": 2}]},
+        headers=headers,
+    ).status_code == 422
+    assert client.patch(f"/api/v1/orders/{order_id}", json={"delivery_pincode": "000000"}, headers=headers).status_code == 422
+    assert client.patch(f"/api/v1/orders/{order_id}", json={"delivery_pincode": "123"}, headers=headers).status_code == 422
+    assert client.patch(f"/api/v1/orders/{order_id}", json={"status": "confirmed"}, headers=headers).status_code == 422
+    assert client.patch(
+        f"/api/v1/orders/{order_id}",
+        json={"items": [{"product_id": p1["id"], "quantity": 1, "variant_id": 999999}]},
+        headers=headers,
+    ).status_code == 404
+    assert client.patch(
+        f"/api/v1/orders/{order_id}",
+        json={"items": [{"product_id": p2["id"], "quantity": 1, "variant_id": v1["id"]}]},
+        headers=headers,
+    ).status_code == 400
+    assert client.patch("/api/v1/orders/0", json={"notes": "Invalid ID"}, headers=headers).status_code == 422
 

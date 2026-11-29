@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -28,11 +28,26 @@ from app.services.order_service import OrderService
 router = APIRouter(prefix="/orders", tags=["orders"])
 
 
+def _resolve_scoped_store_id(
+    user: User,
+    db: Session,
+    requested_store_id: Optional[int],
+) -> Optional[int]:
+    """Enforce store-level access isolation while allowing tenant-wide admins full visibility."""
+    if is_tenant_wide_authorized(user, db):
+        return requested_store_id
+    if user.store_id is None:
+        raise ForbiddenException("Access denied: user has no assigned store")
+    if requested_store_id is not None and requested_store_id != user.store_id:
+        raise ForbiddenException("Access denied: cannot view orders for another store")
+    return user.store_id
+
+
 @router.get("", response_model=list[OrderResponse])
 def list_orders(
-    store_id: Optional[int] = Query(None, description="Filter by store ID"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
     status: Optional[str] = Query(None, description="Filter by order status"),
-    customer_id: Optional[int] = Query(None, description="Filter by customer ID"),
+    customer_id: Optional[int] = Query(None, gt=0, description="Filter by customer ID"),
     order_type: Optional[str] = Query(None, description="Filter by order type (pos, ecommerce)"),
     date_from: Optional[datetime] = Query(None, description="Filter orders created on or after this date"),
     date_to: Optional[datetime] = Query(None, description="Filter orders created on or before this date"),
@@ -42,9 +57,10 @@ def list_orders(
     user: User = Depends(require_permission("orders:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = _resolve_scoped_store_id(user, db, store_id)
     return OrderService(db).list_orders(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
         status=status,
         customer_id=customer_id,
         order_type=order_type,
@@ -80,15 +96,16 @@ def pos_checkout(
 
 @router.get("/stats", response_model=OrderStatsResponse)
 def get_order_stats(
-    store_id: Optional[int] = Query(None, description="Filter stats by store ID"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter stats by store ID"),
     date_from: Optional[datetime] = Query(None, description="Start date"),
     date_to: Optional[datetime] = Query(None, description="End date"),
     user: User = Depends(require_permission("orders:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = _resolve_scoped_store_id(user, db, store_id)
     return OrderService(db).get_order_stats(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
         date_from=date_from,
         date_to=date_to,
     )
@@ -111,16 +128,17 @@ def export_orders(
     format: str = Query("excel", description="Export format: excel or csv"),
     status: Optional[str] = Query(None, description="Filter by status"),
     order_type: Optional[str] = Query(None, description="Filter by order type"),
-    store_id: Optional[int] = Query(None, description="Filter by store ID"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
     date_from: Optional[datetime] = Query(None, description="Start date"),
     date_to: Optional[datetime] = Query(None, description="End date"),
     user: User = Depends(require_permission("orders:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = _resolve_scoped_store_id(user, db, store_id)
     buffer, media_type, filename = OrderService(db).export_orders(
         tenant_id=user.tenant_id,
-        format=format.strip().lower(),
-        store_id=store_id,
+        format=format,
+        store_id=effective_store_id,
         status=status,
         order_type=order_type,
         date_from=date_from,
@@ -129,13 +147,16 @@ def export_orders(
     return StreamingResponse(
         buffer,
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
 @router.get("/{order_id}", response_model=OrderResponse)
 def get_order(
-    order_id: int,
+    order_id: int = Path(..., gt=0, description="Order ID must be a positive integer"),
     user: User = Depends(require_permission("orders:read")),
     db: Session = Depends(get_db),
 ):
@@ -144,8 +165,8 @@ def get_order(
 
 @router.patch("/{order_id}", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])
 def update_order(
-    order_id: int,
     data: OrderUpdate,
+    order_id: int = Path(..., gt=0, description="Order ID must be a positive integer"),
     user: User = Depends(require_permission("orders:update")),
     db: Session = Depends(get_db),
 ):
@@ -154,8 +175,8 @@ def update_order(
 
 @router.post("/{order_id}/items", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])
 def add_order_items(
-    order_id: int,
     data: OrderAddItemsRequest,
+    order_id: int = Path(..., gt=0, description="Order ID must be a positive integer"),
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
@@ -163,23 +184,23 @@ def add_order_items(
 
 
 @router.get(
-    "/{order_id}/thermal",
-    summary="Export Order POS Thermal Receipt Slip (80mm ESC/POS)",
+    "/{order_id}/receipt",
+    summary="Get Order Receipt (Structured or 80mm Thermal)",
     description=(
-        "Generates an 80mm ESC/POS thermal receipt slip for an order. "
-        "Supports 'preview' (visual receipt PNG image displayed directly in Swagger UI), "
-        "'view' (inline browser view with auto-print dialog), "
-        "'download' (raw ESC/POS text file attachment), "
-        "'pdf' (80mm formatted PDF receipt download), "
-        "'html' (styled HTML receipt layout), "
-        "'json' (structured JSON response), or "
-        "'text' (raw ESC/POS printer stream)."
+        "Returns order receipt. Supports optional mode query parameter "
+        "('preview', 'view', 'download', 'pdf', 'html', 'json', 'text'). "
+        "Defaults to structured JSON payload with formatted receipt text when mode is omitted."
     ),
+    response_model=OrderReceiptResponse,
     responses={
         200: {
             "model": OrderReceiptResponse,
-            "description": "Thermal receipt preview (PNG), HTML render, PDF/Text download, or JSON payload.",
+            "description": "Structured JSON receipt payload or 80mm thermal output (PNG, HTML, PDF, Text).",
             "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/OrderReceiptResponse"},
+                    "description": "Structured JSON receipt payload",
+                },
                 "image/png": {
                     "schema": {"type": "string", "format": "binary"},
                     "description": "Visual 80mm thermal receipt PNG rendered directly in Swagger UI",
@@ -194,41 +215,14 @@ def add_order_items(
                 },
                 "text/plain": {
                     "schema": {"type": "string"},
-                    "description": "Raw 80mm ESC/POS thermal printer text stream",
-                },
-                "application/json": {
-                    "schema": {"$ref": "#/components/schemas/OrderReceiptResponse"},
-                    "description": "Structured JSON receipt payload",
+                    "description": "Raw 80mm ESC/POS thermal printer text stream or download",
                 },
             },
         }
     },
 )
-def export_order_thermal(
-    order_id: int,
-    mode: OrderThermalMode = Query(
-        default=OrderThermalMode.preview,
-        description="Thermal receipt output mode: preview (visual image in Swagger UI), view (browser preview with print), download (ESC/POS text file), pdf (80mm PDF), html (raw HTML), json (structured JSON), text (raw ESC/POS text)",
-    ),
-    user: User = Depends(require_permission("orders:read")),
-    db: Session = Depends(get_db),
-):
-    return OrderService(db).export_order_thermal(
-        tenant_id=user.tenant_id,
-        order_id=order_id,
-        mode=mode,
-        user=user,
-    )
-
-
-@router.get(
-    "/{order_id}/receipt",
-    summary="Get Order Receipt (Structured or 80mm Thermal)",
-    description="Returns order receipt. Supports optional mode query parameter (preview, view, download, pdf, html, json, text). Defaults to structured JSON payload with formatted receipt text.",
-    response_model=OrderReceiptResponse,
-)
 def get_order_receipt(
-    order_id: int,
+    order_id: int = Path(..., gt=0, description="Order ID must be a positive integer"),
     mode: Optional[OrderThermalMode] = Query(
         default=None,
         description="Optional thermal output mode: preview, view, download, pdf, html, json, text. Defaults to structured JSON receipt if omitted.",
