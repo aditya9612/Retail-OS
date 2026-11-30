@@ -164,10 +164,10 @@ def test_gst_rate_detail_unauthenticated():
 
 
 def test_gst_rate_detail_insufficient_permissions(tenant_a):
-    """User without billing:read permission is rejected with 403."""
+    """User without gst_rates:read permission is rejected with 403."""
     db = SessionLocal()
     try:
-        # Create a restricted role in Tenant A without billing:read
+        # Create a restricted role in Tenant A without gst_rates:read
         restricted_role = Role(
             tenant_id=tenant_a["tenant_id"],
             name=f"limited-{uuid.uuid4().hex[:6]}",
@@ -204,4 +204,4 @@ def test_gst_rate_detail_insufficient_permissions(tenant_a):
     # Attempt to GET GST rate
     resp = client.get("/api/v1/gst-rates/1", headers=restricted_headers)
     assert resp.status_code == 403
-    assert "billing:read" in str(resp.json())
+    assert "gst_rates:read" in str(resp.json())

@@ -117,40 +117,61 @@ DEFAULT_ROLE_PERMISSIONS = {
     ],
     UserRole.MANAGER: [
         "billing:create", "billing:read", "billing:update", "billing:delete", "billing:refund",
-        "invoices:read", "credit_notes:create", "credit_notes:read", "payments:create", "payments:read",
+        "invoices:create", "invoices:read", "invoices:update", "invoices:delete",
+        "credit_notes:create", "credit_notes:read", "credit_notes:update",
+        "gst_rates:read", "gst_rates:create", "gst_rates:update",
+        "payments:create", "payments:read",
         "orders:create", "orders:read", "orders:update", "sales:create", "sales:read",
         "inventory:create", "inventory:read", "inventory:update", "batches:read",
-        "products:create", "products:read", "products:update", "categories:read",
-        "customers:create", "customers:read", "customers:update", "reports:read", "pos:shift_manage"
+        "products:create", "products:read", "products:update",
+        "categories:create", "categories:read", "categories:update",
+        "coupons:create", "coupons:read", "coupons:update",
+        "customers:create", "customers:read", "customers:update",
+        "whatsapp:read", "whatsapp:send", "whatsapp:create",
+        "stores:read", "store_expenses:create", "store_expenses:read", "store_expenses:update",
+        "dashboard:read", "dashboard:view", "reports:read", "analytics:read", "pos:shift_manage"
     ],
     UserRole.ACCOUNTANT: [
         "billing:read", "invoices:read", "credit_notes:create", "credit_notes:read", "credit_notes:update",
-        "payments:read", "reports:read", "gst_rates:read"
+        "payments:read", "reports:read", "analytics:read",
+        "gst_rates:read", "gst_rates:create", "gst_rates:update", "store_expenses:read"
     ],
     UserRole.CASHIER: [
-        "billing:create", "billing:read", "billing:update", "payments:create", "payments:read",
-        "orders:create", "orders:read", "sales:create", "sales:read", "products:read",
-        "customers:read", "customers:create", "pos:shift_manage"
+        "billing:create", "billing:read", "billing:update",
+        "invoices:create", "invoices:read", "invoices:delete",
+        "credit_notes:read", "credit_notes:update",
+        "gst_rates:read", "payments:create", "payments:read",
+        "orders:create", "orders:read", "sales:create", "sales:read",
+        "products:read", "categories:read", "coupons:read",
+        "customers:read", "customers:create", "whatsapp:send", "pos:shift_manage"
     ],
     UserRole.INVENTORY_MANAGER: [
         "inventory:create", "inventory:read", "inventory:update", "inventory:delete",
         "batches:create", "batches:read", "batches:update", "warehouses:create", "warehouses:read",
-        "products:create", "products:read", "products:update", "purchase_orders:create", "purchase_orders:read"
+        "products:create", "products:read", "products:update",
+        "categories:create", "categories:read", "categories:update",
+        "purchase_orders:create", "purchase_orders:read"
     ],
     UserRole.WAREHOUSE_STAFF: [
-        "inventory:read", "inventory:update", "batches:read", "warehouses:read", "products:read"
+        "inventory:read", "inventory:update", "batches:read", "warehouses:read",
+        "products:read", "categories:read"
     ],
     UserRole.PURCHASE_MANAGER: [
-        "purchase_orders:create", "purchase_orders:read", "purchase_orders:update", "suppliers:create", "suppliers:read"
+        "purchase_orders:create", "purchase_orders:read", "purchase_orders:update",
+        "suppliers:create", "suppliers:read", "categories:read", "gst_rates:read"
     ],
     UserRole.SALES_EXECUTIVE: [
-        "orders:create", "orders:read", "sales:create", "sales:read", "products:read", "customers:read"
+        "orders:create", "orders:read", "sales:create", "sales:read",
+        "invoices:create", "invoices:read", "products:read", "categories:read",
+        "coupons:read", "gst_rates:read", "customers:read"
     ],
     UserRole.CRM_SUPPORT: [
-        "customers:read", "customers:update", "reviews:read", "reviews:update"
+        "customers:read", "customers:update", "reviews:read", "reviews:update",
+        "coupons:read", "whatsapp:read", "whatsapp:send"
     ],
     UserRole.STAFF: [
-        "billing:read", "orders:read", "products:read", "sales:read"
+        "billing:read", "invoices:read", "orders:read", "products:read",
+        "categories:read", "sales:read"
     ],
     UserRole.CUSTOMER: [
         "orders:read"

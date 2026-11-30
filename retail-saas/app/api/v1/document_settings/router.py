@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.exceptions import ForbiddenException, NotFoundException
-from app.core.security import get_current_user
+from app.core.security import get_current_user, is_tenant_wide_authorized
 from app.models.store import Store
 from app.models.user import User
 from app.schemas.document_setting import (
@@ -47,14 +47,14 @@ MAX_LOGO_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
 
 def require_settings_read(user: User = Depends(get_current_user)) -> User:
     perms = user.role.permissions if user.role else []
-    if any(p in perms for p in ["*", "settings:read"]):
+    if is_tenant_wide_authorized(user) or any(p in perms for p in ["*", "settings:read"]):
         return user
     raise ForbiddenException("Missing permission: settings:read")
 
 
 def require_settings_write(user: User = Depends(get_current_user)) -> User:
     perms = user.role.permissions if user.role else []
-    if any(p in perms for p in ["*", "settings:write", "settings:create", "settings:update", "settings:delete"]):
+    if is_tenant_wide_authorized(user) or any(p in perms for p in ["*", "settings:write", "settings:create", "settings:update", "settings:delete"]):
         return user
     raise ForbiddenException("Missing permission: settings:update")
 

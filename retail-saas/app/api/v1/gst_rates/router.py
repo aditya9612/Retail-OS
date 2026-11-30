@@ -61,7 +61,7 @@ def list_gst_rates(
         le=100,
         description="Items per page for pagination (optional)",
     ),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("gst_rates:read")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).list_rate_views(
@@ -86,7 +86,7 @@ def list_gst_rates(
 )
 def create_gst_rate(
     payload: GstRateCreate,
-    user: User = Depends(require_permission("billing:gst_config")),
+    user: User = Depends(require_permission("gst_rates:create")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).create_rate(user.tenant_id, payload)
@@ -101,7 +101,7 @@ def create_gst_rate(
     description="Seeds default common Indian retail HSN/SAC codes (Groceries, Dairy, Apparel, Footwear, Gold, Computers, Electronics, Services) for this tenant.",
 )
 def seed_default_gst_rates(
-    user: User = Depends(require_permission("billing:gst_config")),
+    user: User = Depends(require_permission("gst_rates:create")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).seed_default_rates(user.tenant_id)
@@ -117,7 +117,7 @@ def seed_default_gst_rates(
 )
 def bulk_import_gst_rates(
     payload: GstBulkImportRequest,
-    user: User = Depends(require_permission("billing:gst_config")),
+    user: User = Depends(require_permission("gst_rates:create")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).bulk_import_rates(user.tenant_id, payload.items)
@@ -135,7 +135,7 @@ def get_gst_rate_by_hsn(
         default=None,
         description="intra_state returns CGST+SGST only; inter_state returns IGST only",
     ),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("gst_rates:read")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).get_rate_by_hsn(user.tenant_id, hsn_code, supply_type=supply_type)
@@ -153,7 +153,7 @@ def get_gst_rate(
         default=None,
         description="intra_state returns CGST+SGST only; inter_state returns IGST only",
     ),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("gst_rates:read")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).get_rate(user.tenant_id, rate_id, supply_type=supply_type)
@@ -170,7 +170,7 @@ def get_gst_rate(
 def update_gst_rate(
     rate_id: int,
     payload: GstRateUpdate,
-    user: User = Depends(require_permission("billing:gst_config")),
+    user: User = Depends(require_permission("gst_rates:update")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).update_rate(user.tenant_id, rate_id, payload)
@@ -185,7 +185,7 @@ def update_gst_rate(
 )
 def delete_gst_rate(
     rate_id: int,
-    user: User = Depends(require_permission("billing:gst_config")),
+    user: User = Depends(require_permission("gst_rates:delete")),
     db: Session = Depends(get_db),
 ):
     return GstService(db).delete_rate(user.tenant_id, rate_id)

@@ -52,7 +52,7 @@ def dashboard(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
@@ -83,7 +83,7 @@ def dashboard_overview(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
@@ -114,7 +114,7 @@ def revenue_vs_cost(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
@@ -151,7 +151,7 @@ def top_products(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
@@ -184,7 +184,7 @@ def recent_transactions(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(

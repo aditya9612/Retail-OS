@@ -112,7 +112,7 @@ class WhatsAppLogListResponse(BaseModel):
 
 class ExtractedGroceryItem(BaseModel):
     raw_text: str = Field(..., description="Raw text snippet read from handwritten list")
-    item_name: str = Field(..., description="Normalized item name (e.g. बासमती तांदूळ, साखर)")
+    item_name: str = Field(..., description="Normalized item name (e.g. Basmati Rice, Sugar)")
     quantity: float = Field(default=1.0, description="Requested quantity number (supports decimals like 0.5, 1.5)")
     unit: str = Field(default="pcs", description="Unit of measurement (kg, g, l, ml, pcs, pack)")
     confidence: float = Field(default=0.9, description="Recognition confidence score")
@@ -201,7 +201,7 @@ class KhataReminderBroadcastRequest(BaseModel):
 
 class KhataProcessReplyRequest(BaseModel):
     customer_id: int = Field(..., description="Customer ID")
-    reply_message: str = Field(..., description="Customer's WhatsApp reply message (e.g. 'मी उद्या देतो', 'after 2 days')")
+    reply_message: str = Field(..., description="Customer's WhatsApp reply message (e.g. 'I will pay tomorrow', 'after 2 days')")
 
 
 class KhataFollowupResponse(BaseModel):

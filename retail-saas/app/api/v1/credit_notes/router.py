@@ -30,7 +30,7 @@ router = APIRouter(prefix="/credit-notes", tags=["Credit Notes"])
 @router.post("", response_model=CreditNoteResponse, status_code=201)
 def create_credit_note(
     payload: CreditNoteCreate,
-    user: User = Depends(require_permission("billing:refund")),
+    user: User = Depends(require_permission("credit_notes:create")),
     db: Session = Depends(get_db),
 ):
     """
@@ -61,7 +61,7 @@ def list_credit_notes(
     date_to: Optional[datetime] = Query(default=None, description="Filter credit notes created on or before this timestamp"),
     page: Optional[int] = Query(default=None, ge=1, description="Page number for pagination"),
     page_size: Optional[int] = Query(default=None, ge=1, le=100, description="Page size limit"),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("credit_notes:read")),
     db: Session = Depends(get_db),
 ):
     """
@@ -90,7 +90,7 @@ def list_credit_notes(
 )
 def validate_credit_note(
     payload: CreditNoteValidateRequest,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("credit_notes:read")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).validate_credit_note(
@@ -109,7 +109,7 @@ def validate_credit_note(
 )
 def redeem_credit_note(
     payload: CreditNoteRedeemRequest,
-    user: User = Depends(require_permission("billing:create")),
+    user: User = Depends(require_permission("credit_notes:update")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).redeem_credit_note(
@@ -131,7 +131,7 @@ def redeem_credit_note(
 )
 def get_credit_note_by_number(
     credit_note_no: str,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("credit_notes:read")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).get_credit_note_by_number(
@@ -144,7 +144,7 @@ def get_credit_note_by_number(
 @router.get("/{credit_note_id}", response_model=CreditNoteResponse)
 def get_credit_note(
     credit_note_id: int,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("credit_notes:read")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).get_credit_note(
@@ -161,7 +161,7 @@ def get_credit_note(
         "Exports a branded GST Credit Note PDF document in Coral Red theme (#DC2626). "
         "Includes original invoice reference, customer details, itemized tax adjustments, "
         "grand total credited amount in numbers and Indian words, and signature block. "
-        "Requires 'billing:read' permission."
+        "Requires 'credit_notes:read' permission."
     ),
     responses={
         200: {
@@ -176,7 +176,7 @@ def get_credit_note(
 def credit_note_pdf(
     credit_note_id: int,
     mode: Literal["download", "preview"] = Query(default="download"),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("credit_notes:read")),
     db: Session = Depends(get_db),
 ):
     credit_note = BillingService(db).get_credit_note(
@@ -247,7 +247,7 @@ def get_credit_note_thermal(
         default=CreditNoteThermalMode.preview,
         description="Thermal receipt output mode: preview (visual image in Swagger UI), view (browser preview with print), download (ESC/POS text file), pdf (80mm PDF), html (raw HTML), json (structured JSON), text (raw ESC/POS text)",
     ),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("credit_notes:read")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).export_credit_note_thermal(

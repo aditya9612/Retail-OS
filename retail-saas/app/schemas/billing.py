@@ -664,7 +664,7 @@ class VoiceBillingCommandRequest(BaseModel):
         ...,
         min_length=2,
         max_length=1000,
-        description="Spoken cashier voice command (e.g. '२ किलो बासमती तांदूळ, १ लिटर फॉर्च्युन तेल, रोख ५००')",
+        description="Spoken cashier voice command (e.g. '2 kg Basmati Rice, 1 litre Fortune Oil, cash 500')",
     )
     store_id: Optional[int] = Field(
         default=None,

@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import get_current_user
+from app.core.security import get_current_user, is_tenant_wide_authorized
 from app.models.user import User
 from app.schemas.ecommerce import (
     EcommerceDashboardResponse,
@@ -37,10 +37,7 @@ router = APIRouter(prefix="/ecommerce", tags=["E-Commerce"])
 
 def require_ecommerce_access(user: User = Depends(get_current_user)) -> User:
     perms = user.role.permissions if user.role else []
-    if "*" in perms or "ecommerce:read" in perms:
-        return user
-
-    if user.role and user.role.name in ["admin", "owner"]:
+    if is_tenant_wide_authorized(user) or "*" in perms or "ecommerce:read" in perms:
         return user
 
     raise ForbiddenException("Missing permission: ecommerce:read")
@@ -48,10 +45,7 @@ def require_ecommerce_access(user: User = Depends(get_current_user)) -> User:
 
 def require_storefront_write(user: User = Depends(get_current_user)) -> User:
     perms = user.role.permissions if user.role else []
-    if any(p in perms for p in ["*", "ecommerce:write", "ecommerce:create", "ecommerce:update", "ecommerce:delete"]):
-        return user
-
-    if user.role and user.role.name in ["admin", "owner"]:
+    if is_tenant_wide_authorized(user) or any(p in perms for p in ["*", "ecommerce:write", "ecommerce:create", "ecommerce:update", "ecommerce:delete"]):
         return user
 
     raise ForbiddenException("Missing permission: ecommerce:update")

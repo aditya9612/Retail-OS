@@ -119,11 +119,12 @@ def test_role_name_and_permissions_strict_validation(unique_slug):
     assert patch_valid.json()["name"] == "senior_supervisor"
     assert patch_valid.json()["permissions"] == ["products:read", "inventory:read"]
 
-    # 8. Test GET /api/v1/roles/permissions returns complete list with descriptions
+    # 8. Test GET /api/v1/roles/permissions returns clean {module: [codes]} map
     perms_res = client.get("/api/v1/roles/permissions", headers=owner_headers)
     assert perms_res.status_code == 200
-    groups = perms_res.json()
-    all_codes = {p["code"] for g in groups for p in g["permissions"]}
+    perms_map = perms_res.json()
+    assert isinstance(perms_map, dict)
+    all_codes = {code for codes in perms_map.values() for code in codes}
     assert "pos:shift_manage" in all_codes
     assert "payments:read" in all_codes
     assert "dashboard:view" in all_codes

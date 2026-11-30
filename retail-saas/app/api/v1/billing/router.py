@@ -227,6 +227,7 @@ def _ensure_price_override_allowed(
             "*" not in permissions
             and "billing:price_override"
             not in permissions
+            and not is_tenant_wide_authorized(user, db)
         ):
             raise ForbiddenException(
                 "Price override not allowed for your role"
@@ -833,7 +834,7 @@ def calculate_tender_change(
     response_model=VoiceBillingResponse,
     dependencies=[Depends(require_operational_write)],
     summary="Voice-Assisted POS Billing (Text/Transcript)",
-    description="Processes natural language cashier voice commands (e.g. '२ किलो बासमती तांदूळ, १ लिटर फॉर्च्युन तेल, रोख ५००'), adds matched items to active cart, calculates tender change, and returns spoken feedback.",
+    description="Processes natural language cashier voice commands (e.g. '2 kg Basmati Rice, 1 litre Fortune Oil, cash 500'), adds matched items to active cart, calculates tender change, and returns spoken feedback.",
 )
 def process_voice_command(
     payload: VoiceBillingCommandRequest,

@@ -48,12 +48,13 @@ def test_role_management_full_flow(unique_slug):
     assert store2_res.status_code == 201
     store2_id = store2_res.json()["id"]
 
-    # 4. Check available system permissions endpoint
+    # 4. Check available system permissions endpoint returns simple {module: [codes]} map
     perms_res = client.get("/api/v1/roles/permissions", headers=owner_headers)
     assert perms_res.status_code == 200
-    perm_groups = perms_res.json()
-    assert len(perm_groups) >= 5
-    modules = [g["module"] for g in perm_groups]
+    perm_map = perms_res.json()
+    assert isinstance(perm_map, dict)
+    assert len(perm_map) >= 5
+    modules = list(perm_map.keys())
     assert "billing" in modules
     assert "inventory" in modules
     assert "orders" in modules

@@ -53,7 +53,7 @@ router = APIRouter(prefix="/whatsapp", tags=["whatsapp"])
     description="Retrieves the Meta WhatsApp Cloud API credentials and automations for the current organization.",
 )
 def get_whatsapp_settings(
-    user: User = Depends(require_permission("stores:read")),
+    user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
     setting = (
@@ -93,7 +93,7 @@ def get_whatsapp_settings(
 )
 def update_whatsapp_settings(
     payload: WhatsAppSettingUpdate,
-    user: User = Depends(require_permission("stores:update")),
+    user: User = Depends(require_permission("whatsapp:update")),
     db: Session = Depends(get_db),
 ):
     setting = (
@@ -134,7 +134,7 @@ def update_whatsapp_settings(
 )
 def test_whatsapp_connection(
     payload: WhatsAppTestRequest,
-    user: User = Depends(require_permission("stores:create")),
+    user: User = Depends(require_permission("whatsapp:create", "whatsapp:send")),
     db: Session = Depends(get_db),
 ):
     service = WhatsAppService(db=db, tenant_id=user.tenant_id)
@@ -170,7 +170,7 @@ def test_whatsapp_connection(
 def send_invoice_via_whatsapp(
     invoice_id: int,
     payload: Optional[WhatsAppSendInvoiceRequest] = None,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("whatsapp:send")),
     db: Session = Depends(get_db),
 ):
     invoice = (
@@ -205,7 +205,7 @@ def send_invoice_via_whatsapp(
 )
 def send_message(
     data: WhatsAppSendCustomRequest,
-    user: User = Depends(require_permission("orders:create")),
+    user: User = Depends(require_permission("whatsapp:send")),
 ):
     task = send_whatsapp_message_task.delay(
         phone=data.phone,
@@ -225,14 +225,14 @@ def send_message(
     summary="Handwritten Grocery List OCR to Cart/Order",
     description=(
         "Uses Gemini Multimodal Vision AI to read messy handwritten paper grocery lists "
-        "(किराणा मालाची चिठ्ठी/पर्ची) in Marathi, Hindi, or English. Extracts items, quantities, "
-        "regional fractions (पाव, अर्धा, पाऊण, दीड, अडीच), maps them to store inventory, "
+        "in Marathi, Hindi, or English. Extracts items, quantities, "
+        "regional fractions (quarter, half, three-quarters, 1.5, 2.5), maps them to store inventory, "
         "creates an order/cart, and generates an instant UPI payment deep-link."
     ),
 )
 def ocr_grocery_list(
     payload: HandwrittenGroceryOcrRequest,
-    user: User = Depends(require_permission("orders:create")),
+    user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
     service = WhatsAppOrderingService(db=db)
@@ -259,7 +259,7 @@ async def ocr_grocery_list_upload(
     recipient_phone: Optional[str] = Query(default=None),
     auto_create_order: bool = Query(default=True),
     store_id: Optional[int] = Query(default=None),
-    user: User = Depends(require_permission("orders:create")),
+    user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
     file_bytes = await file.read()
@@ -287,14 +287,14 @@ async def ocr_grocery_list_upload(
     response_model=WhatsAppChatOrderResponse,
     summary="Simulate WhatsApp Conversational Grocery Order",
     description=(
-        "Simulates a customer sending a WhatsApp message in Marathi/Hindi/English "
-        "(e.g. '२ किलो बासमती तांदूळ, १ लिटर फॉर्च्युन तेल, अर्धा किलो साखर घरी पाठवा'). "
+        "Simulates a customer sending a WhatsApp message in Marathi, Hindi, or English "
+        "(e.g. '2 kg Basmati Rice, 1 litre Fortune Oil, 0.5 kg Sugar for home delivery'). "
         "Extracts items, checks stock, creates order, generates UPI payment link, and returns reply."
     ),
 )
 def conversational_order(
     payload: WhatsAppChatOrderRequest,
-    user: User = Depends(require_permission("orders:create")),
+    user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
     service = WhatsAppOrderingService(db=db)
@@ -329,7 +329,7 @@ def conversational_order(
 def list_pending_khata_customers(
     min_balance: Optional[float] = Query(default=None, description="Minimum credit balance threshold"),
     store_id: Optional[int] = Query(default=None),
-    user: User = Depends(require_permission("customers:read")),
+    user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
     service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=store_id or user.store_id)
@@ -344,7 +344,7 @@ def list_pending_khata_customers(
 def send_khata_reminder_endpoint(
     customer_id: int,
     payload: Optional[KhataReminderRequest] = None,
-    user: User = Depends(require_permission("customers:create")),
+    user: User = Depends(require_permission("whatsapp:send")),
     db: Session = Depends(get_db),
 ):
     service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=user.store_id)
@@ -359,7 +359,7 @@ def send_khata_reminder_endpoint(
 )
 def broadcast_khata_reminders_endpoint(
     payload: Optional[KhataReminderBroadcastRequest] = None,
-    user: User = Depends(require_permission("customers:create")),
+    user: User = Depends(require_permission("whatsapp:send")),
     db: Session = Depends(get_db),
 ):
     min_bal = payload.min_balance if payload else 100.0
@@ -384,7 +384,7 @@ def broadcast_khata_reminders_endpoint(
 )
 def process_khata_reply_endpoint(
     payload: KhataProcessReplyRequest,
-    user: User = Depends(require_permission("customers:create")),
+    user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
     service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=user.store_id)
@@ -405,7 +405,7 @@ def list_khata_followups(
     customer_id: Optional[int] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
-    user: User = Depends(require_permission("customers:read")),
+    user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
     query = db.query(KhataFollowup).filter(KhataFollowup.tenant_id == user.tenant_id)
@@ -465,7 +465,7 @@ def list_whatsapp_logs(
     date_to: Optional[datetime] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
     query = db.query(WhatsAppLog).filter(WhatsAppLog.tenant_id == user.tenant_id)

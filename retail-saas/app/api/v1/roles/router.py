@@ -9,7 +9,6 @@ from app.core.security import require_permission
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.role import (
-    PermissionGroup,
     RoleCounts,
     RoleCreate,
     RoleDeleteResponse,
@@ -76,22 +75,14 @@ def list_roles(
 
 @router.get(
     "/permissions",
-    response_model=list[PermissionGroup] | dict[str, list[str]],
+    response_model=dict[str, list[str]],
     summary="List Available Permissions",
-    description="Returns all system permissions organized by module. Defaults to full metadata group list ('detailed'), or clean {module: [codes]} map ('simple').",
+    description="Returns all system permissions organized by module as a clean {module: [codes]} dictionary.",
 )
 def list_permissions(
-    format: Optional[str] = Query(
-        default="detailed",
-        pattern="^(detailed|simple)$",
-        description="Format: 'detailed' (default) returns full metadata group list, 'simple' returns clean {module: [permissions]} dictionary",
-    ),
-    module: Optional[str] = Query(None, description="Filter permissions for a specific module (e.g. 'billing', 'inventory')"),
     current_user: User = Depends(require_permission("users:read")),
 ):
-    if format == "simple":
-        return RoleService.get_simple_permissions_map(module=module)
-    return RoleService.get_available_permissions(module=module)
+    return RoleService.get_simple_permissions_map()
 
 
 @router.get(
