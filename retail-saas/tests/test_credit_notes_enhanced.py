@@ -320,3 +320,255 @@ def test_credit_note_thermal_voucher_json_and_text(credit_note_setup):
     assert res_html.status_code == 200
     assert "text/html" in res_html.headers["content-type"]
     assert "CREDIT NOTE VOUCHER" in res_html.text
+
+
+def test_create_credit_note_notes_and_reason_validation(credit_note_setup):
+    headers = credit_note_setup["headers"]
+    invoice_id = credit_note_setup["invoice_id"]
+
+    # Reject special characters, whitespace abuse, gibberish/keyboard smash, placeholders, and numeric-only in notes
+    invalid_notes = [
+        "fljgbvjkdfbdkfnbkldgfjgbl;gdfml;blfd;bm; xvv#$lfd",
+        "     jfsnglfs;b",
+        "  Leading space note",
+        "Trailing space note  ",
+        "Multiple   spaces in note",
+        "Tab\tin note",
+        "Customer credit; DROP TABLE credit_notes; --",
+        "<script>alert(1)</script>",
+        "Credit note $$$ invalid",
+        "",
+        "   ",
+        "ab",
+        "123456",
+        "string",
+        "test",
+        "aaaa",
+        "kdfbjgbgjkdfbvkjf",
+    ]
+    for bad_note in invalid_notes:
+        resp = client.post(
+            "/api/v1/credit-notes",
+            json={
+                "invoice_id": invoice_id,
+                "refund_amount": "10.00",
+                "reason": "Partial return",
+                "refund_method": "cash",
+                "valid_days": 90,
+                "notes": bad_note,
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 422, f"Expected 422 for notes={bad_note!r}, got {resp.status_code}: {resp.text}"
+
+    # Reject leading/trailing/multiple whitespace and gibberish in reason
+    for bad_reason in [
+        "  jnfgjk",
+        "jnfgjk",
+        "  Leading space reason",
+        "Trailing space reason  ",
+        "Multiple   spaces reason",
+        "",
+        "   ",
+        "kdfbjgbgjkdfbvkjf",
+    ]:
+        resp = client.post(
+            "/api/v1/credit-notes",
+            json={
+                "invoice_id": invoice_id,
+                "refund_amount": "10.00",
+                "reason": bad_reason,
+                "refund_method": "cash",
+                "notes": "Valid exchange note",
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 422, f"Expected 422 for reason={bad_reason!r}, got {resp.status_code}: {resp.text}"
+
+    assert client.post(
+        "/api/v1/credit-notes",
+        json={
+            "invoice_id": invoice_id,
+            "refund_amount": "10.00",
+            "reason": "Damaged seal returned",
+            "refund_method": "   ",
+            "notes": "Valid exchange note",
+        },
+        headers=headers,
+    ).status_code == 422
+
+    # Valid meaningful notes and reason succeed (201)
+    ok_resp = client.post(
+        "/api/v1/credit-notes",
+        json={
+            "invoice_id": invoice_id,
+            "refund_amount": "10.00",
+            "reason": "Damaged item returned by customer",
+            "refund_method": "cash",
+            "valid_days": 90,
+            "notes": "Issued store credit for damaged bill #102 (10% adjustment)",
+        },
+        headers=headers,
+    )
+    assert ok_resp.status_code == 201, ok_resp.text
+    assert ok_resp.json()["notes"] == "Issued store credit for damaged bill #102 (10% adjustment)"
+
+
+def test_credit_note_redeem_order_invoice_and_notes_validation(credit_note_setup):
+    headers = credit_note_setup["headers"]
+    store_id = credit_note_setup["store_id"]
+    product_id = credit_note_setup["product_id"]
+    invoice_id = credit_note_setup["invoice_id"]
+
+    # Create two customers + orders/invoices
+    cust1 = client.post(
+        "/api/v1/customers",
+        json={
+            "name": "Redeem Owner",
+            "phone": "9811122233",
+            "address": "101 Main Road, Pune",
+            "credit_limit": 0.00,
+        },
+        headers=headers,
+    ).json()
+    cust2 = client.post(
+        "/api/v1/customers",
+        json={
+            "name": "Other Customer",
+            "phone": "9811122244",
+            "address": "102 Main Road, Pune",
+            "credit_limit": 0.00,
+        },
+        headers=headers,
+    ).json()
+
+    inv1 = client.post(
+        "/api/v1/invoices",
+        json={
+            "store_id": store_id,
+            "customer_id": cust1["id"],
+            "same_state": True,
+            "items": [{"product_id": product_id, "quantity": 1, "unit_price": "500.00", "discount": "0.00"}],
+            "payments": [{"payment_mode": "cash", "amount": "590.00"}],
+        },
+        headers=headers,
+    ).json()
+    inv2 = client.post(
+        "/api/v1/invoices",
+        json={
+            "store_id": store_id,
+            "customer_id": cust2["id"],
+            "same_state": True,
+            "items": [{"product_id": product_id, "quantity": 1, "unit_price": "500.00", "discount": "0.00"}],
+            "payments": [{"payment_mode": "cash", "amount": "590.00"}],
+        },
+        headers=headers,
+    ).json()
+
+    # Issue a credit note for cust1's invoice
+    cn_res = client.post(
+        "/api/v1/credit-notes",
+        json={
+            "invoice_id": inv1["id"],
+            "refund_amount": "200.00",
+            "reason": "Damaged product returned",
+            "refund_method": "store_credit",
+        },
+        headers=headers,
+    )
+    assert cn_res.status_code == 201, cn_res.text
+    cn_no = cn_res.json()["credit_note_no"]
+
+    # 1. Non-existent order_id / invoice_id rejected with 404 (prevents FK IntegrityError 500 or wrong link)
+    assert client.post(
+        "/api/v1/credit-notes/redeem",
+        json={"credit_note_no": cn_no, "amount_to_redeem": 10, "order_id": 999999},
+        headers=headers,
+    ).status_code == 404
+
+    assert client.post(
+        "/api/v1/credit-notes/redeem",
+        json={"credit_note_no": cn_no, "amount_to_redeem": 10, "invoice_id": 999999},
+        headers=headers,
+    ).status_code == 404
+
+    # 2. Mismatched invoice_id + order_id rejected with 422
+    mismatch_resp = client.post(
+        "/api/v1/credit-notes/redeem",
+        json={
+            "credit_note_no": cn_no,
+            "amount_to_redeem": 10,
+            "invoice_id": inv1["id"],
+            "order_id": inv2["order_id"],
+        },
+        headers=headers,
+    )
+    assert mismatch_resp.status_code == 422, mismatch_resp.text
+
+    # 3. Order belonging to a different customer rejected with 422
+    diff_cust_resp = client.post(
+        "/api/v1/credit-notes/redeem",
+        json={
+            "credit_note_no": cn_no,
+            "amount_to_redeem": 10,
+            "order_id": inv2["order_id"],
+        },
+        headers=headers,
+    )
+    assert diff_cust_resp.status_code == 422, diff_cust_resp.text
+
+    # 4. Cancelled order rejected with 422
+    cancelled_order = client.post(
+        "/api/v1/orders",
+        json={
+            "store_id": store_id,
+            "customer_id": cust1["id"],
+            "items": [{"product_id": product_id, "quantity": 1, "unit_price": "100.00"}],
+        },
+        headers=headers,
+    ).json()
+    client.post(f"/api/v1/orders/{cancelled_order['id']}/cancel", headers=headers)
+    assert client.post(
+        "/api/v1/credit-notes/redeem",
+        json={"credit_note_no": cn_no, "amount_to_redeem": 10, "order_id": cancelled_order["id"]},
+        headers=headers,
+    ).status_code == 422
+
+    # 5. String IDs, placeholder "null" notes, and whitespace notes rejected with 422
+    for bad_payload in [
+        {"credit_note_no": cn_no, "amount_to_redeem": 10, "order_id": str(inv1["order_id"])},
+        {"credit_note_no": cn_no, "amount_to_redeem": 10, "invoice_id": str(inv1["id"])},
+        {"credit_note_no": cn_no, "amount_to_redeem": 10, "notes": "null"},
+        {"credit_note_no": cn_no, "amount_to_redeem": 10, "notes": "   "},
+        {"credit_note_no": cn_no, "amount_to_redeem": 10, "notes": "  Bill adjustment  "},
+    ]:
+        assert client.post("/api/v1/credit-notes/redeem", json=bad_payload, headers=headers).status_code == 422
+
+    # 6. Valid linked order_id + invoice_id + meaningful notes succeeds (200)
+    ok_redeem = client.post(
+        "/api/v1/credit-notes/redeem",
+        json={
+            "credit_note_no": cn_no,
+            "amount_to_redeem": 50,
+            "invoice_id": inv1["id"],
+            "order_id": inv1["order_id"],
+            "notes": "Applied towards customer bill settlement",
+        },
+        headers=headers,
+    )
+    assert ok_redeem.status_code == 200, ok_redeem.text
+    assert Decimal(str(ok_redeem.json()["remaining_balance"])) == Decimal("150.00")
+
+    # Sanity check unused invoice_id still valid when redeemed standalone
+    cn_no2 = client.post(
+        "/api/v1/credit-notes",
+        json={"invoice_id": invoice_id, "refund_amount": "50.00", "reason": "Walk-in return"},
+        headers=headers,
+    ).json()["credit_note_no"]
+    assert client.post(
+        "/api/v1/credit-notes/redeem",
+        json={"credit_note_no": cn_no2, "amount_to_redeem": 25},
+        headers=headers,
+    ).status_code == 200
+
+

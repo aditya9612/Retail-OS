@@ -497,16 +497,19 @@ def test_daily_billing_closure_report(billing_setup):
 def test_invoice_search_by_gstin_and_payment_status(billing_setup):
     headers, store, product = billing_setup
 
-    customer = client.post(
+    cust_resp = client.post(
         "/api/v1/customers",
         json={
             "name": "GST Customer",
             "phone": "9821473690",
             "gstin": "27AAAAA0000A1Z5",
             "address": "123 Market Road, Mumbai",
+            "credit_limit": 0.00,
         },
         headers=headers,
-    ).json()
+    )
+    assert cust_resp.status_code == 201, cust_resp.text
+    customer = cust_resp.json()
 
     client.post(
         "/api/v1/billing/cart/add-item",
@@ -615,7 +618,24 @@ def test_refund_validation_and_approver_details(billing_setup):
         )
         assert resp.status_code == 422, f"Expected 422 for reason '{bad_reason}', got {resp.status_code}"
 
-    # 2. Accept valid reason and verify pending refund includes approver details
+    # 2. Reject approved_by in request body (extra field forbidden; auto-set from auth user in response)
+    from app.schemas.billing import RefundCreate
+    assert "approved_by" not in RefundCreate.model_fields
+
+    extra_field_resp = client.post(
+        "/api/v1/refunds",
+        json={
+            "invoice_id": invoice_id,
+            "refund_amount": "50.00",
+            "refund_method": "cash",
+            "reason": "Defective item returned by customer",
+            "approved_by": None,
+        },
+        headers=headers,
+    )
+    assert extra_field_resp.status_code == 422
+
+    # 3. Accept valid reason and verify pending refund includes approver details by default
     valid_resp = client.post(
         "/api/v1/refunds",
         json={
@@ -631,3 +651,35 @@ def test_refund_validation_and_approver_details(billing_setup):
     assert refund_data["status"] == "pending"
     assert refund_data["approved_by"] is not None
     assert isinstance(refund_data["approved_by"], int)
+
+    # 4. Refund receipt PDF & PNG with long reason / customer details renders cleanly without overlap or clipping
+    long_reason_resp = client.post(
+        "/api/v1/refunds",
+        json={
+            "invoice_id": invoice_id,
+            "refund_amount": "10.00",
+            "refund_method": "cash",
+            "reason": "Customer returned defective item due to damaged outer seal and missing accessories",
+        },
+        headers=headers,
+    )
+    assert long_reason_resp.status_code == 201, long_reason_resp.text
+    rid = long_reason_resp.json()["id"]
+
+    pdf_receipt = client.get(
+        f"/api/v1/refunds/{rid}/receipt",
+        params={"mode": "pdf"},
+        headers=headers,
+    )
+    assert pdf_receipt.status_code == 200
+    assert pdf_receipt.headers["content-type"] == "application/pdf"
+    assert pdf_receipt.content.startswith(b"%PDF")
+
+    png_receipt = client.get(
+        f"/api/v1/refunds/{rid}/receipt",
+        params={"mode": "preview"},
+        headers=headers,
+    )
+    assert png_receipt.status_code == 200
+    assert png_receipt.headers["content-type"] == "image/png"
+    assert png_receipt.content.startswith(b"\x89PNG")

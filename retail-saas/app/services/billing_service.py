@@ -2738,25 +2738,44 @@ class BillingService:
         from PIL import Image, ImageDraw, ImageFont
 
         width = 576  # Standard 80mm printable width at 203 DPI
-        est_height = 680
+        max_canvas_height = 1800
 
-        img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
+        img = Image.new("RGB", (width, max_canvas_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
 
-        try:
-            font_title = ImageFont.truetype("arialbd.ttf", 22)
-            font_head = ImageFont.truetype("arialbd.ttf", 16)
-            font_bold = ImageFont.truetype("arialbd.ttf", 14)
-            font_regular = ImageFont.truetype("arial.ttf", 13)
-            font_small = ImageFont.truetype("arial.ttf", 11)
-            font_big = ImageFont.truetype("arialbd.ttf", 18)
-        except Exception:
-            font_title = font_head = font_bold = font_regular = font_small = font_big = ImageFont.load_default()
+        def _load_fonts():
+            for bold_name, reg_name in (
+                ("arialbd.ttf", "arial.ttf"),
+                ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf"),
+                ("LiberationSans-Bold.ttf", "LiberationSans-Regular.ttf"),
+            ):
+                try:
+                    return (
+                        ImageFont.truetype(bold_name, 22),
+                        ImageFont.truetype(bold_name, 16),
+                        ImageFont.truetype(bold_name, 14),
+                        ImageFont.truetype(reg_name, 13),
+                        ImageFont.truetype(reg_name, 11),
+                        ImageFont.truetype(bold_name, 18),
+                    )
+                except Exception:
+                    continue
+            try:
+                return (
+                    ImageFont.load_default(size=22),
+                    ImageFont.load_default(size=16),
+                    ImageFont.load_default(size=14),
+                    ImageFont.load_default(size=13),
+                    ImageFont.load_default(size=11),
+                    ImageFont.load_default(size=18),
+                )
+            except TypeError:
+                f = ImageFont.load_default()
+                return f, f, f, f, f, f
 
-        # Outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
+        font_title, font_head, font_bold, font_regular, font_small, font_big = _load_fonts()
 
-        y = 20
+        y = 22
 
         # Logo rendering from DocumentSettings
         logo_url = ctx.get("logo_url")
@@ -2782,7 +2801,7 @@ class BillingService:
                     logo_img = flat.resize((logo_draw_w, logo_draw_h), Image.LANCZOS)
                     logo_x = (width - logo_draw_w) // 2
                     img.paste(logo_img, (logo_x, y))
-                    y += logo_draw_h + 8
+                    y += logo_draw_h + 10
             except Exception:
                 pass
 
@@ -2790,50 +2809,98 @@ class BillingService:
         store_txt = str(ctx.get("store_name", "RETAIL STORE")).upper()
         bbox = draw.textbbox((0, 0), store_txt, font=font_title)
         draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
-        y += 28
+        y += max(28, (bbox[3] - bbox[1]) + 10)
 
         # Store address / phone / gstin if available
         if ctx.get("store_address"):
             addr_txt = str(ctx.get("store_address"))[:65]
             abbox = draw.textbbox((0, 0), addr_txt, font=font_small)
             draw.text(((width - (abbox[2] - abbox[0])) // 2, y), addr_txt, font=font_small, fill=(100, 100, 100))
-            y += 18
+            y += max(18, (abbox[3] - abbox[1]) + 6)
         if ctx.get("store_phone"):
             p_txt = f"Tel: {ctx.get('store_phone')}"
             pbbox = draw.textbbox((0, 0), p_txt, font=font_small)
             draw.text(((width - (pbbox[2] - pbbox[0])) // 2, y), p_txt, font=font_small, fill=(100, 100, 100))
-            y += 18
+            y += max(18, (pbbox[3] - pbbox[1]) + 6)
         if ctx.get("gstin"):
             g_txt = f"GSTIN: {ctx.get('gstin')}"
             gbbox = draw.textbbox((0, 0), g_txt, font=font_small)
             draw.text(((width - (gbbox[2] - gbbox[0])) // 2, y), g_txt, font=font_small, fill=(50, 50, 50))
-            y += 18
+            y += max(18, (gbbox[3] - gbbox[1]) + 6)
 
         # Voucher Header centered
         rep_txt = "REFUND PAYMENT VOUCHER"
         bbox = draw.textbbox((0, 0), rep_txt, font=font_head)
         draw.text(((width - (bbox[2] - bbox[0])) // 2, y), rep_txt, font=font_head, fill=(185, 28, 28))
-        y += 24
+        y += max(24, (bbox[3] - bbox[1]) + 8)
 
         sub_txt = "OFFICIAL REFUND SETTLEMENT SLIP"
         bbox = draw.textbbox((0, 0), sub_txt, font=font_small)
         draw.text(((width - (bbox[2] - bbox[0])) // 2, y), sub_txt, font=font_small, fill=(100, 100, 100))
-        y += 22
+        y += max(22, (bbox[3] - bbox[1]) + 10)
 
         def draw_dashed_line(draw_ctx, cur_y, w):
             for x in range(20, w - 20, 10):
                 draw_ctx.line([(x, cur_y), (x + 5, cur_y)], fill=(120, 120, 120), width=1)
 
+        def _wrap_right_text(text_str: str, font_obj, max_w: int) -> list[str]:
+            words = text_str.split()
+            if not words:
+                return [""]
+            lines: list[str] = []
+            current = ""
+            for word in words:
+                candidate = f"{current} {word}".strip() if current else word
+                c_bbox = draw.textbbox((0, 0), candidate, font=font_obj)
+                if (c_bbox[2] - c_bbox[0]) <= max_w:
+                    current = candidate
+                else:
+                    if current:
+                        lines.append(current)
+                        current = ""
+                    # Handle single unbroken token wider than max_w
+                    w_bbox = draw.textbbox((0, 0), word, font=font_obj)
+                    if (w_bbox[2] - w_bbox[0]) <= max_w:
+                        current = word
+                    else:
+                        chunk = ""
+                        for ch in word:
+                            t_bbox = draw.textbbox((0, 0), chunk + ch, font=font_obj)
+                            if (t_bbox[2] - t_bbox[0]) <= max_w or not chunk:
+                                chunk += ch
+                            else:
+                                lines.append(chunk)
+                                chunk = ch
+                        current = chunk
+            if current:
+                lines.append(current)
+            return lines or [text_str]
+
         draw_dashed_line(draw, y, width)
-        y += 12
+        y += 14
 
         def draw_kv(label: str, val: str, font_l=font_regular, font_r=font_bold, fill_l=(70, 70, 70), fill_r=(0, 0, 0)):
             nonlocal y
+            val_str = str(val or "")
+            l_bbox = draw.textbbox((0, 0), label, font=font_l)
+            l_w = l_bbox[2] - l_bbox[0]
+            l_h = l_bbox[3] - l_bbox[1]
+            # Reserve at least 18px horizontal clearance between label and value
+            max_val_w = max(140, width - 24 - (24 + l_w + 18))
+            lines = _wrap_right_text(val_str, font_r, max_val_w)
+
             draw.text((24, y), label, font=font_l, fill=fill_l)
-            r_bbox = draw.textbbox((0, 0), str(val), font=font_r)
-            r_w = r_bbox[2] - r_bbox[0]
-            draw.text((width - 24 - r_w, y), str(val), font=font_r, fill=fill_r)
-            y += 22
+            line_y = y
+            total_lines_h = 0
+            for idx, line_txt in enumerate(lines):
+                r_bbox = draw.textbbox((0, 0), line_txt, font=font_r)
+                r_w = r_bbox[2] - r_bbox[0]
+                r_h = r_bbox[3] - r_bbox[1]
+                draw.text((width - 24 - r_w, line_y), line_txt, font=font_r, fill=fill_r)
+                step = max(20, r_h + 6)
+                line_y += step
+                total_lines_h += step
+            y += max(26, max(l_h + 10, total_lines_h + 6))
 
         # Voucher Details
         draw_kv("Voucher No", f"REF-{ctx.get('refund_id')}")
@@ -2846,17 +2913,17 @@ class BillingService:
         status_val = str(ctx.get("status", "APPROVED")).upper()
         draw_kv("Status", status_val, fill_r=(22, 101, 52) if status_val == "APPROVED" else (185, 28, 28))
 
-        y += 4
+        y += 6
         draw_dashed_line(draw, y, width)
-        y += 12
+        y += 14
 
         # Customer Details
         draw_kv("Customer", str(ctx.get("customer_name", "Walk-in Customer")))
         draw_kv("Phone", str(ctx.get("customer_phone", "N/A")))
 
-        y += 4
+        y += 6
         draw_dashed_line(draw, y, width)
-        y += 12
+        y += 14
 
         # Payment & Amount Banner Box
         draw_kv("Refund Mode", str(ctx.get("refund_method", "CASH")).upper())
@@ -2865,24 +2932,24 @@ class BillingService:
         # Refund Total Box
         tot_box_top = y
         draw.rectangle([(20, tot_box_top), (width - 20, tot_box_top + 42)], fill=(254, 242, 242), outline=(239, 68, 68), width=1)
-        draw.text((32, tot_box_top + 10), "REFUND TOTAL", font=font_bold, fill=(153, 27, 27))
+        draw.text((32, tot_box_top + 11), "REFUND TOTAL", font=font_bold, fill=(153, 27, 27))
         amt_str = f"Rs. {Decimal(str(ctx.get('refund_amount', 0))):.2f}"
         amt_bbox = draw.textbbox((0, 0), amt_str, font=font_big)
         amt_w = amt_bbox[2] - amt_bbox[0]
         draw.text((width - 32 - amt_w, tot_box_top + 10), amt_str, font=font_big, fill=(185, 28, 28))
-        y += 54
+        y += 56
 
         draw_dashed_line(draw, y, width)
-        y += 12
+        y += 14
 
         # Audit & Reason
-        reason_txt = str(ctx.get("reason") or "Customer return")[:45]
+        reason_txt = str(ctx.get("reason") or "Customer return")
         draw_kv("Reason", reason_txt, font_r=font_regular)
         draw_kv("Approved By", str(ctx.get("approved_by_name", "System")))
 
-        y += 4
+        y += 6
         draw_dashed_line(draw, y, width)
-        y += 24
+        y += 22
 
         # Signatures
         draw.text((24, y), "Customer Signature: ____________", font=font_small, fill=(60, 60, 60))
@@ -2892,8 +2959,8 @@ class BillingService:
         draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt, font=font_small, fill=(100, 100, 100))
         y += 26
 
-        # Final crop to actual height
-        final_height = y + 15
+        # Final crop to actual height and draw outer border afterward so border never clips content
+        final_height = min(max_canvas_height, y + 15)
         final_img = img.crop((0, 0, width, final_height))
         draw_final = ImageDraw.Draw(final_img)
         draw_final.rectangle([(6, 6), (width - 7, final_height - 7)], outline=(200, 200, 200), width=1)
@@ -2990,14 +3057,19 @@ class BillingService:
   .row {{
     display: flex;
     justify-content: space-between;
-    margin: 4px 0;
+    align-items: flex-start;
+    gap: 12px;
+    margin: 5px 0;
   }}
   .lbl {{
     color: #4b5563;
+    flex-shrink: 0;
   }}
   .val {{
     font-weight: 600;
     color: #111827;
+    text-align: right;
+    word-break: break-word;
   }}
   .status-badge {{
     display: inline-block;
@@ -3405,7 +3477,61 @@ class BillingService:
         if not cn:
             raise NotFoundException(f"Credit note '{credit_note_no}' not found")
 
-        self.get_invoice(tenant_id, cn.invoice_id, user=user)
+        cn_invoice = self.get_invoice(tenant_id, cn.invoice_id, user=user)
+
+        target_invoice = None
+        if invoice_id is not None:
+            target_invoice = self.get_invoice(tenant_id, invoice_id, user=user)
+            if (target_invoice.status or "").strip().lower() in ("cancelled", "void"):
+                raise AppException("Cannot redeem credit note against a cancelled invoice", status_code=422)
+
+        target_order = None
+        if order_id is not None:
+            target_order = (
+                self.db.query(Order)
+                .filter(
+                    Order.id == order_id,
+                    Order.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if not target_order:
+                raise NotFoundException("Order not found")
+
+            if user is None:
+                raise ForbiddenException("Access denied: user context required")
+            if user.store_id is not None:
+                if target_order.store_id is None or target_order.store_id != user.store_id:
+                    raise ForbiddenException("Access denied: order belongs to another store")
+            elif not is_tenant_wide_authorized(user, self.db):
+                raise ForbiddenException("Access denied: user has no assigned store")
+
+            if (target_order.status or "").strip().lower() in ("cancelled", "void"):
+                raise AppException("Cannot redeem credit note against a cancelled order", status_code=422)
+
+        if target_invoice is not None and target_order is not None:
+            if target_invoice.order_id != target_order.id:
+                raise AppException(
+                    f"Order {order_id} does not match Invoice {invoice_id}",
+                    status_code=422,
+                )
+
+        cn_customer_id = cn.customer_id or (cn_invoice.order.customer_id if cn_invoice.order else None)
+        target_customer_id = None
+        if target_order is not None:
+            target_customer_id = target_order.customer_id
+        elif target_invoice is not None and target_invoice.order:
+            target_customer_id = target_invoice.order.customer_id
+
+        if (
+            cn_customer_id is not None
+            and target_customer_id is not None
+            and cn_customer_id != target_customer_id
+        ):
+            raise AppException(
+                "Credit note belongs to a different customer than the target order/invoice",
+                status_code=422,
+            )
 
         now_ts = datetime.utcnow()
         if cn.valid_until and cn.valid_until < now_ts:
@@ -3452,6 +3578,7 @@ class BillingService:
                 "remaining_balance": str(new_balance),
                 "status": cn.status,
                 "invoice_id": invoice_id,
+                "order_id": order_id,
             },
         )
 

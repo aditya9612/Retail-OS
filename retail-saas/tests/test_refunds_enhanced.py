@@ -36,23 +36,27 @@ def refunds_setup():
     assert login.status_code == 200, login.text
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
-    store = client.post(
+    store_resp = client.post(
         "/api/v1/stores",
-        json={"name": f"Store {suffix}", "code": f"ST-{suffix[:4]}"},
+        json={"name": "Refund Test Store", "code": f"ST-{suffix[:4].upper()}"},
         headers=headers,
-    ).json()
+    )
+    assert store_resp.status_code in (200, 201), store_resp.text
+    store = store_resp.json()
 
-    product = client.post(
+    prod_resp = client.post(
         "/api/v1/products",
         json={
-            "name": "Test Product",
+            "name": "Refund Cotton Shirt",
             "sku": f"SKU-{suffix}",
             "price": "100.00",
             "gst_rate": "18.00",
             "hsn_code": "6109",
         },
         headers=headers,
-    ).json()
+    )
+    assert prod_resp.status_code in (200, 201), prod_resp.text
+    product = prod_resp.json()
 
     client.post(
         "/api/v1/inventory/stock-in",
@@ -66,6 +70,8 @@ def refunds_setup():
             "name": "Johnathan Doe",
             "phone": f"9{uuid.uuid4().int % 1000000000:09d}",
             "email": f"john-{suffix}@example.com",
+            "address": "123 Market Road, Pune",
+            "credit_limit": 0.00,
         },
         headers=headers,
     )
