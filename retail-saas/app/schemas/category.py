@@ -46,8 +46,8 @@ def validate_category_name(v: str) -> str:
     if not v:
         raise ValueError("Category name cannot be empty or whitespace")
 
-    if len(v) < 3 or len(v) > 255:
-        raise ValueError("Category name must be between 3 and 255 characters")
+    if len(v) < 2 or len(v) > 255:
+        raise ValueError("Category name must be between 2 and 255 characters")
 
     if v.lower() in PLACEHOLDER_VALUES:
         raise ValueError(f"Category name cannot be placeholder '{v}'")

@@ -694,7 +694,10 @@ def register_exception_handlers(app):
             msg = "Duplicate record conflict: A record with this unique identifier or value already exists in the system."
         elif "foreign key" in orig_lower or "foreignkey" in orig_lower:
             status_code = status.HTTP_400_BAD_REQUEST
-            msg = "Invalid reference mismatch: A referenced entity ID (store, role, user, product, or category) does not exist."
+            if "cannot delete" in orig_lower or "parent row" in orig_lower or request.method == "DELETE":
+                msg = "Cannot delete this record because it is referenced by existing dependent records or transactions. Please deactivate or archive it instead."
+            else:
+                msg = "Invalid reference mismatch: A referenced entity ID (store, role, user, product, or category) does not exist."
         elif "not null" in orig_lower:
             status_code = status.HTTP_400_BAD_REQUEST
             msg = "Missing required database field."

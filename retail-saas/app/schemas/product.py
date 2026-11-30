@@ -240,9 +240,22 @@ def validate_product_barcode(
             "Barcode must contain digits only"
         )
 
-    if len(v) < 8 or len(v) > 50:
+    if len(v) != 13:
         raise ValueError(
-            "Barcode must contain between 8 and 50 digits"
+            f"Barcode must contain exactly 13 numeric digits (got {len(v)})"
+        )
+
+    if not v.startswith("890"):
+        raise ValueError(
+            "Barcode must start with '890' (EAN-13 India country code)"
+        )
+
+    base = v[:12]
+    s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base))
+    expected_check = (10 - (s % 10)) % 10
+    if int(v[12]) != expected_check:
+        raise ValueError(
+            f"Invalid EAN-13 check digit: expected {expected_check}, got {v[12]}"
         )
 
     if len(set(v)) == 1:

@@ -57,7 +57,9 @@ def create_sale(
 
 @router.get(
     "",
-    response_model=List[SaleResponse]
+    response_model=List[SaleResponse],
+    summary="List Sales",
+    name="List Sales",
 )
 def get_sales(
     store_id: Optional[int] = Query(
@@ -287,6 +289,7 @@ def export_sale_thermal(
 @router.put(
     "/{sale_id}",
     response_model=SaleResponse,
+    summary="Update Sale",
     dependencies=[Depends(require_operational_write)],
 )
 def update_sale(

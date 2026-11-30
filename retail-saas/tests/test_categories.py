@@ -219,10 +219,12 @@ def test_create_category_description_validation(tenant_fixture):
         "Daily household and personal care products",
         "Kitchen appliances and cooking equipment",
     ]
-    for desc in valid_descs:
+    suffixes = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth"]
+    for idx, desc in enumerate(valid_descs):
+        letter_suffix = "".join([c for c in uuid.uuid4().hex if c.isalpha()])[:6] or "abc"
         resp = client.post(
             "/api/v1/categories",
-            json={"name": f"Cat {uuid.uuid4().hex[:6]}", "description": desc},
+            json={"name": f"Valid Category {letter_suffix} {suffixes[idx]}", "description": desc},
             headers=headers,
         )
         assert resp.status_code == 201, f"Failed for valid desc: {desc}"
@@ -241,10 +243,11 @@ def test_create_category_description_validation(tenant_fixture):
         "0@0P0",
         "aaaaa",
     ]
-    for desc in invalid_descs:
+    for idx, desc in enumerate(invalid_descs):
+        letter_suffix = "".join([c for c in uuid.uuid4().hex if c.isalpha()])[:6] or "abc"
         resp = client.post(
             "/api/v1/categories",
-            json={"name": f"Cat {uuid.uuid4().hex[:6]}", "description": desc},
+            json={"name": f"Invalid Test Category {letter_suffix} {suffixes[idx]}", "description": desc},
             headers=headers,
         )
         assert resp.status_code == 422, f"Expected 422 for invalid desc '{desc}', got {resp.status_code}"

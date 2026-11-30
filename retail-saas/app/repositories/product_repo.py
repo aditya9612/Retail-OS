@@ -103,24 +103,25 @@ class ProductRepository:
         query: str,
         skip: int = 0,
         limit: int = 20,
+        include_inactive: bool = True,
     ) -> List[Product]:
         q = query.strip()
         conditions = [
             Product.name.ilike(f"%{q}%"),
             Product.sku.ilike(f"%{q}%"),
+            Product.brand.ilike(f"%{q}%"),
+            Product.barcode.ilike(f"%{q}%"),
+            Product.variant_list.any(ProductVariant.barcode.ilike(f"%{q}%")),
+            Product.variant_list.any(ProductVariant.sku.ilike(f"%{q}%")),
         ]
 
         if q.isdigit():
-            conditions.append(Product.barcode.ilike(f"%{q}%"))
             # Prefix or exact match for HSN code to avoid matching irrelevant codes
             conditions.append(Product.hsn_code.like(f"{q}%"))
         else:
-            conditions.append(Product.barcode.ilike(f"%{q}%"))
-            conditions.append(Product.brand.ilike(f"%{q}%"))
+            conditions.append(Product.hsn_code.ilike(f"%{q}%"))
 
-        from datetime import date
-        today = date.today()
-        return (
+        query_obj = (
             self.db.query(Product)
             .options(
                 selectinload(Product.images),
@@ -128,10 +129,20 @@ class ProductRepository:
             )
             .filter(
                 Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
-                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
                 or_(*conditions),
             )
+        )
+
+        if not include_inactive:
+            from datetime import date
+            today = date.today()
+            query_obj = query_obj.filter(
+                Product.is_active.is_(True),
+                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
+            )
+
+        return (
+            query_obj
             .distinct()
             .offset(skip)
             .limit(limit)
@@ -294,14 +305,30 @@ class ProductRepository:
         return direct_exp + batch_exp
 
     def has_transactions(self, product_id: int) -> bool:
-        """Check if product has any sales, purchase, or transfer records preventing hard delete."""
+        """Check if product has any sales, purchase, stock movements, or order records preventing hard delete."""
         from app.models.sale import SaleItem
         from app.models.invoice_item import InvoiceItem
         from app.models.purchase_order import PurchaseOrderItem
         from app.models.store_transfer_item import StoreTransferItem
         from app.models.grn import GRNItem
+        from app.models.inventory import StockMovement
+        from app.models.order_item import OrderItem
+        from app.models.invoice_item_return import InvoiceItemReturn
+        from app.models.order_return import OrderReturnItem
+        from app.models.purchase_order_return import PurchaseOrderReturnItem
 
-        for model in (SaleItem, InvoiceItem, PurchaseOrderItem, StoreTransferItem, GRNItem):
+        for model in (
+            SaleItem,
+            InvoiceItem,
+            PurchaseOrderItem,
+            StoreTransferItem,
+            GRNItem,
+            StockMovement,
+            OrderItem,
+            InvoiceItemReturn,
+            OrderReturnItem,
+            PurchaseOrderReturnItem,
+        ):
             try:
                 if self.db.query(model.id).filter(model.product_id == product_id).first() is not None:
                     return True
@@ -367,11 +394,13 @@ class ProductRepository:
             elif stock <= alert:
                 low_stock_count += 1
 
-        # 4. Expiring soon (within 30 days)
-        cutoff_date = date.today() + timedelta(days=30)
+        # 4. Expiring soon (within 30 days, including expiring today)
+        today = date.today()
+        cutoff_date = today + timedelta(days=30)
         expiring_soon_count = base_query.filter(
             Product.is_active.is_(True),
             Product.expiry_date.isnot(None),
+            Product.expiry_date >= today,
             Product.expiry_date <= cutoff_date,
         ).count()
 

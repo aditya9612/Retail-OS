@@ -18,7 +18,7 @@ from fastapi import (
     status,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -118,9 +118,9 @@ def list_products(
 def search_products(
     search: str = Query(
         ...,
-        min_length=2,
+        min_length=1,
         max_length=100,
-        description="Search by product name, SKU, barcode or HSN code",
+        description="Search by product name, SKU, barcode, brand or HSN code",
     ),
     page: int = Query(
         default=1,
@@ -130,6 +130,10 @@ def search_products(
         default=20,
         gt=0,
         le=100,
+    ),
+    include_inactive: bool = Query(
+        default=True,
+        description="Include inactive and expired products in search results",
     ),
     user: User = Depends(
         require_permission("products:read")
@@ -149,6 +153,7 @@ def search_products(
         search,
         page,
         page_size,
+        include_inactive=include_inactive,
     )
 
 
@@ -783,6 +788,51 @@ def generate_missing_barcodes(
 ):
     return ProductService(db).generate_missing_barcodes(
         user.tenant_id,
+    )
+
+
+@router.get(
+    "/export",
+    summary="Export products to Excel or CSV",
+    description="Export products based on optional filters without pagination limit.",
+)
+def export_products(
+    format: str = Query("csv", description="Export format: 'csv' or 'excel'"),
+    search: Optional[str] = Query(None, description="Search query"),
+    category_id: Optional[int] = Query(None, description="Category filter"),
+    brand: Optional[str] = Query(None, description="Brand filter"),
+    is_active: Optional[str] = Query(None, description="Filter by active status ('all', 'true', 'false', 'active', 'inactive')"),
+    store_id: Optional[int] = Query(None, description="Store filter for stock"),
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    cleaned_search = None
+    if search is not None:
+        s = search.strip()
+        if s:
+            cleaned_search = s
+
+    is_active_val: Optional[bool] = None
+    if is_active is not None:
+        act_lower = str(is_active).strip().lower()
+        if act_lower in ("true", "active", "1"):
+            is_active_val = True
+        elif act_lower in ("false", "inactive", "0"):
+            is_active_val = False
+
+    buffer, media_type, filename = ProductService(db).export_products(
+        tenant_id=user.tenant_id,
+        search=cleaned_search,
+        category_id=category_id,
+        brand=brand,
+        is_active=is_active_val,
+        store_id=store_id,
+        format=format,
+    )
+    return StreamingResponse(
+        buffer,
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
 
 

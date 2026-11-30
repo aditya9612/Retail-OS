@@ -315,6 +315,36 @@ class SaleService:
                 raise ValueError("Customer does not belong to the user's tenant")
 
         try:
+            # Update sale_number if provided (supports invoice_number alias and preserves synchronization)
+            raw_sale_num = getattr(data, "sale_number", None)
+            raw_inv_num = getattr(data, "invoice_number", None)
+
+            new_sale_num = None
+            if raw_sale_num is not None and str(raw_sale_num).strip() != sale.sale_number:
+                new_sale_num = str(raw_sale_num).strip()
+            elif raw_inv_num is not None and str(raw_inv_num).strip() != sale.sale_number:
+                new_sale_num = str(raw_inv_num).strip()
+            elif raw_sale_num is not None:
+                new_sale_num = str(raw_sale_num).strip()
+            elif raw_inv_num is not None:
+                new_sale_num = str(raw_inv_num).strip()
+
+            if new_sale_num is not None:
+                if not new_sale_num:
+                    raise ValueError("Sale number cannot be empty or whitespace only.")
+                if new_sale_num != sale.sale_number:
+                    existing = (
+                        db.query(Sale)
+                        .filter(
+                            Sale.sale_number == new_sale_num,
+                            Sale.id != sale.id,
+                        )
+                        .first()
+                    )
+                    if existing:
+                        raise ValueError(f"Sale with number '{new_sale_num}' already exists")
+                    sale.sale_number = new_sale_num
+
             if getattr(data, "items", None) is not None:
                 if not data.items:
                     raise ValueError("Sale must contain at least one item")

@@ -5,6 +5,7 @@ import os
 from typing import Any, List, Optional
 
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictException, NotFoundException
@@ -65,9 +66,22 @@ class ProductService:
                     "Barcode must contain digits only"
                 )
 
-            if len(barcode) < 8 or len(barcode) > 50:
+            if len(barcode) != 13:
                 raise ConflictException(
-                    "Barcode must contain between 8 and 50 digits"
+                    f"Barcode must contain exactly 13 numeric digits (got {len(barcode)})"
+                )
+
+            if not barcode.startswith("890"):
+                raise ConflictException(
+                    "Barcode must start with '890' (EAN-13 India country code)"
+                )
+
+            base = barcode[:12]
+            s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base))
+            expected_check = (10 - (s % 10)) % 10
+            if int(barcode[12]) != expected_check:
+                raise ConflictException(
+                    f"Invalid EAN-13 check digit: expected {expected_check}, got {barcode[12]}"
                 )
 
             if len(set(barcode)) == 1:
@@ -229,6 +243,7 @@ class ProductService:
         query: str,
         page: int = 1,
         page_size: int = 20,
+        include_inactive: bool = True,
     ) -> list[Product]:
         if page <= 0:
             raise ConflictException(
@@ -247,11 +262,6 @@ class ProductService:
                 "Search query cannot be empty"
             )
 
-        if len(query) < 2:
-            raise ConflictException(
-                "Search query must contain at least 2 characters"
-            )
-
         skip = (page - 1) * page_size
 
         products = self.repo.search_products(
@@ -259,6 +269,7 @@ class ProductService:
             query,
             skip,
             page_size,
+            include_inactive=include_inactive,
         )
         return products or []
     def list_products(
@@ -364,9 +375,22 @@ class ProductService:
                         "Barcode must contain digits only"
                     )
 
-                if len(barcode) < 8 or len(barcode) > 50:
+                if len(barcode) != 13:
                     raise ConflictException(
-                        "Barcode must contain between 8 and 50 digits"
+                        f"Barcode must contain exactly 13 numeric digits (got {len(barcode)})"
+                    )
+
+                if not barcode.startswith("890"):
+                    raise ConflictException(
+                        "Barcode must start with '890' (EAN-13 India country code)"
+                    )
+
+                base = barcode[:12]
+                s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base))
+                expected_check = (10 - (s % 10)) % 10
+                if int(barcode[12]) != expected_check:
+                    raise ConflictException(
+                        f"Invalid EAN-13 check digit: expected {expected_check}, got {barcode[12]}"
                     )
 
                 if len(set(barcode)) == 1:
@@ -554,7 +578,7 @@ class ProductService:
         if self.repo.has_transactions(product.id):
             raise HTTPException(
                 status_code=400,
-                detail="Cannot delete product with existing sales, purchase, or transfer records. Deactivate it instead.",
+                detail="Cannot delete product with existing sales, purchase, inventory movements, or order records. Please deactivate it instead.",
             )
 
         # Delete image files on disk
@@ -567,7 +591,14 @@ class ProductService:
                 except Exception:
                     pass
 
-        self.repo.delete(product)
+        try:
+            self.repo.delete(product)
+        except IntegrityError:
+            self.db.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot delete product with existing sales, purchase, inventory movements, or order records. Please deactivate it instead.",
+            )
 
     def get_barcode_image(
         self,
@@ -695,10 +726,11 @@ class ProductService:
             product_id,
         )
 
-        # If product already has a barcode and overwrite is false,
-        # safely and idempotently return the existing barcode instead of raising 409
+        # If product already has a barcode and overwrite is false, protect existing barcode and raise Conflict
         if product.barcode and not overwrite:
-            return product
+            raise ConflictException(
+                f"Product '{product.name}' already has barcode '{product.barcode}'. Set overwrite=true to replace it."
+            )
 
         for _ in range(15):
             candidate = generate_ean13_barcode(tenant_id)
@@ -932,3 +964,147 @@ class ProductService:
             store_name=store_name,
             sku=product.sku,
         )
+
+    def export_products(
+        self,
+        tenant_id: int,
+        search: Optional[str] = None,
+        category_id: Optional[int] = None,
+        brand: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        store_id: Optional[int] = None,
+        format: str = "csv",
+    ) -> tuple[Any, str, str]:
+        import csv
+        from datetime import datetime
+        from io import BytesIO, StringIO
+        from sqlalchemy import func, or_
+        from sqlalchemy.orm import joinedload, selectinload
+        from app.models.inventory import Inventory
+        from app.services.excel_export_service import ExcelExportService
+
+        f_clean = format.value if hasattr(format, "value") else str(format).strip().lower()
+        if f_clean not in ["excel", "csv"]:
+            f_clean = "csv"
+
+        query = (
+            self.db.query(Product)
+            .options(
+                selectinload(Product.images),
+                joinedload(Product.category),
+            )
+            .filter(Product.tenant_id == tenant_id)
+        )
+
+        if is_active is not None:
+            query = query.filter(Product.is_active.is_(is_active))
+
+        if category_id is not None:
+            query = query.filter(Product.category_id == category_id)
+
+        if brand:
+            query = query.filter(Product.brand.ilike(f"%{brand.strip()}%"))
+
+        if search:
+            q = search.strip()
+            if q:
+                conditions = [
+                    Product.name.ilike(f"%{q}%"),
+                    Product.sku.ilike(f"%{q}%"),
+                    Product.brand.ilike(f"%{q}%"),
+                    Product.barcode.ilike(f"%{q}%"),
+                ]
+                if q.isdigit():
+                    conditions.append(Product.hsn_code.like(f"{q}%"))
+                else:
+                    conditions.append(Product.hsn_code.ilike(f"%{q}%"))
+                query = query.filter(or_(*conditions))
+
+        products = query.order_by(Product.name.asc()).all()
+
+        # Inventory map for stock quantities
+        inv_query = (
+            self.db.query(
+                Inventory.product_id,
+                func.coalesce(func.sum(Inventory.quantity), 0).label("tot_qty"),
+            )
+            .filter(Inventory.tenant_id == tenant_id)
+        )
+        if store_id is not None:
+            inv_query = inv_query.filter(Inventory.store_id == store_id)
+        inv_map = {row[0]: row[1] for row in inv_query.group_by(Inventory.product_id).all()}
+
+        headers = [
+            "Product ID",
+            "Product Name",
+            "SKU",
+            "Barcode",
+            "Category",
+            "Brand",
+            "HSN Code",
+            "Cost Price",
+            "Selling Price",
+            "MRP",
+            "Current Stock",
+            "GST Rate (%)",
+            "Expiry Date",
+            "Status",
+            "Created Date",
+        ]
+
+        rows = []
+        for p in products:
+            cat_name = p.category.name if p.category else ""
+            status_str = "Active" if p.is_active else "Inactive"
+            stock_qty = float(inv_map.get(p.id, 0))
+            cost_p = float(p.cost_price) if p.cost_price is not None else 0.0
+            sell_p = float(p.selling_price) if p.selling_price is not None else 0.0
+            mrp_val = float(p.mrp) if p.mrp is not None else sell_p
+            tax_rate_val = f"{p.tax_rate}%" if p.tax_rate is not None else "0%"
+            exp_date = p.expiry_date.strftime("%Y-%m-%d") if p.expiry_date else ""
+            created_str = p.created_at.strftime("%Y-%m-%d %H:%M:%S") if p.created_at else ""
+
+            rows.append([
+                p.id,
+                p.name,
+                p.sku,
+                p.barcode or "",
+                cat_name,
+                p.brand or "",
+                p.hsn_code or "",
+                cost_p,
+                sell_p,
+                mrp_val,
+                stock_qty,
+                tax_rate_val,
+                exp_date,
+                status_str,
+                created_str,
+            ])
+
+        timestamp_str = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+
+        if f_clean == "excel":
+            output = ExcelExportService().export_to_stream(
+                sheet_title="Products",
+                headers=headers,
+                rows=rows,
+            )
+            return (
+                output,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                f"products_{timestamp_str}.xlsx",
+            )
+        else:
+            str_output = StringIO()
+            writer = csv.writer(str_output)
+            writer.writerow(headers)
+            for r in rows:
+                writer.writerow(r)
+            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            bytes_output.seek(0)
+            return (
+                bytes_output,
+                "text/csv",
+                f"products_{timestamp_str}.csv",
+            )
