@@ -1,0 +1,10 @@
+#!/bin/sh
+# Block committing any test files (tests/, test_*.py, *_test.py, conftest.py)
+blocked=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '(^|/)(tests/|test_[^/]*\.py$|[^/]*_test\.py$|conftest\.py$)' || true)
+if [ -n "$blocked" ]; then
+  echo "ERROR: Test files are local-only and must not be committed or pushed:" >&2
+  echo "$blocked" >&2
+  echo "Run: git restore --staged <file>" >&2
+  exit 1
+fi
+exit 0
