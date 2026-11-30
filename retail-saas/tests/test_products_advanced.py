@@ -421,9 +421,10 @@ def test_expiring_soon_returns_real_expiring_products(setup_product_data):
 
 def test_generate_barcode_overwrite_protection(setup_product_data):
     """Safety check: generate-barcode must reject if barcode exists, unless overwrite=true."""
+    from app.utils.barcode_generator import generate_ean13_barcode
     t1 = setup_product_data["t1"]
     sku = f"PROT-{uuid.uuid4().hex[:6]}".upper()
-    initial_bc = "85623014789652"
+    initial_bc = generate_ean13_barcode(t1["tenant_id"])
 
     c_resp = client.post("/api/v1/products", json={
         "name": "Protected Barcode Item",

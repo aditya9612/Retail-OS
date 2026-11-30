@@ -14,6 +14,7 @@ from app.utils.location_verifier import (
     validate_store_city,
     verify_address_city_match,
 )
+from app.utils.india_districts import validate_state_district_match
 from app.utils.validators import validate_email_address, validate_gstin_number
 
 INDIAN_STATES_AND_UTS = {
@@ -120,6 +121,7 @@ class StoreCreate(BaseModel):
     code: Optional[str] = Field(default=None, max_length=20)
     address: Optional[str] = Field(default=None, max_length=255)
     city: Optional[str] = Field(default=None, max_length=50)
+    district: Optional[str] = Field(default=None, max_length=100)
     state: Optional[str] = Field(default=None, max_length=50)
     pincode: Optional[str] = Field(default=None, min_length=6, max_length=6, pattern=r"^[1-9][0-9]{5}$")
     phone: Optional[str] = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$")
@@ -284,6 +286,8 @@ class StoreCreate(BaseModel):
     def validate_store_create_location_consistency(self) -> "StoreCreate":
         if self.address and self.city:
             verify_address_city_match(self.address, self.city, pincode=self.pincode)
+        if self.district:
+            self.district = validate_state_district_match(self.state, self.district)
         return self
 
 
@@ -291,6 +295,7 @@ class StoreUpdate(BaseModel):
     name: Optional[str] = None
     address: Optional[str] = None
     city: Optional[str] = None
+    district: Optional[str] = Field(default=None, max_length=100)
     state: Optional[str] = None
     pincode: Optional[str] = Field(default=None, min_length=6, max_length=6, pattern=r"^[1-9][0-9]{5}$")
     phone: Optional[str] = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$")
@@ -443,6 +448,8 @@ class StoreUpdate(BaseModel):
     def validate_store_update_location_consistency(self) -> "StoreUpdate":
         if self.address and self.city:
             verify_address_city_match(self.address, self.city, pincode=self.pincode)
+        if self.state and self.district:
+            self.district = validate_state_district_match(self.state, self.district)
         return self
 
 
@@ -454,6 +461,7 @@ class StoreResponse(BaseModel):
     code: str | None = Field(None, description="Store Code", examples=["STR-MUM-01"])
     address: str | None = Field(None, description="Street Address", examples=["Shop 12, Phoenix Marketcity"])
     city: str | None = Field(None, description="City", examples=["Mumbai"])
+    district: str | None = Field(None, description="District", examples=["Nashik"])
     state: str | None = Field(None, description="State", examples=["Maharashtra"])
 
     pincode: str | None = Field(None, description="Postal PIN Code", examples=["400001"])

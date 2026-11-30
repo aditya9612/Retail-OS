@@ -1,0 +1,91 @@
+{
+  "product_batches": {
+    "columns": [
+      "id",
+      "tenant_id",
+      "store_id",
+      "product_id",
+      "variant_id",
+      "batch_number",
+      "manufacturing_date",
+      "expiry_date",
+      "unit_cost",
+      "quantity",
+      "remaining_quantity",
+      "is_active",
+      "created_at",
+      "updated_at"
+    ],
+    "rows": []
+  },
+  "inventory": {
+    "columns": [
+      "id",
+      "tenant_id",
+      "store_id",
+      "product_id",
+      "quantity",
+      "min_stock_level",
+      "max_stock_level",
+      "reorder_point",
+      "created_at",
+      "updated_at",
+      "batch_id",
+      "expiry_date"
+    ],
+    "rows": [
+      {
+        "id": "1",
+        "tenant_id": "1",
+        "store_id": "1",
+        "product_id": "2",
+        "quantity": "0",
+        "min_stock_level": "0",
+        "max_stock_level": "0",
+        "reorder_point": "0",
+        "created_at": "2026-10-07 10:00:34",
+        "updated_at": "2026-10-07 10:00:53",
+        "batch_id": null,
+        "expiry_date": null
+      }
+    ]
+  },
+  "stock_movements": {
+    "columns": [
+      "id",
+      "tenant_id",
+      "product_id",
+      "store_id",
+      "movement_type",
+      "quantity",
+      "previous_stock",
+      "new_stock",
+      "reference_id",
+      "reference_type",
+      "notes",
+      "created_by",
+      "created_at",
+      "updated_at",
+      "batch_id"
+    ],
+    "rows": [
+      {
+        "id": "1",
+        "tenant_id": "1",
+        "product_id": "2",
+        "store_id": "1",
+        "movement_type": "stock_in",
+        "quantity": "10",
+        "previous_stock": "0",
+        "new_stock": "10",
+        "reference_id": "1",
+        "reference_type": "IN-2026-000001",
+        "notes": "Initial stock for Sales API testing",
+        "created_by": null,
+        "created_at": "2026-10-07 10:00:34",
+        "updated_at": "2026-10-07 10:00:34",
+        "batch_id": null
+      }
+    ]
+  }
+}
