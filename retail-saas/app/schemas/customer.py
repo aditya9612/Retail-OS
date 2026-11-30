@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Optional, Literal, Any
@@ -1815,6 +1815,21 @@ class CustomerFeedbackResponse(BaseModel):
     feedback: Optional[str] = None
     created_at: datetime
 
+def _parse_strict_amount(v: Any) -> Decimal:
+    """Parse numeric amount strictly, rejecting booleans, strings, and non-finite values."""
+    if isinstance(v, bool):
+        raise ValueError("Amount must be a number, not a boolean")
+    if isinstance(v, str) or not isinstance(v, (int, float, Decimal)):
+        raise ValueError("Amount must be a numeric value, not a string")
+    try:
+        dec = v if isinstance(v, Decimal) else Decimal(str(v))
+    except Exception as exc:
+        raise ValueError("Amount must be a valid numeric value") from exc
+    if not dec.is_finite():
+        raise ValueError("Amount must be a finite number")
+    return dec
+
+
 class WalletOperationBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1846,17 +1861,7 @@ class WalletOperationBase(BaseModel):
     @field_validator("amount", mode="before")
     @classmethod
     def validate_amount_strict(cls, v: Any) -> Decimal:
-        if isinstance(v, bool):
-            raise ValueError("Amount must be a number, not a boolean")
-        if isinstance(v, str) or not isinstance(v, (int, float, Decimal)):
-            raise ValueError("Amount must be a numeric value, not a string")
-        try:
-            dec = v if isinstance(v, Decimal) else Decimal(str(v))
-        except Exception as exc:
-            raise ValueError("Amount must be a valid numeric value") from exc
-        if not dec.is_finite():
-            raise ValueError("Amount must be a finite number")
-        return dec
+        return _parse_strict_amount(v)
 
     @field_validator("reference_no", mode="before")
     @classmethod
@@ -2063,20 +2068,38 @@ class LoyaltyEarnRequest(BaseModel):
 
 
 class LoyaltyRedeemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    customer_id: Optional[int] = Field(
-        default=None,
-        gt=0
+    customer_id: StrictInt = Field(
+        gt=0,
+        description="Customer ID must be a positive integer",
     )
 
-    points: int = Field(
-        gt=0
+    points: StrictInt = Field(
+        gt=0,
+        description="Loyalty points to redeem must be a positive integer",
     )
 
     reason: Optional[str] = Field(
         default=None,
-        max_length=500
+        min_length=1,
+        max_length=500,
+        description="Optional meaningful reason for loyalty redemption (cannot be empty or whitespace)",
     )
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+
+        return validate_meaningful_text(
+            v,
+            "Reason",
+            1,
+            500,
+            required=True,
+        )
 
 
 class LoyaltyResponse(BaseModel):
@@ -2249,11 +2272,23 @@ class LoyaltyCustomerListResponse(BaseModel):
     page_size: int = 20
 
 
+IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
+
+
+def _to_ist_datetime(dt: Optional[datetime]) -> Optional[datetime]:
+    """Normalize naive UTC or aware datetimes to IST (+05:30)."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).astimezone(IST_OFFSET)
+    return dt.astimezone(IST_OFFSET)
+
+
 class CommunicationCreate(BaseModel):
 
-    customer_id: Optional[int] = Field(
-        default=None,
-        gt=0
+    customer_id: int = Field(
+        ...,
+        gt=0,
     )
 
     channel: Optional[
@@ -2265,64 +2300,72 @@ class CommunicationCreate(BaseModel):
     ] = None
 
     message: str = Field(
-        min_length=1,
-        max_length=5000
+        min_length=5,
+        max_length=5000,
     )
 
     @field_validator(
         "communication_type",
-        mode="before"
+        mode="before",
     )
     @classmethod
     def normalize_comm_type(cls, v):
-
+        if v is None:
+            return None
         if isinstance(v, str):
             v = v.strip().upper()
-
+            if not v:
+                raise ValueError("communication_type cannot be empty or whitespace")
         return v
 
     @field_validator(
         "channel",
-        mode="before"
+        mode="before",
     )
     @classmethod
     def normalize_channel(cls, v):
-
+        if v is None:
+            return None
         if isinstance(v, str):
             v = v.strip().lower()
-
+            if not v:
+                raise ValueError("channel cannot be empty or whitespace")
         return v
 
     @field_validator("message")
     @classmethod
     def validate_message(cls, v: str):
-
         return validate_meaningful_text(
             v,
             "Message",
-            1,
+            5,
             5000,
             required=True,
         )
 
     @model_validator(mode="after")
     def sync_communication_type(self):
+        if self.communication_type is None and self.channel is None:
+            raise ValueError("Either channel or communication_type is required")
+
+        if (
+            self.communication_type is not None
+            and self.channel is not None
+            and self.communication_type != self.channel.upper()
+        ):
+            raise ValueError("channel and communication_type must match")
 
         if (
             self.communication_type is None
             and self.channel is not None
         ):
-            self.communication_type = (
-                self.channel.upper()
-            )
+            self.communication_type = self.channel.upper()
 
         if (
             self.channel is None
             and self.communication_type is not None
         ):
-            self.channel = (
-                self.communication_type.lower()
-            )
+            self.channel = self.communication_type.lower()
 
         return self
 
@@ -2345,7 +2388,6 @@ class CommunicationResponse(BaseModel):
 
     @model_validator(mode="after")
     def sync_channel_and_status(self):
-
         if (
             not self.channel
             and self.communication_type
@@ -2370,44 +2412,92 @@ class CommunicationResponse(BaseModel):
         ):
             self.delivery_status = self.status
 
-        if (
-            not self.sent_at
-            and self.created_at
-        ):
+        self.sent_at = _to_ist_datetime(self.sent_at)
+        self.created_at = _to_ist_datetime(self.created_at)
+
+        if not self.sent_at and self.created_at:
             self.sent_at = self.created_at
+        if not self.created_at and self.sent_at:
+            self.created_at = self.sent_at
 
         return self
 
 class ReferralCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    customer_id: Optional[int] = Field(
-        default=None,
-        gt=0
+    customer_id: StrictInt = Field(
+        gt=0,
+        description="Referrer customer ID must be a positive integer",
     )
 
-    referred_customer_id: Optional[int] = Field(
+    referred_customer_id: Optional[StrictInt] = Field(
         default=None,
-        gt=0
+        gt=0,
+        description="Optional referred customer ID (positive integer)",
     )
 
     referral_code: Optional[str] = Field(
         default=None,
+        min_length=4,
         max_length=50,
-        description="Optional custom referral code. If not provided, one is automatically generated."
+        description=(
+            "Optional referral code (4-50 chars, alphanumeric/hyphen/underscore). "
+            "When referring a customer, this must be an existing unused referral code owned by customer_id; "
+            "when omitted, an official referral code is auto-generated."
+        ),
     )
+
+    @field_validator("referral_code", mode="before")
+    @classmethod
+    def validate_referral_code(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+
+        if not isinstance(v, str):
+            raise ValueError("Referral code must be a string")
+
+        v = v.strip()
+        if not v:
+            raise ValueError("Referral code cannot be empty or whitespace")
+
+        v_upper = v.upper()
+        if len(v_upper) < 4 or len(v_upper) > 50:
+            raise ValueError("Referral code must be between 4 and 50 characters")
+
+        disallowed = CUSTOMER_DISALLOWED_TEXT_PLACEHOLDERS | {
+            "invalid", "fake", "nil", "blank", "empty", "demo", "example", "referral", "code", "abcd", "abc123"
+        }
+        if v.lower() in disallowed or re.sub(r"[^a-z0-9]", "", v.lower()) in disallowed:
+            raise ValueError(f"Referral code cannot be placeholder '{v}'")
+
+        if not re.fullmatch(r"^[A-Z0-9_-]{4,50}$", v_upper):
+            raise ValueError(
+                "Referral code contains invalid characters (only letters, numbers, hyphens, and underscores allowed)"
+            )
+
+        if v_upper.startswith(("-", "_")) or v_upper.endswith(("-", "_")):
+            raise ValueError("Referral code must start and end with a letter or number")
+
+        if re.search(r"[-_]{2,}", v_upper):
+            raise ValueError("Referral code cannot contain consecutive hyphens or underscores")
+
+        if not any(c.isalpha() for c in v_upper):
+            raise ValueError("Referral code must contain at least one alphabetic character")
+
+        alnum_chars = [c for c in v_upper if c.isalnum()]
+        if len(set(alnum_chars)) < 2:
+            raise ValueError(f"Referral code cannot consist of repetitive characters '{v}'")
+
+        return v_upper
 
     @model_validator(mode="after")
     def validate_referral(self):
-
         if (
             self.customer_id is not None
             and self.referred_customer_id is not None
-            and self.customer_id
-            == self.referred_customer_id
+            and self.customer_id == self.referred_customer_id
         ):
-            raise ValueError(
-                "Customer cannot refer themselves"
-            )
+            raise ValueError("Customer cannot refer themselves")
 
         return self
 
@@ -2428,10 +2518,12 @@ class ReferralResponse(BaseModel):
     updated_at: Optional[datetime] = None
 
 class CustomerNoteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    customer_id: Optional[int] = Field(
+    customer_id: Optional[StrictInt] = Field(
         default=None,
-        gt=0
+        gt=0,
+        description="Customer ID must be a positive integer (not a string)",
     )
 
     note: str = Field(
@@ -2572,7 +2664,7 @@ class CampaignSendRequest(BaseModel):
 
     message: Optional[str] = Field(
         default=None,
-        min_length=1,
+        min_length=5,
         max_length=5000,
     )
 
@@ -2630,10 +2722,12 @@ class CampaignSendRequest(BaseModel):
     )
     @classmethod
     def normalize_channel(cls, v):
-
+        if v is None:
+            return None
         if isinstance(v, str):
             v = v.strip().lower()
-
+            if not v:
+                raise ValueError("channel cannot be empty or whitespace")
         return v
 
     @field_validator("message")
@@ -2649,13 +2743,19 @@ class CampaignSendRequest(BaseModel):
         return validate_meaningful_text(
             v,
             "Message",
-            1,
+            5,
             5000,
             required=True,
         )
 
     @model_validator(mode="after")
     def sync_campaign_channel_and_type(self):
+        if (
+            self.communication_type is not None
+            and self.channel is not None
+            and self.communication_type != self.channel.upper()
+        ):
+            raise ValueError("channel and communication_type must match")
 
         if (
             self.communication_type is None
@@ -2797,27 +2897,85 @@ class CreditLimitUpdateRequest(BaseModel):
     )
 
 
+ALLOWED_CUSTOMER_PAYMENT_METHODS = {"cash", "upi", "card", "bank_transfer"}
+
+
 class CustomerPaymentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     amount: Decimal = Field(
         ...,
         gt=Decimal("0.00"),
         le=Decimal("99999999.99"),
-        description="Payment amount to credit against dues",
+        decimal_places=2,
+        description="Payment amount to credit against dues (numeric positive value)",
     )
     payment_method: str = Field(
         default="cash",
-        description="Payment method: cash, upi, card, bank_transfer",
+        min_length=1,
+        max_length=30,
+        description="Payment method: cash, upi, card, bank_transfer (cannot be empty or whitespace)",
     )
     reference_no: Optional[str] = Field(
         default=None,
+        min_length=3,
         max_length=100,
         description="Transaction or payment reference number",
     )
     notes: Optional[str] = Field(
         default=None,
+        min_length=3,
         max_length=500,
         description="Payment remarks or invoice reference",
     )
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def validate_amount_strict(cls, v: Any) -> Decimal:
+        return _parse_strict_amount(v)
+
+    @field_validator("payment_method", mode="before")
+    @classmethod
+    def validate_payment_method(cls, v: Any) -> str:
+        if v is None:
+            raise ValueError("Payment method cannot be null")
+        if not isinstance(v, str):
+            raise ValueError("Payment method must be a string")
+        v_clean = v.strip().lower()
+        if not v_clean:
+            raise ValueError("Payment method cannot be empty or whitespace")
+        if v_clean not in ALLOWED_CUSTOMER_PAYMENT_METHODS:
+            raise ValueError(
+                "Invalid payment method. Allowed: cash, upi, card, bank_transfer"
+            )
+        return v_clean
+
+    @field_validator("reference_no", mode="before")
+    @classmethod
+    def validate_reference_no(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Reference number must be a string")
+        v_clean = v.strip()
+        if not v_clean:
+            raise ValueError("Reference number cannot be empty or whitespace")
+        if len(v_clean) < 3 or len(v_clean) > 100:
+            raise ValueError("Reference number must be between 3 and 100 characters")
+        if v_clean.lower() in {"string", "null", "none", "undefined", "test", "dummy", "sample"}:
+            raise ValueError(f"Reference number cannot be placeholder '{v_clean}'")
+        if not re.fullmatch(r"^[A-Za-z0-9_-]{3,100}$", v_clean):
+            raise ValueError(
+                "Reference number contains invalid characters (only letters, numbers, hyphens, and underscores allowed)"
+            )
+        return v_clean
+
+    @field_validator("notes")
+    @classmethod
+    def validate_notes(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return validate_meaningful_text(v, "Notes", 3, 500, required=True)
 
 
 class CustomerLedgerEntryResponse(BaseModel):

@@ -926,6 +926,138 @@ def test_referrals_endpoint_no_500(tenant_a, tenant_b):
     assert cross_ref.status_code == 404
 
 
+def test_referral_code_validation_and_redemption(tenant_a, tenant_b):
+    headers_a, _ = tenant_a
+    headers_b, _ = tenant_b
+
+    cust1 = create_test_customer(headers_a, name="Ref Owner")
+    cust2 = create_test_customer(headers_a, name="Ref Friend One")
+    cust3 = create_test_customer(headers_a, name="Ref Friend Two")
+    cust_b1 = create_test_customer(headers_b, name="Tenant B Owner")
+
+    # 1. Fake / non-existent referral code passed while referring -> 422 (no free bonus!)
+    fake_ref = client.post(
+        "/api/v1/customers/referrals",
+        json={
+            "customer_id": cust1["id"],
+            "referred_customer_id": cust2["id"],
+            "referral_code": "CHUKICHA999",
+        },
+        headers=headers_a,
+    )
+    assert fake_ref.status_code == 422, fake_ref.text
+
+    # 2. Invalid format / placeholder referral codes -> 422
+    for bad_code in ("", "   ", "test", "string", "invalid", "12345", "AAAA", "AB", "BAD@123", "-REF123", "REF__123"):
+        bad_resp = client.post(
+            "/api/v1/customers/referrals",
+            json={"customer_id": cust1["id"], "referral_code": bad_code},
+            headers=headers_a,
+        )
+        assert bad_resp.status_code == 422, f"Expected 422 for code={bad_code!r}, got {bad_resp.status_code}"
+
+    # 3. Missing / strict invalid customer_id or referred_customer_id -> 422
+    assert client.post("/api/v1/customers/referrals", json={}, headers=headers_a).status_code == 422
+    assert client.post(
+        "/api/v1/customers/referrals",
+        json={"customer_id": str(cust1["id"])},
+        headers=headers_a,
+    ).status_code == 422
+    assert client.post(
+        "/api/v1/customers/referrals",
+        json={"customer_id": cust1["id"], "referred_customer_id": str(cust2["id"])},
+        headers=headers_a,
+    ).status_code == 422
+
+    # 4. Generate a valid custom invite code (no referred_customer_id -> reward_amount == 0)
+    invite_code = f"SAVE-{uuid.uuid4().hex[:6].upper()}"
+    gen_resp = client.post(
+        "/api/v1/customers/referrals",
+        json={"customer_id": cust1["id"], "referral_code": invite_code.lower()},
+        headers=headers_a,
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    gen_data = gen_resp.json()
+    assert gen_data["referral_code"] == invite_code
+    assert gen_data["reward_amount"] == 0
+    assert gen_data["referred_customer_id"] is None
+
+    # 5. Cross-tenant code cannot be redeemed in tenant_a -> 422
+    tb_code = f"TBCODE-{uuid.uuid4().hex[:6].upper()}"
+    tb_gen = client.post(
+        "/api/v1/customers/referrals",
+        json={"customer_id": cust_b1["id"], "referral_code": tb_code},
+        headers=headers_b,
+    )
+    assert tb_gen.status_code == 200, tb_gen.text
+    assert client.post(
+        "/api/v1/customers/referrals",
+        json={
+            "customer_id": cust1["id"],
+            "referred_customer_id": cust2["id"],
+            "referral_code": tb_code,
+        },
+        headers=headers_a,
+    ).status_code == 422
+
+    # 6. Referrer mismatch: cust3 owns code, cust1 tries to claim with it -> 422
+    c3_code = f"C3CODE-{uuid.uuid4().hex[:6].upper()}"
+    assert client.post(
+        "/api/v1/customers/referrals",
+        json={"customer_id": cust3["id"], "referral_code": c3_code},
+        headers=headers_a,
+    ).status_code == 200
+    assert client.post(
+        "/api/v1/customers/referrals",
+        json={
+            "customer_id": cust1["id"],
+            "referred_customer_id": cust2["id"],
+            "referral_code": c3_code,
+        },
+        headers=headers_a,
+    ).status_code == 422
+
+    # 7. Valid invite code redeemed by cust2 -> 200 and reward_amount == 100
+    redeem_resp = client.post(
+        "/api/v1/customers/referrals",
+        json={
+            "customer_id": cust1["id"],
+            "referred_customer_id": cust2["id"],
+            "referral_code": invite_code,
+        },
+        headers=headers_a,
+    )
+    assert redeem_resp.status_code == 200, redeem_resp.text
+    redeem_data = redeem_resp.json()
+    assert redeem_data["referral_code"] == invite_code
+    assert redeem_data["referred_customer_id"] == cust2["id"]
+    assert redeem_data["reward_amount"] == 100
+
+    # 8. Already-used invite code cannot be reused for cust3 -> 409
+    reuse_resp = client.post(
+        "/api/v1/customers/referrals",
+        json={
+            "customer_id": cust1["id"],
+            "referred_customer_id": cust3["id"],
+            "referral_code": invite_code,
+        },
+        headers=headers_a,
+    )
+    assert reuse_resp.status_code == 409, reuse_resp.text
+
+    # 9. Already-referred customer (cust2) cannot be referred again by cust3 -> 409
+    double_referred = client.post(
+        "/api/v1/customers/referrals",
+        json={
+            "customer_id": cust3["id"],
+            "referred_customer_id": cust2["id"],
+            "referral_code": c3_code,
+        },
+        headers=headers_a,
+    )
+    assert double_referred.status_code == 409, double_referred.text
+
+
 def test_customer_notes_and_created_by(tenant_a, tenant_b):
     headers_a, user_a = tenant_a
     headers_b, _ = tenant_b
@@ -948,6 +1080,21 @@ def test_customer_notes_and_created_by(tenant_a, tenant_b):
     assert client.post(
         "/api/v1/customers/notes",
         json={"customer_id": cust["id"]},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Customer ID validation on create note: reject strings ("1", "abc"), booleans, float, null, missing, <= 0
+    for bad_cid in (str(cust["id"]), "1", "abc", True, False, 1.5, 0, -1, None):
+        cid_resp = client.post(
+            "/api/v1/customers/notes",
+            json={"customer_id": bad_cid, "note": "Valid customer follow-up note."},
+            headers=headers_a,
+        )
+        assert cid_resp.status_code == 422, f"Expected 422 for customer_id={bad_cid!r}, got {cid_resp.status_code}"
+
+    assert client.post(
+        "/api/v1/customers/notes",
+        json={"note": "Valid customer follow-up note."},
         headers=headers_a,
     ).status_code == 422
 
@@ -1056,6 +1203,57 @@ def test_export_directory_parameters(tenant_a):
     assert client.get("/api/v1/customers/export-directory", params={"status": "all", "format": "csv"}, headers=headers).status_code == 422
     assert client.get("/api/v1/customers/export-directory", params={"status": "all", "format": "word"}, headers=headers).status_code == 422
     assert client.get("/api/v1/customers/export-directory", params={"status": "all", "format": "xlsx"}, headers=headers).status_code == 422
+
+    # Preview mode must return inline visual PNG preview for BOTH excel and pdf
+    for fmt in ("excel", "pdf"):
+        prev_resp = client.get(
+            "/api/v1/customers/export-directory",
+            params={"status": "all", "format": fmt, "mode": "preview"},
+            headers=headers,
+        )
+        assert prev_resp.status_code == 200, prev_resp.text
+        assert prev_resp.headers["content-type"] == "image/png"
+        assert "inline" in prev_resp.headers.get("content-disposition", "")
+        assert prev_resp.headers.get("x-document-preview-type") == "Visual-PNG-Preview"
+        assert prev_resp.content.startswith(b"\x89PNG")
+
+    # Download mode returns file attachment
+    dl_excel = client.get(
+        "/api/v1/customers/export-directory",
+        params={"status": "all", "format": "excel", "mode": "download"},
+        headers=headers,
+    )
+    assert dl_excel.status_code == 200
+    assert dl_excel.headers["content-type"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert "attachment" in dl_excel.headers.get("content-disposition", "")
+
+    dl_pdf = client.get(
+        "/api/v1/customers/export-directory",
+        params={"status": "all", "format": "pdf", "mode": "download"},
+        headers=headers,
+    )
+    assert dl_pdf.status_code == 200
+    assert dl_pdf.headers["content-type"] == "application/pdf"
+    assert "attachment" in dl_pdf.headers.get("content-disposition", "")
+
+    # Preview mode with populated customers returns PNG preview
+    create_test_customer(headers, name="Preview Export Customer")
+    pop_prev = client.get(
+        "/api/v1/customers/export-directory",
+        params={"status": "active", "format": "excel", "mode": "preview"},
+        headers=headers,
+    )
+    assert pop_prev.status_code == 200
+    assert pop_prev.headers["content-type"] == "image/png"
+    assert pop_prev.content.startswith(b"\x89PNG")
+
+    # Invalid mode values rejected with 422
+    for bad_mode in ("", "   ", "view", "inline", "PREVIEW", "abc"):
+        assert client.get(
+            "/api/v1/customers/export-directory",
+            params={"status": "all", "format": "excel", "mode": bad_mode},
+            headers=headers,
+        ).status_code == 422
 
 
 def test_update_customer_validation(tenant_a, tenant_b):
@@ -1619,6 +1817,36 @@ def test_loyalty_earn_reason_validation(tenant_a):
         )
         assert res_good.status_code == 200, f"Failed for good reason: {good_reason}"
         assert res_good.json()["reason"] == good_reason
+
+    # Redeem loyalty: reject empty, whitespace (" "), numeric-only, symbols, placeholder reasons, and string IDs/points
+    for bad_reason in ["", " ", "   ", "12345", "@@@@", "-------", "string", "aaaa", "<script>alert(1)</script>"]:
+        res_bad_redeem = client.post(
+            "/api/v1/customers/loyalty/redeem",
+            json={"customer_id": cust["id"], "points": 1, "reason": bad_reason},
+            headers=headers,
+        )
+        assert res_bad_redeem.status_code == 422, f"Redeem must reject bad reason={bad_reason!r}, got {res_bad_redeem.status_code}"
+
+    assert client.post(
+        "/api/v1/customers/loyalty/redeem",
+        json={"customer_id": str(cust["id"]), "points": 1, "reason": "Discount redemption"},
+        headers=headers,
+    ).status_code == 422
+
+    assert client.post(
+        "/api/v1/customers/loyalty/redeem",
+        json={"customer_id": cust["id"], "points": "1", "reason": "Discount redemption"},
+        headers=headers,
+    ).status_code == 422
+
+    # Valid redeem reason succeeds
+    res_good_redeem = client.post(
+        "/api/v1/customers/loyalty/redeem",
+        json={"customer_id": cust["id"], "points": 10, "reason": "  Discount on invoice purchase  "},
+        headers=headers,
+    )
+    assert res_good_redeem.status_code == 200, res_good_redeem.text
+    assert res_good_redeem.json()["reason"] == "Discount on invoice purchase"
 
 
 def test_loyalty_four_apis_stats_list_update_delete_and_validation(tenant_a, tenant_b):
@@ -2647,6 +2875,238 @@ def test_customer_address_district_state_mismatch_blocked(tenant_a):
     )
     assert resp_kolhapur_karnataka.status_code == 422, f"Expected 422, got {resp_kolhapur_karnataka.status_code}: {resp_kolhapur_karnataka.text}"
     assert "does not match GSTIN state 'Karnataka'" in str(resp_kolhapur_karnataka.json())
+
+
+def test_customer_ledger_payment_method_and_field_validation(tenant_a):
+    headers_a, _ = tenant_a
+    cust = create_test_customer(headers_a, name="Ledger Payment Cust", credit_limit=5000)
+
+    # Empty, whitespace, null, placeholder, or unsupported payment_method -> 422
+    for bad_method in ("", " ", "   ", None, "string", "crypto", "cheque", "123", 123, True):
+        bad_resp = client.post(
+            f"/api/v1/customers/{cust['id']}/ledger/payment",
+            json={
+                "amount": 100,
+                "payment_method": bad_method,
+                "reference_no": "REF-PAY-001",
+                "notes": "Payment test note",
+            },
+            headers=headers_a,
+        )
+        assert bad_resp.status_code == 422, f"Must reject payment_method={bad_method!r}, got {bad_resp.status_code}"
+
+    # String/invalid amount, empty reference_no, or empty notes -> 422
+    assert client.post(
+        f"/api/v1/customers/{cust['id']}/ledger/payment",
+        json={"amount": "100", "payment_method": "cash"},
+        headers=headers_a,
+    ).status_code == 422
+    assert client.post(
+        f"/api/v1/customers/{cust['id']}/ledger/payment",
+        json={"amount": 100, "payment_method": "cash", "reference_no": "   "},
+        headers=headers_a,
+    ).status_code == 422
+    assert client.post(
+        f"/api/v1/customers/{cust['id']}/ledger/payment",
+        json={"amount": 100, "payment_method": "cash", "notes": "   "},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Valid case-insensitive / trimmed payment methods succeed (201)
+    for good_method in ("cash", "UPI", "  card  ", "bank_transfer"):
+        ok_resp = client.post(
+            f"/api/v1/customers/{cust['id']}/ledger/payment",
+            json={
+                "amount": 50,
+                "payment_method": good_method,
+                "reference_no": f"PAY-{uuid.uuid4().hex[:6].upper()}",
+                "notes": "Settling customer dues",
+            },
+            headers=headers_a,
+        )
+        assert ok_resp.status_code == 201, f"Expected 201 for {good_method!r}, got {ok_resp.status_code}: {ok_resp.text}"
+
+
+def test_customer_ledger_pdf_future_and_invalid_dates_rejected(tenant_a):
+    from datetime import datetime, timezone
+
+    headers_a, _ = tenant_a
+    cust = create_test_customer(headers_a, name="Ledger Date Cust", credit_limit=2000)
+
+    today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    past_date = (today_ist - timedelta(days=5)).isoformat()
+    today_str = today_ist.isoformat()
+    future_date = (today_ist + timedelta(days=10)).isoformat()
+
+    # Future to_date rejected with 422 on both PDF and JSON ledger endpoints
+    assert client.get(
+        f"/api/v1/customers/{cust['id']}/ledger/pdf",
+        params={"from_date": past_date, "to_date": future_date},
+        headers=headers_a,
+    ).status_code == 422
+
+    assert client.get(
+        f"/api/v1/customers/{cust['id']}/ledger",
+        params={"from_date": past_date, "to_date": future_date},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Future from_date rejected with 422
+    assert client.get(
+        f"/api/v1/customers/{cust['id']}/ledger/pdf",
+        params={"from_date": future_date},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Reversed range (from_date > to_date) rejected with 422
+    assert client.get(
+        f"/api/v1/customers/{cust['id']}/ledger/pdf",
+        params={"from_date": today_str, "to_date": past_date},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Valid past..today range succeeds (200 %PDF)
+    ok_pdf = client.get(
+        f"/api/v1/customers/{cust['id']}/ledger/pdf",
+        params={"from_date": past_date, "to_date": today_str},
+        headers=headers_a,
+    )
+    assert ok_pdf.status_code == 200, ok_pdf.text
+    assert ok_pdf.headers["content-type"] == "application/pdf"
+    assert ok_pdf.content.startswith(b"%PDF")
+
+
+def test_birthdays_customer_id_connectivity_and_latest_ordering(tenant_a, tenant_b):
+    from datetime import datetime, timezone
+
+    headers_a, _ = tenant_a
+    headers_b, _ = tenant_b
+    today_d = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    try:
+        bday_today = today_d.replace(year=today_d.year - 25).isoformat()
+    except ValueError:
+        bday_today = today_d.replace(year=today_d.year - 25, day=28).isoformat()
+
+    cust_old = create_test_customer(headers_a, name="Older Birthday", birthday=bday_today)
+    cust_new = create_test_customer(headers_a, name="Latest Birthday", birthday=bday_today)
+    cust_no_bday = create_test_customer(headers_a, name="No Birthday Cust")
+    cust_other_bday = create_test_customer(headers_a, name="Jan Birthday", birthday="1995-01-15")
+
+    # Default response orders latest matching customer first
+    resp_default = client.get("/api/v1/customers/birthdays", headers=headers_a)
+    assert resp_default.status_code == 200
+    ids = [c["id"] for c in resp_default.json()]
+    assert ids.index(cust_new["id"]) < ids.index(cust_old["id"])
+
+    # Filter by specific customer_id returns that customer regardless of today's date
+    resp_cid = client.get(f"/api/v1/customers/birthdays?customer_id={cust_other_bday['id']}", headers=headers_a)
+    assert resp_cid.status_code == 200
+    assert len(resp_cid.json()) == 1
+    assert resp_cid.json()[0]["id"] == cust_other_bday["id"]
+
+    # Customer without birthday returns structured message
+    resp_none = client.get(f"/api/v1/customers/birthdays?customer_id={cust_no_bday['id']}", headers=headers_a)
+    assert resp_none.status_code == 200
+    assert resp_none.json()["data"] == []
+
+    # Invalid / cross-tenant customer_id rejected
+    assert client.get("/api/v1/customers/birthdays?customer_id=0", headers=headers_a).status_code == 422
+    assert client.get("/api/v1/customers/birthdays?customer_id=999999", headers=headers_a).status_code == 404
+    assert client.get(f"/api/v1/customers/birthdays?customer_id={cust_new['id']}", headers=headers_b).status_code == 404
+
+
+def test_sms_notification_validations_and_valid_timestamps(tenant_a):
+    headers_a, _ = tenant_a
+    active_cust = create_test_customer(headers_a, name="SMS Valid Cust")
+    inactive_cust = create_test_customer(headers_a, name="SMS Inactive Cust")
+    client.delete(f"/api/v1/customers/{inactive_cust['id']}", headers=headers_a)
+
+    # 1-char message rejected -> 422
+    assert client.post(
+        "/api/v1/customers/notifications/sms",
+        json={"customer_id": active_cust["id"], "communication_type": "SMS", "message": "s"},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Whitespace channel rejected -> 422
+    assert client.post(
+        "/api/v1/customers/notifications/sms",
+        json={"customer_id": active_cust["id"], "channel": " ", "communication_type": "SMS", "message": "Hello customer!"},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Inactive customer rejected -> 422
+    assert client.post(
+        "/api/v1/customers/notifications/sms",
+        json={"customer_id": inactive_cust["id"], "communication_type": "SMS", "message": "Valid message body"},
+        headers=headers_a,
+    ).status_code == 422
+
+    # Valid SMS returns non-null created_at and IST offset sent_at
+    ok_resp = client.post(
+        "/api/v1/customers/notifications/sms",
+        json={"customer_id": active_cust["id"], "channel": "sms", "communication_type": "SMS", "message": "Your points were redeemed"},
+        headers=headers_a,
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    body = ok_resp.json()
+    assert body["created_at"] is not None
+    assert body["sent_at"] is not None
+    assert "+05:30" in body["sent_at"]
+    assert "+05:30" in body["created_at"]
+
+
+def test_send_ledger_pdf_rejects_inactive_and_missing_email(tenant_a):
+    headers_a, _ = tenant_a
+    inactive_cust = create_test_customer(headers_a, name="Inactive Ledger Cust")
+    client.delete(f"/api/v1/customers/{inactive_cust['id']}", headers=headers_a)
+
+    assert client.post(
+        f"/api/v1/customers/{inactive_cust['id']}/send-ledger-pdf?channel=WHATSAPP",
+        headers=headers_a,
+    ).status_code == 422
+
+    no_email_cust = create_test_customer(headers_a, name="No Email Ledger Cust", email=None)
+    assert client.post(
+        f"/api/v1/customers/{no_email_cust['id']}/send-ledger-pdf?channel=EMAIL",
+        headers=headers_a,
+    ).status_code == 422
+
+
+def test_customer_analytics_date_validations_and_top_customers(tenant_a):
+    from datetime import datetime, timezone
+
+    headers_a, _ = tenant_a
+    today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    past_date = (today_ist - timedelta(days=7)).isoformat()
+    today_str = today_ist.isoformat()
+    future_date = (today_ist + timedelta(days=10)).isoformat()
+    too_old_date = "1990-01-01"
+
+    endpoints = [
+        "/api/v1/customers/customer-analytics/top-customers",
+        "/api/v1/customers/customer-analytics/retention",
+        "/api/v1/customers/customer-analytics/lifetime-value",
+        "/api/v1/customers/customer-analytics/loyalty-report",
+    ]
+    for ep in endpoints:
+        assert client.get(ep, params={"from_date": future_date}, headers=headers_a).status_code == 422
+        assert client.get(ep, params={"to_date": future_date}, headers=headers_a).status_code == 422
+        assert client.get(ep, params={"from_date": too_old_date}, headers=headers_a).status_code == 422
+        assert client.get(ep, params={"from_date": today_str, "to_date": past_date}, headers=headers_a).status_code == 422
+        assert client.get(ep, params={"from_date": past_date, "to_date": today_str}, headers=headers_a).status_code == 200
+
+    # Non-date top-customers returns populated customer_id, customer_name, order_count
+    cust = create_test_customer(headers_a, name="Analytics Top Cust")
+    res_no_dates = client.get("/api/v1/customers/customer-analytics/top-customers?limit=45", headers=headers_a)
+    assert res_no_dates.status_code == 200
+    rows = res_no_dates.json()
+    matched = [r for r in rows if r["customer_id"] == cust["id"]]
+    assert len(matched) == 1
+    assert matched[0]["customer_name"] == "Analytics Top Cust"
+    assert matched[0]["order_count"] == 0
+
+
 
 
 

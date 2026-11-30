@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 import re
 from typing import Optional, Union, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -243,27 +243,35 @@ IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
     summary="Birthday Customers",
     description=(
         "Retrieves customers celebrating birthdays for wishes. "
-        "If neither `month` nor `day` is provided, defaults to today's IST date. "
+        "Optionally pass `customer_id` to retrieve a specific customer's birthday record. "
+        "If neither `customer_id`, `month`, nor `day` is provided, defaults to today's IST date "
+        "ordered with the latest customer entry first. "
         "Provide `month` alone (1-12) for the full month's birthdays, or both `month` and `day` "
         "for a specific calendar date. Passing `day` without `month` is rejected (422)."
     ),
 )
 def birthday_customers(
-    month: Optional[int] = Query(None, ge=1, le=12, description="Month (1-12). Optional; defaults to today's IST date when omitted with day."),
+    customer_id: Optional[int] = Query(
+        None,
+        gt=0,
+        description="Optional customer ID to check/retrieve a specific customer's birthday.",
+    ),
+    month: Optional[int] = Query(None, ge=1, le=12, description="Month (1-12). Optional; defaults to today's IST date when omitted with day and customer_id."),
     day: Optional[int] = Query(None, ge=1, le=31, description="Day of month (1-31). Requires `month` to be provided."),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
-    if month is None and day is None:
+    if day is not None and month is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Month is required when day is provided",
+        )
+
+    if customer_id is None and month is None and day is None:
         today_ist = datetime.now(IST_TIMEZONE).date()
         target_month = today_ist.month
         target_day = today_ist.day
     else:
-        if day is not None and month is None:
-            raise HTTPException(
-                status_code=422,
-                detail="Month is required when day is provided",
-            )
         target_month = month
         target_day = day
 
@@ -271,6 +279,7 @@ def birthday_customers(
         tenant_id=user.tenant_id,
         month=target_month,
         day=target_day,
+        customer_id=customer_id,
     )
 
 
@@ -395,7 +404,8 @@ def get_notes_by_customer_id(
     description=(
         "Exports the tenant customer directory filtered by status ('all', 'active', 'inactive') "
         "as either an analytical Excel workbook (.xlsx) or a branded PDF document (.pdf). "
-        "Features customer contact details, loyalty points, and account status. "
+        "When `mode='preview'`, returns an inline visual PNG preview (`image/png`) rendered for Swagger UI / browser "
+        "for both 'excel' and 'pdf' formats. Features customer contact details, loyalty points, and account status. "
         "Requires 'customers:read' permission."
     ),
     responses={
@@ -403,8 +413,12 @@ def get_notes_by_customer_id(
             "content": {
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {},
                 "application/pdf": {},
+                "image/png": {
+                    "schema": {"type": "string", "format": "binary"},
+                    "description": "Visual document PNG preview for Swagger UI / browser",
+                },
             },
-            "description": "Exported Customer Directory file stream (Excel or PDF).",
+            "description": "Exported Customer Directory file stream (Excel, PDF, or inline PNG preview).",
         }
     },
 )
@@ -417,11 +431,29 @@ def export_directory(
         ...,
         description="Export format (required: 'excel', 'pdf')"
     ),
-    mode: Literal["download", "preview"] = Query(default="download", description="Delivery mode: 'download' (attachment) or 'preview' (visual preview)"),
+    mode: Literal["download", "preview"] = Query(
+        default="download",
+        description="Delivery mode: 'download' (attachment) or 'preview' (visual PNG preview in Swagger UI / browser)",
+    ),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db)
 ):
     service = CustomerService(db)
+
+    if mode == "preview":
+        png_bytes = service.export_directory_preview_png(
+            tenant_id=user.tenant_id,
+            status=status.value,
+            format=format.value,
+        )
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={
+                "Content-Disposition": "inline; filename=customer_directory.png",
+                "X-Document-Preview-Type": "Visual-PNG-Preview",
+            },
+        )
 
     file = service.export_directory(
         tenant_id=user.tenant_id,
