@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from fastapi.exceptions import RequestValidationError
 from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
 from app.utils.location_verifier import verify_address_city_match
+from app.utils.india_districts import validate_state_district_match
 from app.models.inventory import Inventory, StockMovement
 from app.models.order import Order
 from app.models.pos_shift import POSShift
@@ -100,6 +101,7 @@ class StoreService:
                     term in (store.name or "").lower()
                     or term in (store.code or "").lower()
                     or term in (store.city or "").lower()
+                    or term in (store.district or "").lower()
                 )
                 if not matches:
                     return []
@@ -165,6 +167,47 @@ class StoreService:
                             }
                         ]
                     )
+
+        # Validate effective state-district consistency for partial updates
+        has_state_update = "state" in update_data
+        has_district_update = "district" in update_data
+
+        if has_state_update or has_district_update:
+            effective_state = update_data.get("state", store.state)
+            effective_district = update_data.get("district", store.district)
+
+            if effective_state and effective_district:
+                try:
+                    canonical_district = validate_state_district_match(
+                        effective_state,
+                        effective_district,
+                    )
+                    if has_district_update:
+                        update_data["district"] = canonical_district
+                except ValueError as exc:
+                    loc_field = "district" if has_district_update else "state"
+                    raise RequestValidationError(
+                        [
+                            {
+                                "type": "value_error",
+                                "loc": ("body", loc_field),
+                                "msg": str(exc),
+                                "input": getattr(data, loc_field),
+                            }
+                        ]
+                    )
+            elif not effective_state and effective_district:
+                loc_field = "district" if has_district_update else "state"
+                raise RequestValidationError(
+                    [
+                        {
+                            "type": "value_error",
+                            "loc": ("body", loc_field),
+                            "msg": "State is required when district is provided",
+                            "input": getattr(data, loc_field),
+                        }
+                    ]
+                )
 
         if "code" in update_data:
             existing = self.repo.get_by_code(update_data["code"], tenant_id)

@@ -136,6 +136,12 @@ def get_store(
     summary="Update Store Details",
     description="Update store attributes. Quota verification applies when reactivating an inactive store.",
 )
+@router.put(
+    "/{store_id}",
+    response_model=StoreResponse,
+    summary="Update Store Details",
+    description="Update store attributes. Quota verification applies when reactivating an inactive store.",
+)
 def update_store(
     store_id: Annotated[
         int,
