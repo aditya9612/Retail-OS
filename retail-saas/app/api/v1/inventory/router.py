@@ -6,11 +6,13 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user, require_operational_write, require_permission
 from app.models.user import User
+from app.schemas.common import ListWithCountsResponse
 from app.schemas.inventory import (
     BulkInventoryAdjustmentRequest,
     BulkInventoryAdjustmentResponse,
     ExpiryEmptyResponse,
     InventoryAdjustmentRequest,
+    InventoryCounts,
     InventoryDashboardResponse,
     InventoryEmptyResponse,
     InventoryGroupedResponse,
@@ -32,7 +34,7 @@ from app.services.inventory_service import InventoryService
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
-@router.get("", response_model=Union[list[InventoryResponse], InventoryGroupedResponse, InventoryEmptyResponse])
+@router.get("", response_model=Union[ListWithCountsResponse[InventoryResponse, InventoryCounts], InventoryGroupedResponse])
 def list_inventory(
     store_id: Optional[int] = Query(None, gt=0, description="Optional Store ID filter"),
     product_id: Optional[int] = Query(None, gt=0, description="Optional Product ID filter"),
@@ -48,10 +50,12 @@ def list_inventory(
         False,
         description="When true, returns status-wise grouped lists (in_stock, low_stock, out_of_stock) with counts",
     ),
+    page: Optional[int] = Query(None, ge=1, description="Optional page number"),
+    page_size: Optional[int] = Query(None, ge=1, le=100, description="Optional items per page"),
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
-    return InventoryService(db).list_inventory(
+    return InventoryService(db).list_inventory_with_counts(
         tenant_id=user.tenant_id,
         store_id=store_id,
         product_id=product_id,
@@ -61,6 +65,8 @@ def list_inventory(
         low_stock_only=low_stock_only,
         stock_status=stock_status,
         group_by_status=group_by_status,
+        page=page,
+        page_size=page_size,
     )
 
 

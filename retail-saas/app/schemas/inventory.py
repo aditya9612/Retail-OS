@@ -53,11 +53,11 @@ class InventoryResponse(BaseModel):
     store_id: int
     product_id: int
     supplier_id: Optional[int] = None
-    quantity: int
-    min_stock_level: int = 0
-    max_stock_level: int = 0
-    reorder_point: int = 0
-    low_stock_threshold: int = 10
+    quantity: int = Field(default=0, ge=0)
+    min_stock_level: int = Field(default=0, ge=0)
+    max_stock_level: int = Field(default=0, ge=0)
+    reorder_point: int = Field(default=0, ge=0)
+    low_stock_threshold: int = Field(default=10, ge=0)
     stock_status: str = "in_stock"
     stock_status_label: str = "In Stock"
     availability_label: str = "Available"
@@ -68,8 +68,8 @@ class InventoryResponse(BaseModel):
     product_sku: Optional[str] = None
     store_name: Optional[str] = None
     supplier_name: Optional[str] = None
-    cost_price: Optional[Decimal] = None
-    selling_price: Optional[Decimal] = None
+    cost_price: Optional[Decimal] = Field(default=None, ge=Decimal("0.00"), examples=[Decimal("100.00")])
+    selling_price: Optional[Decimal] = Field(default=None, ge=Decimal("0.00"), examples=[Decimal("150.00")])
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -541,6 +541,15 @@ class BulkAdjustmentProcessedItem(BaseModel):
     difference: int
     movement_type: Optional[str] = None
     movement_reference: Optional[str] = None
+
+
+class InventoryCounts(BaseModel):
+    """Inventory summary counts for list view display."""
+
+    total: int = 0
+    in_stock: int = 0
+    low_stock: int = 0
+    out_of_stock: int = 0
 
 
 class BulkInventoryAdjustmentResponse(BaseModel):

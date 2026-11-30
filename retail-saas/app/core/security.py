@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.exceptions import ForbiddenException, UnauthorizedException
+from app.core.exceptions import AppException, ForbiddenException, NotFoundException, UnauthorizedException
 from app.core.redis_client import get_redis
 from app.core.tenant import (
     set_current_store_id,
@@ -185,13 +185,15 @@ def is_token_blacklisted(
     if not jti:
         return False
 
-    redis = get_redis()
-
-    return bool(
-        redis.exists(
-            f"auth:blacklist:{jti}"
+    try:
+        redis = get_redis()
+        return bool(
+            redis.exists(
+                f"auth:blacklist:{jti}"
+            )
         )
-    )
+    except Exception:
+        return False
 
 
 def blacklist_token(
@@ -215,13 +217,15 @@ def blacklist_token(
     if ttl <= 0:
         return
 
-    redis = get_redis()
-
-    redis.setex(
-        f"auth:blacklist:{jti}",
-        ttl,
-        "1",
-    )
+    try:
+        redis = get_redis()
+        redis.setex(
+            f"auth:blacklist:{jti}",
+            ttl,
+            "1",
+        )
+    except Exception:
+        pass
 
 
 def get_current_user(
@@ -262,6 +266,9 @@ def get_current_user(
 
     if not user_id:
         raise UnauthorizedException()
+
+    if str(payload.get("role", "")).lower() == "customer":
+        raise ForbiddenException("Customer tokens cannot access staff endpoints")
 
     try:
         user_id = int(user_id)
@@ -407,6 +414,22 @@ def get_current_super_admin(
     return super_admin
 
 
+def has_permission(perms: list[str] | tuple[str, ...] | None, required: str) -> bool:
+    """Check whether a role permission list satisfies a required permission code."""
+    if not perms:
+        return False
+    if "*" in perms or required in perms:
+        return True
+    if ":" not in required:
+        return False
+    module, action = required.split(":", 1)
+    if action in ("create", "update", "delete") and f"{module}:write" in perms:
+        return True
+    if action == "write" and any(f"{module}:{op}" in perms for op in ("create", "update", "delete")):
+        return True
+    return False
+
+
 def require_permission(*permissions: str):
     def checker(
         user: User = Depends(get_current_user),
@@ -421,14 +444,8 @@ def require_permission(*permissions: str):
             return user
 
         for p in permissions:
-            if p in perms:
+            if has_permission(perms, p):
                 return user
-            # Backward compatibility: if user has broad "module:write" and endpoint requires "module:create", "module:update", or "module:delete"
-            parts = p.split(":")
-            if len(parts) == 2 and parts[1] in ("create", "update", "delete"):
-                broad_write = f"{parts[0]}:write"
-                if broad_write in perms:
-                    return user
 
         # Backward compatibility for existing owner and admin roles in DB
         if user.role and user.role.name in ["admin", "owner"] and any(
@@ -532,9 +549,106 @@ def get_current_customer(
     if is_token_blacklisted(token):
         raise UnauthorizedException("Token has been revoked")
 
-    role = payload.get("role")
+    role = str(payload.get("role", "")).lower()
     if role != "customer":
-        raise ForbiddenException("Access restricted to customers")
+        admin_user = get_current_user(request=request, credentials=credentials, db=db)
+        if not is_tenant_wide_authorized(admin_user, db):
+            raise ForbiddenException("Access restricted to customers")
+
+        req_customer_id: Optional[int] = None
+        if request is not None:
+            raw_cid = request.query_params.get("customer_id") or request.headers.get("X-Customer-Id")
+            if raw_cid is not None and str(raw_cid).strip() != "":
+                try:
+                    req_customer_id = int(str(raw_cid).strip())
+                    if req_customer_id <= 0:
+                        raise ValueError("Invalid customer_id")
+                except (TypeError, ValueError) as exc:
+                    raise AppException("Invalid customer_id") from exc
+
+        if req_customer_id is not None:
+            customer = (
+                db.query(Customer)
+                .filter(
+                    Customer.id == req_customer_id,
+                    Customer.tenant_id == admin_user.tenant_id,
+                    Customer.status == "active",
+                )
+                .first()
+            )
+            if not customer:
+                raise NotFoundException(f"Active customer {req_customer_id} not found")
+            return customer
+
+        customer = None
+        if admin_user.phone:
+            customer = (
+                db.query(Customer)
+                .filter(
+                    Customer.phone == admin_user.phone,
+                    Customer.tenant_id == admin_user.tenant_id,
+                    Customer.status == "active",
+                )
+                .first()
+            )
+        if not customer and admin_user.email:
+            customer = (
+                db.query(Customer)
+                .filter(
+                    Customer.email == admin_user.email,
+                    Customer.tenant_id == admin_user.tenant_id,
+                    Customer.status == "active",
+                )
+                .first()
+            )
+        if not customer:
+            customer = (
+                db.query(Customer)
+                .filter(
+                    Customer.tenant_id == admin_user.tenant_id,
+                    Customer.status == "active",
+                )
+                .order_by(Customer.id.asc())
+                .first()
+            )
+        if not customer:
+            candidate_phone = admin_user.phone or f"98{((admin_user.id * 123457) % 80000000 + 10203040):08d}"
+            existing_phone = (
+                db.query(Customer.id)
+                .filter(
+                    Customer.tenant_id == admin_user.tenant_id,
+                    Customer.phone == candidate_phone,
+                )
+                .first()
+            )
+            if existing_phone:
+                candidate_phone = f"9{secrets.randbelow(900000000) + 100000000}"
+
+            candidate_email = admin_user.email
+            if candidate_email:
+                existing_email = (
+                    db.query(Customer.id)
+                    .filter(
+                        Customer.tenant_id == admin_user.tenant_id,
+                        Customer.email == candidate_email,
+                    )
+                    .first()
+                )
+                if existing_email:
+                    candidate_email = None
+
+            customer = Customer(
+                tenant_id=admin_user.tenant_id,
+                name=admin_user.full_name or "Admin Preview Customer",
+                email=candidate_email,
+                phone=candidate_phone,
+                status="active",
+            )
+            db.add(customer)
+            db.commit()
+            db.refresh(customer)
+
+        return customer
 
     customer_id = payload.get("customer_id") or payload.get("sub")
     tenant_id = payload.get("tenant_id")
@@ -556,6 +670,32 @@ def get_current_customer(
         )
         .first()
     )
+
+    if not customer:
+        phone = payload.get("phone")
+        if phone:
+            customer = (
+                db.query(Customer)
+                .filter(
+                    Customer.phone == phone,
+                    Customer.tenant_id == tenant_id,
+                    Customer.status == "active",
+                )
+                .first()
+            )
+        if not customer:
+            from app.models.user import User
+            user_rec = db.query(User).filter(User.id == customer_id, User.tenant_id == tenant_id).first()
+            if user_rec and user_rec.phone:
+                customer = (
+                    db.query(Customer)
+                    .filter(
+                        Customer.phone == user_rec.phone,
+                        Customer.tenant_id == tenant_id,
+                        Customer.status == "active",
+                    )
+                    .first()
+                )
 
     if not customer:
         raise UnauthorizedException("Customer account not found or inactive")

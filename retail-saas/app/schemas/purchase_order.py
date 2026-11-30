@@ -328,7 +328,7 @@ class PurchaseOrderCreate(BaseModel):
         description="Shipping / Freight charges applied to purchase order",
     )
 
-    items: list[PurchaseOrderItemCreate]
+    items: list[PurchaseOrderItemCreate] = Field(..., min_length=1, max_length=500, description="List of purchase order items (1 to 500)")
 
     @field_validator("invoice_number")
     @classmethod
@@ -714,6 +714,17 @@ class PurchaseOrderResponse(BaseModel):
         return self
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class PurchaseOrderCounts(BaseModel):
+    """Purchase order status summary counts for list view display."""
+
+    total: int = 0
+    draft: int = 0
+    approved: int = 0
+    partially_received: int = 0
+    received: int = 0
+    cancelled: int = 0
 
 
 class PurchaseOrderStatsResponse(BaseModel):

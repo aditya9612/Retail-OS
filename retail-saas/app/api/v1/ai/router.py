@@ -185,9 +185,9 @@ def chat_query(
     description=(
         "Processes natural spoken voice queries via microphone (speech text or raw audio) using Gemini 3.5 Flash-Lite "
         "and returns spoken speech_text ready for immediate speaker playback.\n\n"
-        "👉 **मायक्रोफोन वापरून बोलण्यासाठी (Live Microphone UI):** "
-        "थेट मायक्रोफोन बटण दाबून बोलण्यासाठी आमचे रिअल-टाईम व्हॉईस पोर्टल उघडा: "
-        "[http://127.0.0.1:8000/voice-assistant](/voice-assistant) किंवा `/api/v1/ai/voice-assistant`."
+        "**Live Microphone UI:** "
+        "Open the real-time voice portal to speak directly using the microphone button: "
+        "[http://127.0.0.1:8000/voice-assistant](/voice-assistant) or `/api/v1/ai/voice-assistant`."
     ),
 )
 @router.post(

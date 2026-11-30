@@ -4,7 +4,7 @@ from enum import Enum
 import re
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.utils.validators import (
     MAJOR_INDIAN_CITIES_STATE_MAP,
@@ -133,6 +133,17 @@ class DeliveryResponse(BaseModel):
             return 0
 
 
+class DeliveryCounts(BaseModel):
+    """Delivery status summary counts for list view display."""
+
+    total: int = 0
+    pending: int = 0
+    assigned: int = 0
+    out_for_delivery: int = 0
+    delivered: int = 0
+    cancelled: int = 0
+
+
 class DeliveryListResponse(BaseModel):
     success: bool = True
     message: str = "Deliveries retrieved successfully"
@@ -141,6 +152,7 @@ class DeliveryListResponse(BaseModel):
     page: Optional[int] = None
     page_size: Optional[int] = None
     total_pages: Optional[int] = None
+    counts: DeliveryCounts = Field(default_factory=DeliveryCounts)
 
 
 class SingleDeliveryResponse(BaseModel):
@@ -747,7 +759,7 @@ class DeliveryZoneCreate(BaseModel):
     description: Optional[str] = Field(default=None, description="Zone description (optional)")
     city: Optional[str] = Field(default=None, description="Optional city name")
     state: Optional[str] = Field(default=None, description="Optional state name")
-    pincodes: list[str] = Field(default_factory=list, description="List of 6-digit postal pincodes")
+    pincodes: list[str] = Field(default_factory=list, max_length=500, description="List of 6-digit postal pincodes (max 500)")
     is_active: bool = Field(default=True, description="Active status")
 
     @field_validator("name", mode="before")
@@ -816,7 +828,7 @@ class DeliveryZoneUpdate(BaseModel):
     description: Optional[str] = Field(default=None, description="Optional description up to 255 characters")
     city: Optional[str] = Field(default=None, description="Optional city name")
     state: Optional[str] = Field(default=None, description="Optional state name")
-    pincodes: Optional[list[str]] = Field(default=None, description="List of 6-digit postal pincodes")
+    pincodes: Optional[list[str]] = Field(default=None, max_length=500, description="List of 6-digit postal pincodes (max 500)")
     is_active: Optional[bool] = Field(default=None, description="Active status")
 
     @field_validator("name", mode="before")
@@ -905,8 +917,8 @@ class DeliveryPartnerCreate(BaseModel):
     name: str = Field(..., description="Partner name between 2 and 100 characters")
     code: str = Field(..., description="Unique partner code (alphanumeric, underscores, hyphens)")
     description: str = Field(..., description="Meaningful description (required)")
-    contact_email: Optional[str] = Field(default=None, description="Optional contact email")
-    contact_phone: Optional[str] = Field(default=None, description="Optional contact phone")
+    contact_email: Optional[EmailStr] = Field(default=None, description="Optional contact email")
+    contact_phone: Optional[str] = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91)?[6-9]\d{9}$", description="Optional contact phone")
     api_key: Optional[str] = Field(default=None, description="Optional API key for carrier integration")
     api_secret: Optional[str] = Field(default=None, description="Optional API secret for carrier integration")
     tracking_url_template: Optional[str] = Field(default=None, description="Optional tracking URL template")
@@ -981,8 +993,8 @@ class DeliveryPartnerUpdate(BaseModel):
     name: Optional[str] = Field(default=None, description="Partner name between 2 and 100 characters")
     code: Optional[str] = Field(default=None, description="Unique partner code")
     description: Optional[str] = Field(default=None, description="Optional description up to 255 characters")
-    contact_email: Optional[str] = Field(default=None, description="Optional contact email")
-    contact_phone: Optional[str] = Field(default=None, description="Optional contact phone")
+    contact_email: Optional[EmailStr] = Field(default=None, description="Optional contact email")
+    contact_phone: Optional[str] = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91)?[6-9]\d{9}$", description="Optional contact phone")
     api_key: Optional[str] = Field(default=None, description="Optional API key")
     api_secret: Optional[str] = Field(default=None, description="Optional API secret")
     tracking_url_template: Optional[str] = Field(default=None, description="Optional tracking URL template")

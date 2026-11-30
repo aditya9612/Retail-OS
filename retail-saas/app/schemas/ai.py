@@ -137,8 +137,8 @@ class AIVoiceQueryRequest(BaseModel):
         from_attributes=True,
         json_schema_extra={
             "example": {
-                "query": "आजचा एकूण गल्ला किती झाला?",
-                "language": "mr-IN"
+                "query": "What are today's total sales?",
+                "language": "en-IN",
             }
         }
     )
@@ -157,11 +157,11 @@ class AIVoiceQueryResponse(BaseModel):
         from_attributes=True,
         json_schema_extra={
             "example": {
-                "query": "आजचा एकूण गल्ला किती झाला?",
+                "query": "What are today's total sales?",
                 "intent": "today_sales",
-                "answer": "💸 **आजचा गल्ला व विक्री अहवाल:**\n\n• आजचा एकूण गल्ला: **₹0.00**\n• एकूण पूर्ण झालेल्या ऑर्डर्स: **0 ऑर्डर्स**",
-                "speech_text": "आजचा एकूण गल्ला शून्य रुपये झाला असून एकूण शून्य ऑर्डर्स पूर्ण झाल्या आहेत.",
-                "language": "mr-IN",
+                "answer": "Today's Sales & Collection Report:\n\n- Total sales today: Rs. 0.00\n- Completed orders: 0 orders",
+                "speech_text": "Today's total sales are zero rupees with zero completed orders.",
+                "language": "en-IN",
                 "data": {
                     "sales_amount": 0.0,
                     "order_count": 0

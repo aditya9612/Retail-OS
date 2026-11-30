@@ -7,18 +7,33 @@ from barcode.codex import Code128
 from barcode.writer import ImageWriter
 
 
+def calculate_ean13_check_digit(base12: str) -> int:
+    s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base12[:12]))
+    return (10 - (s % 10)) % 10
+
+
+def is_valid_ean13(barcode: str) -> bool:
+    if not barcode or not isinstance(barcode, str):
+        return False
+    b = barcode.strip()
+    if not b.isdigit() or len(b) != 13 or not b.startswith("890"):
+        return False
+    return int(b[12]) == calculate_ean13_check_digit(b[:12])
+
+
 def generate_barcode(sku: str) -> str:
     digest = hashlib.sha256(sku.encode()).hexdigest()
-    numeric = "".join(str(int(c, 16) % 10) for c in digest[:12])
-    return numeric
+    numeric9 = "".join(str(int(c, 16) % 10) for c in digest[:9])
+    base12 = f"890{numeric9}"
+    check = calculate_ean13_check_digit(base12)
+    return f"{base12}{check}"
 
 
 def generate_ean13_barcode(tenant_id: int = 1) -> str:
     t_part = f"{tenant_id % 1000:03d}"
     r_part = f"{random.randint(100000, 999999)}"
     base = f"890{t_part}{r_part}"[:12]
-    s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base))
-    check = (10 - (s % 10)) % 10
+    check = calculate_ean13_check_digit(base)
     return f"{base}{check}"
 
 

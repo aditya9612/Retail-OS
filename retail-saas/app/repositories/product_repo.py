@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.inventory import Inventory
@@ -23,6 +23,7 @@ class ProductRepository:
             self.db.query(Product)
             .options(
                 selectinload(Product.images),
+                selectinload(Product.variant_list),
                 joinedload(Product.category),
             )
             .filter(
@@ -61,6 +62,7 @@ class ProductRepository:
             self.db.query(Product)
             .options(
                 selectinload(Product.images),
+                selectinload(Product.variant_list),
                 joinedload(Product.category),
             )
             .filter(
@@ -86,6 +88,7 @@ class ProductRepository:
                 self.db.query(Product)
                 .options(
                     selectinload(Product.images),
+                    selectinload(Product.variant_list),
                     joinedload(Product.category),
                 )
                 .filter(
@@ -97,52 +100,109 @@ class ProductRepository:
 
         return None
 
+    def _build_search_query(
+        self,
+        tenant_id: int,
+        query: str,
+        include_inactive: bool = True,
+    ):
+        q = query.strip()
+        conditions = [
+            Product.name.ilike(f"%{q}%"),
+            Product.sku.ilike(f"%{q}%"),
+            Product.brand.ilike(f"%{q}%"),
+            Product.barcode.ilike(f"%{q}%"),
+            Product.variant_list.any(ProductVariant.barcode.ilike(f"%{q}%")),
+            Product.variant_list.any(ProductVariant.sku.ilike(f"%{q}%")),
+        ]
+
+        if q.isdigit():
+            # Prefix or exact match for HSN code to avoid matching irrelevant codes
+            conditions.append(Product.hsn_code.like(f"{q}%"))
+        else:
+            conditions.append(Product.hsn_code.ilike(f"%{q}%"))
+
+        query_obj = (
+            self.db.query(Product)
+            .options(
+                selectinload(Product.images),
+                selectinload(Product.variant_list),
+                joinedload(Product.category),
+            )
+            .filter(
+                Product.tenant_id == tenant_id,
+                or_(*conditions),
+            )
+        )
+
+        if not include_inactive:
+            from datetime import date
+            today = date.today()
+            query_obj = query_obj.filter(
+                Product.is_active.is_(True),
+                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
+            )
+
+        return (
+            query_obj
+            .distinct()
+        )
+
     def search_products(
         self,
         tenant_id: int,
         query: str,
         skip: int = 0,
         limit: int = 20,
+        include_inactive: bool = True,
     ) -> List[Product]:
-        q = query.strip()
-        conditions = [
-            Product.name.ilike(f"%{q}%"),
-            Product.sku.ilike(f"%{q}%"),
-        ]
-
-        if q.isdigit():
-            conditions.append(Product.barcode.ilike(f"%{q}%"))
-            # Prefix or exact match for HSN code to avoid matching irrelevant codes
-            conditions.append(Product.hsn_code.like(f"{q}%"))
-        else:
-            conditions.append(Product.barcode.ilike(f"%{q}%"))
-            conditions.append(Product.brand.ilike(f"%{q}%"))
-
-        from datetime import date
-        today = date.today()
         return (
-            self.db.query(Product)
-            .options(
-                selectinload(Product.images),
-                joinedload(Product.category),
-            )
-            .filter(
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
-                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
-                or_(*conditions),
-            )
-            .distinct()
+            self._build_search_query(tenant_id, query, include_inactive=include_inactive)
             .offset(skip)
             .limit(limit)
             .all()
         )
 
-    def list_products(
+    def search_products_with_meta(
         self,
         tenant_id: int,
+        query: str,
         skip: int = 0,
         limit: int = 20,
+        include_inactive: bool = True,
+    ) -> Tuple[List[Product], int, dict[str, int]]:
+        q_obj = self._build_search_query(tenant_id, query, include_inactive=include_inactive)
+        total = q_obj.count()
+        items = q_obj.offset(skip).limit(limit).all()
+        counts = self.get_product_counts(tenant_id)
+        return items, total, counts
+
+    def get_product_counts(self, tenant_id: int) -> dict[str, int]:
+        """Return tenant-level product status and stock status counts in one query."""
+        row = (
+            self.db.query(
+                func.count(Product.id).label("total"),
+                func.count(case((Product.is_active.is_(True), 1))).label("active"),
+                func.count(case((Product.is_active.is_(False), 1))).label("inactive"),
+                func.count(case((func.lower(Product.stock_status) == "in_stock", 1))).label("in_stock"),
+                func.count(case((func.lower(Product.stock_status) == "out_of_stock", 1))).label("out_of_stock"),
+                func.count(case((func.lower(Product.stock_status) == "low_stock", 1))).label("low_stock"),
+            )
+            .filter(Product.tenant_id == tenant_id)
+            .one()
+        )
+        return {
+            "total": int(row.total or 0),
+            "active": int(row.active or 0),
+            "inactive": int(row.inactive or 0),
+            "in_stock": int(row.in_stock or 0),
+            "out_of_stock": int(row.out_of_stock or 0),
+            "low_stock": int(row.low_stock or 0),
+        }
+
+    def _build_list_products_query(
+        self,
+        tenant_id: int,
         include_inactive: bool = False,
         category_id: Optional[int] = None,
         brand: Optional[str] = None,
@@ -150,7 +210,8 @@ class ProductRepository:
         min_price: Optional[Decimal] = None,
         max_price: Optional[Decimal] = None,
         sort_by: Optional[str] = None,
-    ) -> List[Product]:
+        search: Optional[str] = None,
+    ):
         query = (
             self.db.query(Product)
             .options(
@@ -167,6 +228,18 @@ class ProductRepository:
                 Product.is_active.is_(True),
                 or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
             )
+
+        if search and search.strip():
+            s = search.strip()
+            search_conditions = [
+                Product.name.ilike(f"%{s}%"),
+                Product.sku.ilike(f"%{s}%"),
+                Product.barcode.ilike(f"%{s}%"),
+                Product.brand.ilike(f"%{s}%"),
+            ]
+            if s.isdigit():
+                search_conditions.append(Product.hsn_code.like(f"{s}%"))
+            query = query.filter(or_(*search_conditions))
 
         if category_id is not None:
             query = query.filter(Product.category_id == category_id)
@@ -196,12 +269,68 @@ class ProductRepository:
         else:
             query = query.order_by(Product.id.desc())
 
+        return query
+
+    def list_products(
+        self,
+        tenant_id: int,
+        skip: int = 0,
+        limit: int = 20,
+        include_inactive: bool = False,
+        category_id: Optional[int] = None,
+        brand: Optional[str] = None,
+        stock_status: Optional[str] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
+        sort_by: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> List[Product]:
         return (
-            query
+            self._build_list_products_query(
+                tenant_id=tenant_id,
+                include_inactive=include_inactive,
+                category_id=category_id,
+                brand=brand,
+                stock_status=stock_status,
+                min_price=min_price,
+                max_price=max_price,
+                sort_by=sort_by,
+                search=search,
+            )
             .offset(skip)
             .limit(limit)
             .all()
         )
+
+    def list_products_with_meta(
+        self,
+        tenant_id: int,
+        skip: int = 0,
+        limit: int = 20,
+        include_inactive: bool = False,
+        category_id: Optional[int] = None,
+        brand: Optional[str] = None,
+        stock_status: Optional[str] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
+        sort_by: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> Tuple[List[Product], int, dict[str, int]]:
+        q_obj = self._build_list_products_query(
+            tenant_id=tenant_id,
+            include_inactive=include_inactive,
+            category_id=category_id,
+            brand=brand,
+            stock_status=stock_status,
+            min_price=min_price,
+            max_price=max_price,
+            sort_by=sort_by,
+            search=search,
+        )
+        total = q_obj.count()
+        items = q_obj.offset(skip).limit(limit).all()
+        counts = self.get_product_counts(tenant_id)
+        return items, total, counts
 
     def list_low_stock(
         self,
@@ -294,14 +423,30 @@ class ProductRepository:
         return direct_exp + batch_exp
 
     def has_transactions(self, product_id: int) -> bool:
-        """Check if product has any sales, purchase, or transfer records preventing hard delete."""
+        """Check if product has any sales, purchase, stock movements, or order records preventing hard delete."""
         from app.models.sale import SaleItem
         from app.models.invoice_item import InvoiceItem
         from app.models.purchase_order import PurchaseOrderItem
         from app.models.store_transfer_item import StoreTransferItem
         from app.models.grn import GRNItem
+        from app.models.inventory import StockMovement
+        from app.models.order_item import OrderItem
+        from app.models.invoice_item_return import InvoiceItemReturn
+        from app.models.order_return import OrderReturnItem
+        from app.models.purchase_order_return import PurchaseOrderReturnItem
 
-        for model in (SaleItem, InvoiceItem, PurchaseOrderItem, StoreTransferItem, GRNItem):
+        for model in (
+            SaleItem,
+            InvoiceItem,
+            PurchaseOrderItem,
+            StoreTransferItem,
+            GRNItem,
+            StockMovement,
+            OrderItem,
+            InvoiceItemReturn,
+            OrderReturnItem,
+            PurchaseOrderReturnItem,
+        ):
             try:
                 if self.db.query(model.id).filter(model.product_id == product_id).first() is not None:
                     return True
@@ -367,11 +512,13 @@ class ProductRepository:
             elif stock <= alert:
                 low_stock_count += 1
 
-        # 4. Expiring soon (within 30 days)
-        cutoff_date = date.today() + timedelta(days=30)
+        # 4. Expiring soon (within 30 days, including expiring today)
+        today = date.today()
+        cutoff_date = today + timedelta(days=30)
         expiring_soon_count = base_query.filter(
             Product.is_active.is_(True),
             Product.expiry_date.isnot(None),
+            Product.expiry_date >= today,
             Product.expiry_date <= cutoff_date,
         ).count()
 

@@ -5,25 +5,33 @@ import os
 from typing import Any, List, Optional
 
 from fastapi import HTTPException, status
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictException, NotFoundException
 from app.models.category import Category
+from app.models.inventory import Inventory
 from app.models.product import Product
+from app.models.product_variant import ProductVariant
 from app.models.saas_plan_entitlement import EntitlementDimension
 from app.models.store import Store
 from app.repositories.product_repo import ProductRepository
+from app.schemas.inventory import StockInRequest
 from app.schemas.product import (
     ProductCreate,
     ProductLowStockResponse,
     ProductUpdate,
 )
+from app.schemas.product_variant import ProductVariantCreate
+from app.services.inventory_service import InventoryService
 from app.services.saas_entitlement_service import SaaSEntitlementService
 from app.utils.barcode_generator import (
     generate_barcode_image,
     generate_ean13_barcode,
     generate_thermal_sticker_image,
 )
+from app.utils.gst_engine import resolve_gst_rate
 
 
 class ProductService:
@@ -31,11 +39,54 @@ class ProductService:
         self.db = db
         self.repo = ProductRepository(db)
 
+    def _enrich_product_metadata(
+        self,
+        product: Product,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> Product:
+        try:
+            product.effective_gst_rate = resolve_gst_rate(self.db, tenant_id, product)
+        except Exception:
+            product.effective_gst_rate = Decimal(str(getattr(product, "tax_rate", Decimal("0.00")) or Decimal("0.00")))
+
+        if store_id is not None:
+            stock_sum = (
+                self.db.query(func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000")))
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.product_id == product.id,
+                )
+                .scalar()
+            )
+            product.available_stock = Decimal(str(stock_sum or Decimal("0.0000")))
+        else:
+            product.available_stock = None
+        return product
+
     def create_product(
         self,
         tenant_id: int,
         data: ProductCreate,
+        user_store_id: Optional[int] = None,
     ) -> Product:
+        name_val = str(data.name).strip() if data.name else ""
+        if not name_val or len(name_val) < 2:
+            raise ConflictException("Product name must be at least 2 characters")
+        if sum(c.isalpha() for c in name_val) < 2:
+            raise ConflictException("Product name must contain at least 2 letters")
+        if name_val.lower() in {
+            "string", "null", "none", "undefined", "test", "sample", "temp",
+            "n/a", "na", "product", "dummy", "item", "untitled", "asdf", "qwerty"
+        }:
+            raise ConflictException(f"Invalid product name: '{name_val}' is a placeholder")
+
+        if data.selling_price < Decimal("0.01"):
+            raise ConflictException("Selling price must be at least 0.01")
+        if data.selling_price.as_tuple().exponent < -2:
+            raise ConflictException("Selling price cannot have more than 2 decimal places")
+
         sku = data.sku.strip().upper()
         barcode = data.barcode.strip() if data.barcode else None
 
@@ -65,9 +116,22 @@ class ProductService:
                     "Barcode must contain digits only"
                 )
 
-            if len(barcode) < 8 or len(barcode) > 50:
+            if len(barcode) != 13:
                 raise ConflictException(
-                    "Barcode must contain between 8 and 50 digits"
+                    f"Barcode must contain exactly 13 numeric digits (got {len(barcode)})"
+                )
+
+            if not barcode.startswith("890"):
+                raise ConflictException(
+                    "Barcode must start with '890' (EAN-13 India country code)"
+                )
+
+            base = barcode[:12]
+            s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base))
+            expected_check = (10 - (s % 10)) % 10
+            if int(barcode[12]) != expected_check:
+                raise ConflictException(
+                    f"Invalid EAN-13 check digit: expected {expected_check}, got {barcode[12]}"
                 )
 
             if len(set(barcode)) == 1:
@@ -146,6 +210,29 @@ class ProductService:
         )
 
         product_data = data.model_dump()
+        store_id = product_data.pop("store_id", None)
+        opening_stock = product_data.pop("opening_stock", None)
+        raw_variants = product_data.pop("variants", None)
+
+        effective_store_id: Optional[int] = None
+        if store_id is not None:
+            store = (
+                self.db.query(Store)
+                .filter(
+                    Store.id == store_id,
+                    Store.tenant_id == tenant_id,
+                    Store.is_active.is_(True),
+                )
+                .first()
+            )
+            if not store:
+                raise NotFoundException(f"Store with ID {store_id} not found or inactive")
+            effective_store_id = store.id
+        elif opening_stock is not None and opening_stock > 0:
+            if user_store_id is not None:
+                effective_store_id = user_store_id
+            else:
+                raise ConflictException("store_id is required when opening_stock is provided")
 
         product_data["sku"] = sku
         product_data["barcode"] = barcode
@@ -157,15 +244,86 @@ class ProductService:
 
         product = self.repo.create(product)
 
-        self.db.commit()
-        self.db.refresh(product)
+        # Persist variants in product_variants table when supplied on product creation
+        if raw_variants is not None:
+            if not isinstance(raw_variants, list):
+                raise ConflictException("variants must be a JSON array of variant objects")
+            seen_variant_skus: set[str] = {sku}
+            seen_variant_barcodes: set[str] = {barcode} if barcode else set()
+            for idx, v_raw in enumerate(raw_variants):
+                try:
+                    v_schema = ProductVariantCreate.model_validate(v_raw)
+                except Exception as exc:
+                    raise ConflictException(f"Invalid variant at index {idx}: {exc}") from exc
 
-        return self.repo.get_by_id(product.id, tenant_id) or product
+                v_sku = v_schema.sku.strip().upper()
+                if v_sku in seen_variant_skus or self.repo.is_sku_taken(v_sku, tenant_id):
+                    raise ConflictException(f"Variant SKU '{v_sku}' already exists")
+                seen_variant_skus.add(v_sku)
+
+                v_barcode = v_schema.barcode.strip() if v_schema.barcode else None
+                if not v_barcode and v_schema.auto_generate_barcode:
+                    for _ in range(10):
+                        cand = generate_ean13_barcode(tenant_id)
+                        if cand not in seen_variant_barcodes and not self.repo.is_barcode_taken(cand, tenant_id):
+                            v_barcode = cand
+                            break
+                if v_barcode:
+                    if v_barcode in seen_variant_barcodes or self.repo.is_barcode_taken(v_barcode, tenant_id):
+                        raise ConflictException(f"Variant barcode '{v_barcode}' already exists")
+                    seen_variant_barcodes.add(v_barcode)
+
+                variant = ProductVariant(
+                    tenant_id=tenant_id,
+                    product_id=product.id,
+                    variant_name=v_schema.variant_name,
+                    sku=v_sku,
+                    barcode=v_barcode,
+                    size=v_schema.size,
+                    color=v_schema.color,
+                    attributes=v_schema.attributes,
+                    selling_price=v_schema.selling_price,
+                    cost_price=v_schema.cost_price,
+                    is_active=v_schema.is_active,
+                )
+                self.db.add(variant)
+            self.db.flush()
+            product._variants = None
+
+        # Seed opening store stock (and batch record if applicable) atomically
+        if opening_stock is not None and opening_stock > 0 and effective_store_id is not None:
+            stock_in_kwargs: dict[str, Any] = {
+                "store_id": effective_store_id,
+                "product_id": product.id,
+                "quantity": opening_stock,
+                "notes": f"Opening stock on product creation ({product.sku})",
+            }
+            if product.batch_number:
+                stock_in_kwargs["batch_number"] = product.batch_number
+            elif product.track_batch:
+                stock_in_kwargs["batch_number"] = f"OPEN-{product.sku[:20]}"
+            if product.expiry_date and product.expiry_date > date.today():
+                stock_in_kwargs["expiry_date"] = product.expiry_date
+            if product.cost_price and product.cost_price >= Decimal("1.00"):
+                stock_in_kwargs["unit_cost"] = product.cost_price
+
+            InventoryService(self.db).stock_in(
+                tenant_id=tenant_id,
+                data=StockInRequest(**stock_in_kwargs),
+                commit=False,
+            )
+
+        self.db.commit()
+        self.db.expire(product)
+
+        loaded = self.repo.get_by_id(product.id, tenant_id) or product
+        return self._enrich_product_metadata(loaded, tenant_id, store_id=effective_store_id)
 
     def get_product(
         self,
         tenant_id: int,
         product_id: int,
+        store_id: Optional[int] = None,
     ) -> Product:
         if product_id <= 0:
             raise NotFoundException(
@@ -182,12 +340,13 @@ class ProductService:
                 "Product not found"
             )
 
-        return product
+        return self._enrich_product_metadata(product, tenant_id, store_id=store_id)
 
     def get_by_barcode(
         self,
         tenant_id: int,
         barcode: str,
+        store_id: Optional[int] = None,
     ) -> Product:
         barcode = barcode.strip()
 
@@ -221,7 +380,7 @@ class ProductService:
                 "Product not found for barcode"
             )
 
-        return product
+        return self._enrich_product_metadata(product, tenant_id, store_id=store_id)
 
     def search_products(
         self,
@@ -229,6 +388,7 @@ class ProductService:
         query: str,
         page: int = 1,
         page_size: int = 20,
+        include_inactive: bool = True,
     ) -> list[Product]:
         if page <= 0:
             raise ConflictException(
@@ -247,11 +407,6 @@ class ProductService:
                 "Search query cannot be empty"
             )
 
-        if len(query) < 2:
-            raise ConflictException(
-                "Search query must contain at least 2 characters"
-            )
-
         skip = (page - 1) * page_size
 
         products = self.repo.search_products(
@@ -259,6 +414,7 @@ class ProductService:
             query,
             skip,
             page_size,
+            include_inactive=include_inactive,
         )
         return products or []
     def list_products(
@@ -273,6 +429,7 @@ class ProductService:
         min_price: Optional[Decimal] = None,
         max_price: Optional[Decimal] = None,
         sort_by: Optional[str] = None,
+        search: Optional[str] = None,
     ) -> list[Product]:
         if page <= 0:
             raise ConflictException(
@@ -297,7 +454,85 @@ class ProductService:
             min_price=min_price,
             max_price=max_price,
             sort_by=sort_by,
+            search=search,
         )
+
+    def search_products_with_counts(
+        self,
+        tenant_id: int,
+        query: str,
+        page: int = 1,
+        page_size: int = 20,
+        include_inactive: bool = True,
+    ) -> dict:
+        from app.utils.pagination import compute_total_pages
+        if page <= 0:
+            raise ConflictException("Page must be greater than 0")
+        if page_size <= 0 or page_size > 100:
+            raise ConflictException("Page size must be between 1 and 100")
+        query = query.strip()
+        if not query:
+            raise ConflictException("Search query cannot be empty")
+
+        skip = (page - 1) * page_size
+        items, total, counts = self.repo.search_products_with_meta(
+            tenant_id, query, skip, page_size, include_inactive=include_inactive
+        )
+        return {
+            "success": True,
+            "message": "Products retrieved successfully" if items else "No products found",
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
+            "counts": counts,
+        }
+
+    def list_products_with_counts(
+        self,
+        tenant_id: int,
+        page: int = 1,
+        page_size: int = 20,
+        include_inactive: bool = False,
+        category_id: Optional[int] = None,
+        brand: Optional[str] = None,
+        stock_status: Optional[str] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
+        sort_by: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> dict:
+        from app.utils.pagination import compute_total_pages
+        if page <= 0:
+            raise ConflictException("Page must be greater than 0")
+        if page_size <= 0 or page_size > 100:
+            raise ConflictException("Page size must be between 1 and 100")
+
+        skip = (page - 1) * page_size
+        items, total, counts = self.repo.list_products_with_meta(
+            tenant_id=tenant_id,
+            skip=skip,
+            limit=page_size,
+            include_inactive=include_inactive,
+            category_id=category_id,
+            brand=brand,
+            stock_status=stock_status,
+            min_price=min_price,
+            max_price=max_price,
+            sort_by=sort_by,
+            search=search,
+        )
+        return {
+            "success": True,
+            "message": "Products retrieved successfully" if items else "No products found",
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
+            "counts": counts,
+        }
 
     def update_product(
         self,
@@ -364,9 +599,22 @@ class ProductService:
                         "Barcode must contain digits only"
                     )
 
-                if len(barcode) < 8 or len(barcode) > 50:
+                if len(barcode) != 13:
                     raise ConflictException(
-                        "Barcode must contain between 8 and 50 digits"
+                        f"Barcode must contain exactly 13 numeric digits (got {len(barcode)})"
+                    )
+
+                if not barcode.startswith("890"):
+                    raise ConflictException(
+                        "Barcode must start with '890' (EAN-13 India country code)"
+                    )
+
+                base = barcode[:12]
+                s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base))
+                expected_check = (10 - (s % 10)) % 10
+                if int(barcode[12]) != expected_check:
+                    raise ConflictException(
+                        f"Invalid EAN-13 check digit: expected {expected_check}, got {barcode[12]}"
                     )
 
                 if len(set(barcode)) == 1:
@@ -554,7 +802,7 @@ class ProductService:
         if self.repo.has_transactions(product.id):
             raise HTTPException(
                 status_code=400,
-                detail="Cannot delete product with existing sales, purchase, or transfer records. Deactivate it instead.",
+                detail="Cannot delete product with existing sales, purchase, inventory movements, or order records. Please deactivate it instead.",
             )
 
         # Delete image files on disk
@@ -567,7 +815,14 @@ class ProductService:
                 except Exception:
                     pass
 
-        self.repo.delete(product)
+        try:
+            self.repo.delete(product)
+        except IntegrityError:
+            self.db.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot delete product with existing sales, purchase, inventory movements, or order records. Please deactivate it instead.",
+            )
 
     def get_barcode_image(
         self,
@@ -592,14 +847,9 @@ class ProductService:
     def list_low_stock(
         self,
         tenant_id: int,
-        store_id: int,
+        store_id: Optional[int] = None,
         threshold: int = 10,
     ) -> List[ProductLowStockResponse]:
-        if store_id <= 0:
-            raise ConflictException(
-                "Store ID must be greater than 0"
-            )
-
         if threshold <= 0:
             raise ConflictException(
                 "Threshold must be greater than 0"
@@ -610,24 +860,44 @@ class ProductService:
                 "Threshold must not exceed 1000000"
             )
 
-        store = (
-            self.db.query(Store)
-            .filter(
-                Store.id == store_id,
-                Store.tenant_id == tenant_id,
-                Store.is_active.is_(True),
-            )
-            .first()
-        )
+        target_store_id = store_id
+        if target_store_id is not None:
+            if target_store_id <= 0:
+                raise ConflictException(
+                    "Store ID must be greater than 0"
+                )
 
-        if not store:
-            raise NotFoundException(
-                "Store not found"
+            store = (
+                self.db.query(Store)
+                .filter(
+                    Store.id == target_store_id,
+                    Store.tenant_id == tenant_id,
+                    Store.is_active.is_(True),
+                )
+                .first()
             )
+
+            if not store:
+                raise NotFoundException(
+                    "Store not found"
+                )
+        else:
+            store = (
+                self.db.query(Store)
+                .filter(
+                    Store.tenant_id == tenant_id,
+                    Store.is_active.is_(True),
+                )
+                .order_by(Store.is_main.desc(), Store.id.asc())
+                .first()
+            )
+            if not store:
+                return []
+            target_store_id = store.id
 
         rows = self.repo.list_low_stock(
             tenant_id,
-            store_id,
+            target_store_id,
             threshold,
         )
 
@@ -638,7 +908,7 @@ class ProductService:
                 product
             )
 
-            response.store_id = store_id
+            response.store_id = target_store_id
             response.current_stock = qty
             response.quantity = qty
             response.threshold = threshold
@@ -646,6 +916,25 @@ class ProductService:
             result.append(response)
 
         return result
+
+    def list_low_stock_with_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        threshold: int = 10,
+    ) -> dict:
+        items = self.list_low_stock(tenant_id, store_id, threshold)
+        total = len(items)
+        return {
+            "success": True,
+            "message": "Low stock products retrieved successfully" if items else "No low stock products found",
+            "items": items,
+            "total": total,
+            "page": 1,
+            "page_size": total,
+            "total_pages": 1 if total > 0 else 0,
+            "counts": {"total": total},
+        }
 
     def list_expiring_soon(
         self,
@@ -683,6 +972,25 @@ class ProductService:
             store_id,
             days,
         )
+
+    def list_expiring_soon_with_counts(
+        self,
+        tenant_id: int,
+        store_id: int,
+        days: int = 30,
+    ) -> dict:
+        items = self.list_expiring_soon(tenant_id, store_id, days)
+        total = len(items)
+        return {
+            "success": True,
+            "message": "Expiring products retrieved successfully" if items else "No expiring products found",
+            "items": items,
+            "total": total,
+            "page": 1,
+            "page_size": total,
+            "total_pages": 1 if total > 0 else 0,
+            "counts": {"total": total},
+        }
 
     def generate_barcode_for_product(
         self,
@@ -863,3 +1171,147 @@ class ProductService:
             store_name=store_name,
             sku=product.sku,
         )
+
+    def export_products(
+        self,
+        tenant_id: int,
+        search: Optional[str] = None,
+        category_id: Optional[int] = None,
+        brand: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        store_id: Optional[int] = None,
+        format: str = "csv",
+    ) -> tuple[Any, str, str]:
+        import csv
+        from datetime import datetime
+        from io import BytesIO, StringIO
+        from sqlalchemy import func, or_
+        from sqlalchemy.orm import joinedload, selectinload
+        from app.models.inventory import Inventory
+        from app.services.excel_export_service import ExcelExportService
+
+        f_clean = format.value if hasattr(format, "value") else str(format).strip().lower()
+        if f_clean not in ["excel", "csv"]:
+            f_clean = "csv"
+
+        query = (
+            self.db.query(Product)
+            .options(
+                selectinload(Product.images),
+                joinedload(Product.category),
+            )
+            .filter(Product.tenant_id == tenant_id)
+        )
+
+        if is_active is not None:
+            query = query.filter(Product.is_active.is_(is_active))
+
+        if category_id is not None:
+            query = query.filter(Product.category_id == category_id)
+
+        if brand:
+            query = query.filter(Product.brand.ilike(f"%{brand.strip()}%"))
+
+        if search:
+            q = search.strip()
+            if q:
+                conditions = [
+                    Product.name.ilike(f"%{q}%"),
+                    Product.sku.ilike(f"%{q}%"),
+                    Product.brand.ilike(f"%{q}%"),
+                    Product.barcode.ilike(f"%{q}%"),
+                ]
+                if q.isdigit():
+                    conditions.append(Product.hsn_code.like(f"{q}%"))
+                else:
+                    conditions.append(Product.hsn_code.ilike(f"%{q}%"))
+                query = query.filter(or_(*conditions))
+
+        products = query.order_by(Product.name.asc()).all()
+
+        # Inventory map for stock quantities
+        inv_query = (
+            self.db.query(
+                Inventory.product_id,
+                func.coalesce(func.sum(Inventory.quantity), 0).label("tot_qty"),
+            )
+            .filter(Inventory.tenant_id == tenant_id)
+        )
+        if store_id is not None:
+            inv_query = inv_query.filter(Inventory.store_id == store_id)
+        inv_map = {row[0]: row[1] for row in inv_query.group_by(Inventory.product_id).all()}
+
+        headers = [
+            "Product ID",
+            "Product Name",
+            "SKU",
+            "Barcode",
+            "Category",
+            "Brand",
+            "HSN Code",
+            "Cost Price",
+            "Selling Price",
+            "MRP",
+            "Current Stock",
+            "GST Rate (%)",
+            "Expiry Date",
+            "Status",
+            "Created Date",
+        ]
+
+        rows = []
+        for p in products:
+            cat_name = p.category.name if p.category else ""
+            status_str = "Active" if p.is_active else "Inactive"
+            stock_qty = float(inv_map.get(p.id, 0))
+            cost_p = float(p.cost_price) if p.cost_price is not None else 0.0
+            sell_p = float(p.selling_price) if p.selling_price is not None else 0.0
+            mrp_val = float(p.mrp) if p.mrp is not None else sell_p
+            tax_rate_val = f"{p.tax_rate}%" if p.tax_rate is not None else "0%"
+            exp_date = p.expiry_date.strftime("%Y-%m-%d") if p.expiry_date else ""
+            created_str = p.created_at.strftime("%Y-%m-%d %H:%M:%S") if p.created_at else ""
+
+            rows.append([
+                p.id,
+                p.name,
+                p.sku,
+                p.barcode or "",
+                cat_name,
+                p.brand or "",
+                p.hsn_code or "",
+                cost_p,
+                sell_p,
+                mrp_val,
+                stock_qty,
+                tax_rate_val,
+                exp_date,
+                status_str,
+                created_str,
+            ])
+
+        timestamp_str = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+
+        if f_clean == "excel":
+            output = ExcelExportService().export_to_stream(
+                sheet_title="Products",
+                headers=headers,
+                rows=rows,
+            )
+            return (
+                output,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                f"products_{timestamp_str}.xlsx",
+            )
+        else:
+            str_output = StringIO()
+            writer = csv.writer(str_output)
+            writer.writerow(headers)
+            for r in rows:
+                writer.writerow(r)
+            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            bytes_output.seek(0)
+            return (
+                bytes_output,
+                "text/csv",
+                f"products_{timestamp_str}.csv",
+            )

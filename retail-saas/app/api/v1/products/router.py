@@ -18,7 +18,7 @@ from fastapi import (
     status,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -26,10 +26,15 @@ from app.core.database import get_db
 from app.core.security import require_operational_write, require_permission
 from app.models.product import ProductImage
 from app.models.user import User
+from app.schemas.common import ListWithCountsResponse, TotalCountOnly
 from app.schemas.product import (
+    BarcodeBatchItem,
+    BarcodeBatchPrintRequest,
     BarcodeLabelMode,
+    GenerateMissingBarcodesResponse,
     ProductBarcodeLabelResponse,
     ProductCatalogSummaryResponse,
+    ProductCounts,
     ProductCreate,
     ProductImageCreate,
     ProductImageResponse,
@@ -48,7 +53,9 @@ router = APIRouter(
 
 @router.get(
     "",
-    response_model=list[ProductResponse],
+    response_model=ListWithCountsResponse[ProductResponse, ProductCounts],
+    summary="List Products",
+    description="List and filter products with search, pagination, category, price, and stock status filters.",
 )
 def list_products(
     page: int = Query(
@@ -59,6 +66,10 @@ def list_products(
         default=20,
         gt=0,
         le=100,
+    ),
+    search: Optional[str] = Query(
+        default=None,
+        description="Search products by name, SKU, barcode, or brand",
     ),
     include_inactive: bool = Query(
         default=False,
@@ -95,7 +106,7 @@ def list_products(
     ),
     db: Session = Depends(get_db),
 ):
-    return ProductService(db).list_products(
+    return ProductService(db).list_products_with_counts(
         user.tenant_id,
         page=page,
         page_size=page_size,
@@ -106,19 +117,23 @@ def list_products(
         min_price=min_price,
         max_price=max_price,
         sort_by=sort_by,
+        search=search,
     )
 
 
 @router.get(
     "/search",
-    response_model=list[ProductResponse],
+    response_model=ListWithCountsResponse[ProductResponse, ProductCounts],
+    deprecated=True,
+    summary="Search Products (Deprecated: use GET /api/v1/products?search=...)",
+    description="Legacy search endpoint. Please use GET /api/v1/products with the ?search= parameter.",
 )
 def search_products(
     search: str = Query(
         ...,
-        min_length=2,
+        min_length=1,
         max_length=100,
-        description="Search by product name, SKU, barcode or HSN code",
+        description="Search by product name, SKU, barcode, brand or HSN code",
     ),
     page: int = Query(
         default=1,
@@ -128,6 +143,10 @@ def search_products(
         default=20,
         gt=0,
         le=100,
+    ),
+    include_inactive: bool = Query(
+        default=True,
+        description="Include inactive and expired products in search results",
     ),
     user: User = Depends(
         require_permission("products:read")
@@ -142,23 +161,26 @@ def search_products(
             detail="Search query cannot be empty or whitespace",
         )
 
-    return ProductService(db).search_products(
+    return ProductService(db).search_products_with_counts(
         user.tenant_id,
         search,
         page,
         page_size,
+        include_inactive=include_inactive,
     )
 
 
 @router.get(
     "/low-stock",
-    response_model=list[ProductLowStockResponse],
+    response_model=ListWithCountsResponse[ProductLowStockResponse, TotalCountOnly],
+    summary="List Low Stock Products",
+    description="List products below low-stock threshold. store_id is optional and defaults to user's assigned store.",
 )
 def list_low_stock(
-    store_id: int = Query(
-        ...,
+    store_id: Optional[int] = Query(
+        default=None,
         gt=0,
-        description="Active store ID belonging to the current tenant",
+        description="Active store ID belonging to the current tenant (optional, defaults to assigned store)",
     ),
     threshold: int = Query(
         default=10,
@@ -188,16 +210,18 @@ def list_low_stock(
                 detail="Days must be an integer between 1 and 365",
             )
 
-    return ProductService(db).list_low_stock(
+    target_store_id = store_id or user.store_id
+
+    return ProductService(db).list_low_stock_with_counts(
         user.tenant_id,
-        store_id,
+        target_store_id,
         threshold,
     )
 
 
 @router.get(
     "/expiring-soon",
-    response_model=list[ProductResponse],
+    response_model=ListWithCountsResponse[ProductResponse, TotalCountOnly],
 )
 def list_expiring_soon(
     store_id: int = Query(
@@ -229,7 +253,7 @@ def list_expiring_soon(
     else:
         days_val = 30
 
-    return ProductService(db).list_expiring_soon(
+    return ProductService(db).list_expiring_soon_with_counts(
         user.tenant_id,
         store_id,
         days_val,
@@ -242,14 +266,21 @@ def list_expiring_soon(
 )
 def lookup_barcode(
     barcode: str,
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID to include live available stock",
+    ),
     user: User = Depends(
         require_permission("products:read")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = store_id if user.store_id is None else user.store_id
     return ProductService(db).get_by_barcode(
         user.tenant_id,
         barcode,
+        store_id=effective_store_id,
     )
 
 
@@ -304,6 +335,15 @@ async def _save_product_image(
 
 
 def _ensure_product_image_record(db: Session, product_id: int, image_url: str, is_primary: bool = True) -> None:
+    if is_primary:
+        (
+            db.query(ProductImage)
+            .filter(
+                ProductImage.product_id == product_id,
+                ProductImage.image_url != image_url,
+            )
+            .update({"is_primary": False}, synchronize_session=False)
+        )
     existing = (
         db.query(ProductImage)
         .filter(
@@ -312,7 +352,11 @@ def _ensure_product_image_record(db: Session, product_id: int, image_url: str, i
         )
         .first()
     )
-    if not existing:
+    if existing:
+        if is_primary and not existing.is_primary:
+            existing.is_primary = True
+        db.commit()
+    else:
         img = ProductImage(
             product_id=product_id,
             image_url=image_url,
@@ -335,22 +379,47 @@ PRODUCT_CREATE_OPENAPI_EXTRA = {
                         "name": {
                             "type": "string",
                             "title": "Product Name",
-                            "description": "Full product name (2 to 255 chars, e.g. Fortune Sunflower Oil 1L)",
+                            "description": "Full product name (2 to 255 chars)",
                         },
                         "sku": {
                             "type": "string",
                             "title": "Product SKU",
-                            "description": "Unique SKU code in uppercase alphanumeric (e.g. OIL-SUN-001)",
+                            "description": "Unique SKU code in uppercase alphanumeric",
                         },
                         "selling_price": {
                             "type": "number",
                             "title": "Selling Price (Rs.)",
                             "description": "Final retail selling price per unit (must be greater than 0)",
                         },
+                        "cost_price": {
+                            "type": "number",
+                            "title": "Cost Price (Rs.)",
+                            "description": "Purchase cost price per unit (used for margin and price override floor)",
+                        },
                         "mrp": {
                             "type": "number",
                             "title": "Maximum Retail Price (MRP Rs.)",
                             "description": "Printed MRP on pack (must be >= Selling Price, or 0 if unpriced)",
+                        },
+                        "store_id": {
+                            "type": "integer",
+                            "title": "Store ID (Optional)",
+                            "description": "Store ID (required if opening_stock > 0)",
+                        },
+                        "opening_stock": {
+                            "type": "integer",
+                            "title": "Opening Stock (Optional)",
+                            "description": "Initial stock quantity to credit into the specified store",
+                        },
+                        "variants": {
+                            "type": "string",
+                            "title": "Product Variants JSON (Optional)",
+                            "description": "Optional JSON array of variants (e.g. [{\"variant_name\":\"500ml Bottle\",\"sku\":\"SKU-500\",\"selling_price\":80,\"cost_price\":62}])",
+                        },
+                        "image_url": {
+                            "type": "string",
+                            "title": "Image URL (Optional)",
+                            "description": "Optional direct image URL if not uploading a binary file",
                         },
                         "category_id": {
                             "type": "integer",
@@ -360,37 +429,39 @@ PRODUCT_CREATE_OPENAPI_EXTRA = {
                         "brand": {
                             "type": "string",
                             "title": "Brand Name",
-                            "description": "Brand / manufacturer name (e.g. Fortune, Nestle, Amul)",
+                            "description": "Brand / manufacturer name",
                         },
                         "barcode": {
                             "type": "string",
                             "title": "Barcode / EAN",
-                            "description": "Product barcode digits (8 to 50 numeric digits, e.g. 8901234567890)",
+                            "description": "Product barcode digits (8 to 50 numeric digits)",
                         },
                         "unit": {
                             "type": "string",
                             "title": "Unit of Measurement",
-                            "description": "Packaging unit (e.g. pcs, kg, g, ltr, ml, box, pack)",
+                            "description": "Packaging unit (defaults to pcs; e.g. pcs, kg, g, ltr, ml, box, pack)",
                         },
                         "hsn_code": {
                             "type": "string",
                             "title": "HSN Code",
-                            "description": "GST HSN code (must be exactly 4, 6, or 8 digits, e.g. 1512)",
+                            "description": "GST HSN code (must be exactly 4, 6, or 8 digits)",
                         },
                         "gst_rate": {
                             "type": "number",
                             "title": "GST Rate (%)",
-                            "description": "Standard Indian GST slab: 0, 5, 12, 18, or 28",
+                            "enum": [0, 5, 12, 18, 28],
+                            "description": "Standard Indian GST slab: 0, 5, 12, 18, or 28 (defaults to 0)",
                         },
                         "min_stock_alert": {
                             "type": "integer",
                             "title": "Low Stock Alert Threshold",
-                            "description": "Alert threshold quantity when inventory gets low (e.g. 5 or 10)",
+                            "description": "Alert threshold quantity when inventory gets low (defaults to 5)",
                         },
                         "stock_status": {
                             "type": "string",
                             "title": "Stock Status",
-                            "description": "Current stock status: in_stock or out_of_stock",
+                            "enum": ["in_stock", "out_of_stock", "low_stock"],
+                            "description": "Current stock status: in_stock, out_of_stock, or low_stock (defaults to in_stock)",
                         },
                         "description": {
                             "type": "string",
@@ -400,28 +471,28 @@ PRODUCT_CREATE_OPENAPI_EXTRA = {
                         "is_active": {
                             "type": "boolean",
                             "title": "Is Active",
-                            "description": "Set to true to make product available for sale, or false to disable",
+                            "description": "Set to true to make product available for sale, or false to disable (defaults to true)",
                         },
                         "track_batch": {
                             "type": "boolean",
                             "title": "Track Batch / Lot",
-                            "description": "Set to true if tracking batch numbers (requires Batch Number)",
+                            "description": "Set to true if tracking batch numbers (requires batch_number)",
                         },
                         "track_expiry": {
                             "type": "boolean",
                             "title": "Track Expiry Date",
-                            "description": "Set to true if product has expiry (requires Expiry Date)",
+                            "description": "Set to true if product has expiry (requires expiry_date)",
                         },
                         "batch_number": {
                             "type": "string",
                             "title": "Batch Number",
-                            "description": "Batch / Lot identifier (required if Track Batch is true, e.g. BATCH-2026-A)",
+                            "description": "Batch / Lot identifier (required when track_batch is true)",
                         },
                         "expiry_date": {
                             "type": "string",
                             "format": "date",
                             "title": "Expiry Date (YYYY-MM-DD)",
-                            "description": "Expiration date YYYY-MM-DD (must be today or a future date)",
+                            "description": "Expiration date YYYY-MM-DD (required when track_expiry is true; today or future date)",
                         },
                         "image": {
                             "type": "string",
@@ -453,10 +524,36 @@ PRODUCT_CREATE_OPENAPI_EXTRA = {
                             "title": "Selling Price (Rs.)",
                             "description": "Final retail selling price per unit (must be greater than 0)",
                         },
+                        "cost_price": {
+                            "type": "number",
+                            "title": "Cost Price (Rs.)",
+                            "description": "Purchase cost price per unit (used for margin and price override floor)",
+                        },
                         "mrp": {
                             "type": "number",
                             "title": "Maximum Retail Price (MRP Rs.)",
                             "description": "Printed MRP on pack (must be >= Selling Price, or 0 if unpriced)",
+                        },
+                        "store_id": {
+                            "type": "integer",
+                            "title": "Store ID (Optional)",
+                            "description": "Store ID for seeding opening stock when opening_stock > 0",
+                        },
+                        "opening_stock": {
+                            "type": "integer",
+                            "title": "Opening Stock (Optional)",
+                            "description": "Initial stock quantity to credit into the specified store",
+                        },
+                        "variants": {
+                            "type": "array",
+                            "title": "Product Variants (Optional)",
+                            "description": "Array of variant objects (e.g. [{\"variant_name\":\"Red M\",\"sku\":\"TSHIRT-RED-M\",\"selling_price\":500}])",
+                            "items": {"type": "object"},
+                        },
+                        "image_url": {
+                            "type": "string",
+                            "title": "Image URL (Optional)",
+                            "description": "Optional direct image URL if not uploading a binary file",
                         },
                         "category_id": {
                             "type": "integer",
@@ -486,17 +583,19 @@ PRODUCT_CREATE_OPENAPI_EXTRA = {
                         "gst_rate": {
                             "type": "number",
                             "title": "GST Rate (%)",
-                            "description": "Standard Indian GST slab: 0, 5, 12, 18, or 28",
+                            "enum": [0, 5, 12, 18, 28],
+                            "description": "Standard Indian GST slab: 0, 5, 12, 18, or 28 (defaults to 0)",
                         },
                         "min_stock_alert": {
                             "type": "integer",
                             "title": "Low Stock Alert Threshold",
-                            "description": "Alert threshold quantity when inventory gets low (e.g. 5 or 10)",
+                            "description": "Alert threshold quantity when inventory gets low (defaults to 5)",
                         },
                         "stock_status": {
                             "type": "string",
                             "title": "Stock Status",
-                            "description": "Current stock status: in_stock or out_of_stock",
+                            "enum": ["in_stock", "out_of_stock", "low_stock"],
+                            "description": "Current stock status: in_stock, out_of_stock, or low_stock (defaults to in_stock)",
                         },
                         "description": {
                             "type": "string",
@@ -573,6 +672,21 @@ def _clean_bool(val: Any, default: bool = False) -> bool:
     return s in ("true", "1", "yes", "t")
 
 
+def _clean_bool_or_raw(val: Any, default: bool = False) -> Any:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if not s:
+        return default
+    if s in ("true", "1", "yes", "t"):
+        return True
+    if s in ("false", "0", "no", "f"):
+        return False
+    return val
+
+
 def _clean_optional_bool(val: Any) -> Optional[bool]:
     if val is None:
         return None
@@ -606,6 +720,48 @@ def _raise_validation_error(val_err: ValidationError) -> None:
     raise RequestValidationError(errors)
 
 
+def _parse_variants_form_field(form: Any) -> Any:
+    raw_items = [str(v).strip() for v in form.getlist("variants") if str(v).strip()]
+    if not raw_items:
+        return None
+    if len(raw_items) == 1 and raw_items[0].lower() in {"null", "none", "undefined"}:
+        return None
+
+    parsed_list: list[Any] = []
+    for raw in raw_items:
+        if raw.lower() in {"null", "none", "undefined"}:
+            continue
+        try:
+            decoded = json.loads(raw)
+        except Exception as exc:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "value_error",
+                        "loc": ("variants",),
+                        "msg": "variants must be a valid JSON array of variant objects (e.g. [{\"variant_name\":\"Red M\",\"sku\":\"TSHIRT-RED-M\",\"selling_price\":500}])",
+                        "input": raw,
+                    }
+                ]
+            ) from exc
+        if isinstance(decoded, list):
+            parsed_list.extend(decoded)
+        elif isinstance(decoded, dict):
+            parsed_list.append(decoded)
+        else:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "value_error",
+                        "loc": ("variants",),
+                        "msg": "variants must decode to a JSON object or array of objects",
+                        "input": raw,
+                    }
+                ]
+            )
+    return parsed_list or None
+
+
 @router.post(
     "",
     response_model=ProductResponse,
@@ -634,7 +790,11 @@ async def create_product(
         except ValidationError as e:
             _raise_validation_error(e)
 
-        product = ProductService(db).create_product(user.tenant_id, create_data)
+        product = ProductService(db).create_product(
+            user.tenant_id,
+            create_data,
+            user_store_id=user.store_id,
+        )
         if product.image_url:
             _ensure_product_image_record(db, product.id, product.image_url)
         return product
@@ -658,13 +818,7 @@ async def create_product(
     raw_img_url = _clean_str(form.get("image_url"))
     final_image_url = uploaded_urls[0] if uploaded_urls else raw_img_url
 
-    parsed_variants = None
-    raw_variants = _clean_str(form.get("variants"))
-    if raw_variants:
-        try:
-            parsed_variants = json.loads(raw_variants)
-        except Exception:
-            parsed_variants = raw_variants
+    parsed_variants = _parse_variants_form_field(form)
 
     payload: Dict[str, Any] = {}
 
@@ -686,9 +840,24 @@ async def create_product(
     if p_val is not None:
         payload["price"] = p_val
 
+    cp_val = _clean_decimal(form.get("cost_price"))
+    if cp_val is not None:
+        payload["cost_price"] = cp_val
+
     mrp_val = _clean_decimal(form.get("mrp"))
     if mrp_val is not None:
         payload["mrp"] = mrp_val
+
+    store_val = _clean_int(form.get("store_id"))
+    if store_val is not None:
+        payload["store_id"] = store_val
+
+    opening_stock_raw = form.get("opening_stock")
+    if opening_stock_raw is None:
+        opening_stock_raw = form.get("initial_stock")
+    opening_stock_val = _clean_int(opening_stock_raw)
+    if opening_stock_val is not None:
+        payload["opening_stock"] = opening_stock_val
 
     # Taxes
     gst_val = _clean_decimal(form.get("gst_rate"))
@@ -734,13 +903,13 @@ async def create_product(
 
     # Booleans
     if "is_active" in form:
-        payload["is_active"] = _clean_bool(form.get("is_active"), default=True)
+        payload["is_active"] = _clean_bool_or_raw(form.get("is_active"), default=True)
 
     if "track_batch" in form:
-        payload["track_batch"] = _clean_bool(form.get("track_batch"), default=False)
+        payload["track_batch"] = _clean_bool_or_raw(form.get("track_batch"), default=False)
 
     if "track_expiry" in form:
-        payload["track_expiry"] = _clean_bool(form.get("track_expiry"), default=False)
+        payload["track_expiry"] = _clean_bool_or_raw(form.get("track_expiry"), default=False)
 
     batch_val = _clean_str(form.get("batch_number"))
     if batch_val is not None:
@@ -761,16 +930,32 @@ async def create_product(
     except ValidationError as e:
         _raise_validation_error(e)
 
-    product = ProductService(db).create_product(user.tenant_id, create_data)
+    product = ProductService(db).create_product(
+        user.tenant_id,
+        create_data,
+        user_store_id=user.store_id,
+    )
+    img_added = False
     for idx, img_url in enumerate(uploaded_urls):
         _ensure_product_image_record(db, product.id, img_url, is_primary=(idx == 0))
+        img_added = True
     if not uploaded_urls and product.image_url:
         _ensure_product_image_record(db, product.id, product.image_url, is_primary=True)
+        img_added = True
+
+    if img_added:
+        effective_store_id = getattr(create_data, "store_id", None) or user.store_id
+        product = ProductService(db).get_product(
+            user.tenant_id,
+            product.id,
+            store_id=effective_store_id,
+        )
     return product
 
 
 @router.post(
     "/generate-missing-barcodes",
+    response_model=GenerateMissingBarcodesResponse,
     summary="Generate Missing Barcodes in Bulk",
     description="Automatically generates and assigns unique 13-digit EAN barcodes for all products belonging to this tenant that currently have no barcode.",
     dependencies=[Depends(require_operational_write)],
@@ -781,6 +966,89 @@ def generate_missing_barcodes(
 ):
     return ProductService(db).generate_missing_barcodes(
         user.tenant_id,
+    )
+
+
+@router.get(
+    "/export",
+    summary="Export Product Catalog (CSV or Excel)",
+    description="Export complete product catalog records to CSV or Excel (.xlsx) based on optional search and filter criteria without pagination limits.",
+    responses={
+        200: {
+            "description": "Product export file stream (CSV or Excel)",
+            "content": {
+                "text/csv": {
+                    "schema": {"type": "string", "format": "binary"}
+                },
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                    "schema": {"type": "string", "format": "binary"}
+                },
+            },
+        },
+        400: {"description": "Invalid query parameters"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Permission denied"},
+    },
+)
+def export_products(
+    format: str = Query("csv", description="Export format: 'csv' or 'excel'"),
+    search: Optional[str] = Query(None, description="Optional search query in name, SKU, barcode, brand, or HSN"),
+    category_id: Optional[Union[int, str]] = Query(None, description="Optional category filter ID"),
+    brand: Optional[str] = Query(None, description="Optional brand filter"),
+    is_active: Optional[str] = Query(None, description="Filter by active status ('all', 'true', 'false', 'active', 'inactive')"),
+    store_id: Optional[Union[int, str]] = Query(None, description="Store filter for stock"),
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    cleaned_search = None
+    if search is not None:
+        s = search.strip()
+        if s:
+            cleaned_search = s
+
+    is_active_val: Optional[bool] = None
+    if is_active is not None:
+        act_lower = str(is_active).strip().lower()
+        if act_lower in ("true", "active", "1"):
+            is_active_val = True
+        elif act_lower in ("false", "inactive", "0"):
+            is_active_val = False
+
+    cat_id_int: Optional[int] = None
+    if category_id is not None and str(category_id).strip():
+        try:
+            cat_id_int = int(category_id)
+        except (ValueError, TypeError):
+            cat_id_int = None
+
+    store_id_int: Optional[int] = None
+    if store_id is not None and str(store_id).strip():
+        try:
+            store_id_int = int(store_id)
+        except (ValueError, TypeError):
+            store_id_int = None
+
+    effective_store_id = store_id_int if store_id_int is not None else getattr(user, "store_id", None)
+
+    fmt_clean = str(format).strip().lower() if format else "csv"
+    if fmt_clean not in ["csv", "excel", "xlsx"]:
+        fmt_clean = "csv"
+    if fmt_clean == "xlsx":
+        fmt_clean = "excel"
+
+    buffer, media_type, filename = ProductService(db).export_products(
+        tenant_id=user.tenant_id,
+        search=cleaned_search,
+        category_id=cat_id_int,
+        brand=brand,
+        is_active=is_active_val,
+        store_id=effective_store_id,
+        format=fmt_clean,
+    )
+    return StreamingResponse(
+        buffer,
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
 
 
@@ -811,14 +1079,21 @@ def get_catalog_summary(
 )
 def get_product(
     product_id: int,
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID to include live available stock",
+    ),
     user: User = Depends(
         require_permission("products:read")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = store_id if user.store_id is None else user.store_id
     return ProductService(db).get_product(
         user.tenant_id,
         product_id,
+        store_id=effective_store_id,
     )
 
 
@@ -846,10 +1121,20 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
                             "title": "Selling Price (Rs.)",
                             "description": "Final retail selling price per unit (must be greater than 0)",
                         },
+                        "cost_price": {
+                            "type": "number",
+                            "title": "Cost Price (Rs.)",
+                            "description": "Purchase cost price per unit (used for margin and price override floor)",
+                        },
                         "mrp": {
                             "type": "number",
                             "title": "Maximum Retail Price (MRP Rs.)",
                             "description": "Printed MRP on pack (must be >= Selling Price, or 0 if unpriced)",
+                        },
+                        "image_url": {
+                            "type": "string",
+                            "title": "Image URL (Optional)",
+                            "description": "Optional direct image URL if not uploading a binary file",
                         },
                         "category_id": {
                             "type": "integer",
@@ -874,11 +1159,12 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
                         "hsn_code": {
                             "type": "string",
                             "title": "HSN Code",
-                            "description": "4, 6, or 8 digits HSN code (e.g. 15121910)",
+                            "description": "4, 6, or 8 digits HSN code (e.g. 1512)",
                         },
                         "gst_rate": {
                             "type": "number",
                             "title": "GST Rate (%)",
+                            "enum": [0, 5, 12, 18, 28],
                             "description": "Standard Indian GST slab: 0, 5, 12, 18, or 28",
                         },
                         "min_stock_alert": {
@@ -889,7 +1175,8 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
                         "stock_status": {
                             "type": "string",
                             "title": "Stock Status",
-                            "description": "Current stock status: in_stock or out_of_stock",
+                            "enum": ["in_stock", "out_of_stock", "low_stock"],
+                            "description": "Current stock status: in_stock, out_of_stock, or low_stock",
                         },
                         "description": {
                             "type": "string",
@@ -951,10 +1238,20 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
                             "title": "Selling Price (Rs.)",
                             "description": "Final retail selling price per unit (must be greater than 0)",
                         },
+                        "cost_price": {
+                            "type": "number",
+                            "title": "Cost Price (Rs.)",
+                            "description": "Purchase cost price per unit (used for margin and price override floor)",
+                        },
                         "mrp": {
                             "type": "number",
                             "title": "Maximum Retail Price (MRP Rs.)",
                             "description": "Printed MRP on pack (must be >= Selling Price, or 0 if unpriced)",
+                        },
+                        "image_url": {
+                            "type": "string",
+                            "title": "Image URL (Optional)",
+                            "description": "Optional direct image URL if not uploading a binary file",
                         },
                         "category_id": {
                             "type": "integer",
@@ -984,17 +1281,19 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
                         "gst_rate": {
                             "type": "number",
                             "title": "GST Rate (%)",
-                            "description": "Standard Indian GST slab: 0, 5, 12, 18, or 28",
+                            "enum": [0, 5, 12, 18, 28],
+                            "description": "Standard Indian GST slab: 0, 5, 12, 18, or 28 (defaults to 0)",
                         },
                         "min_stock_alert": {
                             "type": "integer",
                             "title": "Low Stock Alert Threshold",
-                            "description": "Alert threshold quantity when inventory gets low (e.g. 5 or 10)",
+                            "description": "Alert threshold quantity when inventory gets low (defaults to 5)",
                         },
                         "stock_status": {
                             "type": "string",
                             "title": "Stock Status",
-                            "description": "Current stock status: in_stock or out_of_stock",
+                            "enum": ["in_stock", "out_of_stock", "low_stock"],
+                            "description": "Current stock status: in_stock, out_of_stock, or low_stock (defaults to in_stock)",
                         },
                         "description": {
                             "type": "string",
@@ -1035,12 +1334,19 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
 }
 
 
-@router.patch(
+@router.put(
     "/{product_id}",
     response_model=ProductResponse,
     summary="Update Product",
     description="Updates a product. Supports both multipart/form-data (with direct image file upload) and application/json.",
     openapi_extra=PRODUCT_UPDATE_OPENAPI_EXTRA,
+    dependencies=[Depends(require_operational_write)],
+)
+@router.patch(
+    "/{product_id}",
+    response_model=ProductResponse,
+    summary="Update Product (Deprecated)",
+    include_in_schema=False,
     dependencies=[Depends(require_operational_write)],
 )
 async def update_product(
@@ -1100,6 +1406,14 @@ async def update_product(
     if sp_val is not None:
         payload["selling_price"] = sp_val
 
+    p_val = _clean_decimal(form.get("price"))
+    if p_val is not None:
+        payload["price"] = p_val
+
+    cp_val = _clean_decimal(form.get("cost_price"))
+    if cp_val is not None:
+        payload["cost_price"] = cp_val
+
     mrp_val = _clean_decimal(form.get("mrp"))
     if mrp_val is not None:
         payload["mrp"] = mrp_val
@@ -1128,6 +1442,11 @@ async def update_product(
     if gst_val is not None:
         payload["gst_rate"] = gst_val
         payload["tax_rate"] = gst_val
+    else:
+        tax_val = _clean_decimal(form.get("tax_rate"))
+        if tax_val is not None:
+            payload["tax_rate"] = tax_val
+            payload["gst_rate"] = tax_val
 
     min_stock = _clean_int(form.get("min_stock_alert"))
     if min_stock is not None:
@@ -1179,6 +1498,11 @@ async def update_product(
     )
     if uploaded_url:
         _ensure_product_image_record(db, product.id, uploaded_url)
+        product = ProductService(db).get_product(
+            user.tenant_id,
+            product.id,
+            store_id=user.store_id,
+        )
     return product
 
 
@@ -1412,6 +1736,60 @@ def get_barcode_label(
 </html>"""
         return HTMLResponse(content=html)
     return label
+
+
+@router.get(
+    "/{product_id}/barcode/download",
+    summary="Download Product Barcode",
+    description="Directly downloads the product's barcode as a PNG image file.",
+)
+def download_product_barcode(
+    product_id: int,
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    product = ProductService(db).get_product(user.tenant_id, product_id)
+    if not product.barcode:
+        product = ProductService(db).generate_barcode_for_product(user.tenant_id, product_id)
+
+    image_bytes = ProductService(db).get_barcode_image(user.tenant_id, product_id)
+    return Response(
+        content=image_bytes,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'attachment; filename="barcode-{product.barcode}.png"'
+        },
+    )
+
+
+@router.get(
+    "/{product_id}/label/download",
+    summary="Download Product Label Sticker",
+    description="Directly downloads the 50x25mm thermal sticker label as a PNG image file.",
+)
+def download_product_label(
+    product_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    product = ProductService(db).get_product(user.tenant_id, product_id)
+    if not product.barcode:
+        product = ProductService(db).generate_barcode_for_product(user.tenant_id, product_id)
+
+    sticker_bytes = ProductService(db).get_barcode_sticker_image(
+        user.tenant_id, product_id, store_id=store_id
+    )
+    return Response(
+        content=sticker_bytes,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'attachment; filename="label-sticker-{product.barcode}.png"'
+        },
+    )
+
+
+
 
 
 @router.post(

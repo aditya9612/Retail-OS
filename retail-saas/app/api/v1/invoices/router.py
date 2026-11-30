@@ -12,9 +12,13 @@ from app.core.exceptions import ForbiddenException, NotFoundException
 from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
 from app.models.store import Store
 from app.models.user import User
+from app.schemas.common import ListWithCountsResponse
 from app.schemas.billing import (
+    InvoiceCounts,
     InvoiceCreate,
     InvoicePdfStatusResponse,
+    InvoicePreviewRequest,
+    InvoicePreviewResponse,
     InvoiceReprintRequest,
     InvoiceThermalMode,
     InvoiceThermalResponse,
@@ -31,7 +35,7 @@ router = APIRouter(prefix="/invoices", tags=["invoices"])
 @router.post("", response_model=InvoiceResponse, status_code=201)
 def create_invoice(
     payload: InvoiceCreate,
-    user: User = Depends(require_permission("billing:create")),
+    user: User = Depends(require_permission("invoices:create")),
     db: Session = Depends(get_db),
 ):
     if user.store_id is not None and payload.store_id != user.store_id:
@@ -60,8 +64,45 @@ def create_invoice(
     )
 
 
-@router.get("", response_model=list[InvoiceResponse])
-def search_invoices(
+@router.post("/preview", response_model=InvoicePreviewResponse)
+def preview_invoice(
+    payload: InvoicePreviewRequest,
+    user: User = Depends(require_permission("invoices:create")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).preview_invoice(
+        user.tenant_id,
+        user.id,
+        payload,
+        user=user,
+    )
+
+
+@router.get(
+    "",
+    response_model=ListWithCountsResponse[InvoiceResponse, InvoiceCounts],
+    summary="List Invoices",
+    description=(
+        "Lists tax invoices with pagination, optional search and filters "
+        "(status, payment_status, store_id, customer_id, invoice_number, customer_name, mobile, gstin, date range), "
+        "store-level isolation, and summary counts."
+    ),
+)
+def list_invoices(
+    search: Optional[str] = Query(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="Search by invoice number, customer name, mobile, or GSTIN",
+    ),
+    status: Optional[
+        Literal["issued", "paid", "unpaid", "partial", "cancelled", "void"]
+    ] = Query(default=None, description="Filter by invoice status"),
+    payment_status: Optional[
+        Literal["paid", "unpaid", "partial", "cancelled", "completed", "pending", "failed"]
+    ] = Query(default=None, description="Filter by payment status"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter by store ID"),
+    customer_id: Optional[int] = Query(default=None, gt=0, description="Filter by customer ID"),
     invoice_number: Optional[str] = Query(
         default=None,
         min_length=1,
@@ -84,17 +125,14 @@ def search_invoices(
         max_length=15,
         pattern=r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$",
     ),
-    payment_status: Optional[
-        Literal["paid", "unpaid", "partial", "cancelled", "completed", "pending", "failed"]
-    ] = Query(default=None),
     date_from: Optional[datetime] = Query(default=None),
     date_to: Optional[datetime] = Query(default=None),
-    store_id: Optional[int] = Query(default=None),
     page: int = Query(default=1, ge=1, description="Page number"),
-    page_size: int = Query(default=50, ge=1, le=500, description="Items per page"),
-    user: User = Depends(require_permission("billing:read")),
+    page_size: int = Query(default=20, ge=1, le=500, description="Items per page"),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
+    search = search.strip() if search else None
     invoice_number = invoice_number.strip() if invoice_number else None
     customer_name = customer_name.strip() if customer_name else None
     mobile = mobile.strip() if mobile else None
@@ -143,23 +181,6 @@ def search_invoices(
             detail="date_from must be earlier than or equal to date_to",
         )
 
-    if not any(
-        [
-            invoice_number,
-            customer_name,
-            mobile,
-            gstin,
-            payment_status,
-            date_from,
-            date_to,
-            store_id,
-        ]
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail="At least one search parameter is required",
-        )
-
     effective_store_id = store_id
     if user.store_id is not None:
         if store_id is not None and store_id != user.store_id:
@@ -177,16 +198,19 @@ def search_invoices(
         if not store:
             raise NotFoundException(f"Store {store_id} not found")
 
-    return BillingService(db).search_invoices(
-        user.tenant_id,
-        invoice_number,
-        customer_name,
-        mobile,
-        gstin,
-        payment_status,
-        date_from,
-        date_to,
-        effective_store_id,
+    return BillingService(db).list_invoices_with_counts(
+        tenant_id=user.tenant_id,
+        invoice_number=invoice_number,
+        customer_name=customer_name,
+        mobile=mobile,
+        gstin=gstin,
+        payment_status=payment_status,
+        date_from=date_from,
+        date_to=date_to,
+        store_id=effective_store_id,
+        search=search,
+        status=status,
+        customer_id=customer_id,
         user=user,
         page=page,
         page_size=page_size,
@@ -196,7 +220,7 @@ def search_invoices(
 @router.get("/{invoice_id}", response_model=InvoiceResponse)
 def get_invoice(
     invoice_id: int,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).get_invoice(
@@ -213,7 +237,7 @@ def get_invoice(
         "Exports an authoritative, dynamically rendered PDF document for a sales transaction. "
         "Supports formal B2B/B2C Tax Invoice format (default, Corporate Navy Blue theme) or compact POS Bill / Receipt format "
         "(Emerald Green theme) via the `document_type` query parameter. Delivery mode can be `download` (attachment) or `preview` (inline). "
-        "Requires 'billing:read' permission."
+        "Requires 'invoices:read' permission."
     ),
     responses={
         200: {
@@ -229,7 +253,7 @@ def invoice_pdf(
     invoice_id: int,
     mode: Literal["download", "preview"] = Query(default="download"),
     document_type: Literal["invoice", "bill"] = Query(default="invoice"),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     invoice = BillingService(db).get_invoice(
@@ -309,7 +333,7 @@ def export_invoice_thermal(
         default=False,
         description="Whether to include DUPLICATE/REPRINT watermark on receipt",
     ),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).export_invoice_thermal(
@@ -333,7 +357,7 @@ def reprint_invoice(
         default=None,
         description="Optional thermal output mode: preview, view, download, pdf, html, json, text. Defaults to structured JSON reprint response if omitted.",
     ),
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     printer_type = data.printer_type if data and data.printer_type else "generic"
@@ -373,7 +397,7 @@ def reprint_invoice(
 @router.post("/{invoice_id}/generate-async")
 def generate_invoice_async(
     invoice_id: int,
-    user: User = Depends(require_permission("billing:create")),
+    user: User = Depends(require_permission("invoices:create")),
     db: Session = Depends(get_db),
 ):
     BillingService(db).get_invoice(
@@ -412,7 +436,7 @@ def generate_invoice_async(
 )
 def get_invoice_by_number(
     invoice_number: str,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).get_invoice_by_number(
@@ -430,7 +454,7 @@ def get_invoice_by_number(
 )
 def get_invoice_pdf_status(
     invoice_id: int,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     invoice = BillingService(db).get_invoice(
@@ -457,7 +481,7 @@ def get_invoice_pdf_status(
 def void_invoice(
     invoice_id: int,
     payload: InvoiceVoidRequest = InvoiceVoidRequest(),
-    user: User = Depends(require_permission("billing:create")),
+    user: User = Depends(require_permission("invoices:delete")),
     db: Session = Depends(get_db),
 ):
     return BillingService(db).void_invoice(
@@ -476,7 +500,7 @@ def void_invoice(
 )
 def send_invoice_whatsapp(
     invoice_id: int,
-    user: User = Depends(require_permission("billing:read")),
+    user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     invoice = BillingService(db).get_invoice(

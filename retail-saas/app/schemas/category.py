@@ -4,6 +4,7 @@ from enum import Enum
 import re
 from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from app.schemas.common import BasicStatusCounts
 
 
 class CategoryExportIsActive(str, Enum):
@@ -46,8 +47,8 @@ def validate_category_name(v: str) -> str:
     if not v:
         raise ValueError("Category name cannot be empty or whitespace")
 
-    if len(v) < 3 or len(v) > 255:
-        raise ValueError("Category name must be between 3 and 255 characters")
+    if len(v) < 2 or len(v) > 255:
+        raise ValueError("Category name must be between 2 and 255 characters")
 
     if v.lower() in PLACEHOLDER_VALUES:
         raise ValueError(f"Category name cannot be placeholder '{v}'")
@@ -129,9 +130,9 @@ def validate_category_description(v: Optional[str]) -> Optional[str]:
 
 
 class CategoryCreate(BaseModel):
-    name: str
+    name: str = Field(..., min_length=3, max_length=255, description="Category name (3 to 255 characters)")
     is_active: bool = True
-    description: Optional[str] = None
+    description: Optional[str] = Field(default=None, min_length=3, max_length=500)
     parent_id: Optional[int] = Field(
         default=None,
         gt=0,
@@ -150,9 +151,9 @@ class CategoryCreate(BaseModel):
 
 
 class CategoryUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=3, max_length=255)
     is_active: Optional[bool] = None
-    description: Optional[str] = None
+    description: Optional[str] = Field(default=None, min_length=3, max_length=500)
     parent_id: Optional[int] = Field(
         default=None,
         gt=0,
@@ -203,6 +204,8 @@ class CategoryListResponse(BaseModel):
     total: Optional[int] = None
     page: Optional[int] = None
     page_size: Optional[int] = None
+    total_pages: Optional[int] = None
+    counts: BasicStatusCounts = Field(default_factory=BasicStatusCounts)
     data: list[CategoryResponse] = Field(default_factory=list)
 
 

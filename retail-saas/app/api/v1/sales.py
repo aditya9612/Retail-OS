@@ -8,6 +8,7 @@ from app.core.security import require_operational_write, require_permission
 from app.models.user import User
 from app.schemas.sale import (
     SaleCreate,
+    SaleDeleteResponse,
     SaleResponse,
     SaleSummaryResponse,
     SaleThermalMode,
@@ -57,7 +58,9 @@ def create_sale(
 
 @router.get(
     "",
-    response_model=List[SaleResponse]
+    response_model=List[SaleResponse],
+    summary="List Sales",
+    name="List Sales",
 )
 def get_sales(
     store_id: Optional[int] = Query(
@@ -287,6 +290,7 @@ def export_sale_thermal(
 @router.put(
     "/{sale_id}",
     response_model=SaleResponse,
+    summary="Update Sale",
     dependencies=[Depends(require_operational_write)],
 )
 def update_sale(
@@ -366,6 +370,7 @@ def void_sale(
 
 @router.delete(
     "/{sale_id}",
+    response_model=SaleDeleteResponse,
     dependencies=[Depends(require_operational_write)],
 )
 def delete_sale(

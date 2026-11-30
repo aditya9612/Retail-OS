@@ -5,6 +5,7 @@ import re
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -40,6 +41,18 @@ PLACEHOLDER_VALUES = {
     "temp",
     "n/a",
     "na",
+    "dummy",
+    "product",
+    "item",
+    "test product",
+    "dummy product",
+    "unknown",
+    "placeholder",
+    "asdf",
+    "qwerty",
+    "foo",
+    "bar",
+    "untitled",
 }
 
 
@@ -102,18 +115,14 @@ def validate_product_name(v: str) -> str:
             "Product name cannot consist only of numbers"
         )
 
-    if not any(c.isalpha() for c in v):
+    if sum(c.isalpha() for c in v) < 2:
         raise ValueError(
-            "Product name must contain at least one letter"
+            "Product name must contain at least 2 letters"
         )
 
-    if re.search(
-        r"<\s*script|javascript\s*:|onload\s*=",
-        v,
-        re.IGNORECASE,
-    ):
+    if re.search(r"<[^>]+>", v):
         raise ValueError(
-            "Product name contains invalid script content"
+            "Product name cannot contain HTML or script tags"
         )
 
     return v
@@ -267,9 +276,22 @@ def validate_product_barcode(
             "Barcode must contain digits only"
         )
 
-    if len(v) < 8 or len(v) > 50:
+    if len(v) != 13:
         raise ValueError(
-            "Barcode must contain between 8 and 50 digits"
+            f"Barcode must contain exactly 13 numeric digits (got {len(v)})"
+        )
+
+    if not v.startswith("890"):
+        raise ValueError(
+            "Barcode must start with '890' (EAN-13 India country code)"
+        )
+
+    base = v[:12]
+    s = sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(base))
+    expected_check = (10 - (s % 10)) % 10
+    if int(v[12]) != expected_check:
+        raise ValueError(
+            f"Invalid EAN-13 check digit: expected {expected_check}, got {v[12]}"
         )
 
     if len(set(v)) == 1:
@@ -426,9 +448,9 @@ def validate_decimal_amount(
                 f"{field_name} must be a valid decimal number represented as a string"
             )
         # Apply same validation logic as for numeric types
-        if gt_zero and d <= Decimal("0.00"):
+        if gt_zero and d < Decimal("0.01"):
             raise ValueError(
-                f"{field_name} must be greater than 0"
+                f"{field_name} must be at least 0.01"
             )
         if not gt_zero and d < Decimal("0.00"):
             raise ValueError(
@@ -437,6 +459,10 @@ def validate_decimal_amount(
         if d > max_value:
             raise ValueError(
                 f"{field_name} cannot exceed {max_value}"
+            )
+        if d.as_tuple().exponent < -2:
+            raise ValueError(
+                f"{field_name} cannot have more than 2 decimal places"
             )
         return d
 
@@ -457,9 +483,9 @@ def validate_decimal_amount(
         )
 
     if gt_zero:
-        if d <= Decimal("0.00"):
+        if d < Decimal("0.01"):
             raise ValueError(
-                f"{field_name} must be greater than 0"
+                f"{field_name} must be at least 0.01"
             )
     else:
         if d < Decimal("0.00"):
@@ -470,6 +496,11 @@ def validate_decimal_amount(
     if d > max_value:
         raise ValueError(
             f"{field_name} cannot exceed {max_value}"
+        )
+
+    if d.as_tuple().exponent < -2:
+        raise ValueError(
+            f"{field_name} cannot have more than 2 decimal places"
         )
 
     return d
@@ -584,12 +615,23 @@ class ProductBase(BaseModel):
     )
 
     selling_price: Decimal = Field(
-        gt=0,
+        ge=Decimal("0.01"),
         le=Decimal("999999.99"),
-        description="Selling price must be greater than 0",
+        description="Selling price must be at least 0.01 with at most 2 decimal places",
         json_schema_extra={
             "type": "number",
             "example": 99.99,
+        },
+    )
+
+    cost_price: Decimal = Field(
+        default=Decimal("0.00"),
+        ge=0,
+        le=Decimal("999999.99"),
+        description="Purchase cost price per unit (cannot be negative)",
+        json_schema_extra={
+            "type": "number",
+            "example": 75.00,
         },
     )
 
@@ -652,7 +694,22 @@ class ProductBase(BaseModel):
         },
     )
 
-    variants: Optional[Any] = None
+    variants: Optional[Any] = Field(
+        default=None,
+        json_schema_extra={
+            "example": [
+                {
+                    "id": 1,
+                    "variant_name": "500ml Bottle",
+                    "sku": "OIL-SUN-500",
+                    "barcode": "8901234567891",
+                    "selling_price": "80.00",
+                    "cost_price": "62.00",
+                    "is_active": True,
+                }
+            ]
+        },
+    )
 
     track_batch: bool = False
 
@@ -674,6 +731,20 @@ class ProductBase(BaseModel):
         max_length=500,
     )
 
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to seed opening stock when creating the product",
+    )
+
+    opening_stock: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=100000,
+        validation_alias=AliasChoices("opening_stock", "initial_stock"),
+        description="Optional opening stock quantity for the selected store",
+    )
+
     @model_validator(mode="before")
     @classmethod
     def reconcile_prices_and_taxes(
@@ -682,26 +753,26 @@ class ProductBase(BaseModel):
     ) -> Any:
         if isinstance(data, dict):
             if (
-                not data.get("selling_price")
+                data.get("selling_price") is None
                 and data.get("price") is not None
             ):
                 data["selling_price"] = data["price"]
 
             elif (
                 data.get("selling_price") is not None
-                and not data.get("price")
+                and data.get("price") is None
             ):
                 data["price"] = data["selling_price"]
 
             if (
-                not data.get("tax_rate")
+                data.get("tax_rate") is None
                 and data.get("gst_rate") is not None
             ):
                 data["tax_rate"] = data["gst_rate"]
 
             elif (
                 data.get("tax_rate") is not None
-                and not data.get("gst_rate")
+                and data.get("gst_rate") is None
             ):
                 data["gst_rate"] = data["tax_rate"]
 
@@ -773,6 +844,34 @@ class ProductBase(BaseModel):
             "Price",
             gt_zero=False,
         )
+
+    @field_validator(
+        "cost_price",
+        mode="before",
+    )
+    @classmethod
+    def validate_cost_price(
+        cls,
+        v: Any,
+    ) -> Decimal:
+        if v is None:
+            return Decimal("0.00")
+
+        return validate_decimal_amount(
+            v,
+            "Cost price",
+            gt_zero=False,
+        )
+
+    @field_validator("stock_status")
+    @classmethod
+    def validate_stock_status(cls, v: str) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("stock_status must be one of: in_stock, out_of_stock, low_stock")
+        cleaned = v.strip().lower()
+        if cleaned not in {"in_stock", "out_of_stock", "low_stock"}:
+            raise ValueError("stock_status must be one of: in_stock, out_of_stock, low_stock")
+        return cleaned
 
     @field_validator(
         "mrp",
@@ -968,6 +1067,16 @@ class ProductUpdate(BaseModel):
         },
     )
 
+    cost_price: Optional[Decimal] = Field(
+        default=None,
+        ge=0,
+        le=Decimal("999999.99"),
+        json_schema_extra={
+            "type": "number",
+            "example": 75.00,
+        },
+    )
+
     mrp: Optional[Decimal] = Field(
         default=None,
         ge=0,
@@ -988,7 +1097,7 @@ class ProductUpdate(BaseModel):
         },
     )
 
-    min_stock_alert: Optional[int] = None
+    min_stock_alert: Optional[int] = Field(default=None, ge=0, le=999999, description="Minimum stock threshold for low stock alert")
     stock_status: Optional[str] = None
     unit: Optional[str] = None
     is_active: Optional[bool] = None
@@ -1013,7 +1122,22 @@ class ProductUpdate(BaseModel):
         },
     )
 
-    variants: Optional[Any] = None
+    variants: Optional[Any] = Field(
+        default=None,
+        json_schema_extra={
+            "example": [
+                {
+                    "id": 1,
+                    "variant_name": "500ml Bottle",
+                    "sku": "OIL-SUN-500",
+                    "barcode": "8901234567891",
+                    "selling_price": "80.00",
+                    "cost_price": "62.00",
+                    "is_active": True,
+                }
+            ]
+        },
+    )
 
     track_batch: Optional[bool] = None
 
@@ -1041,26 +1165,26 @@ class ProductUpdate(BaseModel):
     ) -> Any:
         if isinstance(data, dict):
             if (
-                not data.get("selling_price")
+                data.get("selling_price") is None
                 and data.get("price") is not None
             ):
                 data["selling_price"] = data["price"]
 
             elif (
                 data.get("selling_price") is not None
-                and not data.get("price")
+                and data.get("price") is None
             ):
                 data["price"] = data["selling_price"]
 
             if (
-                not data.get("tax_rate")
+                data.get("tax_rate") is None
                 and data.get("gst_rate") is not None
             ):
                 data["tax_rate"] = data["gst_rate"]
 
             elif (
                 data.get("tax_rate") is not None
-                and not data.get("gst_rate")
+                and data.get("gst_rate") is None
             ):
                 data["gst_rate"] = data["tax_rate"]
 
@@ -1150,6 +1274,34 @@ class ProductUpdate(BaseModel):
             "Price",
             gt_zero=False,
         )
+
+    @field_validator(
+        "cost_price",
+        mode="before",
+    )
+    @classmethod
+    def validate_update_cost_price(
+        cls,
+        v: Any,
+    ) -> Optional[Decimal]:
+        if v is None:
+            return None
+
+        return validate_decimal_amount(
+            v,
+            "Cost price",
+            gt_zero=False,
+        )
+
+    @field_validator("stock_status")
+    @classmethod
+    def validate_update_stock_status(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if cleaned not in {"in_stock", "out_of_stock", "low_stock"}:
+            raise ValueError("stock_status must be one of: in_stock, out_of_stock, low_stock")
+        return cleaned
 
     @field_validator(
         "mrp",
@@ -1312,13 +1464,30 @@ class ProductResponse(BaseModel):
     stock_status: str = "in_stock"
     unit: str = "pcs"
     price: Decimal
-    variants: Optional[Any] = None
+    variants: Optional[Any] = Field(
+        default=None,
+        json_schema_extra={
+            "example": [
+                {
+                    "id": 1,
+                    "variant_name": "500ml Bottle",
+                    "sku": "OIL-SUN-500",
+                    "barcode": "8901234567891",
+                    "selling_price": "80.00",
+                    "cost_price": "62.00",
+                    "is_active": True,
+                }
+            ]
+        },
+    )
     track_batch: bool = False
     track_expiry: bool = False
     batch_number: Optional[str] = None
     expiry_date: Optional[date] = None
     image_url: Optional[str] = None
     is_active: bool
+    available_stock: Optional[Decimal] = None
+    effective_gst_rate: Optional[Decimal] = None
     created_at: datetime
     updated_at: datetime
     images: list[ProductImageResponse] = Field(
@@ -1359,6 +1528,18 @@ class ProductResponse(BaseModel):
         v: Decimal,
     ) -> float:
         return float(v) if v is not None else 0.0
+
+    @field_serializer(
+        "available_stock",
+        "effective_gst_rate",
+        mode="plain",
+        check_fields=False,
+    )
+    def serialize_optional_decimal(
+        self,
+        v: Optional[Decimal],
+    ) -> Optional[float]:
+        return float(v) if v is not None else None
 
     model_config = ConfigDict(
         from_attributes=True
@@ -1433,3 +1614,31 @@ class ProductBarcodeLabelResponse(BaseModel):
     @field_serializer("mrp", "selling_price", mode="plain", check_fields=False)
     def serialize_decimal(self, v: Decimal) -> float:
         return float(v) if v is not None else 0.0
+
+
+class ProductCounts(BaseModel):
+    """Product summary counts for list view display."""
+
+    total: int = 0
+    active: int = 0
+    inactive: int = 0
+    in_stock: int = 0
+    out_of_stock: int = 0
+    low_stock: int = 0
+
+
+class GenerateMissingBarcodesResponse(BaseModel):
+    success: bool = True
+    total_checked: int = Field(..., examples=[25])
+    updated_count: int = Field(..., examples=[12])
+    message: str = Field(..., examples=["Successfully generated barcodes for 12 products"])
+
+
+class BarcodeBatchItem(BaseModel):
+    product_id: int = Field(gt=0, description="Product ID to generate barcode labels for")
+    quantity: int = Field(default=1, ge=1, le=500, description="Number of sticker copies to print")
+
+
+class BarcodeBatchPrintRequest(BaseModel):
+    items: list[BarcodeBatchItem] = Field(..., min_length=1, max_length=100)
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID for label branding")

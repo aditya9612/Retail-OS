@@ -10,6 +10,7 @@ from sqlalchemy.exc import DatabaseError, OperationalError
 
 from app.constants import permissions
 from app.core.exceptions import AppException, ForbiddenException, NotFoundException
+from app.core.security import has_permission, is_tenant_wide_authorized
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
 from app.models.product_batch import ProductBatch
@@ -85,7 +86,7 @@ class BatchAllocationService:
         if not self.user:
             return
         perms = getattr(self.user.role, "permissions", []) if getattr(self.user, "role", None) else []
-        if "*" in perms or permission in perms:
+        if is_tenant_wide_authorized(self.user, self.db) or has_permission(perms, permission):
             return
         raise ForbiddenException(f"Missing permission: {permission}")
 

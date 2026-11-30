@@ -404,7 +404,7 @@ class GRNCreate(BaseModel):
     vehicle_number: Optional[str] = Field(default=None, max_length=50)
     transporter_name: Optional[str] = Field(default=None, max_length=100)
     remarks: Optional[str] = Field(default=None, max_length=1000)
-    items: list[GRNItemCreate] = Field(default_factory=list)
+    items: list[GRNItemCreate] = Field(default_factory=list, max_length=500, description="List of GRN items (max 500)")
 
     @field_validator("invoice_number")
     @classmethod
@@ -705,7 +705,7 @@ class GRNItemQCUpdate(BaseModel):
 
 
 class GRNQualityCheckRequest(BaseModel):
-    items: list[GRNItemQCUpdate] = Field(..., min_length=1, description="List of items for quality check")
+    items: list[GRNItemQCUpdate] = Field(..., min_length=1, max_length=500, description="List of items for quality check")
 
 
 class GRNRejectRequest(BaseModel):
@@ -745,6 +745,15 @@ class GRNHistoryResponse(BaseModel):
     received_by_name: Optional[str] = None
     rejection_reason: Optional[str] = None
     timeline: list[GRNHistoryEvent] = []
+
+
+class GRNCounts(BaseModel):
+    """GRN status summary counts for list view display."""
+
+    total: int = 0
+    pending: int = 0
+    received: int = 0
+    rejected: int = 0
 
 
 class GRNStatsResponse(BaseModel):

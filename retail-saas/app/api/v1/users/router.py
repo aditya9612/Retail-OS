@@ -1,8 +1,8 @@
 import uuid
-from pathlib import Path
-from typing import Any, Optional
+from pathlib import Path as FilePath
+from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import EmailStr, ValidationError
 from sqlalchemy.orm import Session
@@ -11,6 +11,7 @@ from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
 from app.core.security import get_current_user, require_permission
 from app.models.user import User
+from app.schemas.common import BasicStatusCounts, ListWithCountsResponse
 from app.schemas.user import (
     MyProfileUpdate,
     RoleResponse,
@@ -136,7 +137,7 @@ async def _save_user_file(
             detail=f"{prefix.replace('_', ' ').title()} file exceeds maximum allowed size of {max_mb}MB",
         )
 
-    ext = Path(filename).suffix.lower()
+    ext = FilePath(filename).suffix.lower()
     if not ext:
         content_type = getattr(file, "content_type", "")
         if "pdf" in content_type:
@@ -157,7 +158,7 @@ async def _save_user_file(
         )
 
     unique_filename = f"{prefix}_{uuid.uuid4().hex[:12]}{ext}"
-    user_upload_dir = Path("uploads") / "users"
+    user_upload_dir = FilePath("uploads") / "users"
     user_upload_dir.mkdir(parents=True, exist_ok=True)
     file_path = user_upload_dir / unique_filename
     with open(file_path, "wb") as f:
@@ -300,7 +301,7 @@ async def create_user(
 
 @router.get(
     "",
-    response_model=list[UserResponse],
+    response_model=ListWithCountsResponse[UserResponse, BasicStatusCounts],
 )
 def list_users(
     page: int = Query(1, ge=1),
@@ -316,12 +317,10 @@ def list_users(
             raise ForbiddenException("Access denied to users of this store")
         effective_store_id = current_user.store_id
 
-    skip = (page - 1) * page_size
-
-    return UserService(db).list_users(
+    return UserService(db).list_users_with_counts(
         tenant_id=current_user.tenant_id,
-        skip=skip,
-        limit=page_size,
+        page=page,
+        page_size=page_size,
         include_inactive=include_inactive,
         store_id=effective_store_id,
     )
@@ -396,7 +395,7 @@ def get_users_by_store(
     response_model=UserResponse,
 )
 def get_user(
-    user_id: int,
+    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
@@ -419,7 +418,7 @@ def get_user(
     include_in_schema=False,
 )
 def update_user(
-    user_id: int,
+    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
     data: UserUpdate,
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
@@ -447,7 +446,7 @@ def update_user(
     response_model=UserResponse,
 )
 def activate_user(
-    user_id: int,
+    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
@@ -468,7 +467,7 @@ def activate_user(
     response_model=UserResponse,
 )
 def deactivate_user(
-    user_id: int,
+    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
@@ -491,7 +490,7 @@ def deactivate_user(
     description="Deletes the user successfully and returns no response body.",
 )
 def delete_user(
-    user_id: int,
+    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
     current_user: User = Depends(require_permission("users:delete")),
     db: Session = Depends(get_db),
 ):
@@ -520,7 +519,7 @@ def delete_user(
     include_in_schema=False,
 )
 def assign_store(
-    user_id: int,
+    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
     data: AssignStoreRequest,
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
@@ -558,7 +557,7 @@ def assign_store(
     include_in_schema=False,
 )
 def remove_store(
-    user_id: int,
+    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
     data: Optional[RemoveStoreRequest] = None,
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),

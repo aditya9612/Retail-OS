@@ -212,11 +212,13 @@ class CouponBase(BaseModel):
 
     applicable_categories: Optional[list[str]] = Field(
         default=None,
+        max_length=200,
         description="List of applicable category names or IDs",
     )
 
     applicable_products: Optional[list[str]] = Field(
         default=None,
+        max_length=200,
         description="List of applicable product SKUs or IDs",
     )
 
@@ -642,6 +644,16 @@ class ApplyCouponResponse(BaseModel):
     }
 
 
+class CouponCounts(BaseModel):
+    """Coupon status summary counts for list view display."""
+
+    total: int = 0
+    active: int = 0
+    expired: int = 0
+    inactive: int = 0
+    scheduled: int = 0
+
+
 class CouponStatsResponse(BaseModel):
 
     total_coupons: int
@@ -677,10 +689,10 @@ class BulkGenerateCouponsRequest(BaseModel):
     prefix: str = Field(..., min_length=2, max_length=20, description="Code prefix, e.g. FEST")
     count: int = Field(default=10, ge=1, le=500, description="Number of unique vouchers to generate")
     description: str = Field(..., min_length=3, max_length=255)
-    discount_type: str = Field(..., description="Discount type: percentage or fixed")
+    discount_type: str = Field(..., max_length=20, pattern=r"^(percentage|fixed)$", description="Discount type: percentage or fixed")
     discount_value: Decimal = Field(..., gt=0)
     minimum_order_amount: Decimal = Field(default=Decimal("1.00"), ge=Decimal("1.00"))
-    maximum_discount: Optional[Decimal] = None
+    maximum_discount: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999999.99"))
     usage_limit: int = Field(default=1, gt=0)
     usage_limit_per_customer: Optional[int] = Field(default=1, gt=0)
     start_date: date
@@ -707,3 +719,9 @@ class ApplicableCouponsResponse(BaseModel):
     order_amount: float
     applicable_coupons: list[ApplicableCouponItem] = []
     locked_coupons: list[ApplicableCouponItem] = []
+
+
+class CouponDeleteResponse(BaseModel):
+    message: str
+    coupon_id: int
+    is_deleted: bool = True

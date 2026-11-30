@@ -215,7 +215,8 @@ class OrderReturnCreate(BaseModel):
 
     items: list[OrderReturnItemCreate] = Field(
         default_factory=list,
-        description="Optional list of items to return. If empty, all order items are returned.",
+        max_length=100,
+        description="Optional list of items to return (max 100). If empty, all order items are returned.",
     )
 
     @field_validator("reason")
@@ -372,6 +373,14 @@ class OrderReturnResponse(BaseModel):
     }
 
 
+class OrderReturnCounts(BaseModel):
+    total: int = 0
+    requested: int = 0
+    approved: int = 0
+    completed: int = 0
+    rejected: int = 0
+
+
 class OrderReturnStatsResponse(BaseModel):
     total_returns: int = 0
     requested_count: int = 0
@@ -392,7 +401,8 @@ class OrderReturnExchangeRequest(BaseModel):
     exchange_items: list[OrderReturnExchangeItem] = Field(
         ...,
         min_length=1,
-        description="At least one exchange item is required",
+        max_length=100,
+        description="At least one exchange item is required (max 100)",
     )
     notes: Optional[str] = Field(
         default=None,

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import get_current_user
+from app.core.security import get_current_user, is_tenant_wide_authorized
 from app.models.user import User
 from app.schemas.multi_store_analytics import (
     StoreCustomerComparisonResponse,
@@ -26,7 +26,7 @@ def require_multi_store_read_permission(
     user: User = Depends(get_current_user),
 ) -> User:
     perms = user.role.permissions if (user.role and user.role.permissions) else []
-    if "*" in perms or "reports:read" in perms:
+    if is_tenant_wide_authorized(user) or "*" in perms or "reports:read" in perms:
         return user
     raise ForbiddenException("Missing permission: reports:read")
 

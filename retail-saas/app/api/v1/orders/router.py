@@ -9,7 +9,9 @@ from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
 from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
 from app.models.user import User
+from app.schemas.common import ListWithCountsResponse
 from app.schemas.order import (
+    OrderCounts,
     OrderThermalMode,
     OrderAddItemsRequest,
     OrderCreate,
@@ -43,7 +45,7 @@ def _resolve_scoped_store_id(
     return user.store_id
 
 
-@router.get("", response_model=list[OrderResponse])
+@router.get("", response_model=ListWithCountsResponse[OrderResponse, OrderCounts])
 def list_orders(
     store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
     status: Optional[str] = Query(None, description="Filter by order status"),
@@ -58,7 +60,7 @@ def list_orders(
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_scoped_store_id(user, db, store_id)
-    return OrderService(db).list_orders(
+    return OrderService(db).list_orders_with_counts(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
         status=status,

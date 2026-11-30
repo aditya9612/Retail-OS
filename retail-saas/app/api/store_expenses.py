@@ -31,7 +31,7 @@ router = APIRouter(
 def create_store_expense(
     expense: StoreExpenseCreate,
     user: User = Depends(
-        require_permission("store_expenses:write")
+        require_permission("store_expenses:create")
     ),
     db: Session = Depends(get_db),
 ):
@@ -196,7 +196,7 @@ def update_store_expense(
     expense_id: int,
     expense: StoreExpenseUpdate,
     user: User = Depends(
-        require_permission("store_expenses:write")
+        require_permission("store_expenses:update")
     ),
     db: Session = Depends(get_db),
 ):
@@ -224,7 +224,7 @@ def update_store_expense(
 def delete_store_expense(
     expense_id: int,
     user: User = Depends(
-        require_permission("store_expenses:write")
+        require_permission("store_expenses:delete")
     ),
     db: Session = Depends(get_db),
 ):

@@ -34,7 +34,7 @@ router = APIRouter(prefix="/categories", tags=["categories"])
 )
 def create_category(
     data: CategoryCreate,
-    user: User = Depends(require_permission("products:create")),
+    user: User = Depends(require_permission("categories:create")),
     db: Session = Depends(get_db),
 ):
     return CategoryService(db).create_category(
@@ -54,10 +54,10 @@ def list_categories(
     parent_id: Optional[int] = Query(None, gt=0, description="Filter by parent category ID"),
     page: Optional[int] = Query(None, ge=1, description="Page number"),
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Items per page"),
-    user: User = Depends(require_permission("products:read")),
+    user: User = Depends(require_permission("categories:read")),
     db: Session = Depends(get_db),
 ):
-    categories, total = CategoryService(db).list_categories(
+    categories, total, counts = CategoryService(db).list_categories(
         tenant_id=user.tenant_id,
         search=search,
         is_active=is_active,
@@ -66,6 +66,8 @@ def list_categories(
         page=page,
         page_size=page_size,
     )
+    from app.utils.pagination import compute_total_pages
+    total_pages = compute_total_pages(total, page_size) if page_size else (1 if total > 0 else 0)
     return {
         "success": True,
         "message": (
@@ -76,6 +78,8 @@ def list_categories(
         "total": total,
         "page": page,
         "page_size": page_size,
+        "total_pages": total_pages,
+        "counts": counts,
         "data": categories,
     }
 
@@ -85,7 +89,7 @@ def list_categories(
     response_model=CategoryTreeResponse,
 )
 def get_category_tree(
-    user: User = Depends(require_permission("products:read")),
+    user: User = Depends(require_permission("categories:read")),
     db: Session = Depends(get_db),
 ):
     tree = CategoryService(db).get_category_tree(user.tenant_id)
@@ -109,7 +113,7 @@ def export_categories(
     format: CategoryExportFormat = Query(..., description="Export format (required: 'excel', 'csv')"),
     is_active: CategoryExportIsActive = Query(..., description="Filter by active status: 'all', 'true', 'false'"),
     search: Optional[str] = Query(None, description="Optional search keyword in category name"),
-    user: User = Depends(require_permission("products:read")),
+    user: User = Depends(require_permission("categories:read")),
     db: Session = Depends(get_db),
 ):
     cleaned_search = None
@@ -153,7 +157,7 @@ def get_category(
         description="Category ID must be greater than 0",
     ),
     db: Session = Depends(get_db),
-    user: User = Depends(require_permission("products:read")),
+    user: User = Depends(require_permission("categories:read")),
 ):
     return CategoryService(db).get_category(
         tenant_id=user.tenant_id,
@@ -172,7 +176,7 @@ def get_subcategories(
         description="Category ID must be greater than 0",
     ),
     db: Session = Depends(get_db),
-    user: User = Depends(require_permission("products:read")),
+    user: User = Depends(require_permission("categories:read")),
 ):
     subcats = CategoryService(db).get_subcategories(
         tenant_id=user.tenant_id,
@@ -204,7 +208,7 @@ def get_category_products(
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(50, ge=1, le=100, description="Items per page"),
     db: Session = Depends(get_db),
-    user: User = Depends(require_permission("products:read")),
+    user: User = Depends(require_permission("categories:read")),
 ):
     return CategoryService(db).get_category_products(
         tenant_id=user.tenant_id,
@@ -227,7 +231,7 @@ def update_category(
         gt=0,
         description="Category ID must be greater than 0",
     ),
-    user: User = Depends(require_permission("products:update")),
+    user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
 ):
     return CategoryService(db).update_category(
@@ -247,7 +251,7 @@ def activate_category(
         gt=0,
         description="Category ID must be greater than 0",
     ),
-    user: User = Depends(require_permission("products:update")),
+    user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
 ):
     return CategoryService(db).set_category_active(
@@ -267,7 +271,7 @@ def deactivate_category(
         gt=0,
         description="Category ID must be greater than 0",
     ),
-    user: User = Depends(require_permission("products:update")),
+    user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
 ):
     return CategoryService(db).set_category_active(
@@ -287,7 +291,7 @@ def delete_category(
         gt=0,
         description="Category ID must be greater than 0",
     ),
-    user: User = Depends(require_permission("products:delete")),
+    user: User = Depends(require_permission("categories:delete")),
     db: Session = Depends(get_db),
 ):
     result = CategoryService(db).delete_category(

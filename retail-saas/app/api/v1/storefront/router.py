@@ -7,6 +7,7 @@ from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.security import get_current_customer
 from app.models.customer import Customer
+from app.schemas.common import ListWithCountsResponse, TotalCountOnly
 from app.schemas.customer import (
     CustomerFeedbackResponse,
     CustomerLedgerStatementResponse,
@@ -30,6 +31,7 @@ from app.schemas.storefront import (
     StorefrontNotificationListResponse,
     StorefrontOrderCancelRequest,
     StorefrontOrderCancelResponse,
+    StorefrontOrderCounts,
     StorefrontOrderDetailResponse,
     StorefrontOrderSummary,
     StorefrontProductDetailResponse,
@@ -48,7 +50,7 @@ router = APIRouter(prefix="/storefront", tags=["Customer Storefront & Online Sho
 
 @router.get(
     "/categories",
-    response_model=List[StorefrontCategoryItem],
+    response_model=ListWithCountsResponse[StorefrontCategoryItem, TotalCountOnly],
     summary="List Store Categories",
     description="Browse all available product categories in the store.",
 )
@@ -56,7 +58,7 @@ def list_categories(
     customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ):
-    return StorefrontService(db).get_categories(customer.tenant_id)
+    return StorefrontService(db).get_categories_with_counts(customer.tenant_id)
 
 
 @router.get(
@@ -66,6 +68,7 @@ def list_categories(
     description="Search and browse products available in the store with prices, discounts, and stock availability.",
 )
 def list_products(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional Store ID to check store-specific inventory"),
     category_id: Optional[int] = Query(default=None, description="Filter by category ID"),
     search: Optional[str] = Query(default=None, description="Search by product name, barcode, or SKU"),
     page: int = Query(default=1, ge=1, description="Page number"),
@@ -75,6 +78,7 @@ def list_products(
 ):
     return StorefrontService(db).get_products(
         tenant_id=customer.tenant_id,
+        store_id=store_id,
         category_id=category_id,
         search=search,
         page=page,
@@ -90,12 +94,14 @@ def list_products(
 )
 def get_product_details(
     product_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional Store ID to check store-specific inventory"),
     customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ):
     return StorefrontService(db).get_product_detail(
         tenant_id=customer.tenant_id,
         product_id=product_id,
+        store_id=store_id,
     )
 
 
@@ -219,15 +225,19 @@ def checkout(
 
 @router.get(
     "/my-orders",
-    response_model=List[StorefrontOrderSummary],
+    response_model=ListWithCountsResponse[StorefrontOrderSummary, StorefrontOrderCounts],
     summary="List Customer Orders",
     description="Retrieves the order history and statuses for the logged-in customer.",
 )
 def list_my_orders(
+    page: int = Query(default=1, ge=1, description="Page number"),
+    page_size: int = Query(default=20, ge=1, le=100, description="Items per page"),
     customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ):
-    return StorefrontService(db).get_my_orders(customer.tenant_id, customer.id)
+    return StorefrontService(db).get_my_orders_with_counts(
+        customer.tenant_id, customer.id, page=page, page_size=page_size
+    )
 
 
 @router.get(

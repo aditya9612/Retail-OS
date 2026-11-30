@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from fastapi.exceptions import RequestValidationError
 from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
 from app.utils.location_verifier import verify_address_city_match
+from app.utils.india_districts import validate_state_district_match
 from app.models.inventory import Inventory, StockMovement
 from app.models.order import Order
 from app.models.pos_shift import POSShift
@@ -100,6 +101,7 @@ class StoreService:
                     term in (store.name or "").lower()
                     or term in (store.code or "").lower()
                     or term in (store.city or "").lower()
+                    or term in (store.district or "").lower()
                 )
                 if not matches:
                     return []
@@ -112,6 +114,49 @@ class StoreService:
             search=search,
             is_warehouse=is_warehouse,
         )
+
+    def list_stores_with_counts(
+        self,
+        tenant_id: int,
+        store_id: int | None = None,
+        include_inactive: bool = False,
+        search: str | None = None,
+        is_warehouse: bool | None = None,
+        page: int | None = None,
+        page_size: int | None = None,
+    ) -> dict:
+        from app.utils.pagination import compute_total_pages
+        items = self.list_stores(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            include_inactive=include_inactive,
+            search=search,
+            is_warehouse=is_warehouse,
+        )
+        total = len(items)
+        if page is not None or page_size is not None:
+            eff_page = page if (page is not None and page >= 1) else 1
+            eff_size = page_size if (page_size is not None and page_size >= 1) else 20
+            offset = (eff_page - 1) * eff_size
+            paged_items = items[offset : offset + eff_size]
+            total_pages = compute_total_pages(total, eff_size)
+        else:
+            paged_items = items
+            eff_page = 1
+            eff_size = total
+            total_pages = 1 if total > 0 else 0
+
+        counts = self.repo.get_counts(tenant_id=tenant_id, store_id=store_id)
+        return {
+            "success": True,
+            "message": "Stores retrieved successfully" if paged_items else "No stores found",
+            "items": paged_items,
+            "total": total,
+            "page": eff_page,
+            "page_size": eff_size,
+            "total_pages": total_pages,
+            "counts": counts,
+        }
 
     def update_store(self, tenant_id: int, store_id: int, data: StoreUpdate) -> Store:
 
@@ -165,6 +210,47 @@ class StoreService:
                             }
                         ]
                     )
+
+        # Validate effective state-district consistency for partial updates
+        has_state_update = "state" in update_data
+        has_district_update = "district" in update_data
+
+        if has_state_update or has_district_update:
+            effective_state = update_data.get("state", store.state)
+            effective_district = update_data.get("district", store.district)
+
+            if effective_state and effective_district:
+                try:
+                    canonical_district = validate_state_district_match(
+                        effective_state,
+                        effective_district,
+                    )
+                    if has_district_update:
+                        update_data["district"] = canonical_district
+                except ValueError as exc:
+                    loc_field = "district" if has_district_update else "state"
+                    raise RequestValidationError(
+                        [
+                            {
+                                "type": "value_error",
+                                "loc": ("body", loc_field),
+                                "msg": str(exc),
+                                "input": getattr(data, loc_field),
+                            }
+                        ]
+                    )
+            elif not effective_state and effective_district:
+                loc_field = "district" if has_district_update else "state"
+                raise RequestValidationError(
+                    [
+                        {
+                            "type": "value_error",
+                            "loc": ("body", loc_field),
+                            "msg": "State is required when district is provided",
+                            "input": getattr(data, loc_field),
+                        }
+                    ]
+                )
 
         if "code" in update_data:
             existing = self.repo.get_by_code(update_data["code"], tenant_id)

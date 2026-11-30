@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 import qrcode
 
 from fastapi import HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -87,6 +88,14 @@ class PaymentService:
                 detail="Transaction ID is required for non-cash payments",
             )
 
+        if data.payment_method == "upi" and data.transaction_id:
+            tx_clean = data.transaction_id.strip()
+            if tx_clean.upper().startswith("CASH"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="UPI payment transaction ID cannot start with 'CASH'",
+                )
+
         if data.transaction_id:
             existing = get_payment_by_transaction_id(
                 self.db,
@@ -102,11 +111,33 @@ class PaymentService:
 
         order_total = Decimal(str(order.total_amount))
 
-        if data.amount > order_total:
+        # Check existing completed payments on this order
+        from sqlalchemy import func
+        completed_amount = (
+            self.db.query(func.coalesce(func.sum(Payment.amount), Decimal("0.00")))
+            .filter(
+                Payment.tenant_id == self.tenant_id,
+                Payment.order_id == data.order_id,
+                Payment.status.in_(["completed", "success"]),
+            )
+            .scalar()
+        )
+        completed_amount = Decimal(str(completed_amount or "0.00"))
+        remaining_balance = order_total - completed_amount
+
+        if remaining_balance <= Decimal("0.00"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Payment amount cannot exceed order total",
+                detail="Order has already been fully paid",
             )
+
+        if data.amount > remaining_balance:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Payment amount ({data.amount}) cannot exceed remaining order balance ({remaining_balance})",
+            )
+
+        payment_timestamp = datetime.now()
 
         payment = Payment(
             tenant_id=self.tenant_id,
@@ -115,8 +146,14 @@ class PaymentService:
             status="completed",
             amount=data.amount,
             transaction_id=data.transaction_id,
-            paid_at=datetime.utcnow(),
+            paid_at=payment_timestamp,
+            created_at=payment_timestamp,
         )
+
+        if completed_amount + data.amount >= order_total:
+            order.payment_status = "paid"
+        else:
+            order.payment_status = "partial"
 
         self.db.add(payment)
 
@@ -205,6 +242,41 @@ class PaymentService:
             )
 
         return payments
+
+    def list_payments_with_counts(
+        self,
+        order_id=None,
+        status=None,
+        method=None,
+        store_id=None,
+    ) -> dict:
+        from app.utils.pagination import count_by_status
+        payments = self.list_payments(
+            order_id=order_id,
+            status=status,
+            method=method,
+            store_id=store_id,
+        )
+        total = len(payments)
+        counts = count_by_status(
+            self.db,
+            Payment,
+            self.tenant_id,
+            Payment.status,
+            statuses=("completed", "pending", "failed", "refunded"),
+            extra_filters=[Order.store_id == store_id] if store_id is not None else None,
+            joins=[(Order, Payment.order_id == Order.id)] if store_id is not None else None,
+        )
+        return {
+            "success": True,
+            "message": "Payments retrieved successfully" if payments else "No payments found",
+            "items": payments,
+            "total": total,
+            "page": 1,
+            "page_size": total,
+            "total_pages": 1 if total > 0 else 0,
+            "counts": counts,
+        }
 
     def refund_payment(self, payment_id: int):
         payment = self.get_payment(payment_id)

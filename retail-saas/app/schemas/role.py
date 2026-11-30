@@ -15,7 +15,14 @@ AVAILABLE_PERMISSIONS: list[dict] = [
             {"code": "billing:refund", "label": "Process Refunds", "description": "Process invoice returns and issue refunds"},
             {"code": "billing:price_override", "label": "Price Override", "description": "Override item prices or discounts during checkout"},
             {"code": "billing:gst_config", "label": "GST Configuration", "description": "Manage GST settings and tax slabs"},
+            {"code": "gst_rates:create", "label": "Create GST Rates", "description": "Create, seed, and bulk-import HSN/SAC GST tax rates"},
+            {"code": "gst_rates:read", "label": "View GST Rates", "description": "View GST tax rates and HSN/SAC slab configurations"},
+            {"code": "gst_rates:update", "label": "Edit GST Rates", "description": "Update GST rates, HSN codes, and slab settings"},
+            {"code": "gst_rates:delete", "label": "Delete GST Rates", "description": "Delete unused GST tax rate configurations"},
+            {"code": "invoices:create", "label": "Create Invoices", "description": "Create, preview, and queue tax invoice generation"},
             {"code": "invoices:read", "label": "View Invoices", "description": "View generated tax invoices"},
+            {"code": "invoices:update", "label": "Edit Invoices", "description": "Update invoice details and print settings"},
+            {"code": "invoices:delete", "label": "Void Invoices", "description": "Void or cancel issued tax invoices"},
             {"code": "credit_notes:create", "label": "Issue Credit Notes", "description": "Generate and issue credit notes"},
             {"code": "credit_notes:read", "label": "View Credit Notes", "description": "View issued credit notes"},
             {"code": "credit_notes:update", "label": "Edit Credit Notes", "description": "Update or adjust credit note details"},
@@ -206,6 +213,8 @@ def get_all_valid_permission_codes() -> set[str]:
         for group in AVAILABLE_PERMISSIONS
         for p in group["permissions"]
     }
+    # Allow wildcard for superadmin / owner administrative permissions
+    valid.add("*")
     # Backward compatibility: accept broad :write permissions as valid codes
     for group in AVAILABLE_PERMISSIONS:
         for p in group["permissions"]:
@@ -286,6 +295,7 @@ class RoleCreate(BaseModel):
     )
     permissions: list[str] = Field(
         default_factory=list,
+        max_length=200,
         description="List of permission strings assigned to this role (e.g., ['products:read', 'inventory:read'])",
         examples=[["products:read", "inventory:read", "inventory:write"]],
     )
@@ -327,6 +337,7 @@ class RoleUpdate(BaseModel):
     )
     permissions: Optional[list[str]] = Field(
         default=None,
+        max_length=200,
         description="Updated list of permission strings (must be valid system permissions)",
         examples=[["products:read", "inventory:read", "inventory:write", "batches:read"]],
     )
@@ -405,10 +416,9 @@ class RoleUsersResponse(BaseModel):
 
 
 class RoleReassignUsersRequest(BaseModel):
-    target_role_id: int = Field(
+    target_role_id: int | str = Field(
         ...,
-        gt=0,
-        description="Role ID to which all active users will be moved",
+        description="Target Role ID (e.g. 2) or Target Role Name (e.g. 'staff') to which all active users will be moved",
         examples=[2],
     )
 
@@ -460,3 +470,9 @@ class PermissionGroup(BaseModel):
     module: str
     label: str
     permissions: list[PermissionItem]
+
+
+class RoleCounts(BaseModel):
+    total: int = 0
+    system_roles: int = 0
+    custom_roles: int = 0

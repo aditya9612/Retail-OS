@@ -1,6 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 import json
+from pathlib import Path
 import uuid
 from typing import Dict, List, Optional
 from sqlalchemy import func
@@ -16,12 +17,18 @@ from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.product import Product
 from app.models.store import Store
+from app.utils.gst_engine import calculate_line_tax, resolve_gst_rate
+from app.repositories.storefront_repo import StorefrontRepository
 from app.schemas.storefront import (
+    StorefrontAdvancedSettingsResponse,
+    StorefrontAdvancedSettingsUpdate,
     StorefrontCartItemResponse,
     StorefrontCartResponse,
     StorefrontCategoryItem,
     StorefrontCheckoutRequest,
     StorefrontCheckoutResponse,
+    StorefrontContactSocialResponse,
+    StorefrontContactSocialUpdate,
     StorefrontCustomerProfileResponse,
     StorefrontCustomerProfileUpdate,
     StorefrontFeedbackRequest,
@@ -32,21 +39,241 @@ from app.schemas.storefront import (
     StorefrontOrderDetailResponse,
     StorefrontOrderSummary,
     StorefrontOrderTrackingItem,
+    StorefrontPagesResponse,
+    StorefrontPagesUpdate,
     StorefrontProductDetailResponse,
     StorefrontProductItem,
     StorefrontProductListResponse,
     StorefrontReferralRequest,
+    StorefrontSEODomainResponse,
+    StorefrontSEODomainUpdate,
+    StorefrontSettingResponse,
+    StorefrontSettingUpdate,
+    StorefrontUploadResponse,
 )
+
+ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".svg", ".ico", ".webp"}
+MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
+UPLOAD_DIR = Path("uploads/storefront")
 
 
 class StorefrontService:
+    _local_cart_store: Dict[str, dict] = {}
+
     def __init__(self, db: Session):
         self.db = db
+        self.repo = StorefrontRepository(db)
         try:
             self.redis = get_redis()
         except Exception:
             self.redis = None
-        self._local_cart_store: Dict[str, dict] = {}
+
+    # --- Master All-in-One Settings ---
+    def get_settings(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> StorefrontSettingResponse:
+        setting = self.repo.get_settings(tenant_id, store_id)
+        res = StorefrontSettingResponse.model_validate(setting)
+        if setting.meta_keywords:
+            res.keywords = setting.meta_keywords
+        return res
+
+    def update_settings(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        data: StorefrontSettingUpdate,
+    ) -> StorefrontSettingResponse:
+        setting = self.repo.update_settings(tenant_id, store_id, data)
+        res = StorefrontSettingResponse.model_validate(setting)
+        if setting.meta_keywords:
+            res.keywords = setting.meta_keywords
+        return res
+
+    def toggle_online_status(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        is_online: bool,
+    ) -> StorefrontSettingResponse:
+        setting = self.repo.toggle_online_status(tenant_id, store_id, is_online)
+        return StorefrontSettingResponse.model_validate(setting)
+
+    # --- Tab 2: SEO & Domain ---
+    def get_seo_domain(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> StorefrontSEODomainResponse:
+        setting = self.repo.get_settings(tenant_id, store_id)
+        return StorefrontSEODomainResponse(
+            default_store_url=setting.default_store_url or f"{setting.url_slug or 'retailos-shop'}.mystore.in",
+            custom_domain=setting.custom_domain,
+            url_slug=setting.url_slug,
+            meta_title=setting.meta_title,
+            meta_description=setting.meta_description,
+            keywords=setting.meta_keywords,
+            google_analytics_id=setting.google_analytics_id,
+        )
+
+    def update_seo_domain(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        data: StorefrontSEODomainUpdate,
+    ) -> StorefrontSEODomainResponse:
+        update_data = StorefrontSettingUpdate(
+            custom_domain=data.custom_domain,
+            url_slug=data.url_slug,
+            meta_title=data.meta_title,
+            meta_description=data.meta_description,
+            meta_keywords=data.keywords,
+            google_analytics_id=data.google_analytics_id,
+        )
+        setting = self.repo.update_settings(tenant_id, store_id, update_data)
+        return StorefrontSEODomainResponse(
+            default_store_url=setting.default_store_url,
+            custom_domain=setting.custom_domain,
+            url_slug=setting.url_slug,
+            meta_title=setting.meta_title,
+            meta_description=setting.meta_description,
+            keywords=setting.meta_keywords,
+            google_analytics_id=setting.google_analytics_id,
+        )
+
+    # --- Tab 3: Store Pages ---
+    def get_pages(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> StorefrontPagesResponse:
+        setting = self.repo.get_settings(tenant_id, store_id)
+        return StorefrontPagesResponse.model_validate(setting)
+
+    def update_pages(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        data: StorefrontPagesUpdate,
+    ) -> StorefrontPagesResponse:
+        update_data = StorefrontSettingUpdate(
+            about_us=data.about_us,
+            contact_us=data.contact_us,
+            privacy_policy=data.privacy_policy,
+            terms_conditions=data.terms_conditions if data.terms_conditions is not None else data.terms_and_conditions,
+            return_policy=data.return_policy if data.return_policy is not None else data.refund_policy,
+        )
+        setting = self.repo.update_settings(tenant_id, store_id, update_data)
+        return StorefrontPagesResponse.model_validate(setting)
+
+    # --- Tab 4: Contact & Social ---
+    def get_contact_social(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> StorefrontContactSocialResponse:
+        setting = self.repo.get_settings(tenant_id, store_id)
+        return StorefrontContactSocialResponse.model_validate(setting)
+
+    def update_contact_social(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        data: StorefrontContactSocialUpdate,
+    ) -> StorefrontContactSocialResponse:
+        update_data = StorefrontSettingUpdate(
+            contact_email=data.contact_email,
+            contact_phone=data.contact_phone,
+            whatsapp_number=data.whatsapp_number,
+            address=data.address,
+            instagram_url=data.instagram_url,
+            facebook_url=data.facebook_url,
+            twitter_url=data.twitter_url,
+        )
+        setting = self.repo.update_settings(tenant_id, store_id, update_data)
+        return StorefrontContactSocialResponse.model_validate(setting)
+
+    # --- Tab 5: Advanced Settings ---
+    def get_advanced_settings(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> StorefrontAdvancedSettingsResponse:
+        setting = self.repo.get_settings(tenant_id, store_id)
+        return StorefrontAdvancedSettingsResponse.model_validate(setting)
+
+    def update_advanced_settings(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        data: StorefrontAdvancedSettingsUpdate,
+    ) -> StorefrontAdvancedSettingsResponse:
+        m_mode = data.is_maintenance_mode if data.is_maintenance_mode is not None else data.maintenance_mode
+        update_data = StorefrontSettingUpdate(
+            enable_product_reviews=data.enable_product_reviews,
+            show_out_of_stock=data.show_out_of_stock,
+            guest_checkout=data.guest_checkout,
+            wishlist_enabled=data.wishlist_enabled,
+            auto_sync_inventory=data.auto_sync_inventory,
+            enable_coupons=data.enable_coupons,
+            gst_invoice_enabled=data.gst_invoice_enabled,
+            is_maintenance_mode=m_mode,
+        )
+        setting = self.repo.update_settings(tenant_id, store_id, update_data)
+        return StorefrontAdvancedSettingsResponse.model_validate(setting)
+
+    # --- Asset Upload ---
+    def upload_asset(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        asset_type: str,
+        filename: str,
+        content: bytes,
+    ) -> StorefrontUploadResponse:
+        clean_type = asset_type.strip().lower()
+        if clean_type not in {"logo", "banner", "favicon", "og_image"}:
+            raise AppException("Invalid asset_type. Allowed: logo, banner, favicon, og_image")
+
+        if not filename:
+            raise AppException("Filename cannot be empty")
+
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            raise AppException(f"Unsupported file format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
+
+        if len(content) > MAX_FILE_SIZE:
+            raise AppException("File size exceeds 5MB limit")
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        safe_filename = f"{clean_type}_{tenant_id}_{uuid.uuid4().hex[:8]}{ext}"
+        target_path = UPLOAD_DIR / safe_filename
+
+        with open(target_path, "wb") as f:
+            f.write(content)
+
+        file_url = f"/uploads/storefront/{safe_filename}"
+        self.repo.update_asset(tenant_id, store_id, clean_type, file_url)
+
+        return StorefrontUploadResponse(
+            asset_type=clean_type,
+            url=file_url,
+            message=f"{clean_type.capitalize()} uploaded and updated successfully",
+        )
+
+    # --- Public Storefront Profile ---
+    def get_public_storefront(
+        self,
+        tenant_id: Optional[int] = None,
+        subdomain: Optional[str] = None,
+        store_id: Optional[int] = None,
+    ) -> StorefrontSettingResponse:
+        setting = self.repo.get_public_storefront(tenant_id, subdomain, store_id)
+        if not setting:
+            raise NotFoundException("Storefront not found")
+        return StorefrontSettingResponse.model_validate(setting)
 
     def _cart_key(self, tenant_id: int, customer_id: int) -> str:
         return f"storefront:cart:{tenant_id}:{customer_id}"
@@ -60,7 +287,7 @@ class StorefrontService:
                     return json.loads(raw)
             except Exception:
                 pass
-        return self._local_cart_store.get(key, {"items": {}})
+        return StorefrontService._local_cart_store.get(key, {"items": {}})
 
     def _save_cart_data(self, tenant_id: int, customer_id: int, cart: dict) -> None:
         key = self._cart_key(tenant_id, customer_id)
@@ -69,7 +296,7 @@ class StorefrontService:
                 self.redis.setex(key, 86400 * 7, json.dumps(cart))
             except Exception:
                 pass
-        self._local_cart_store[key] = cart
+        StorefrontService._local_cart_store[key] = cart
 
     # --------------------------------------------------------------------------
     # 1. Catalog & Categories
@@ -90,6 +317,20 @@ class StorefrontService:
             )
             for c in categories
         ]
+
+    def get_categories_with_counts(self, tenant_id: int) -> dict:
+        categories = self.get_categories(tenant_id)
+        total = len(categories)
+        return {
+            "success": True,
+            "message": "Categories retrieved successfully" if categories else "No categories found",
+            "items": categories,
+            "total": total,
+            "page": 1,
+            "page_size": total,
+            "total_pages": 1 if total > 0 else 0,
+            "counts": {"total": total},
+        }
 
     def get_products(
         self,
@@ -143,7 +384,7 @@ class StorefrontService:
 
         items = []
         for p in products:
-            curr_stock = stock_map.get(p.id, 999) if store_id else 999
+            curr_stock = stock_map.get(p.id, Decimal("0.0000")) if store_id else 999
             selling_price = getattr(p, "selling_price", getattr(p, "price", Decimal("0.00")))
             mrp_val = getattr(p, "mrp", selling_price) or selling_price
             items.append(
@@ -162,11 +403,41 @@ class StorefrontService:
                 )
             )
 
+        from app.utils.pagination import compute_total_pages
+        from app.schemas.storefront import StorefrontProductCounts
+
+        if store_id:
+            all_ids = [r[0] for r in query.with_entities(Product.id).all()]
+            if all_ids:
+                in_stock_count = (
+                    self.db.query(func.count(func.distinct(Inventory.product_id)))
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == store_id,
+                        Inventory.product_id.in_(all_ids),
+                        Inventory.quantity > 0,
+                    )
+                    .scalar()
+                    or 0
+                )
+            else:
+                in_stock_count = 0
+            out_of_stock_count = max(0, total - int(in_stock_count))
+        else:
+            in_stock_count = total
+            out_of_stock_count = 0
+
         return StorefrontProductListResponse(
             items=items,
             total=total,
             page=page,
             page_size=page_size,
+            total_pages=compute_total_pages(total, page_size),
+            counts=StorefrontProductCounts(
+                total=total,
+                in_stock=int(in_stock_count),
+                out_of_stock=int(out_of_stock_count),
+            ),
         )
 
     def get_product_detail(
@@ -198,8 +469,7 @@ class StorefrontService:
                 )
                 .first()
             )
-            if inv is not None:
-                curr_stock = inv.quantity
+            curr_stock = inv.quantity if inv is not None else Decimal("0.0000")
 
         selling_price = getattr(product, "selling_price", getattr(product, "price", Decimal("0.00")))
         mrp_val = getattr(product, "mrp", selling_price) or selling_price
@@ -237,6 +507,7 @@ class StorefrontService:
 
         cart_items: List[StorefrontCartItemResponse] = []
         subtotal = Decimal("0.00")
+        tax_amount = Decimal("0.00")
         total_items = 0
 
         if raw_items:
@@ -257,6 +528,14 @@ class StorefrontService:
                 qty = int(item_info.get("quantity", 1))
                 price = Decimal(str(product.selling_price))
                 item_total = price * qty
+                gst_rate = resolve_gst_rate(self.db, tenant_id, product)
+                tax_info = calculate_line_tax(
+                    quantity=Decimal(qty),
+                    unit_price=price,
+                    discount=Decimal("0.00"),
+                    gst_rate=gst_rate,
+                    same_state=True,
+                )
 
                 cart_items.append(
                     StorefrontCartItemResponse(
@@ -270,10 +549,9 @@ class StorefrontService:
                     )
                 )
                 subtotal += item_total
+                tax_amount += tax_info["gst_amount"]
                 total_items += qty
 
-        # Estimated Tax (Intra-state GST approximation)
-        tax_amount = (subtotal * Decimal("0.05")).quantize(Decimal("0.01"))
         total_amount = subtotal + tax_amount
 
         return StorefrontCartResponse(
@@ -349,7 +627,7 @@ class StorefrontService:
                 self.redis.delete(key)
             except Exception:
                 pass
-        self._local_cart_store.pop(key, None)
+        StorefrontService._local_cart_store.pop(key, None)
 
     # --------------------------------------------------------------------------
     # 3. Checkout & Order Placement
@@ -384,6 +662,7 @@ class StorefrontService:
             raise NotFoundException("Store outlet not available for checkout")
 
         # Validate stock availability in the store before placing order
+        tracked_product_ids = set()
         for item in cart.items:
             inv = (
                 self.db.query(Inventory)
@@ -394,10 +673,12 @@ class StorefrontService:
                 )
                 .first()
             )
-            if inv is not None and inv.quantity < item.quantity:
-                raise AppException(
-                    f"Product '{item.name}' has insufficient stock in {store.name} (Available: {inv.quantity}, Requested: {item.quantity})"
-                )
+            if inv is not None:
+                tracked_product_ids.add(item.product_id)
+                if inv.quantity < item.quantity:
+                    raise AppException(
+                        f"Product '{item.name}' has insufficient stock in {store.name} (Available: {inv.quantity}, Requested: {item.quantity})"
+                    )
 
         # Resolve delivery address
         final_address = payload.delivery_address or customer.address or "Store Pickup Counter"
@@ -421,8 +702,38 @@ class StorefrontService:
         timestamp_str = datetime.utcnow().strftime("%y%m%d%H%M")
         order_number = f"ORD-ONL-{timestamp_str}-{order_uid}"
 
-        # Intra-state tax splitting (half CGST, half SGST)
-        half_tax = (cart.tax_amount / Decimal("2")).quantize(Decimal("0.01"))
+        # Resolve per-product intra-state GST taxes
+        product_rows = (
+            self.db.query(Product)
+            .filter(
+                Product.tenant_id == tenant_id,
+                Product.id.in_([item.product_id for item in cart.items]),
+            )
+            .all()
+        )
+        prod_map = {p.id: p for p in product_rows}
+        line_tax_map = {}
+        order_cgst = Decimal("0.00")
+        order_sgst = Decimal("0.00")
+        order_igst = Decimal("0.00")
+        order_tax = Decimal("0.00")
+        for item in cart.items:
+            prod = prod_map.get(item.product_id)
+            gst_rate = resolve_gst_rate(self.db, tenant_id, prod) if prod else Decimal("0.00")
+            t_info = calculate_line_tax(
+                quantity=Decimal(item.quantity),
+                unit_price=item.unit_price,
+                discount=Decimal("0.00"),
+                gst_rate=gst_rate,
+                same_state=True,
+            )
+            line_tax_map[item.product_id] = t_info
+            order_cgst += t_info["cgst_amount"]
+            order_sgst += t_info["sgst_amount"]
+            order_igst += t_info["igst_amount"]
+            order_tax += t_info["gst_amount"]
+
+        order_total = (cart.subtotal - cart.discount_amount + order_tax).quantize(Decimal("0.01"))
 
         # Create Order
         order = Order(
@@ -434,12 +745,12 @@ class StorefrontService:
             status="pending",
             subtotal=cart.subtotal,
             discount_amount=cart.discount_amount,
-            cgst_amount=half_tax,
-            sgst_amount=half_tax,
-            igst_amount=Decimal("0.00"),
-            tax_amount=cart.tax_amount,
+            cgst_amount=order_cgst,
+            sgst_amount=order_sgst,
+            igst_amount=order_igst,
+            tax_amount=order_tax,
             round_off=Decimal("0.00"),
-            total_amount=cart.total_amount,
+            total_amount=order_total,
             payment_method=payload.payment_method.upper(),
             payment_status="paid" if payload.payment_method == "wallet" else "pending",
             delivery_address=final_address,
@@ -455,7 +766,7 @@ class StorefrontService:
                 wallet_tx = WalletTransaction(
                     wallet_id=wallet_obj.id,
                     transaction_type="DEBIT",
-                    amount=cart.total_amount,
+                    amount=order_total,
                     reference_no=order_number,
                     remarks=f"Payment for online order #{order_number}",
                 )
@@ -465,18 +776,18 @@ class StorefrontService:
 
         # Create OrderItems
         for item in cart.items:
-            half_item_tax = ((item.total_price * Decimal("0.05")) / Decimal("2")).quantize(Decimal("0.01"))
+            t_info = line_tax_map[item.product_id]
             order_item = OrderItem(
                 order_id=order.id,
                 product_id=item.product_id,
                 quantity=item.quantity,
                 unit_price=item.unit_price,
                 discount_amount=Decimal("0.00"),
-                cgst_amount=half_item_tax,
-                sgst_amount=half_item_tax,
-                igst_amount=Decimal("0.00"),
-                tax_amount=half_item_tax * Decimal("2"),
-                total_amount=item.total_price + (half_item_tax * Decimal("2")),
+                cgst_amount=t_info["cgst_amount"],
+                sgst_amount=t_info["sgst_amount"],
+                igst_amount=t_info["igst_amount"],
+                tax_amount=t_info["gst_amount"],
+                total_amount=t_info["total_amount"],
                 notes=f"Online item: {item.name}",
             )
             self.db.add(order_item)
@@ -501,23 +812,24 @@ class StorefrontService:
         except Exception as e:
             logger.warning(f"Delivery/Tracking record creation skipped: {e}")
 
-        # Deduct inventory stock for the store
-        try:
+        # Deduct inventory stock for tracked inventory items in the store
+        if tracked_product_ids:
             from app.schemas.inventory import StockOutRequest
             from app.services.inventory_service import InventoryService
             inv_service = InventoryService(self.db)
             for item in cart.items:
+                if item.product_id not in tracked_product_ids:
+                    continue
                 inv_service.stock_out(
                     tenant_id=tenant_id,
                     data=StockOutRequest(
                         store_id=store.id,
                         product_id=item.product_id,
                         quantity=item.quantity,
+                        notes="Online Storefront Checkout",
                     ),
                     commit=False,
                 )
-        except Exception as e:
-            logger.warning(f"Stock deduction skipped or unmanaged for storefront items: {e}")
 
         # Clear cart upon order creation
         self.clear_cart(tenant_id, customer.id)
@@ -583,6 +895,44 @@ class StorefrontService:
             )
             for o in orders
         ]
+
+    def get_my_orders_with_counts(
+        self,
+        tenant_id: int,
+        customer_id: int,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        from app.utils.pagination import compute_total_pages
+        all_orders = self.get_my_orders(tenant_id, customer_id)
+        total = len(all_orders)
+        counts_map: dict[str, int] = {}
+        for o in all_orders:
+            st = str(o.status or "").lower()
+            counts_map[st] = counts_map.get(st, 0) + 1
+
+        offset = (page - 1) * page_size
+        paged_items = all_orders[offset : offset + page_size]
+        return {
+            "success": True,
+            "message": "Orders retrieved successfully" if paged_items else "No orders found",
+            "items": paged_items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
+            "counts": {
+                "total": total,
+                "pending": counts_map.get("pending", 0),
+                "confirmed": counts_map.get("confirmed", 0),
+                "processing": counts_map.get("processing", 0),
+                "packed": counts_map.get("packed", 0),
+                "dispatched": counts_map.get("dispatched", 0),
+                "out_for_delivery": counts_map.get("out_for_delivery", 0),
+                "delivered": counts_map.get("delivered", 0),
+                "cancelled": counts_map.get("cancelled", 0),
+            },
+        }
 
     def get_order_details(
         self,
