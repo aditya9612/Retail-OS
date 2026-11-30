@@ -18,7 +18,7 @@ from fastapi import (
     status,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -131,9 +131,9 @@ def list_products(
 def search_products(
     search: str = Query(
         ...,
-        min_length=2,
+        min_length=1,
         max_length=100,
-        description="Search by product name, SKU, barcode or HSN code",
+        description="Search by product name, SKU, barcode, brand or HSN code",
     ),
     page: int = Query(
         default=1,
@@ -143,6 +143,10 @@ def search_products(
         default=20,
         gt=0,
         le=100,
+    ),
+    include_inactive: bool = Query(
+        default=True,
+        description="Include inactive and expired products in search results",
     ),
     user: User = Depends(
         require_permission("products:read")
@@ -162,6 +166,7 @@ def search_products(
         search,
         page,
         page_size,
+        include_inactive=include_inactive,
     )
 
 
@@ -961,6 +966,89 @@ def generate_missing_barcodes(
 ):
     return ProductService(db).generate_missing_barcodes(
         user.tenant_id,
+    )
+
+
+@router.get(
+    "/export",
+    summary="Export Product Catalog (CSV or Excel)",
+    description="Export complete product catalog records to CSV or Excel (.xlsx) based on optional search and filter criteria without pagination limits.",
+    responses={
+        200: {
+            "description": "Product export file stream (CSV or Excel)",
+            "content": {
+                "text/csv": {
+                    "schema": {"type": "string", "format": "binary"}
+                },
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                    "schema": {"type": "string", "format": "binary"}
+                },
+            },
+        },
+        400: {"description": "Invalid query parameters"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Permission denied"},
+    },
+)
+def export_products(
+    format: str = Query("csv", description="Export format: 'csv' or 'excel'"),
+    search: Optional[str] = Query(None, description="Optional search query in name, SKU, barcode, brand, or HSN"),
+    category_id: Optional[Union[int, str]] = Query(None, description="Optional category filter ID"),
+    brand: Optional[str] = Query(None, description="Optional brand filter"),
+    is_active: Optional[str] = Query(None, description="Filter by active status ('all', 'true', 'false', 'active', 'inactive')"),
+    store_id: Optional[Union[int, str]] = Query(None, description="Store filter for stock"),
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    cleaned_search = None
+    if search is not None:
+        s = search.strip()
+        if s:
+            cleaned_search = s
+
+    is_active_val: Optional[bool] = None
+    if is_active is not None:
+        act_lower = str(is_active).strip().lower()
+        if act_lower in ("true", "active", "1"):
+            is_active_val = True
+        elif act_lower in ("false", "inactive", "0"):
+            is_active_val = False
+
+    cat_id_int: Optional[int] = None
+    if category_id is not None and str(category_id).strip():
+        try:
+            cat_id_int = int(category_id)
+        except (ValueError, TypeError):
+            cat_id_int = None
+
+    store_id_int: Optional[int] = None
+    if store_id is not None and str(store_id).strip():
+        try:
+            store_id_int = int(store_id)
+        except (ValueError, TypeError):
+            store_id_int = None
+
+    effective_store_id = store_id_int if store_id_int is not None else getattr(user, "store_id", None)
+
+    fmt_clean = str(format).strip().lower() if format else "csv"
+    if fmt_clean not in ["csv", "excel", "xlsx"]:
+        fmt_clean = "csv"
+    if fmt_clean == "xlsx":
+        fmt_clean = "excel"
+
+    buffer, media_type, filename = ProductService(db).export_products(
+        tenant_id=user.tenant_id,
+        search=cleaned_search,
+        category_id=cat_id_int,
+        brand=brand,
+        is_active=is_active_val,
+        store_id=effective_store_id,
+        format=fmt_clean,
+    )
+    return StreamingResponse(
+        buffer,
+        media_type=media_type,
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
 
 

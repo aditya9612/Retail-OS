@@ -575,3 +575,113 @@ def test_sales_summary_endpoint(sales_tenant, sales_fixtures):
     alias_data = alias_res.json()
     assert alias_data["total_sales_count"] == data["total_sales_count"]
 
+
+def test_list_sales_openapi_summary():
+    """Verify OpenAPI operation summary for GET /api/v1/sales is 'List Sales'."""
+    openapi = app.openapi()
+    sales_get = openapi.get("paths", {}).get("/api/v1/sales", {}).get("get", {})
+    assert sales_get.get("summary") == "List Sales"
+
+
+def test_update_sale_number_and_invoice_number_synchronization(sales_tenant, sales_fixtures):
+    """Verify PUT /api/v1/sales/{sale_id} updates sale_number and synchronizes invoice_number."""
+    headers = sales_tenant["headers"]
+    store_id = sales_fixtures["store_id"]
+    p1 = sales_fixtures["prod1_id"]
+
+    # 1. Create a sale
+    create_res = client.post(
+        "/api/v1/sales",
+        headers=headers,
+        json={
+            "store_id": store_id,
+            "payment_method": "cash",
+            "items": [{"product_id": p1, "quantity": 1}],
+        },
+    )
+    assert create_res.status_code == 201
+    created_data = create_res.json()
+    sale_id = created_data["id"]
+    original_sale_num = created_data["sale_number"]
+    assert original_sale_num is not None
+
+    # 2. Update sale_number to 'sale-02'
+    update_res = client.put(
+        f"/api/v1/sales/{sale_id}",
+        headers=headers,
+        json={"sale_number": "sale-02"},
+    )
+    assert update_res.status_code == 200, update_res.text
+    updated_data = update_res.json()
+
+    # Verify ID is NOT changed
+    assert updated_data["id"] == sale_id
+    # Verify sale_number and invoice_number are updated and synchronized
+    assert updated_data["sale_number"] == "sale-02"
+    assert updated_data["invoice_number"] == "sale-02"
+    # Verify items and other fields are preserved
+    assert len(updated_data["items"]) == 1
+    assert updated_data["items"][0]["product_id"] == p1
+    assert updated_data["store_id"] == store_id
+    assert updated_data["payment_method"] == "cash"
+
+    # 3. Verify persistence via GET /api/v1/sales/{sale_id}
+    get_res = client.get(f"/api/v1/sales/{sale_id}", headers=headers)
+    assert get_res.status_code == 200
+    persisted_data = get_res.json()
+    assert persisted_data["id"] == sale_id
+    assert persisted_data["sale_number"] == "sale-02"
+    assert persisted_data["invoice_number"] == "sale-02"
+
+    # 4. Update via invoice_number alias to 'sale-03'
+    update_inv_res = client.put(
+        f"/api/v1/sales/{sale_id}",
+        headers=headers,
+        json={"invoice_number": "sale-03"},
+    )
+    assert update_inv_res.status_code == 200
+    updated_inv_data = update_inv_res.json()
+    assert updated_inv_data["id"] == sale_id
+    assert updated_inv_data["sale_number"] == "sale-03"
+    assert updated_inv_data["invoice_number"] == "sale-03"
+
+    # 5. Verify persistence after invoice_number update
+    get_res2 = client.get(f"/api/v1/sales/{sale_id}", headers=headers)
+    assert get_res2.status_code == 200
+    assert get_res2.json()["sale_number"] == "sale-03"
+    assert get_res2.json()["invoice_number"] == "sale-03"
+
+    # 6. Verify duplicate sale_number rejection
+    # Create another sale
+    create_res2 = client.post(
+        "/api/v1/sales",
+        headers=headers,
+        json={
+            "store_id": store_id,
+            "payment_method": "card",
+            "items": [{"product_id": p1, "quantity": 1}],
+        },
+    )
+    assert create_res2.status_code == 201
+    sale_id_2 = create_res2.json()["id"]
+
+    # Try to update sale 2 to 'sale-03' (already used by sale 1) -> 400 Bad Request
+    dup_res = client.put(
+        f"/api/v1/sales/{sale_id_2}",
+        headers=headers,
+        json={"sale_number": "sale-03"},
+    )
+    assert dup_res.status_code == 400
+    assert "already exists" in dup_res.text.lower()
+
+    # 7. Updating with unchanged sale_number succeeds
+    same_res = client.put(
+        f"/api/v1/sales/{sale_id}",
+        headers=headers,
+        json={"sale_number": "sale-03", "payment_method": "upi"},
+    )
+    assert same_res.status_code == 200
+    assert same_res.json()["sale_number"] == "sale-03"
+    assert same_res.json()["payment_method"] == "upi"
+
+

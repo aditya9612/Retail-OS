@@ -44,6 +44,7 @@ class StoreRepository:
                 (Store.name.ilike(term))
                 | (Store.code.ilike(term))
                 | (Store.city.ilike(term))
+                | (Store.district.ilike(term))
             )
 
         if is_warehouse is not None:

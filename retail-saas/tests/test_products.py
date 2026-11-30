@@ -32,7 +32,7 @@ def test_create_and_list_products(auth_headers):
     create_resp = client.post(
         "/api/v1/products",
         json={
-            "name": "Test Product",
+            "name": "Retail Product One",
             "sku": "TEST-001",
             "price": "99.99",
             "gst_rate": "18.00",
@@ -111,9 +111,17 @@ def test_search_products(auth_headers):
     assert search_none.json()["items"] == []
     assert search_none.json()["total"] == 0
 
-    # 6. Search validation (< 2 characters) -> 422
-    search_short = client.get(
-        "/api/v1/products/search?search=p&page=1&page_size=100",
+    # 6. Search validation (single char allowed -> 200, empty query -> 422)
+    search_single = client.get(
+        "/api/v1/products/search?search=W&page=1&page_size=100",
         headers=auth_headers,
     )
-    assert search_short.status_code == 422
+    assert search_single.status_code == 200
+    single_items = search_single.json()["items"] if isinstance(search_single.json(), dict) else search_single.json()
+    assert any("Wireless" in p["name"] for p in single_items)
+
+    search_empty = client.get(
+        "/api/v1/products/search?search=&page=1&page_size=100",
+        headers=auth_headers,
+    )
+    assert search_empty.status_code == 422
