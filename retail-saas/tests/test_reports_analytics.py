@@ -913,6 +913,8 @@ def test_customer_lifetime_value(reports_fixture):
     assert len(data["top_customers"]) >= 1
     assert data["top_customers"][0]["name"] == "Alice Active"
     assert Decimal(str(data["top_customers"][0]["total_spend"])) == Decimal("1500.00")
+    assert Decimal(str(data["average_lifetime_value"])) == Decimal("1500.00")
+    assert data["total_customers_counted"] == 1
 
 
 def test_customer_segments(reports_fixture):
@@ -1235,3 +1237,67 @@ def test_reports_module_improvements_and_validations(reports_fixture):
     ps_json = r_ps.json()
     assert "payment_breakdown" in ps_json
     assert "grand_total" in ps_json
+
+
+def test_report_qa_validations_future_dates_threshold_zero_sales_and_empty_messages(reports_fixture):
+    headers = reports_fixture["owner_headers"]
+    store2 = reports_fixture["store2"]
+    today_d = reports_fixture["today"]
+    future_start = str(today_d + timedelta(days=2))
+    future_end = str(today_d + timedelta(days=5))
+
+    # 1. Profit-Loss and Payment-Summary reject future date ranges -> 422
+    assert client.get(
+        f"/api/v1/reports/profit-loss?start_date={future_start}&end_date={future_end}",
+        headers=headers,
+    ).status_code == 422
+    assert client.get(
+        f"/api/v1/reports/payment-summary?start_date={future_start}&end_date={future_end}",
+        headers=headers,
+    ).status_code == 422
+    assert client.get(
+        f"/api/v1/reports/profit-loss?start_date=1990-01-01&end_date={today_d}",
+        headers=headers,
+    ).status_code == 422
+
+    # 2. Slow-moving rejects extreme threshold (> 100000) -> 422
+    assert client.get(
+        "/api/v1/reports/products/slow-moving?threshold=100000000000000000",
+        headers=headers,
+    ).status_code == 422
+    assert client.get(
+        "/api/v1/reports/products/slow-moving?threshold=100001",
+        headers=headers,
+    ).status_code == 422
+
+    # 3. Slow-moving excludes zero-sales products by default
+    db = SessionLocal()
+    try:
+        zero_prod = Product(
+            tenant_id=reports_fixture["tenant"].id,
+            name="Unsold Zero Sales Item",
+            sku="ZERO-SALE-01",
+            selling_price=Decimal("100.00"),
+            cost_price=Decimal("50.00"),
+            gst_rate=Decimal("0.00"),
+            is_active=True,
+        )
+        db.add(zero_prod)
+        db.commit()
+    finally:
+        db.close()
+
+    sm_resp = client.get("/api/v1/reports/products/slow-moving?threshold=5", headers=headers)
+    assert sm_resp.status_code == 200
+    assert all(p["quantity_sold"] > 0 for p in sm_resp.json()["products"])
+
+    # 4. Top-selling returns "No data found" message when no product sales exist
+    empty_top = client.get(
+        f"/api/v1/reports/products/top-selling?store_id={store2.id}&start_date={today_d - timedelta(days=30)}&end_date={today_d - timedelta(days=20)}",
+        headers=headers,
+    )
+    assert empty_top.status_code == 200
+    empty_top_json = empty_top.json()
+    assert empty_top_json["data_found"] is False
+    assert "No data found" in empty_top_json["message"]
+    assert empty_top_json["products"] == []

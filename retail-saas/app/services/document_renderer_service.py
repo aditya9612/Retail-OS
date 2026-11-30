@@ -11,7 +11,7 @@ import html
 from reportlab.pdfgen import canvas
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.utils import ImageReader
+from reportlab.lib.utils import ImageReader, simpleSplit
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
@@ -1918,36 +1918,48 @@ class DocumentRenderer:
         c.drawCentredString(width / 2.0, y - banner_height + 7, "CREDIT NOTE")
         y -= (banner_height + 10)
 
-        # 3. Document Metadata Bar (Fixed Overlap: 2 cleanly separated columns)
+        # 3. Document Metadata Bar (Single pass, 2 cleanly separated wrapped columns — zero overlap)
         cn_raw = data.get("credit_note_no") or data.get("credit_note_number", "")
         cn_number = format_document_number(cn_raw, branding.invoice_prefix, "credit_note")
+        orig_inv = str(data.get("original_invoice_number") or data.get("invoice_number") or "N/A")
 
-        meta_box_h = 48
+        created_at_val = data.get("created_at")
+        date_str = "N/A"
+        if created_at_val:
+            date_str = (
+                created_at_val.strftime("%d-%m-%Y")
+                if hasattr(created_at_val, "strftime")
+                else str(created_at_val)[:10]
+            )
+
+        reason = str(data.get("reason") or "Returned goods / adjustment")
+        has_qr = bool(branding.show_qr and data.get("qr_data"))
+        right_boundary = (width - margin - 50) if has_qr else (width - margin - 14)
+
+        col1_label_x = margin + 12
+        col1_val_x = margin + 88
+        col2_label_x = margin + 290
+        col2_val_x = margin + 334
+        col1_max_w = col2_label_x - col1_val_x - 14
+        col2_max_w = max(90.0, right_boundary - col2_val_x)
+
+        cn_lines = simpleSplit(str(cn_number), self.bold_font, 9, col1_max_w) or [str(cn_number)]
+        inv_lines = simpleSplit(orig_inv, self.default_font, 8.5, col1_max_w) or [orig_inv]
+        date_lines = simpleSplit(date_str, self.bold_font, 9, col2_max_w) or [date_str]
+        reason_lines = simpleSplit(reason, self.default_font, 8.5, col2_max_w)[:2] or [reason[:40]]
+
+        row1_count = max(len(cn_lines), len(date_lines), 1)
+        row2_count = max(len(inv_lines), len(reason_lines), 1)
+        line_h = 11.5
+        row1_y = y - 16
+        row2_y = row1_y - (row1_count * line_h) - 6
+        meta_box_h = max(48.0, (y - row2_y) + (row2_count * line_h) + 8)
+
         c.setFillColor(box_bg)
         c.setStrokeColor(border_color)
         c.rect(margin, y - meta_box_h, width - 2 * margin, meta_box_h, fill=1, stroke=1)
 
-        # Keep the credit note number and date in separate columns.
-        c.setFillColor(text_dark)
-        c.setFont(self.bold_font, 9)
-        c.drawString(margin + 10, y - 15, f"Credit Note No: {str(cn_number)[:32]}")
-
-        created_at_val = data.get("created_at")
-        date_str = ""
-        if created_at_val:
-            date_str = created_at_val.strftime("%d-%m-%Y") if hasattr(created_at_val, "strftime") else str(created_at_val)[:10]
-            c.drawRightString(width - margin - 10, y - 15, f"Date: {date_str}")
-
-        orig_inv = data.get("original_invoice_number") or data.get("invoice_number", "")
-        c.setFont(self.default_font, 8.5)
-        c.drawString(margin + 10, y - 34, f"Against Invoice: {str(orig_inv or 'N/A')[:35]}")
-
-        reason = str(data.get("reason") or "Returned goods / adjustment")
-        c.drawString(margin + 220, y - 34, f"Reason: {reason[:35]}")
-
-        # QR Code if enabled
-        has_qr = False
-        if branding.show_qr and data.get("qr_data"):
+        if has_qr:
             try:
                 qr = qrcode.QRCode(box_size=3, border=1)
                 qr.add_data(data.get("qr_data"))
@@ -1957,49 +1969,43 @@ class DocumentRenderer:
                 img.save(qr_buf, format="PNG")
                 qr_buf.seek(0)
                 qr_reader = ImageReader(qr_buf)
-                c.drawImage(qr_reader, width - margin - 42, y - meta_box_h + 4, width=36, height=36)
-                has_qr = True
+                c.drawImage(qr_reader, width - margin - 42, y - meta_box_h + 6, width=36, height=36)
             except Exception as e:
                 logger.warning(f"Failed to draw QR code: {e}")
 
-        right_boundary = (width - margin - 50) if has_qr else (width - margin - 14)
-
-        # Column 1 (Left) - Credit Note No & Against Invoice
+        # Column 1 (Left): Credit Note No & Against Invoice
         c.setFont(self.bold_font, 8.5)
         c.setFillColor(text_muted)
-        c.drawString(margin + 12, y - 15, "Credit Note No:")
+        c.drawString(col1_label_x, row1_y, "Credit Note No:")
         c.setFont(self.bold_font, 9)
         c.setFillColor(text_dark)
-        c.drawString(margin + 86, y - 15, str(cn_number))
+        for idx, line_txt in enumerate(cn_lines):
+            c.drawString(col1_val_x, row1_y - (idx * line_h), line_txt)
 
-        orig_inv = data.get("original_invoice_number") or data.get("invoice_number", "")
         c.setFont(self.default_font, 8.5)
         c.setFillColor(text_muted)
-        c.drawString(margin + 12, y - 32, "Against Invoice:")
+        c.drawString(col1_label_x, row2_y, "Against Invoice:")
         c.setFont(self.default_font, 8.5)
         c.setFillColor(text_dark)
-        c.drawString(margin + 86, y - 32, str(orig_inv or "N/A"))
+        for idx, line_txt in enumerate(inv_lines):
+            c.drawString(col1_val_x, row2_y - (idx * line_h), line_txt)
 
-        # Column 2 (Right) - Date & Reason (Anchored to right boundary, eliminating overlap)
-        created_at_val = data.get("created_at")
-        date_str = ""
-        if created_at_val:
-            date_str = created_at_val.strftime("%d-%m-%Y") if hasattr(created_at_val, "strftime") else str(created_at_val)[:10]
-
+        # Column 2 (Right): Date & Reason
         c.setFont(self.bold_font, 8.5)
         c.setFillColor(text_muted)
-        c.drawRightString(right_boundary - 65, y - 15, "Date:")
+        c.drawString(col2_label_x, row1_y, "Date:")
         c.setFont(self.bold_font, 9)
         c.setFillColor(text_dark)
-        c.drawRightString(right_boundary, y - 15, date_str or "N/A")
+        for idx, line_txt in enumerate(date_lines):
+            c.drawString(col2_val_x, row1_y - (idx * line_h), line_txt)
 
-        reason = str(data.get("reason") or "Returned goods / adjustment")
         c.setFont(self.default_font, 8.5)
         c.setFillColor(text_muted)
-        c.drawRightString(right_boundary - 170, y - 32, "Reason:")
+        c.drawString(col2_label_x, row2_y, "Reason:")
         c.setFont(self.default_font, 8.5)
         c.setFillColor(text_dark)
-        c.drawRightString(right_boundary, y - 32, reason[:40])
+        for idx, line_txt in enumerate(reason_lines):
+            c.drawString(col2_val_x, row2_y - (idx * line_h), line_txt)
 
         y -= (meta_box_h + 12)
 

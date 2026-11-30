@@ -177,12 +177,16 @@ class ProductVelocityItem(BaseModel):
 
 class TopSellingProductsResponse(BaseModel):
     limit: int
+    data_found: bool = True
+    message: str = "Top selling products retrieved successfully"
     products: List[ProductVelocityItem] = Field(default_factory=list)
     store_id: Optional[int] = None
 
 
 class SlowMovingProductsResponse(BaseModel):
     threshold: int
+    data_found: bool = True
+    message: str = "Slow moving products retrieved successfully"
     products: List[ProductVelocityItem] = Field(default_factory=list)
     store_id: Optional[int] = None
 
@@ -243,6 +247,8 @@ class CustomerLifetimeValueItem(BaseModel):
 
 class CustomerLifetimeValueResponse(BaseModel):
     average_lifetime_value: Decimal
+    total_customers_counted: int = 0
+    total_spend: Decimal = Decimal("0.00")
     top_customers: List[CustomerLifetimeValueItem] = Field(default_factory=list)
 
 
@@ -372,6 +378,6 @@ class ReportExportRequest(BaseModel):
     year: Optional[int] = Field(None, ge=2000, le=2100, description="Calendar year for monthly or yearly reports.")
     month: Optional[int] = Field(None, ge=1, le=12, description="Month number (1-12) for monthly reports.")
     store_id: Optional[int] = Field(None, gt=0, description="Optional store filter ID.")
-    threshold: Optional[int] = Field(None, ge=0, description="Stock threshold for slow-moving products.")
+    threshold: Optional[int] = Field(None, ge=0, le=100000, description="Stock threshold for slow-moving products (0-100000).")
     limit: Optional[int] = Field(None, gt=0, le=500, description="Maximum number of items/ranking rows to return.")
     mode: Optional[Literal["download", "preview"]] = Field(default="download", description="Delivery mode: 'download' or 'preview'")

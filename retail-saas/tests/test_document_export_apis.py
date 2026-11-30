@@ -226,6 +226,31 @@ def test_credit_note_pdf(export_test_setup):
     assert b"%%EOF" in res_pdf
     assert len(res_pdf) > 1000
 
+    # Metadata labels must appear exactly once (regression check against duplicate overlapping blocks)
+    for label in (b"(Credit Note No:)", b"(Against Invoice:)", b"(Date:)", b"(Reason:)"):
+        assert res_pdf.count(label) == 1, f"Expected single draw of {label!r}, found {res_pdf.count(label)}"
+
+    # Direct renderer stress-test with long numbers + QR enabled
+    from datetime import datetime
+    from app.schemas.document_setting import BrandingContext
+    from app.services.document_renderer_service import DocumentRenderer
+
+    long_cn_pdf = DocumentRenderer().render(
+        "credit_note",
+        {
+            "credit_note_no": "INV-CN-PUN-WH-01-20261125-000004",
+            "invoice_number": "INV-PUN-WH-01-POS01-20261125-000001",
+            "created_at": datetime(2026, 11, 25, 11, 45, 0),
+            "refund_amount": 10.0,
+            "reason": "Customer returned damaged item with torn outer seal",
+            "qr_data": "CN:INV-CN-PUN-WH-01-20261125-000004|AMT:10.00",
+        },
+        BrandingContext(business_name="Maharashtra Super Mart", show_qr=True),
+    )
+    assert long_cn_pdf.startswith(b"%PDF-")
+    for label in (b"(Credit Note No:)", b"(Against Invoice:)", b"(Date:)", b"(Reason:)"):
+        assert long_cn_pdf.count(label) == 1
+
 
 def test_customer_directory_export_excel_and_pdf(export_test_setup):
     headers = export_test_setup["headers"]
