@@ -303,3 +303,236 @@ def test_enhanced_list_and_filters(inv_advanced_context):
     search_items = resp_search.json()
     assert len(search_items) >= 1
 
+
+def test_list_inventory_supplier_connectivity_and_validation(inv_advanced_context):
+    import uuid
+    from app.core.database import SessionLocal
+    from app.models.inventory import Inventory
+
+    headers = inv_advanced_context["headers"]
+    s1 = inv_advanced_context["store1"]["id"]
+    p1 = inv_advanced_context["product1"]["id"]
+    p2 = inv_advanced_context["product2"]["id"]
+
+    # Create two active suppliers + one inactive supplier
+    sup1_resp = client.post(
+        "/api/v1/suppliers",
+        json={
+            "name": "Alpha Dairy Suppliers",
+            "contact_person": "Ramesh Kulkarni",
+            "email": f"alpha-{uuid.uuid4().hex[:6]}@example.com",
+            "phone": "9876543210",
+            "address": "101 Dairy Lane, Pune",
+        },
+        headers=headers,
+    )
+    assert sup1_resp.status_code == 201, sup1_resp.text
+    sup1 = sup1_resp.json()
+
+    sup2_resp = client.post(
+        "/api/v1/suppliers",
+        json={
+            "name": "Beta Foods Distributors",
+            "contact_person": "Suresh Patil",
+            "email": f"beta-{uuid.uuid4().hex[:6]}@example.com",
+            "phone": "9876543211",
+            "address": "202 Market Yard, Pune",
+        },
+        headers=headers,
+    )
+    assert sup2_resp.status_code == 201, sup2_resp.text
+    sup2 = sup2_resp.json()
+
+    sup_inact_resp = client.post(
+        "/api/v1/suppliers",
+        json={
+            "name": "Inactive Test Supplier",
+            "contact_person": "Old Contact",
+            "email": f"inact-{uuid.uuid4().hex[:6]}@example.com",
+            "phone": "9876543212",
+            "address": "303 Old Road, Pune",
+        },
+        headers=headers,
+    )
+    assert sup_inact_resp.status_code == 201, sup_inact_resp.text
+    sup_inact = sup_inact_resp.json()
+    assert client.patch(
+        f"/api/v1/suppliers/{sup_inact['id']}/status",
+        json={"is_active": False},
+        headers=headers,
+    ).status_code in (200, 204) or client.put(
+        f"/api/v1/suppliers/{sup_inact['id']}",
+        json={"is_active": False},
+        headers=headers,
+    ).status_code in (200, 204)
+
+    # 1. Validations on stock-in and list supplier_id / search
+    assert client.post(
+        "/api/v1/inventory/stock-in",
+        json={"store_id": s1, "product_id": p1, "quantity": 10, "supplier_id": str(sup1["id"])},
+        headers=headers,
+    ).status_code == 422
+
+    assert client.post(
+        "/api/v1/inventory/stock-in",
+        json={"store_id": s1, "product_id": p1, "quantity": 10, "supplier_id": 999999},
+        headers=headers,
+    ).status_code == 404
+
+    assert client.post(
+        "/api/v1/inventory/stock-in",
+        json={"store_id": s1, "product_id": p1, "quantity": 10, "supplier_id": sup_inact["id"]},
+        headers=headers,
+    ).status_code == 422
+
+    assert client.get("/api/v1/inventory", params={"supplier_id": 0}, headers=headers).status_code == 422
+    assert client.get("/api/v1/inventory", params={"supplier_id": -5}, headers=headers).status_code == 422
+    assert client.get("/api/v1/inventory", params={"supplier_id": "abc"}, headers=headers).status_code == 422
+    assert client.get("/api/v1/inventory", params={"supplier_id": 999999}, headers=headers).status_code == 404
+    assert client.get("/api/v1/inventory", params={"search": "   "}, headers=headers).status_code == 422
+
+    # 2. Direct stock-in with sup1 persists supplier_id on Inventory and exposes supplier_id & supplier_name in GET /inventory
+    si_resp = client.post(
+        "/api/v1/inventory/stock-in",
+        json={"store_id": s1, "product_id": p1, "quantity": 40, "supplier_id": sup1["id"], "unit_cost": "45.00"},
+        headers=headers,
+    )
+    assert si_resp.status_code == 201, si_resp.text
+
+    list_resp = client.get("/api/v1/inventory", headers=headers)
+    assert list_resp.status_code == 200
+    rows = list_resp.json()
+    p1_row = next(r for r in rows if r["product_id"] == p1 and r["store_id"] == s1)
+    assert p1_row["supplier_id"] == sup1["id"]
+    assert p1_row["supplier_name"] == sup1["name"]
+
+    # Filtering by sup1 returns p1; filtering by sup2 (no stock yet) returns structured empty response
+    f1 = client.get("/api/v1/inventory", params={"supplier_id": sup1["id"]}, headers=headers)
+    assert f1.status_code == 200
+    assert len(f1.json()) == 1
+    assert f1.json()[0]["product_id"] == p1
+
+    f2_empty = client.get("/api/v1/inventory", params={"supplier_id": sup2["id"]}, headers=headers)
+    assert f2_empty.status_code == 200
+    assert f2_empty.json()["success"] is True
+    assert f2_empty.json()["data"] == []
+
+    # 3. Purchase Order receive links sup2 to p2 automatically, AND PO fallback resolves legacy NULL supplier_id rows
+    po_resp = client.post(
+        "/api/v1/purchase-orders",
+        json={
+            "supplier_id": sup2["id"],
+            "store_id": s1,
+            "items": [{"product_id": p2, "quantity": 25, "unit_cost": 80.00}],
+        },
+        headers=headers,
+    )
+    assert po_resp.status_code in (200, 201), po_resp.text
+    po_id = po_resp.json()["id"]
+    assert client.post(f"/api/v1/purchase-orders/{po_id}/approve", headers=headers).status_code == 200
+    rec_resp = client.post(f"/api/v1/purchase-orders/{po_id}/receive", json={}, headers=headers)
+    assert rec_resp.status_code == 200, rec_resp.text
+
+    f2_pop = client.get("/api/v1/inventory", params={"supplier_id": sup2["id"]}, headers=headers)
+    assert f2_pop.status_code == 200
+    f2_items = f2_pop.json()
+    assert len(f2_items) == 1
+    assert f2_items[0]["product_id"] == p2
+    assert f2_items[0]["supplier_id"] == sup2["id"]
+    assert f2_items[0]["supplier_name"] == sup2["name"]
+
+    # Simulate legacy inventory row with supplier_id=None and verify PO fallback still resolves sup2!
+    db = SessionLocal()
+    try:
+        inv_p2 = db.query(Inventory).filter(Inventory.store_id == s1, Inventory.product_id == p2).first()
+        inv_p2.supplier_id = None
+        db.commit()
+    finally:
+        db.close()
+
+    fallback_resp = client.get("/api/v1/inventory", params={"supplier_id": sup2["id"]}, headers=headers)
+    assert fallback_resp.status_code == 200
+    fb_items = fallback_resp.json()
+    assert len(fb_items) == 1
+    assert fb_items[0]["product_id"] == p2
+    assert fb_items[0]["supplier_id"] == sup2["id"]
+    assert fb_items[0]["supplier_name"] == sup2["name"]
+
+
+def test_list_inventory_stock_status_and_grouping(inv_advanced_context):
+    from app.core.database import SessionLocal
+    from app.models.inventory import Inventory
+
+    headers = inv_advanced_context["headers"]
+    s1 = inv_advanced_context["store1"]["id"]
+    s2 = inv_advanced_context["store2"]["id"]
+    p1 = inv_advanced_context["product1"]["id"]
+    p2 = inv_advanced_context["product2"]["id"]
+
+    # Create 3 inventory positions: in_stock (> threshold), low_stock (0 < qty <= threshold), out_of_stock (= 0)
+    client.post(
+        "/api/v1/inventory/stock-in",
+        json={"store_id": s1, "product_id": p1, "quantity": 50, "unit_cost": "45.00"},
+        headers=headers,
+    )
+    client.post(
+        "/api/v1/inventory/stock-in",
+        json={"store_id": s1, "product_id": p2, "quantity": 3, "unit_cost": "80.00"},
+        headers=headers,
+    )
+    client.post(
+        "/api/v1/inventory/stock-in",
+        json={"store_id": s2, "product_id": p1, "quantity": 5, "unit_cost": "45.00"},
+        headers=headers,
+    )
+    client.post(
+        "/api/v1/inventory/stock-out",
+        json={"store_id": s2, "product_id": p1, "quantity": 5, "notes": "Depleted stock test"},
+        headers=headers,
+    )
+
+    db = SessionLocal()
+    try:
+        for inv_row in db.query(Inventory).filter(Inventory.store_id.in_([s1, s2])).all():
+            inv_row.min_stock_level = 10
+        db.commit()
+    finally:
+        db.close()
+
+    # 1. Default list includes computed stock_status, stock_status_label, availability_label
+    list_resp = client.get("/api/v1/inventory", headers=headers)
+    assert list_resp.status_code == 200
+    rows = list_resp.json()
+
+    in_row = next(r for r in rows if r["store_id"] == s1 and r["product_id"] == p1)
+    assert in_row["stock_status"] == "in_stock"
+    assert in_row["stock_status_label"] == "In Stock"
+    assert in_row["availability_label"] == "Available"
+
+    low_row = next(r for r in rows if r["store_id"] == s1 and r["product_id"] == p2)
+    assert low_row["stock_status"] == "low_stock"
+    assert low_row["stock_status_label"] == "Low Stock"
+    assert low_row["availability_label"] == "Running Low"
+
+    out_row = next(r for r in rows if r["store_id"] == s2 and r["product_id"] == p1)
+    assert out_row["stock_status"] == "out_of_stock"
+    assert out_row["stock_status_label"] == "Out of Stock"
+    assert out_row["availability_label"] == "Unavailable"
+
+    # 2. Filter by stock_status
+    f_low = client.get("/api/v1/inventory?stock_status=low_stock", headers=headers)
+    assert f_low.status_code == 200
+    assert all(r["stock_status"] == "low_stock" for r in f_low.json())
+
+    # 3. Grouped response by status
+    grp_resp = client.get("/api/v1/inventory?group_by_status=true", headers=headers)
+    assert grp_resp.status_code == 200
+    grp = grp_resp.json()
+    assert grp["summary"]["in_stock_count"] >= 1
+    assert grp["summary"]["low_stock_count"] >= 1
+    assert grp["summary"]["out_of_stock_count"] >= 1
+    assert all(r["stock_status"] == "in_stock" for r in grp["in_stock"])
+    assert all(r["stock_status"] == "low_stock" for r in grp["low_stock"])
+    assert all(r["stock_status"] == "out_of_stock" for r in grp["out_of_stock"])
+
+

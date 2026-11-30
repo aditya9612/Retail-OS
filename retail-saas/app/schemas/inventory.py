@@ -3,7 +3,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, ValidationInfo, field_validator, model_validator
 
 
 FORBIDDEN_PLACEHOLDERS = {
@@ -38,26 +38,67 @@ def _validate_semantic_text(v: Optional[str], field_name: str, min_len: int = 1)
     return cleaned
 
 
+def classify_inventory_stock_status(quantity: int, low_stock_threshold: int) -> tuple[str, str, str]:
+    """Classify inventory quantity against threshold into status code, status label, and availability."""
+    if quantity <= 0:
+        return ("out_of_stock", "Out of Stock", "Unavailable")
+    if quantity <= low_stock_threshold:
+        return ("low_stock", "Low Stock", "Running Low")
+    return ("in_stock", "In Stock", "Available")
+
+
 class InventoryResponse(BaseModel):
     id: int
     tenant_id: int
     store_id: int
     product_id: int
+    supplier_id: Optional[int] = None
     quantity: int
     min_stock_level: int = 0
     max_stock_level: int = 0
     reorder_point: int = 0
     low_stock_threshold: int = 10
+    stock_status: str = "in_stock"
+    stock_status_label: str = "In Stock"
+    availability_label: str = "Available"
+    is_low_stock: bool = False
     batch_number: Optional[str] = None
     expiry_date: Optional[date] = None
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
     store_name: Optional[str] = None
+    supplier_name: Optional[str] = None
     cost_price: Optional[Decimal] = None
     selling_price: Optional[Decimal] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def compute_stock_status_fields(self) -> "InventoryResponse":
+        threshold = self.low_stock_threshold if self.low_stock_threshold is not None else 5
+        code, label, avail = classify_inventory_stock_status(int(self.quantity or 0), int(threshold))
+        self.stock_status = code
+        self.stock_status_label = label
+        self.availability_label = avail
+        self.is_low_stock = code in ("low_stock", "out_of_stock")
+        return self
+
+
+class InventoryGroupedStatusSummary(BaseModel):
+    total_items: int
+    in_stock_count: int
+    low_stock_count: int
+    out_of_stock_count: int
+
+
+class InventoryGroupedResponse(BaseModel):
+    success: bool = True
+    message: str = "Inventory retrieved successfully"
+    summary: InventoryGroupedStatusSummary
+    in_stock: list[InventoryResponse] = Field(default_factory=list)
+    low_stock: list[InventoryResponse] = Field(default_factory=list)
+    out_of_stock: list[InventoryResponse] = Field(default_factory=list)
 
 
 class LowStockResponse(BaseModel):
@@ -110,7 +151,7 @@ class StockInRequest(BaseModel):
     store_id: int = Field(gt=0, description="Store ID must be positive")
     product_id: int = Field(gt=0, description="Product ID must be positive")
     quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
-    supplier_id: Optional[int] = Field(default=None, gt=0)
+    supplier_id: Optional[StrictInt] = Field(default=None, gt=0, description="Optional Supplier ID (positive integer)")
     batch_number: Optional[str] = Field(default=None, max_length=100)
     expiry_date: Optional[date] = None
     unit_cost: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999.99"), description="Unit cost must be at least 1.00")

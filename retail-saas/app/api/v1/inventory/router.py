@@ -1,4 +1,4 @@
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy.orm import Session
@@ -13,6 +13,7 @@ from app.schemas.inventory import (
     InventoryAdjustmentRequest,
     InventoryDashboardResponse,
     InventoryEmptyResponse,
+    InventoryGroupedResponse,
     InventoryResponse,
     InventoryValuationBreakdownResponse,
     InventoryValuationResponse,
@@ -31,13 +32,22 @@ from app.services.inventory_service import InventoryService
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
-@router.get("", response_model=Union[list[InventoryResponse], InventoryEmptyResponse])
+@router.get("", response_model=Union[list[InventoryResponse], InventoryGroupedResponse, InventoryEmptyResponse])
 def list_inventory(
     store_id: Optional[int] = Query(None, gt=0, description="Optional Store ID filter"),
     product_id: Optional[int] = Query(None, gt=0, description="Optional Product ID filter"),
     category_id: Optional[int] = Query(None, gt=0, description="Optional Category ID filter"),
+    supplier_id: Optional[int] = Query(None, gt=0, description="Optional Supplier ID filter"),
     search: Optional[str] = Query(None, description="Search by product name or SKU"),
     low_stock_only: bool = Query(False, description="Filter only items at or below low stock threshold"),
+    stock_status: Optional[Literal["in_stock", "low_stock", "out_of_stock"]] = Query(
+        None,
+        description="Optional stock status filter: 'in_stock', 'low_stock', or 'out_of_stock'",
+    ),
+    group_by_status: bool = Query(
+        False,
+        description="When true, returns status-wise grouped lists (in_stock, low_stock, out_of_stock) with counts",
+    ),
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
@@ -46,8 +56,11 @@ def list_inventory(
         store_id=store_id,
         product_id=product_id,
         category_id=category_id,
+        supplier_id=supplier_id,
         search=search,
         low_stock_only=low_stock_only,
+        stock_status=stock_status,
+        group_by_status=group_by_status,
     )
 
 
