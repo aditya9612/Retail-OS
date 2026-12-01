@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
-from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
+from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission, resolve_authorized_store_id
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.store import Store
@@ -254,27 +254,13 @@ def cart_add_item(
     ),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = payload.store_id or store_id
-    if effective_store_id is None:
-        raise AppException("store_id is required in body or query")
-
-    if user.store_id is not None and effective_store_id != user.store_id:
-        raise ForbiddenException("Access denied: cannot add cart items for another store")
-
-    if user.store_id is None:
-        if not is_tenant_wide_authorized(user, db):
-            raise ForbiddenException("Access denied: user has no assigned store")
-        store = (
-            db.query(Store)
-            .filter(
-                Store.id == effective_store_id,
-                Store.tenant_id == user.tenant_id,
-                Store.is_active.is_(True),
-            )
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store {effective_store_id} not found")
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        payload.store_id or store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot add cart items for another store",
+    )
 
     effective_same_state = payload.same_state if payload.same_state is not None else (same_state if same_state is not None else True)
 
@@ -315,27 +301,13 @@ def cart_scan_item(
     db: Session = Depends(get_db),
 ):
     """Rapid barcode scanner endpoint: Looks up product by barcode/SKU and adds/increments it in active cart."""
-    effective_store_id = payload.store_id or store_id or user.store_id
-    if effective_store_id is None:
-        raise AppException("store_id is required in body or query")
-
-    if user.store_id is not None and effective_store_id != user.store_id:
-        raise ForbiddenException("Access denied: cannot add cart items for another store")
-
-    if user.store_id is None:
-        if not is_tenant_wide_authorized(user, db):
-            raise ForbiddenException("Access denied: user has no assigned store")
-        store = (
-            db.query(Store)
-            .filter(
-                Store.id == effective_store_id,
-                Store.tenant_id == user.tenant_id,
-                Store.is_active.is_(True),
-            )
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store {effective_store_id} not found")
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        payload.store_id or store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot add cart items for another store",
+    )
 
     effective_same_state = payload.same_state if payload.same_state is not None else (same_state if same_state is not None else True)
 
@@ -451,23 +423,12 @@ def get_cart(
     db: Session = Depends(get_db),
 ):
     if store_id is not None:
-        if user.store_id is not None:
-            if user.store_id != store_id:
-                raise ForbiddenException("Access denied: cannot view another store's cart")
-        elif not is_tenant_wide_authorized(user, db):
-            raise ForbiddenException("Access denied: user has no assigned store")
-
-        store = (
-            db.query(Store)
-            .filter(
-                Store.id == store_id,
-                Store.tenant_id == user.tenant_id,
-                Store.is_active.is_(True),
-            )
-            .first()
+        resolve_authorized_store_id(
+            db,
+            user,
+            store_id,
+            cross_store_msg="Access denied: cannot view another store's cart",
         )
-        if not store:
-            raise NotFoundException(f"Store {store_id} not found")
 
     cart = CartService(db).get_cart(
         user.tenant_id,
@@ -564,8 +525,17 @@ def cart_validate_stock(
     db: Session = Depends(get_db),
 ):
     """Validates real-time inventory availability for all items in the active cart before checkout."""
-    effective_store_id = store_id or user.store_id
-    return CartService(db).validate_stock(
+    cart_svc = CartService(db)
+    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id).get("store_id")
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        store_id or cart_store_id,
+        allow_tenant_default=True,
+        require_active=False,
+        cross_store_msg="Access denied: cannot validate stock for another store",
+    )
+    return cart_svc.validate_stock(
         tenant_id=user.tenant_id,
         user_id=user.id,
         store_id=effective_store_id,
@@ -625,27 +595,14 @@ def billing_checkout(
     db: Session = Depends(get_db),
 ):
     """Direct POS Checkout: Finalizes sale directly from active cart or provided line items, creating an invoice and linking payments."""
-    effective_store_id = payload.store_id or user.store_id
-    if effective_store_id is None:
-        raise AppException("store_id is required")
-
-    if user.store_id is not None and effective_store_id != user.store_id:
-        raise ForbiddenException("Access denied: cannot create invoice for another store")
-
-    if user.store_id is None:
-        if not is_tenant_wide_authorized(user, db):
-            raise ForbiddenException("Access denied: user has no assigned store")
-        store = (
-            db.query(Store)
-            .filter(
-                Store.id == effective_store_id,
-                Store.tenant_id == user.tenant_id,
-                Store.is_active.is_(True),
-            )
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store {effective_store_id} not found")
+    cart_store_id = CartService(db).get_cart(user.tenant_id, user.id).get("store_id")
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        payload.store_id or cart_store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot create invoice for another store",
+    )
 
     payload.store_id = effective_store_id
     return BillingService(db).create_invoice_from_cart(
@@ -841,7 +798,14 @@ def process_voice_command(
     user: User = Depends(require_permission("billing:create")),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = payload.store_id or user.store_id
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        payload.store_id,
+        allow_tenant_default=True,
+        allow_unscoped_if_tenant_wide=True,
+        cross_store_msg="Access denied: cannot create order for another store",
+    )
     service = VoicePOSService(db)
     result = service.process_voice_billing(
         tenant_id=user.tenant_id,
@@ -879,7 +843,14 @@ async def process_voice_audio(
     if not transcription:
         raise AppException("Could not transcribe speech from audio. Please verify microphone input or provide command text.")
 
-    effective_store_id = store_id or user.store_id
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        store_id,
+        allow_tenant_default=True,
+        allow_unscoped_if_tenant_wide=True,
+        cross_store_msg="Access denied: cannot create order for another store",
+    )
     result = service.process_voice_billing(
         tenant_id=user.tenant_id,
         user_id=user.id,

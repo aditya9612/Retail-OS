@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Path, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_permission
+from app.core.security import is_tenant_wide_authorized, require_permission
 from app.models.user import User
 from app.schemas.store_target import (
     StoreTargetCreate,
@@ -36,7 +36,7 @@ def create_target(
         db=db,
         tenant_id=current_user.tenant_id,
         data=data,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
 
 
@@ -108,7 +108,7 @@ def get_targets(
         target_type=target_type,
         skip=resolved_skip,
         limit=resolved_limit,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
 
 
@@ -136,7 +136,7 @@ def get_store_targets_leaderboard(
         tenant_id=current_user.tenant_id,
         period=period,
         target_type=target_type,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
 
 
@@ -159,7 +159,7 @@ def get_store_targets_summary(
         db=db,
         tenant_id=current_user.tenant_id,
         period=period,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
 
 
@@ -179,7 +179,7 @@ def get_target(
         db=db,
         tenant_id=current_user.tenant_id,
         target_id=target_id,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
 
 
@@ -201,7 +201,7 @@ def update_target(
         tenant_id=current_user.tenant_id,
         target_id=target_id,
         data=data,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
 
 
@@ -223,7 +223,7 @@ def patch_target(
         tenant_id=current_user.tenant_id,
         target_id=target_id,
         data=data,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
 
 
@@ -242,7 +242,7 @@ def delete_target(
         db=db,
         tenant_id=current_user.tenant_id,
         target_id=target_id,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )
     return None
 
@@ -263,5 +263,5 @@ def get_target_progress(
         db=db,
         tenant_id=current_user.tenant_id,
         target_id=target_id,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=None if is_tenant_wide_authorized(current_user, db) else current_user.store_id,
     )

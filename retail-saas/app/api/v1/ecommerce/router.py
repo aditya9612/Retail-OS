@@ -55,7 +55,7 @@ def _resolve_effective_store_id(
     user: User,
     store_id: Optional[int],
 ) -> Optional[int]:
-    if user.store_id is not None:
+    if user.store_id is not None and not is_tenant_wide_authorized(user):
         if store_id is not None and store_id != user.store_id:
             raise ForbiddenException(
                 "Store staff are not authorized to access other stores' dashboard data"

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_operational_write, require_permission
+from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
 from app.models.pos_shift import POSShift
 from app.models.user import User
 from app.schemas.pos_shift import (
@@ -295,7 +295,7 @@ def list_shifts(
     user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
     query = db.query(POSShift).filter(POSShift.tenant_id == user.tenant_id)
 
-    if user_role_name in ["admin", "owner", "superadmin"]:
+    if is_tenant_wide_authorized(user, db):
         if store_id:
             query = query.filter(POSShift.store_id == store_id)
         if cashier_id:

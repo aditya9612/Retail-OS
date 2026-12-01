@@ -64,10 +64,11 @@ def create_order(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
-    if user.store_id is not None and data.store_id != user.store_id:
-        raise ForbiddenException("Access denied: cannot create order for another store")
-    if user.store_id is None and not is_tenant_wide_authorized(user, db):
-        raise ForbiddenException("Access denied: user has no assigned store")
+    if not is_tenant_wide_authorized(user, db):
+        if user.store_id is None:
+            raise ForbiddenException("Access denied: user has no assigned store")
+        if data.store_id != user.store_id:
+            raise ForbiddenException("Access denied: cannot create order for another store")
     return OrderService(db).create_order(user.tenant_id, user.id, data)
 
 

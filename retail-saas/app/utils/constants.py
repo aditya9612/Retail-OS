@@ -116,34 +116,45 @@ DEFAULT_ROLE_PERMISSIONS = {
         "*",
     ],
     UserRole.MANAGER: [
-        "billing:create", "billing:read", "billing:update", "billing:delete", "billing:refund",
+        "billing:create", "billing:read", "billing:update", "billing:delete", "billing:refund", "billing:price_override",
         "invoices:create", "invoices:read", "invoices:update", "invoices:delete",
         "credit_notes:create", "credit_notes:read", "credit_notes:update",
         "gst_rates:read", "gst_rates:create", "gst_rates:update",
-        "payments:create", "payments:read",
-        "orders:create", "orders:read", "orders:update", "sales:create", "sales:read",
-        "inventory:create", "inventory:read", "inventory:update", "batches:read",
+        "payments:create", "payments:read", "payments:update",
+        "orders:create", "orders:read", "orders:update",
+        "sales:create", "sales:read", "sales:update",
+        "delivery:create", "delivery:read", "delivery:update",
+        "inventory:create", "inventory:read", "inventory:update",
+        "batches:create", "batches:read", "batches:update", "warehouses:read",
+        "purchase_orders:read", "grn:create", "grn:read", "suppliers:read",
         "products:create", "products:read", "products:update",
         "categories:create", "categories:read", "categories:update",
         "coupons:create", "coupons:read", "coupons:update",
         "customers:create", "customers:read", "customers:update",
+        "reviews:read", "reviews:update",
         "whatsapp:read", "whatsapp:send", "whatsapp:create",
-        "stores:read", "store_expenses:create", "store_expenses:read", "store_expenses:update",
-        "dashboard:read", "dashboard:view", "reports:read", "analytics:read", "pos:shift_manage"
+        "stores:read", "users:read",
+        "store_expenses:create", "store_expenses:read", "store_expenses:update",
+        "dashboard:read", "dashboard:view", "reports:read", "analytics:read", "ai:read",
+        "pos:shift_manage"
     ],
     UserRole.ACCOUNTANT: [
         "billing:read", "invoices:read", "credit_notes:create", "credit_notes:read", "credit_notes:update",
-        "payments:read", "reports:read", "analytics:read",
-        "gst_rates:read", "gst_rates:create", "gst_rates:update", "store_expenses:read"
+        "payments:read", "orders:read", "sales:read",
+        "purchase_orders:read", "grn:read", "suppliers:read", "customers:read",
+        "gst_rates:read", "gst_rates:create", "gst_rates:update",
+        "store_expenses:create", "store_expenses:read", "store_expenses:update",
+        "dashboard:read", "dashboard:view", "reports:read", "analytics:read"
     ],
     UserRole.CASHIER: [
-        "billing:create", "billing:read", "billing:update",
+        "billing:create", "billing:read", "billing:update", "billing:delete",
         "invoices:create", "invoices:read", "invoices:delete",
         "credit_notes:read", "credit_notes:update",
         "gst_rates:read", "payments:create", "payments:read",
         "orders:create", "orders:read", "sales:create", "sales:read",
-        "products:read", "categories:read", "coupons:read",
-        "customers:read", "customers:create", "whatsapp:send", "pos:shift_manage"
+        "inventory:read", "products:read", "categories:read", "coupons:read",
+        "customers:read", "customers:create", "customers:update",
+        "whatsapp:send", "pos:shift_manage"
     ],
     UserRole.INVENTORY_MANAGER: [
         "inventory:create", "inventory:read", "inventory:update", "inventory:delete",
@@ -170,8 +181,9 @@ DEFAULT_ROLE_PERMISSIONS = {
         "coupons:read", "whatsapp:read", "whatsapp:send"
     ],
     UserRole.STAFF: [
-        "billing:read", "invoices:read", "orders:read", "products:read",
-        "categories:read", "sales:read"
+        "billing:read", "invoices:read", "orders:read", "sales:read",
+        "inventory:read", "products:read", "categories:read",
+        "customers:read", "stores:read", "gst_rates:read"
     ],
     UserRole.CUSTOMER: [
         "orders:read"

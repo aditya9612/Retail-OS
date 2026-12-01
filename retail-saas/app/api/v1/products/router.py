@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_operational_write, require_permission
+from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
 from app.models.product import ProductImage
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse, TotalCountOnly
@@ -118,55 +118,6 @@ def list_products(
         max_price=max_price,
         sort_by=sort_by,
         search=search,
-    )
-
-
-@router.get(
-    "/search",
-    response_model=ListWithCountsResponse[ProductResponse, ProductCounts],
-    deprecated=True,
-    summary="Search Products (Deprecated: use GET /api/v1/products?search=...)",
-    description="Legacy search endpoint. Please use GET /api/v1/products with the ?search= parameter.",
-)
-def search_products(
-    search: str = Query(
-        ...,
-        min_length=1,
-        max_length=100,
-        description="Search by product name, SKU, barcode, brand or HSN code",
-    ),
-    page: int = Query(
-        default=1,
-        gt=0,
-    ),
-    page_size: int = Query(
-        default=20,
-        gt=0,
-        le=100,
-    ),
-    include_inactive: bool = Query(
-        default=True,
-        description="Include inactive and expired products in search results",
-    ),
-    user: User = Depends(
-        require_permission("products:read")
-    ),
-    db: Session = Depends(get_db),
-):
-    search = search.strip()
-
-    if not search:
-        raise HTTPException(
-            status_code=422,
-            detail="Search query cannot be empty or whitespace",
-        )
-
-    return ProductService(db).search_products_with_counts(
-        user.tenant_id,
-        search,
-        page,
-        page_size,
-        include_inactive=include_inactive,
     )
 
 
@@ -276,7 +227,7 @@ def lookup_barcode(
     ),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = store_id if user.store_id is None else user.store_id
+    effective_store_id = store_id if (user.store_id is None or is_tenant_wide_authorized(user, db)) else user.store_id
     return ProductService(db).get_by_barcode(
         user.tenant_id,
         barcode,
@@ -1089,7 +1040,7 @@ def get_product(
     ),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = store_id if user.store_id is None else user.store_id
+    effective_store_id = store_id if (user.store_id is None or is_tenant_wide_authorized(user, db)) else user.store_id
     return ProductService(db).get_product(
         user.tenant_id,
         product_id,

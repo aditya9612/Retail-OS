@@ -9,6 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
+from app.core.security import is_tenant_wide_authorized
 from app.models.invoice import Invoice
 from app.models.order import Order
 from app.models.payment import Payment
@@ -41,8 +42,7 @@ class POSShiftService:
         if user.tenant_id is None:
             raise AppException("Tenant context required")
 
-        user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
         effective_store_id = getattr(data, "store_id", None) or store_id or user.store_id
         if effective_store_id is None and is_admin_or_owner:
@@ -52,7 +52,7 @@ class POSShiftService:
                     Store.tenant_id == user.tenant_id,
                     Store.is_active == True,
                 )
-                .order_by(Store.id.asc())
+                .order_by(Store.is_main.desc(), Store.id.asc())
                 .first()
             )
             if first_store:
@@ -61,11 +61,11 @@ class POSShiftService:
         if effective_store_id is None:
             raise AppException("User must be assigned to a store to open a POS shift")
 
-        if user.store_id is not None and effective_store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot open shift for another store")
-
-        if user.store_id is None and not is_admin_or_owner:
-            raise AppException("User must be assigned to a store to open a POS shift")
+        if not is_admin_or_owner:
+            if user.store_id is None:
+                raise AppException("User must be assigned to a store to open a POS shift")
+            if effective_store_id != user.store_id:
+                raise ForbiddenException("Access denied: cannot open shift for another store")
 
         # Verify assigned store exists, is active and belongs to tenant
         store = (
@@ -129,7 +129,7 @@ class POSShiftService:
 
     def get_current_shift(self, user: User, store_id: Optional[int] = None) -> POSShiftResponse:
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
         is_manager = user_role_name == "manager"
 
         if user.tenant_id is None:
@@ -180,7 +180,7 @@ class POSShiftService:
             raise NotFoundException("Shift not found")
 
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
         if not is_admin_or_owner:
             if user_role_name == "manager":
@@ -208,7 +208,7 @@ class POSShiftService:
             raise NotFoundException("Shift not found")
 
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
         if not is_admin_or_owner:
             if user_role_name == "manager":
@@ -373,7 +373,7 @@ class POSShiftService:
             raise AppException("Tenant context required")
 
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
         is_manager = user_role_name == "manager"
 
         if not (is_admin_or_owner or is_manager):
@@ -391,7 +391,7 @@ class POSShiftService:
         if not shift:
             raise NotFoundException("Shift not found")
 
-        if is_manager and shift.store_id != user.store_id:
+        if not is_admin_or_owner and is_manager and shift.store_id != user.store_id:
             raise ForbiddenException("Managers can only force close shifts for their assigned store")
 
         if shift.status != "open":
@@ -468,7 +468,7 @@ class POSShiftService:
 
         # Authorization checks
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
         if not is_admin_or_owner:
             if user_role_name == "manager":
@@ -542,7 +542,7 @@ class POSShiftService:
 
         # Authorization checks
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
         if not is_admin_or_owner:
             if user_role_name == "manager":

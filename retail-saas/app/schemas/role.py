@@ -476,3 +476,18 @@ class RoleCounts(BaseModel):
     total: int = 0
     system_roles: int = 0
     custom_roles: int = 0
+
+
+class RolePermissionsModifyRequest(BaseModel):
+    permissions: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="One or more valid system permission codes to add or remove from this role",
+        examples=[["inventory:read", "customers:update"]],
+    )
+
+    @field_validator("permissions")
+    @classmethod
+    def validate_permissions(cls, value: list[str]) -> list[str]:
+        return validate_permissions_list(value)

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.exceptions import ForbiddenException, NotFoundException
-from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
+from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission, resolve_authorized_store_id
 from app.models.store import Store
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
@@ -38,23 +38,13 @@ def create_invoice(
     user: User = Depends(require_permission("invoices:create")),
     db: Session = Depends(get_db),
 ):
-    if user.store_id is not None and payload.store_id != user.store_id:
-        raise ForbiddenException("Access denied: cannot create invoice for another store")
-
-    if user.store_id is None:
-        if not is_tenant_wide_authorized(user, db):
-            raise ForbiddenException("Access denied: user has no assigned store")
-        store = (
-            db.query(Store)
-            .filter(
-                Store.id == payload.store_id,
-                Store.tenant_id == user.tenant_id,
-                Store.is_active.is_(True),
-            )
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store {payload.store_id} not found")
+    payload.store_id = resolve_authorized_store_id(
+        db,
+        user,
+        payload.store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot create invoice for another store",
+    )
 
     return BillingService(db).create_invoice_from_cart(
         user.tenant_id,
@@ -182,7 +172,7 @@ def list_invoices(
         )
 
     effective_store_id = store_id
-    if user.store_id is not None:
+    if user.store_id is not None and not is_tenant_wide_authorized(user, db):
         if store_id is not None and store_id != user.store_id:
             raise ForbiddenException("Access denied: store staff cannot query other stores' invoices")
         effective_store_id = user.store_id

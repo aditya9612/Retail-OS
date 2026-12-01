@@ -5,6 +5,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import case, distinct, func
 from sqlalchemy.orm import Session
 
+from app.core.security import is_tenant_wide_authorized
 from app.models.invoice import Invoice
 from app.models.inventory import Inventory
 from app.models.order import Order
@@ -59,7 +60,7 @@ class MultiStoreAnalyticsService:
         tenant_store_map = {s.id: s for s in all_tenant_stores}
 
         # Store-assigned manager / staff restriction
-        if user.store_id is not None:
+        if user.store_id is not None and not is_tenant_wide_authorized(user, self.db):
             if store_ids is not None:
                 if any(sid != user.store_id for sid in store_ids):
                     raise HTTPException(

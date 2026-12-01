@@ -527,6 +527,70 @@ def is_tenant_wide_authorized(user: Optional[User], db: Optional[Session] = None
     return False
 
 
+def resolve_authorized_store_id(
+    db: Session,
+    user: Optional[User],
+    requested_store_id: Optional[int] = None,
+    *,
+    allow_tenant_default: bool = False,
+    require_active: bool = True,
+    missing_store_msg: str = "Access denied: user has no assigned store",
+    cross_store_msg: str = "Access denied: cannot access another store",
+    not_found_msg: Optional[str] = None,
+    missing_store_is_forbidden: bool = True,
+    allow_unscoped_if_tenant_wide: bool = False,
+) -> Optional[int]:
+    """
+    Resolve and validate an effective store_id for an authenticated user.
+    - Tenant-wide admins (admin, owner, superadmin, or '*' wildcard role) can access
+      any active store in their tenant (and auto-resolve the main/first active store
+      when allow_tenant_default=True and no store_id was passed).
+    - Non-admin branch staff must have user.store_id assigned and can only access
+      their assigned store.
+    """
+    from app.models.store import Store
+
+    if not user or user.tenant_id is None:
+        raise ForbiddenException("Access denied: tenant context required")
+
+    tenant_wide = is_tenant_wide_authorized(user, db)
+    if not tenant_wide:
+        if user.store_id is None:
+            if missing_store_is_forbidden:
+                raise ForbiddenException(missing_store_msg)
+            raise AppException(missing_store_msg)
+        if requested_store_id is not None and requested_store_id != user.store_id:
+            raise ForbiddenException(cross_store_msg)
+        return int(user.store_id)
+
+    effective_store_id = requested_store_id or user.store_id
+    if effective_store_id is None and allow_tenant_default:
+        default_store = (
+            db.query(Store)
+            .filter(Store.tenant_id == user.tenant_id, Store.is_active.is_(True))
+            .order_by(Store.is_main.desc(), Store.id.asc())
+            .first()
+        )
+        if default_store:
+            effective_store_id = default_store.id
+
+    if effective_store_id is None:
+        if allow_unscoped_if_tenant_wide:
+            return None
+        raise AppException("store_id is required")
+
+    store_query = db.query(Store).filter(
+        Store.id == effective_store_id,
+        Store.tenant_id == user.tenant_id,
+    )
+    if require_active:
+        store_query = store_query.filter(Store.is_active.is_(True))
+    if not store_query.first():
+        raise NotFoundException(not_found_msg or f"Store {effective_store_id} not found")
+
+    return int(effective_store_id)
+
+
 def get_current_customer(
     request: Request = None,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),

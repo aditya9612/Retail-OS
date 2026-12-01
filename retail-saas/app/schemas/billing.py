@@ -485,7 +485,7 @@ class InvoiceItemCreate(BaseModel):
 
 
 class InvoiceCreate(BaseModel):
-    store_id: int = Field(gt=0, description="Store ID must be positive")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Store ID (auto-resolved from cart or main store for Admin/Owner)")
     customer_id: Optional[int] = Field(default=None, gt=0)
     same_state: bool = True
     discount_amount: Decimal = Field(

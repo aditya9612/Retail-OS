@@ -7,6 +7,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
+from app.core.security import is_tenant_wide_authorized, resolve_authorized_store_id
 from app.models.customer import Customer
 from app.models.pos_held_cart import POSHeldCart
 from app.models.product import Product
@@ -27,8 +28,7 @@ class POSHeldCartService:
         self.db = db
 
     def _check_store_access(self, user: User, store_id: int) -> None:
-        user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        if user_role_name in ["admin", "owner", "superadmin"]:
+        if is_tenant_wide_authorized(user, self.db):
             # Verify store belongs to tenant
             store = (
                 self.db.query(Store)
@@ -47,7 +47,8 @@ class POSHeldCartService:
         if user.tenant_id is None:
             raise AppException("Tenant context required")
 
-        if user.store_id is None:
+        tenant_wide = is_tenant_wide_authorized(user, self.db)
+        if user.store_id is None and not tenant_wide:
             raise AppException("User must be assigned to a store to hold a cart")
 
         cart_svc = CartService(self.db)
@@ -57,8 +58,18 @@ class POSHeldCartService:
         if not items:
             raise AppException("Cart is empty. Cannot hold an empty cart.")
 
-        # Ensure store_id on cart matches user's store
-        store_id = cart.get("store_id") or user.store_id
+        # Resolve target store: assigned store for staff, or request/cart/main store for tenant-wide admins
+        store_id = resolve_authorized_store_id(
+            self.db,
+            user,
+            getattr(data, "store_id", None) or cart.get("store_id"),
+            allow_tenant_default=True,
+            require_active=False,
+            missing_store_msg="User must be assigned to a store to hold a cart",
+            cross_store_msg="Access denied: You are not authorized for this store",
+            not_found_msg="Store not found in tenant",
+            missing_store_is_forbidden=False,
+        )
 
         # Generate unique hold reference
         timestamp_str = datetime.utcnow().strftime("%Y%m%d%H%M")
@@ -123,8 +134,7 @@ class POSHeldCartService:
         if user.tenant_id is None:
             raise AppException("Tenant context required")
 
-        user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_owner_or_admin = user_role_name in ["admin", "owner", "superadmin"]
+        is_owner_or_admin = is_tenant_wide_authorized(user, self.db)
 
         query = self.db.query(POSHeldCart).filter(POSHeldCart.tenant_id == user.tenant_id)
 
@@ -208,7 +218,8 @@ class POSHeldCartService:
         if user.tenant_id is None:
             raise AppException("Tenant context required")
 
-        if user.store_id is None:
+        tenant_wide = is_tenant_wide_authorized(user, self.db)
+        if user.store_id is None and not tenant_wide:
             raise AppException("User must be assigned to a store to recall a cart")
 
         held_cart = (
@@ -248,9 +259,12 @@ class POSHeldCartService:
                 raise AppException(f"Product '{prod.name}' from held cart is currently inactive")
 
         # Restore cart into active Redis/memory cart
+        recalled_store_id = (
+            held_cart.store_id if (tenant_wide or user.store_id is None) else user.store_id
+        )
         recalled_cart_payload = {
             **held_cart.cart_data,
-            "store_id": user.store_id,  # ensure current cashier store
+            "store_id": recalled_store_id,
         }
         cart_svc._save_cart(user.tenant_id, user.id, recalled_cart_payload)
 

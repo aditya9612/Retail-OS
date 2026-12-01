@@ -1,4 +1,5 @@
 from app.core.exceptions import NotFoundException
+from app.core.security import is_tenant_wide_authorized
 import csv
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -92,7 +93,7 @@ class ReportService:
             )
         tenant_id = user.tenant_id
 
-        if user.store_id is not None:
+        if user.store_id is not None and not is_tenant_wide_authorized(user, self.db):
             if requested_store_id is not None and requested_store_id != user.store_id:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,

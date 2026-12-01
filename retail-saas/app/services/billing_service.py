@@ -374,12 +374,13 @@ class BillingService:
         if not user:
             raise ForbiddenException("Access denied: user context required")
 
-        if user.store_id is not None and store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot create invoice for another store")
-
-        if user.store_id is None:
-            if not is_tenant_wide_authorized(user, self.db):
+        tenant_wide = is_tenant_wide_authorized(user, self.db)
+        if not tenant_wide:
+            if user.store_id is None:
                 raise ForbiddenException("Access denied: user has no assigned store")
+            if store_id != user.store_id:
+                raise ForbiddenException("Access denied: cannot create invoice for another store")
+        else:
             store = (
                 self.db.query(Store)
                 .filter(
@@ -874,11 +875,11 @@ class BillingService:
             if user is None:
                 raise ForbiddenException("Access denied: user context required")
 
-            if user.store_id is not None:
+            if not is_tenant_wide_authorized(user, self.db):
+                if user.store_id is None:
+                    raise ForbiddenException("Access denied: user has no assigned store")
                 if invoice.store_id is None or invoice.store_id != user.store_id:
                     raise ForbiddenException("Access denied: invoice belongs to another store")
-            elif not is_tenant_wide_authorized(user, self.db):
-                raise ForbiddenException("Access denied: user has no assigned store")
 
         return invoice
 
@@ -906,12 +907,12 @@ class BillingService:
             if user is None:
                 raise ForbiddenException("Access denied: user context required")
 
-            if user.store_id is not None:
+            if not is_tenant_wide_authorized(user, self.db):
+                if user.store_id is None:
+                    raise ForbiddenException("Access denied: user has no assigned store")
                 if store_id is not None and store_id != user.store_id:
                     raise ForbiddenException("Access denied: store staff cannot query other stores' invoices")
                 effective_store_id = user.store_id
-            elif not is_tenant_wide_authorized(user, self.db):
-                raise ForbiddenException("Access denied: user has no assigned store")
             elif store_id is not None:
                 store = (
                     self.db.query(Store)
@@ -3046,13 +3047,14 @@ class BillingService:
         elif not system_context:
             if user is None:
                 raise ForbiddenException("Access denied: user context required")
-            effective_store_id = user.store_id if user.store_id is not None else store_id
+            tenant_wide = is_tenant_wide_authorized(user, self.db)
+            effective_store_id = store_id if tenant_wide else (user.store_id if user.store_id is not None else store_id)
             if effective_store_id is not None:
                 query = query.join(
                     Invoice,
                     Refund.invoice_id == Invoice.id,
                 ).filter(Invoice.store_id == effective_store_id)
-            elif not is_tenant_wide_authorized(user, self.db):
+            elif not tenant_wide:
                 raise ForbiddenException("Access denied: user has no assigned store")
 
         if status:
@@ -3728,13 +3730,14 @@ class BillingService:
         elif not system_context:
             if user is None:
                 raise ForbiddenException("Access denied: user context required")
-            effective_store_id = user.store_id if user.store_id is not None else store_id
+            tenant_wide = is_tenant_wide_authorized(user, self.db)
+            effective_store_id = store_id if tenant_wide else (user.store_id if user.store_id is not None else store_id)
             if effective_store_id is not None:
                 query = query.join(
                     Invoice,
                     CreditNote.invoice_id == Invoice.id,
                 ).filter(Invoice.store_id == effective_store_id)
-            elif not is_tenant_wide_authorized(user, self.db):
+            elif not tenant_wide:
                 raise ForbiddenException("Access denied: user has no assigned store")
 
         if credit_note_no:
@@ -4603,11 +4606,11 @@ class BillingService:
             raise NotFoundException(f"Invoice '{inv_num}' not found")
 
         if not system_context and user is not None:
-            if user.store_id is not None:
+            if not is_tenant_wide_authorized(user, self.db):
+                if user.store_id is None:
+                    raise ForbiddenException("Access denied: user has no assigned store")
                 if invoice.store_id is not None and invoice.store_id != user.store_id:
                     raise ForbiddenException("Access denied: store staff cannot access other stores' invoices")
-            elif not is_tenant_wide_authorized(user, self.db):
-                raise ForbiddenException("Access denied: user has no assigned store")
 
         return invoice
 
@@ -4624,7 +4627,7 @@ class BillingService:
             user=user,
         )
 
-        if user and user.store_id is not None:
+        if user and not is_tenant_wide_authorized(user, self.db) and user.store_id is not None:
             if invoice.store_id is not None and invoice.store_id != user.store_id:
                 raise ForbiddenException("Access denied: cannot void invoice for another store")
 

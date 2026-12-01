@@ -453,11 +453,11 @@ class OrderService:
         if not user:
             raise ForbiddenException("Access denied: user context required")
 
-        if user.store_id is not None and data.store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot create order for another store")
-
-        if user.store_id is None and not is_tenant_wide_authorized(user, self.db):
-            raise ForbiddenException("Access denied: user has no assigned store")
+        if not is_tenant_wide_authorized(user, self.db):
+            if user.store_id is None:
+                raise ForbiddenException("Access denied: user has no assigned store")
+            if data.store_id != user.store_id:
+                raise ForbiddenException("Access denied: cannot create order for another store")
 
         self._get_store(
             tenant_id,
@@ -1438,11 +1438,11 @@ class OrderService:
         if not user:
             raise ForbiddenException("Access denied: user context required")
 
-        if user.store_id is not None and data.store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot create order for another store")
-
-        if user.store_id is None and not is_tenant_wide_authorized(user, self.db):
-            raise ForbiddenException("Access denied: user has no assigned store")
+        if not is_tenant_wide_authorized(user, self.db):
+            if user.store_id is None:
+                raise ForbiddenException("Access denied: user has no assigned store")
+            if data.store_id != user.store_id:
+                raise ForbiddenException("Access denied: cannot create order for another store")
 
         store = self._get_store(tenant_id, data.store_id)
         if data.customer_id is not None:

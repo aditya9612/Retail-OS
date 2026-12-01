@@ -1,5 +1,7 @@
 from typing import Optional
+from sqlalchemy import func
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.exceptions import ConflictException, ForbiddenException, NotFoundException
 from app.models.role import Role
@@ -15,6 +17,7 @@ from app.schemas.role import (
     RoleMatrixColumn,
     RoleMatrixResponse,
     RoleReassignUsersResponse,
+    RolePermissionsModifyRequest,
     RoleUpdate,
     RoleUserItem,
     RoleUsersResponse,
@@ -36,6 +39,8 @@ PROTECTED_CORE_ROLES = {
     "accountant",
     "customer",
 }
+
+PRIVILEGED_IMMUTABLE_ROLES = {"superadmin", "admin", "owner"}
 
 
 class RoleService:
@@ -306,6 +311,54 @@ class RoleService:
             created_at=role.created_at,
         )
 
+    def _clone_global_role_for_tenant_if_needed(self, role: Role, tenant_id: int) -> Role:
+        """Clone a global system role into a tenant-owned role before mutating permissions."""
+        if role.tenant_id is not None:
+            return role
+
+        role_name_clean = (role.name or "").strip().lower()
+        existing = self.repo.get_by_name(name=role_name_clean, tenant_id=tenant_id)
+        if existing and existing.tenant_id == tenant_id:
+            return existing
+
+        cloned = Role(
+            tenant_id=tenant_id,
+            name=role_name_clean,
+            description=getattr(role, "description", None) or DEFAULT_ROLE_DESCRIPTIONS.get(role_name_clean),
+            permissions=list(role.permissions or []),
+            is_system=bool(role.is_system or role_name_clean in PROTECTED_CORE_ROLES),
+        )
+        cloned = self.repo.create(cloned)
+        (
+            self.db.query(User)
+            .filter(User.tenant_id == tenant_id, User.role_id == role.id)
+            .update({"role_id": cloned.id}, synchronize_session=False)
+        )
+        return cloned
+
+    def _to_detail_response(self, role: Role, tenant_id: int) -> RoleDetailResponse:
+        role_name_clean = (role.name or "").lower()
+        user_count = self.repo.count_users_by_role(role_id=role.id, tenant_id=tenant_id)
+        return RoleDetailResponse(
+            id=role.id,
+            tenant_id=role.tenant_id,
+            name=role.name,
+            description=getattr(role, "description", None) or DEFAULT_ROLE_DESCRIPTIONS.get(role_name_clean, None),
+            is_system=bool(role.is_system or role_name_clean in PROTECTED_CORE_ROLES),
+            permissions=role.permissions or [],
+            user_count=user_count,
+            created_at=role.created_at,
+        )
+
+    @staticmethod
+    def _ensure_role_permissions_mutable(role: Role) -> None:
+        """Prevent modifying wildcard permissions on privileged administrative roles."""
+        role_name_clean = (role.name or "").strip().lower()
+        if role_name_clean in PRIVILEGED_IMMUTABLE_ROLES:
+            raise ForbiddenException(
+                "Permissions of Admin, Owner, and Superadmin roles are locked and cannot be modified"
+            )
+
     def update_role(
         self,
         tenant_id: int,
@@ -319,15 +372,19 @@ class RoleService:
         if not role:
             raise NotFoundException(f"Role '{role_id}' not found")
 
+        if data.permissions is not None:
+            self._ensure_role_permissions_mutable(role)
+
+        role = self._clone_global_role_for_tenant_if_needed(role, tenant_id)
         role_name_clean = (role.name or "").lower()
 
         if data.name is not None:
             new_name = data.name.strip().lower()
-            if role_name_clean in {"owner", "admin"} or role.is_system:
+            if role_name_clean in PRIVILEGED_IMMUTABLE_ROLES or role.is_system:
                 if new_name != role_name_clean:
                     raise ConflictException("Default administrator and system role names cannot be renamed")
 
-            if new_name in {"superadmin", "owner", "admin"}:
+            if new_name in PRIVILEGED_IMMUTABLE_ROLES:
                 raise ConflictException(f"Cannot rename role to reserved system role '{new_name}'")
 
             if new_name != role_name_clean:
@@ -337,9 +394,8 @@ class RoleService:
                 role.name = new_name
 
         if data.permissions is not None:
-            if role_name_clean in {"owner", "superadmin"} and len(data.permissions) == 0:
-                raise ForbiddenException("Cannot remove all permissions from Owner or Superadmin role")
-            role.permissions = data.permissions
+            role.permissions = list(data.permissions)
+            flag_modified(role, "permissions")
 
         desc_updated = False
         if data.description is not None:
@@ -359,25 +415,67 @@ class RoleService:
                 if data.name is not None:
                     role.name = data.name.strip().lower()
                 if data.permissions is not None:
-                    role.permissions = data.permissions
+                    role.permissions = list(data.permissions)
+                    flag_modified(role, "permissions")
                 role = self.repo.update(role)
                 self.db.commit()
                 self.db.refresh(role)
             else:
                 raise ConflictException(f"Failed to update role: {exc}") from exc
 
-        user_count = self.repo.count_users_by_role(role_id=role.id, tenant_id=tenant_id)
+        return self._to_detail_response(role, tenant_id)
 
-        return RoleDetailResponse(
-            id=role.id,
-            tenant_id=role.tenant_id,
-            name=role.name,
-            description=getattr(role, "description", None) or DEFAULT_ROLE_DESCRIPTIONS.get(role_name_clean, None),
-            is_system=bool(role.is_system or role_name_clean in PROTECTED_CORE_ROLES),
-            permissions=role.permissions or [],
-            user_count=user_count,
-            created_at=role.created_at,
-        )
+    def add_permissions(
+        self,
+        tenant_id: int,
+        role_id: int | str,
+        data: RolePermissionsModifyRequest,
+    ) -> RoleDetailResponse:
+        if tenant_id is None:
+            raise ConflictException("Tenant ID is required")
+
+        role = self.repo.get_by_id_or_name(role_id, tenant_id)
+        if not role:
+            raise NotFoundException(f"Role '{role_id}' not found")
+
+        self._ensure_role_permissions_mutable(role)
+        role = self._clone_global_role_for_tenant_if_needed(role, tenant_id)
+        merged = list(role.permissions or [])
+        for perm in data.permissions:
+            if perm not in merged:
+                merged.append(perm)
+
+        role.permissions = merged
+        flag_modified(role, "permissions")
+        role = self.repo.update(role)
+        self.db.commit()
+        self.db.refresh(role)
+        return self._to_detail_response(role, tenant_id)
+
+    def remove_permissions(
+        self,
+        tenant_id: int,
+        role_id: int | str,
+        data: RolePermissionsModifyRequest,
+    ) -> RoleDetailResponse:
+        if tenant_id is None:
+            raise ConflictException("Tenant ID is required")
+
+        role = self.repo.get_by_id_or_name(role_id, tenant_id)
+        if not role:
+            raise NotFoundException(f"Role '{role_id}' not found")
+
+        self._ensure_role_permissions_mutable(role)
+        role = self._clone_global_role_for_tenant_if_needed(role, tenant_id)
+        remove_set = set(data.permissions)
+        remaining = [p for p in (role.permissions or []) if p not in remove_set]
+
+        role.permissions = remaining
+        flag_modified(role, "permissions")
+        role = self.repo.update(role)
+        self.db.commit()
+        self.db.refresh(role)
+        return self._to_detail_response(role, tenant_id)
 
     def reassign_users(
         self,
@@ -449,8 +547,10 @@ class RoleService:
                 f"Role '{role.name}' is a custom role and cannot be reset to system defaults"
             )
 
+        role = self._clone_global_role_for_tenant_if_needed(role, tenant_id)
         default_perms = list(DEFAULT_ROLE_PERMISSIONS[role_name_clean])
         role.permissions = default_perms
+        flag_modified(role, "permissions")
         role.is_system = True
         desc = DEFAULT_ROLE_DESCRIPTIONS.get(role_name_clean, getattr(role, "description", None))
         try:
@@ -465,6 +565,7 @@ class RoleService:
             if "unknown column 'description'" in exc_str or "no such column: description" in exc_str:
                 role = self.repo.get_by_id(role.id, tenant_id)
                 role.permissions = default_perms
+                flag_modified(role, "permissions")
                 role.is_system = True
                 role = self.repo.update(role)
                 self.db.commit()
