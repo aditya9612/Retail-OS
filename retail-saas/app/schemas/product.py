@@ -44,7 +44,6 @@ PLACEHOLDER_VALUES = {
     "dummy",
     "product",
     "item",
-    "test product",
     "dummy product",
     "unknown",
     "placeholder",

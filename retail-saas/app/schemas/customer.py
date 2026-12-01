@@ -1068,14 +1068,14 @@ class CustomerBase(BaseModel):
 class CustomerCreate(CustomerBase):
 
     credit_limit: Decimal = Field(
-        ...,
+        default=Decimal("0.00"),
         ge=Decimal("0.00"),
         le=Decimal("9999999.99"),
-        description="Customer credit limit is required (0.00 for no credit limit)",
+        description="Customer credit limit; defaults to 0.00 for no credit",
     )
 
-    address: str = Field(
-        ...,
+    address: Optional[str] = Field(
+        default=None,
         min_length=3,
         max_length=500,
         description="Address is required, cannot be erased from JSON, and must be at least 3 characters",
