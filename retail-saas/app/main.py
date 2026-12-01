@@ -264,7 +264,7 @@ openapi_tags = [
     },
     {
         "name": "Customer Support AI Bot",
-        "description": "24/7 AI Customer Support, Live Order Tracking, Tax Invoice PDF downloads, Self-Service Returns, and Interactive Web Chat Widget: [🔗 Open Chat Widget](http://127.0.0.1:8000/api/v1/support/widget) | [🔗 Short Link](http://127.0.0.1:8000/support-widget)",
+        "description": "24/7 AI Customer Support, Live Order Tracking, Tax Invoice PDF downloads, Self-Service Returns, and Interactive Web Chat Widget.",
     },
     {
         "name": "reviews",
