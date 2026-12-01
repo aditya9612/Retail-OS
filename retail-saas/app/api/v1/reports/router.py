@@ -268,11 +268,16 @@ def get_slow_moving_products(
     threshold: int = Query(
         ...,
         ge=0,
-        description="Caller-provided sales quantity threshold below which a product is considered slow-moving",
+        le=100000,
+        description="Caller-provided sales quantity threshold (0 to 100000) below which a product is considered slow-moving",
     ),
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
     store_id: Optional[int] = None,
+    include_zero_sales: bool = Query(
+        default=False,
+        description="Set to true to include products with 0 sales; default false excludes zero-sales products",
+    ),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -282,6 +287,7 @@ def get_slow_moving_products(
         start_date=start_date,
         end_date=end_date,
         store_id=store_id,
+        include_zero_sales=include_zero_sales,
     )
 
 
@@ -330,13 +336,31 @@ def get_customers_overview(
     response_model=CustomerRetentionResponse,
     tags=["Customer Reports"],
     summary="Customer Retention Analytics",
-    description="Customer retention rates, churn risk metrics, and repeat purchase cohort behavior over time.",
+    description="Customer retention rates, churn risk metrics, and repeat purchase cohort behavior over time. Optionally filter by `start_date`, `end_date`, and `store_id`.",
 )
 def get_customers_retention(
+    start_date: Optional[date] = Query(
+        default=None,
+        description="Optional reporting period start date (YYYY-MM-DD)",
+    ),
+    end_date: Optional[date] = Query(
+        default=None,
+        description="Optional reporting period end date (YYYY-MM-DD)",
+    ),
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional positive store ID to retrieve customer retention data for a specific store",
+    ),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
-    return ReportService(db).customers_retention(user_or_tenant=user)
+    return ReportService(db).customers_retention(
+        user_or_tenant=user,
+        start_date=start_date,
+        end_date=end_date,
+        store_id=store_id,
+    )
 
 
 @router.get(
@@ -429,7 +453,7 @@ def export_report_get(
     year: Optional[int] = Query(default=None, ge=2000, le=2100, description="Calendar year for monthly/yearly reports"),
     month: Optional[int] = Query(default=None, ge=1, le=12, description="Month (1-12) for monthly reports"),
     store_id: Optional[int] = Query(default=None, description="Optional store filter for store-scoped reports"),
-    threshold: Optional[int] = Query(default=None, ge=0, description="Quantity threshold for slow-moving products"),
+    threshold: Optional[int] = Query(default=None, ge=0, le=100000, description="Quantity threshold for slow-moving products (0-100000)"),
     limit: Optional[int] = Query(default=None, ge=1, le=100, description="Max record count for ranked reports"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),

@@ -22,6 +22,7 @@ class Inventory(Base, TimestampMixin):
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), nullable=False, index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), nullable=False, index=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("product_batches.id", ondelete="SET NULL"), nullable=True, index=True)
+    supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True, index=True)
     quantity: Mapped[Decimal] = mapped_column(Numeric(12, 4), default=Decimal("0.0000"), nullable=False)
     min_stock_level: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_stock_level: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -35,7 +36,13 @@ class Inventory(Base, TimestampMixin):
 
     @property
     def low_stock_threshold(self) -> int:
-        return self.min_stock_level or self.reorder_point or (getattr(self.product, "min_stock_alert", None) if getattr(self, "product", None) else 5)
+        if self.min_stock_level:
+            return int(self.min_stock_level)
+        if self.reorder_point:
+            return int(self.reorder_point)
+        if getattr(self, "product", None) and getattr(self.product, "min_stock_alert", None):
+            return int(self.product.min_stock_alert)
+        return 5
 
     @low_stock_threshold.setter
     def low_stock_threshold(self, val: int) -> None:
@@ -83,6 +90,15 @@ class Inventory(Base, TimestampMixin):
         back_populates="inventory_items",
     )
 
+    supplier: Mapped[Optional["Supplier"]] = relationship(
+        "Supplier",
+        foreign_keys=[supplier_id],
+    )
+
+    @property
+    def supplier_name(self) -> str | None:
+        return self.supplier.name if getattr(self, "supplier", None) else None
+
 
 class StockMovement(Base, TimestampMixin):
     __tablename__ = "stock_movements"
@@ -92,6 +108,7 @@ class StockMovement(Base, TimestampMixin):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), nullable=False, index=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id"), nullable=False, index=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("product_batches.id", ondelete="SET NULL"), nullable=True, index=True)
+    supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True, index=True)
 
     movement_type: Mapped[str] = mapped_column(String(50), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False)
@@ -169,14 +186,6 @@ class StockMovement(Base, TimestampMixin):
         if val:
             self.store_id = val
 
-    @property
-    def supplier_id(self) -> int | None:
-        return getattr(self, "_supplier_id", None)
-
-    @supplier_id.setter
-    def supplier_id(self, val: Any) -> None:
-        self._supplier_id = int(val) if val is not None else None
-
     store: Mapped["Store"] = relationship(
         "Store",
         foreign_keys=[store_id],
@@ -184,3 +193,12 @@ class StockMovement(Base, TimestampMixin):
     )
 
     product: Mapped["Product"] = relationship("Product")
+
+    supplier: Mapped[Optional["Supplier"]] = relationship(
+        "Supplier",
+        foreign_keys=[supplier_id],
+    )
+
+    @property
+    def supplier_name(self) -> str | None:
+        return self.supplier.name if getattr(self, "supplier", None) else None

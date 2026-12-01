@@ -10,13 +10,14 @@ from app.models.category import Category
 from app.models.document_sequence import DocumentSequence
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
-from app.models.purchase_order import PurchaseOrder
+from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.store import Store
 from app.models.store_transfer import StoreTransfer
 from app.models.supplier import Supplier
 from app.schemas.inventory import (
     BulkInventoryAdjustmentRequest,
     InventoryAdjustmentRequest,
+    InventoryResponse,
     StockInRequest,
     StockOutRequest,
     StockTransferRequest,
@@ -175,12 +176,16 @@ class InventoryService:
             )
             if not supplier:
                 raise NotFoundException(f"Supplier with ID {data.supplier_id} not found")
+            if movement_type is None and not getattr(supplier, "is_active", True):
+                raise AppException(f"Supplier '{supplier.name}' is inactive", status_code=422)
 
         inventory = self._get_or_create_inventory(
             tenant_id,
             data.store_id,
             data.product_id,
         )
+        if supplier is not None:
+            inventory.supplier_id = supplier.id
 
         previous_stock = inventory.quantity
         inventory.quantity += data.quantity
@@ -271,7 +276,6 @@ class InventoryService:
         movement.batch_number = data.batch_number
         movement.expiry_date = data.expiry_date
         movement.unit_cost = data.unit_cost
-        movement.supplier_id = data.supplier_id if supplier else None
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
 
@@ -469,14 +473,42 @@ class InventoryService:
             "data": inventories,
         }
 
+    def _resolve_po_supplier_map(self, tenant_id: int, product_ids: set[int]) -> dict[tuple[Optional[int], int], tuple[int, str]]:
+        """Build a lookup map of (store_id, product_id) and (None, product_id) -> (supplier_id, supplier_name)
+        from non-cancelled Purchase Orders for inventory rows without a direct supplier_id."""
+        if not product_ids:
+            return {}
+        rows = (
+            self.db.query(PurchaseOrder.store_id, PurchaseOrderItem.product_id, Supplier.id, Supplier.name)
+            .join(PurchaseOrderItem, PurchaseOrderItem.po_id == PurchaseOrder.id)
+            .join(Supplier, Supplier.id == PurchaseOrder.supplier_id)
+            .filter(
+                PurchaseOrder.tenant_id == tenant_id,
+                PurchaseOrderItem.product_id.in_(product_ids),
+                PurchaseOrder.status != "cancelled",
+            )
+            .order_by(PurchaseOrder.id.desc())
+            .all()
+        )
+        mapping: dict[tuple[Optional[int], int], tuple[int, str]] = {}
+        for po_store_id, prod_id, sup_id, sup_name in rows:
+            if (po_store_id, prod_id) not in mapping:
+                mapping[(po_store_id, prod_id)] = (sup_id, sup_name)
+            if (None, prod_id) not in mapping:
+                mapping[(None, prod_id)] = (sup_id, sup_name)
+        return mapping
+
     def list_inventory(
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
         product_id: Optional[int] = None,
         category_id: Optional[int] = None,
+        supplier_id: Optional[int] = None,
         search: Optional[str] = None,
         low_stock_only: bool = False,
+        stock_status: Optional[str] = None,
+        group_by_status: bool = False,
     ):
         if store_id is not None:
             self._get_store(
@@ -485,9 +517,39 @@ class InventoryService:
                 f"Store with ID {store_id} not found",
             )
 
+        if supplier_id is not None:
+            supplier_obj = (
+                self.db.query(Supplier)
+                .filter(
+                    Supplier.id == supplier_id,
+                    Supplier.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if not supplier_obj:
+                raise NotFoundException(f"Supplier with ID {supplier_id} not found")
+
+        if search is not None:
+            search_clean = search.strip()
+            if not search_clean:
+                raise AppException("Search query cannot be empty or whitespace", status_code=422)
+            search = search_clean
+
+        if stock_status is not None:
+            stock_status = stock_status.strip().lower()
+            if stock_status not in ("in_stock", "low_stock", "out_of_stock"):
+                raise AppException(
+                    "stock_status must be one of: in_stock, low_stock, out_of_stock",
+                    status_code=422,
+                )
+
         query = (
             self.db.query(Inventory)
-            .options(joinedload(Inventory.product), joinedload(Inventory.store))
+            .options(
+                joinedload(Inventory.product),
+                joinedload(Inventory.store),
+                joinedload(Inventory.supplier),
+            )
             .filter(Inventory.tenant_id == tenant_id)
         )
 
@@ -504,7 +566,7 @@ class InventoryService:
             if category_id is not None:
                 query = query.filter(Product.category_id == category_id)
             if search:
-                s = f"%{search.strip()}%"
+                s = f"%{search}%"
                 query = query.filter(
                     Product.name.ilike(s) | Product.sku.ilike(s)
                 )
@@ -522,12 +584,69 @@ class InventoryService:
 
         items = query.all()
         if not items:
+            if group_by_status:
+                return {
+                    "success": True,
+                    "message": "No inventory found",
+                    "summary": {
+                        "total_items": 0,
+                        "in_stock_count": 0,
+                        "low_stock_count": 0,
+                        "out_of_stock_count": 0,
+                    },
+                    "in_stock": [],
+                    "low_stock": [],
+                    "out_of_stock": [],
+                }
             return {
                 "success": True,
                 "message": "No inventory found",
                 "data": [],
             }
-        return items
+
+        missing_supplier_product_ids = {
+            item.product_id for item in items if item.supplier_id is None
+        }
+        po_supplier_map = self._resolve_po_supplier_map(tenant_id, missing_supplier_product_ids)
+
+        results: list[InventoryResponse] = []
+        for item in items:
+            resp = InventoryResponse.model_validate(item)
+            if resp.supplier_id is None:
+                fallback = po_supplier_map.get((item.store_id, item.product_id)) or po_supplier_map.get((None, item.product_id))
+                if fallback:
+                    resp.supplier_id, resp.supplier_name = fallback
+            if supplier_id is not None and resp.supplier_id != supplier_id:
+                continue
+            if stock_status is not None and resp.stock_status != stock_status:
+                continue
+            results.append(resp)
+
+        if group_by_status:
+            in_stock_list = [r for r in results if r.stock_status == "in_stock"]
+            low_stock_list = [r for r in results if r.stock_status == "low_stock"]
+            out_of_stock_list = [r for r in results if r.stock_status == "out_of_stock"]
+            return {
+                "success": True,
+                "message": "Inventory retrieved successfully" if results else "No inventory found",
+                "summary": {
+                    "total_items": len(results),
+                    "in_stock_count": len(in_stock_list),
+                    "low_stock_count": len(low_stock_list),
+                    "out_of_stock_count": len(out_of_stock_list),
+                },
+                "in_stock": in_stock_list,
+                "low_stock": low_stock_list,
+                "out_of_stock": out_of_stock_list,
+            }
+
+        if not results:
+            return {
+                "success": True,
+                "message": "No inventory found",
+                "data": [],
+            }
+        return results
 
     def get_inventory_counts(
         self,
@@ -567,18 +686,48 @@ class InventoryService:
         store_id: Optional[int] = None,
         product_id: Optional[int] = None,
         category_id: Optional[int] = None,
+        supplier_id: Optional[int] = None,
         search: Optional[str] = None,
         low_stock_only: bool = False,
+        stock_status: Optional[str] = None,
+        group_by_status: bool = False,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
     ) -> dict:
-        from app.utils.pagination import paginate_query
+        from app.utils.pagination import paginate_query, compute_total_pages
         if store_id is not None:
             self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
 
+        if supplier_id is not None:
+            supplier_obj = (
+                self.db.query(Supplier)
+                .filter(Supplier.id == supplier_id, Supplier.tenant_id == tenant_id)
+                .first()
+            )
+            if not supplier_obj:
+                raise NotFoundException(f"Supplier with ID {supplier_id} not found")
+
+        if search is not None:
+            search_clean = search.strip()
+            if not search_clean:
+                raise AppException("Search query cannot be empty or whitespace", status_code=422)
+            search = search_clean
+
+        if stock_status is not None:
+            stock_status = stock_status.strip().lower()
+            if stock_status not in ("in_stock", "low_stock", "out_of_stock"):
+                raise AppException(
+                    "stock_status must be one of: in_stock, low_stock, out_of_stock",
+                    status_code=422,
+                )
+
         query = (
             self.db.query(Inventory)
-            .options(joinedload(Inventory.product), joinedload(Inventory.store))
+            .options(
+                joinedload(Inventory.product),
+                joinedload(Inventory.store),
+                joinedload(Inventory.supplier),
+            )
             .filter(Inventory.tenant_id == tenant_id)
         )
         if store_id is not None:
@@ -593,10 +742,10 @@ class InventoryService:
             if category_id is not None:
                 query = query.filter(Product.category_id == category_id)
             if search:
-                s = f"%{search.strip()}%"
+                s = f"%{search}%"
                 query = query.filter(Product.name.ilike(s) | Product.sku.ilike(s))
 
-        if low_stock_only:
+        if low_stock_only or stock_status is not None:
             if not product_joined:
                 query = query.join(Product, Inventory.product_id == Product.id)
             threshold_expr = func.coalesce(
@@ -605,16 +754,85 @@ class InventoryService:
                 Product.min_stock_alert,
                 5,
             )
-            query = query.filter(Inventory.quantity <= threshold_expr)
+            if low_stock_only:
+                query = query.filter(Inventory.quantity <= threshold_expr)
+            if stock_status == "out_of_stock":
+                query = query.filter(Inventory.quantity <= 0)
+            elif stock_status == "low_stock":
+                query = query.filter((Inventory.quantity > 0) & (Inventory.quantity <= threshold_expr))
+            elif stock_status == "in_stock":
+                query = query.filter(Inventory.quantity > threshold_expr)
 
-        items, total, eff_page, eff_size, total_pages = paginate_query(
+        # Resolve supplier fallback across matching rows when filtering by supplier_id, else paginate first
+        if supplier_id is not None or group_by_status:
+            raw_items = query.all()
+            missing_pids = {item.product_id for item in raw_items if item.supplier_id is None}
+            po_supplier_map = self._resolve_po_supplier_map(tenant_id, missing_pids)
+            all_resps: list[InventoryResponse] = []
+            for item in raw_items:
+                resp = InventoryResponse.model_validate(item)
+                if resp.supplier_id is None:
+                    fallback = po_supplier_map.get((item.store_id, item.product_id)) or po_supplier_map.get((None, item.product_id))
+                    if fallback:
+                        resp.supplier_id, resp.supplier_name = fallback
+                if supplier_id is not None and resp.supplier_id != supplier_id:
+                    continue
+                all_resps.append(resp)
+
+            if group_by_status:
+                in_stock_list = [r for r in all_resps if r.stock_status == "in_stock"]
+                low_stock_list = [r for r in all_resps if r.stock_status == "low_stock"]
+                out_of_stock_list = [r for r in all_resps if r.stock_status == "out_of_stock"]
+                return {
+                    "success": True,
+                    "message": "Inventory retrieved successfully" if all_resps else "No inventory found",
+                    "summary": {
+                        "total_items": len(all_resps),
+                        "in_stock_count": len(in_stock_list),
+                        "low_stock_count": len(low_stock_list),
+                        "out_of_stock_count": len(out_of_stock_list),
+                    },
+                    "in_stock": in_stock_list,
+                    "low_stock": low_stock_list,
+                    "out_of_stock": out_of_stock_list,
+                }
+
+            total = len(all_resps)
+            eff_page = page or 1
+            eff_size = page_size or (total if total > 0 else 20)
+            start = (eff_page - 1) * eff_size
+            paged_resps = all_resps[start:start + eff_size] if page is not None or page_size is not None else all_resps
+            counts = self.get_inventory_counts(tenant_id, store_id=store_id)
+            return {
+                "success": True,
+                "message": "Inventory retrieved successfully" if paged_resps else "No inventory found",
+                "items": paged_resps,
+                "total": total,
+                "page": eff_page,
+                "page_size": eff_size,
+                "total_pages": compute_total_pages(total, eff_size),
+                "counts": counts,
+            }
+
+        raw_items, total, eff_page, eff_size, total_pages = paginate_query(
             query, page=page, page_size=page_size
         )
+        missing_pids = {item.product_id for item in raw_items if item.supplier_id is None}
+        po_supplier_map = self._resolve_po_supplier_map(tenant_id, missing_pids)
+        resps: list[InventoryResponse] = []
+        for item in raw_items:
+            resp = InventoryResponse.model_validate(item)
+            if resp.supplier_id is None:
+                fallback = po_supplier_map.get((item.store_id, item.product_id)) or po_supplier_map.get((None, item.product_id))
+                if fallback:
+                    resp.supplier_id, resp.supplier_name = fallback
+            resps.append(resp)
+
         counts = self.get_inventory_counts(tenant_id, store_id=store_id)
         return {
             "success": True,
-            "message": "Inventory retrieved successfully" if items else "No inventory found",
-            "items": items,
+            "message": "Inventory retrieved successfully" if resps else "No inventory found",
+            "items": resps,
             "total": total,
             "page": eff_page,
             "page_size": eff_size,

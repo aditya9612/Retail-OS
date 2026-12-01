@@ -1,4 +1,5 @@
 from datetime import date
+import re
 from typing import Literal, Optional
 from fastapi import APIRouter, Depends, Path, Query, Response, status
 from sqlalchemy.orm import Session
@@ -12,7 +13,6 @@ from app.schemas.purchase_order_return import (
     PurchaseOrderReturnCounts,
     PurchaseOrderReturnCreate,
     PurchaseOrderReturnDeleteResponse,
-    PurchaseOrderReturnRejectRequest,
     PurchaseOrderReturnResponse,
     PurchaseOrderReturnStatsResponse,
     PurchaseOrderReturnStatusUpdate,
@@ -167,7 +167,7 @@ def get_purchase_order_return(
     },
 )
 def get_purchase_order_return_pdf(
-    return_id: int,
+    return_id: int = Path(..., gt=0, description="Purchase Order Return ID must be a positive integer"),
     format: Literal["pdf", "excel", "csv"] = Query(
         default="pdf",
         description="Download format: 'pdf' (A4 document), 'excel' (.xlsx), or 'csv'",
@@ -183,22 +183,24 @@ def get_purchase_order_return_pdf(
 ):
     service = PurchaseOrderReturnService(db)
     por = service.get_return(tenant_id=user.tenant_id, return_id=return_id)
+    safe_ret_no = re.sub(r"[^A-Za-z0-9._-]", "_", str(por.return_number or return_id)).strip("_") or str(return_id)
+    filename_base = f"DebitNote-{safe_ret_no}"
 
     if format == "excel":
         content_bytes = service.generate_excel(tenant_id=user.tenant_id, return_id=return_id)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        filename = f"DebitNote-{por.return_number}.xlsx"
+        filename = f"{filename_base}.xlsx"
         disposition = "attachment"
     elif format == "csv":
         content_bytes = service.generate_csv(tenant_id=user.tenant_id, return_id=return_id)
-        media_type = "text/csv"
-        filename = f"DebitNote-{por.return_number}.csv"
-        disposition = "attachment"
+        media_type = "text/csv; charset=utf-8"
+        filename = f"{filename_base}.csv"
+        disposition = "inline" if mode == "preview" else "attachment"
     else:
         content_bytes = service.generate_pdf(tenant_id=user.tenant_id, return_id=return_id)
         return render_pdf_or_preview(
             pdf_content=content_bytes,
-            filename_base=f"DebitNote-{por.return_number}",
+            filename_base=filename_base,
             mode=mode,
         )
 
@@ -206,7 +208,8 @@ def get_purchase_order_return_pdf(
         content=content_bytes,
         media_type=media_type,
         headers={
-            "Content-Disposition": f"{disposition}; filename={filename}"
+            "Content-Disposition": f"{disposition}; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
@@ -237,10 +240,16 @@ def update_purchase_order_return(
     "/{return_id}/status",
     response_model=PurchaseOrderReturnResponse,
     dependencies=[Depends(require_operational_write)],
+    summary="Update Purchase Order Return Status",
+    description=(
+        "Unified lifecycle status endpoint for Purchase Order Returns: "
+        "'approved' (from requested), 'rejected' (from requested; requires rejection_reason), "
+        "and 'completed' (from approved; automatically executes inventory stock-out)."
+    ),
 )
 def update_purchase_order_return_status(
-    return_id: int,
-    data: PurchaseOrderReturnStatusUpdate,
+    return_id: int = Path(..., gt=0, description="Purchase Order Return ID must be a positive integer"),
+    data: PurchaseOrderReturnStatusUpdate = ...,
     user: User = Depends(
         require_permission("purchase_orders:update")
     ),
@@ -253,70 +262,6 @@ def update_purchase_order_return_status(
         return_id=return_id,
         data=data,
         user_id=user.id,
-    )
-
-
-@router.post(
-    "/{return_id}/approve",
-    response_model=PurchaseOrderReturnResponse,
-    dependencies=[Depends(require_operational_write)],
-)
-def approve_purchase_order_return(
-    return_id: int,
-    user: User = Depends(
-        require_permission("purchase_orders:create")
-    ),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderReturnService(
-        db
-    ).approve_return(
-        tenant_id=user.tenant_id,
-        return_id=return_id,
-        user_id=user.id,
-    )
-
-
-@router.post(
-    "/{return_id}/reject",
-    response_model=PurchaseOrderReturnResponse,
-    dependencies=[Depends(require_operational_write)],
-)
-def reject_purchase_order_return(
-    return_id: int,
-    data: Optional[PurchaseOrderReturnRejectRequest] = None,
-    user: User = Depends(
-        require_permission("purchase_orders:create")
-    ),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderReturnService(
-        db
-    ).reject_return(
-        tenant_id=user.tenant_id,
-        return_id=return_id,
-        data=data,
-        user_id=user.id,
-    )
-
-
-@router.post(
-    "/{return_id}/complete",
-    response_model=PurchaseOrderReturnResponse,
-    dependencies=[Depends(require_operational_write)],
-)
-def complete_purchase_order_return(
-    return_id: int,
-    user: User = Depends(
-        require_permission("purchase_orders:create")
-    ),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderReturnService(
-        db
-    ).complete_return(
-        tenant_id=user.tenant_id,
-        return_id=return_id,
     )
 
 @router.delete(

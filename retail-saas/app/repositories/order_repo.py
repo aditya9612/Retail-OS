@@ -27,6 +27,45 @@ class OrderRepository:
             .first()
         )
 
+    @staticmethod
+    def _apply_filters(
+        query,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        status: Optional[str] = None,
+        customer_id: Optional[int] = None,
+        order_type: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+        search: Optional[str] = None,
+    ):
+        query = query.filter(Order.tenant_id == tenant_id)
+        if store_id is not None:
+            query = query.filter(Order.store_id == store_id)
+        if status is not None:
+            norm_status = status.strip().lower()
+            status_col = func.lower(func.trim(func.coalesce(Order.status, "")))
+            if norm_status == "completed":
+                query = query.filter(status_col.in_(["delivered", "completed"]))
+            else:
+                query = query.filter(status_col == norm_status)
+        if customer_id is not None:
+            query = query.filter(Order.customer_id == customer_id)
+        if order_type is not None:
+            query = query.filter(func.lower(func.trim(func.coalesce(Order.order_type, ""))) == order_type.strip().lower())
+        if date_from is not None:
+            query = query.filter(Order.created_at >= date_from)
+        if date_to is not None:
+            query = query.filter(Order.created_at <= date_to)
+        if search:
+            search_pattern = f"%{search.strip()}%"
+            query = query.filter(
+                (Order.order_number.ilike(search_pattern)) |
+                (Order.notes.ilike(search_pattern)) |
+                (Order.coupon_code.ilike(search_pattern))
+            )
+        return query
+
     def list_orders(
         self,
         tenant_id: int,
@@ -40,27 +79,18 @@ class OrderRepository:
         skip: int = 0,
         limit: int = 20,
     ) -> List[Order]:
-        query = self.db.query(Order).options(joinedload(Order.items)).filter(Order.tenant_id == tenant_id)
-        if store_id is not None:
-            query = query.filter(Order.store_id == store_id)
-        if status is not None:
-            query = query.filter(Order.status == status)
-        if customer_id is not None:
-            query = query.filter(Order.customer_id == customer_id)
-        if order_type is not None:
-            query = query.filter(Order.order_type == order_type)
-        if date_from is not None:
-            query = query.filter(Order.created_at >= date_from)
-        if date_to is not None:
-            query = query.filter(Order.created_at <= date_to)
-        if search:
-            search_pattern = f"%{search.strip()}%"
-            query = query.filter(
-                (Order.order_number.ilike(search_pattern)) |
-                (Order.notes.ilike(search_pattern)) |
-                (Order.coupon_code.ilike(search_pattern))
-            )
-        return query.order_by(Order.created_at.desc()).offset(skip).limit(limit).all()
+        query = self._apply_filters(
+            self.db.query(Order).options(joinedload(Order.items)),
+            tenant_id=tenant_id,
+            store_id=store_id,
+            status=status,
+            customer_id=customer_id,
+            order_type=order_type,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+        )
+        return query.order_by(Order.created_at.desc(), Order.id.desc()).offset(skip).limit(limit).all()
 
     def count_orders(
         self,
@@ -73,26 +103,17 @@ class OrderRepository:
         date_to: Optional[datetime] = None,
         search: Optional[str] = None,
     ) -> int:
-        query = self.db.query(Order).filter(Order.tenant_id == tenant_id)
-        if store_id is not None:
-            query = query.filter(Order.store_id == store_id)
-        if status is not None:
-            query = query.filter(Order.status == status)
-        if customer_id is not None:
-            query = query.filter(Order.customer_id == customer_id)
-        if order_type is not None:
-            query = query.filter(Order.order_type == order_type)
-        if date_from is not None:
-            query = query.filter(Order.created_at >= date_from)
-        if date_to is not None:
-            query = query.filter(Order.created_at <= date_to)
-        if search:
-            search_pattern = f"%{search.strip()}%"
-            query = query.filter(
-                (Order.order_number.ilike(search_pattern)) |
-                (Order.notes.ilike(search_pattern)) |
-                (Order.coupon_code.ilike(search_pattern))
-            )
+        query = self._apply_filters(
+            self.db.query(Order),
+            tenant_id=tenant_id,
+            store_id=store_id,
+            status=status,
+            customer_id=customer_id,
+            order_type=order_type,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+        )
         return query.count()
 
     def get_order_counts(self, tenant_id: int, store_id: Optional[int] = None) -> dict[str, int]:

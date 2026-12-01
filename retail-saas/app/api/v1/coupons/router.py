@@ -130,9 +130,9 @@ def get_coupon_stats(
 )
 def get_applicable_coupons(
     order_amount: Decimal = Query(..., gt=0, description="Current cart/order amount"),
-    customer_id: Optional[int] = Query(None, description="Customer ID"),
+    customer_id: Optional[int] = Query(None, gt=0, description="Customer ID"),
     customer_phone: Optional[str] = Query(None, description="Customer phone number"),
-    store_id: Optional[int] = Query(None, description="Store ID"),
+    store_id: Optional[int] = Query(None, gt=0, description="Store ID"),
     user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
@@ -148,10 +148,27 @@ def get_applicable_coupons(
 @router.get(
     "/export",
     summary="Export coupons report to Excel, CSV or PDF",
+    description=(
+        "Exports tenant coupons as Excel (.xlsx), structured CSV (.csv), or PDF (.pdf). "
+        "Supports optional status filtering ('active', 'expired', 'inactive', 'scheduled', 'all')."
+    ),
+    responses={
+        200: {
+            "content": {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {},
+                "text/csv": {},
+                "application/pdf": {},
+            },
+            "description": "Exported coupons report stream (Excel, CSV, or PDF).",
+        }
+    },
 )
 def export_coupons(
     format: str = Query("excel", description="Export format: excel, csv or pdf"),
-    status: Optional[str] = Query(None, description="Filter status: active, expired, inactive, scheduled"),
+    status: Optional[str] = Query(
+        None,
+        description="Filter status: active, expired, inactive, scheduled, all",
+    ),
     user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
@@ -163,7 +180,10 @@ def export_coupons(
     return StreamingResponse(
         buffer,
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

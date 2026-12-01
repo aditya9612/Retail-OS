@@ -1,7 +1,7 @@
 import re
 from datetime import datetime
 from typing import Any, Optional
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 from app.utils.validators import (
     validate_email_address,
     validate_gstin_number,
@@ -139,6 +139,36 @@ class DocumentSettingResponse(DocumentSettingBase):
     @classmethod
     def allow_existing_branding_fields(cls, v: Any) -> Any:
         return v
+
+
+class DocumentSettingFetchResponse(BaseModel):
+    configured: bool = Field(
+        ...,
+        description="True when document settings are configured for the requested scope, False otherwise",
+    )
+    message: str = Field(
+        ...,
+        min_length=1,
+        description="Clear status message explaining whether settings are configured or unavailable",
+    )
+    store_id: int | None = Field(
+        default=None,
+        description="Store ID for store-level settings, or null for tenant-level settings",
+    )
+    data: DocumentSettingResponse | None = Field(
+        default=None,
+        description="Configured document settings object when available, or null when unavailable",
+    )
+
+    @model_validator(mode="after")
+    def validate_configured_data_consistency(self) -> "DocumentSettingFetchResponse":
+        if not self.message or not self.message.strip():
+            raise ValueError("Response message cannot be empty")
+        if self.configured and self.data is None:
+            raise ValueError("Configured document settings response must include data")
+        if not self.configured and self.data is not None:
+            raise ValueError("Unconfigured document settings response must have null data")
+        return self
 
 
 class BrandingContext(BaseModel):

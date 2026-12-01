@@ -5,7 +5,7 @@ from importlib import import_module
 from typing import Optional, Union
 import uuid
 
-from sqlalchemy import extract, func, or_
+from sqlalchemy import case, extract, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.exceptions import (
@@ -35,9 +35,9 @@ from app.repositories.customer_repo import (
 )
 from app.schemas.customer import (
     CustomerLedgerStatementResponse,
-    FeedbackAnalyticsResponse,
 )
 from app.services.excel_export_service import ExcelExportService
+from app.utils.constants import OrderStatus
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
@@ -159,6 +159,7 @@ class CustomerService:
                 raise ConflictException("GSTIN already exists")
 
         customer_data = data.model_dump()
+        customer_data.pop("outstanding_balance", None)
         if customer_data.get("email"):
             customer_data["email"] = str(customer_data["email"]).strip().lower()
 
@@ -166,6 +167,7 @@ class CustomerService:
             tenant_id=tenant_id,
             total_spend=0,
             loyalty_points=0,
+            outstanding_balance=Decimal("0.00"),
             **customer_data,
         )
 
@@ -424,12 +426,58 @@ class CustomerService:
         self.db.refresh(loyalty)
         return loyalty
 
+    _MONTH_MAX_DAYS: dict[int, int] = {
+        1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30,
+        7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
+    }
+
     def get_birthday_customers(
         self,
         tenant_id: int,
         month: Optional[int] = None,
         day: Optional[int] = None,
+        customer_id: Optional[int] = None,
     ):
+        """Return birthday customers filtered by optional customer_id, month, and day."""
+        if day is not None and month is None:
+            raise AppException("Month is required when day is provided", status_code=422)
+
+        if month is not None:
+            if not isinstance(month, int) or isinstance(month, bool) or not (1 <= month <= 12):
+                raise AppException("Month must be an integer between 1 and 12", status_code=422)
+
+        if day is not None:
+            if not isinstance(day, int) or isinstance(day, bool) or not (1 <= day <= 31):
+                raise AppException("Day must be an integer between 1 and 31", status_code=422)
+            max_days = self._MONTH_MAX_DAYS[month]
+            if day > max_days:
+                raise AppException(
+                    f"Invalid calendar date: month {month} does not have {day} days",
+                    status_code=422,
+                )
+
+        if customer_id is not None:
+            customer = self.get_customer(tenant_id, customer_id)
+            if customer.birthday is None:
+                return {
+                    "success": True,
+                    "message": f"Customer #{customer_id} has no birthday recorded",
+                    "data": [],
+                }
+            if month is not None and customer.birthday.month != month:
+                return {
+                    "success": True,
+                    "message": f"Customer #{customer_id} does not have a birthday in month {month:02d}",
+                    "data": [],
+                }
+            if day is not None and customer.birthday.day != day:
+                return {
+                    "success": True,
+                    "message": f"Customer #{customer_id} does not have a birthday on {day:02d}/{month:02d}",
+                    "data": [],
+                }
+            return [customer]
+
         query = (
             self.db.query(Customer)
             .filter(
@@ -442,11 +490,21 @@ class CustomerService:
         if day is not None:
             query = query.filter(func.extract("day", Customer.birthday) == day)
 
-        customers = query.all()
+        customers = query.order_by(
+            func.extract("month", Customer.birthday).asc(),
+            func.extract("day", Customer.birthday).asc(),
+            Customer.id.desc(),
+        ).all()
         if not customers:
+            if month is not None and day is not None:
+                empty_msg = f"No customers with birthdays found for {day:02d}/{month:02d}"
+            elif month is not None:
+                empty_msg = f"No customers with birthdays found for month {month:02d}"
+            else:
+                empty_msg = "No customers with birthdays found"
             return {
                 "success": True,
-                "message": "No customers with birthdays found",
+                "message": empty_msg,
                 "data": [],
             }
         return customers
@@ -456,9 +514,24 @@ class CustomerService:
         tenant_id: int,
         data,
     ):
+        if (
+            data.customer_id is None
+            or not isinstance(data.customer_id, int)
+            or isinstance(data.customer_id, bool)
+            or data.customer_id <= 0
+        ):
+            raise AppException("Customer ID must be a positive integer", status_code=422)
+
         self.get_customer(tenant_id, data.customer_id)
 
         if data.invoice_id is not None:
+            if (
+                not isinstance(data.invoice_id, int)
+                or isinstance(data.invoice_id, bool)
+                or data.invoice_id <= 0
+            ):
+                raise AppException("Invoice ID must be a positive integer", status_code=422)
+
             invoice = (
                 self.db.query(Invoice)
                 .filter(
@@ -478,8 +551,19 @@ class CustomerService:
                 )
                 .first()
             )
-            if order and order.customer_id is not None and order.customer_id != data.customer_id:
+            if not order or order.customer_id is None or order.customer_id != data.customer_id:
                 raise AppException("Invoice does not belong to this customer")
+
+            existing_fb = (
+                self.db.query(CustomerFeedback.id)
+                .filter(
+                    CustomerFeedback.customer_id == data.customer_id,
+                    CustomerFeedback.invoice_id == data.invoice_id,
+                )
+                .first()
+            )
+            if existing_fb:
+                raise ConflictException("Feedback has already been submitted for this invoice")
 
         feedback = CustomerFeedback(
             customer_id=data.customer_id,
@@ -499,43 +583,6 @@ class CustomerService:
             raise
 
         return feedback
-
-    def get_feedback(
-        self,
-        tenant_id: int,
-        customer_id: int | None = None,
-        page: Optional[int] = None,
-        page_size: Optional[int] = None,
-    ):
-        if customer_id is not None:
-            self.get_customer(tenant_id, customer_id)
-
-        query = (
-            self.db.query(CustomerFeedback)
-            .join(Customer, Customer.id == CustomerFeedback.customer_id)
-            .filter(Customer.tenant_id == tenant_id)
-        )
-
-        if customer_id is not None:
-            query = query.filter(CustomerFeedback.customer_id == customer_id)
-
-        query = query.order_by(CustomerFeedback.created_at.desc())
-
-        if page is not None and page_size is not None:
-            query = query.offset((page - 1) * page_size).limit(page_size)
-        elif page_size is not None:
-            query = query.limit(page_size)
-
-        feedbacks = query.all()
-
-        if customer_id is not None and not feedbacks:
-            return {
-                "success": True,
-                "message": "No feedback found for this customer",
-                "data": [],
-            }
-
-        return feedbacks
 
     def get_wallet(
         self,
@@ -1044,6 +1091,26 @@ class CustomerService:
             "loyalty_points": 0,
         }
 
+    def _validate_communication_target(self, customer: Customer, comm_type: str) -> None:
+        """Verify customer is active, reachable on the channel, and opted in."""
+        if (customer.status or "").lower() != "active":
+            raise AppException(
+                f"Cannot send {comm_type} to {customer.status} customer",
+                status_code=422,
+            )
+        if comm_type == "SMS":
+            if not customer.phone:
+                raise AppException("Customer does not have a valid phone number", status_code=422)
+            if customer.sms_opt_in is False:
+                raise AppException("Customer has opted out of SMS communications")
+        elif comm_type == "WHATSAPP":
+            if not customer.phone:
+                raise AppException("Customer does not have a valid phone number", status_code=422)
+            if customer.whatsapp_opt_in is False:
+                raise AppException("Customer has opted out of WhatsApp communications")
+        elif comm_type == "EMAIL" and not customer.email:
+            raise AppException("Customer does not have an email address", status_code=422)
+
     def send_communication(
         self,
         tenant_id: int,
@@ -1051,17 +1118,14 @@ class CustomerService:
     ):
         customer = self.get_customer(tenant_id, data.customer_id)
         comm_type = data.communication_type.strip().upper()
-
-        if comm_type == "SMS" and customer.sms_opt_in is False:
-            raise AppException("Customer has opted out of SMS communications")
-        if comm_type == "WHATSAPP" and customer.whatsapp_opt_in is False:
-            raise AppException("Customer has opted out of WhatsApp communications")
+        self._validate_communication_target(customer, comm_type)
 
         communication = CustomerCommunication(
             customer_id=data.customer_id,
             communication_type=comm_type,
             message=data.message.strip(),
             delivery_status="SENT",
+            sent_at=datetime.utcnow(),
         )
 
         try:
@@ -1121,7 +1185,7 @@ class CustomerService:
     ):
         self.get_customer(tenant_id, data.customer_id)
 
-        if data.referred_customer_id:
+        if data.referred_customer_id is not None:
             if data.referred_customer_id == data.customer_id:
                 raise AppException("Customer cannot refer themselves", status_code=422)
 
@@ -1137,9 +1201,54 @@ class CustomerService:
             if existing:
                 raise ConflictException("Referral already exists for this customer")
 
+            already_referred = (
+                self.db.query(CustomerReferral)
+                .join(Customer, Customer.id == CustomerReferral.customer_id)
+                .filter(
+                    Customer.tenant_id == tenant_id,
+                    CustomerReferral.referred_customer_id == data.referred_customer_id,
+                )
+                .first()
+            )
+            if already_referred:
+                raise ConflictException("Referred customer has already been referred")
+
         custom_code = getattr(data, "referral_code", None)
         if custom_code and str(custom_code).strip():
             code = str(custom_code).strip().upper()
+            if data.referred_customer_id is not None:
+                existing_ref = (
+                    self.db.query(CustomerReferral)
+                    .join(Customer, Customer.id == CustomerReferral.customer_id)
+                    .filter(
+                        Customer.tenant_id == tenant_id,
+                        CustomerReferral.referral_code == code,
+                    )
+                    .first()
+                )
+                if not existing_ref:
+                    raise AppException("Invalid referral code", status_code=422)
+                if existing_ref.customer_id != data.customer_id:
+                    raise AppException(
+                        "Referral code does not belong to this customer",
+                        status_code=422,
+                    )
+                if existing_ref.referred_customer_id is not None:
+                    raise ConflictException("Referral code has already been used")
+
+                existing_ref.referred_customer_id = data.referred_customer_id
+                existing_ref.reward_amount = 100
+                try:
+                    self.db.commit()
+                    self.db.refresh(existing_ref)
+                except IntegrityError as exc:
+                    self.db.rollback()
+                    err_msg = str(exc).lower()
+                    if "referral_code" in err_msg or "unique" in err_msg:
+                        raise ConflictException("Referral already exists for this customer")
+                    raise
+                return existing_ref
+
             existing_code = (
                 self.db.query(CustomerReferral)
                 .filter(CustomerReferral.referral_code == code)
@@ -1163,7 +1272,7 @@ class CustomerService:
             customer_id=data.customer_id,
             referred_customer_id=data.referred_customer_id,
             referral_code=code,
-            reward_amount=100 if data.referred_customer_id else 0,
+            reward_amount=100 if data.referred_customer_id is not None else 0,
         )
 
         try:
@@ -1203,6 +1312,9 @@ class CustomerService:
         data,
         user_id: int | None = None,
     ):
+        if data.customer_id is None:
+            raise AppException("Customer ID is required", status_code=422)
+
         self.get_customer(tenant_id, data.customer_id)
 
         note = CustomerNote(
@@ -1300,6 +1412,33 @@ class CustomerService:
             "total_customers": len(data.customer_ids),
         }
 
+    _MIN_VALID_REPORT_DATE = date(2000, 1, 1)
+
+    @classmethod
+    def _validate_date_range_bounds(
+        cls,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+    ) -> None:
+        """Validate optional from_date/to_date against minimum historical bound, today's IST date, and ordering."""
+        today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        if from_date is not None and from_date < cls._MIN_VALID_REPORT_DATE:
+            raise AppException(
+                f"from_date cannot be earlier than {cls._MIN_VALID_REPORT_DATE.isoformat()}",
+                status_code=422,
+            )
+        if to_date is not None and to_date < cls._MIN_VALID_REPORT_DATE:
+            raise AppException(
+                f"to_date cannot be earlier than {cls._MIN_VALID_REPORT_DATE.isoformat()}",
+                status_code=422,
+            )
+        if from_date is not None and from_date > today_ist:
+            raise AppException("from_date cannot be a future date", status_code=422)
+        if to_date is not None and to_date > today_ist:
+            raise AppException("to_date cannot be a future date", status_code=422)
+        if from_date is not None and to_date is not None and from_date > to_date:
+            raise AppException("from_date cannot be greater than to_date", status_code=422)
+
     def get_top_customers(
         self,
         tenant_id: int,
@@ -1307,6 +1446,15 @@ class CustomerService:
         to_date: Optional[date] = None,
         limit: int = 10,
     ):
+        self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+
+        valid_order_statuses = [
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+            OrderStatus.SHIPPED.value,
+            OrderStatus.DELIVERED.value,
+        ]
+
         if from_date or to_date:
             order_query = (
                 self.db.query(
@@ -1317,7 +1465,7 @@ class CustomerService:
                 .filter(
                     Order.tenant_id == tenant_id,
                     Order.customer_id.isnot(None),
-                    Order.status.in_(["completed", "paid"]),
+                    Order.status.in_(valid_order_statuses),
                 )
             )
             if from_date:
@@ -1349,18 +1497,59 @@ class CustomerService:
                             "total_spend": float(spend) if spend else 0.0,
                             "loyalty_points": c.loyalty_points,
                             "status": c.status,
-                            "order_count": count,
+                            "order_count": int(count or 0),
                         })
                 return top_list
             return []
 
-        return (
-            self.db.query(Customer)
+        order_stats_subq = (
+            self.db.query(
+                Order.customer_id.label("customer_id"),
+                func.coalesce(func.sum(Order.total_amount), 0).label("order_spend"),
+                func.count(Order.id).label("order_count"),
+            )
+            .filter(
+                Order.tenant_id == tenant_id,
+                Order.customer_id.isnot(None),
+                Order.status.in_(valid_order_statuses),
+            )
+            .group_by(Order.customer_id)
+            .subquery()
+        )
+
+        stored_spend_expr = func.coalesce(Customer.total_spend, 0)
+        order_spend_expr = func.coalesce(order_stats_subq.c.order_spend, 0)
+        effective_spend_expr = case(
+            (stored_spend_expr > order_spend_expr, stored_spend_expr),
+            else_=order_spend_expr,
+        )
+        rows = (
+            self.db.query(
+                Customer,
+                effective_spend_expr.label("effective_spend"),
+                func.coalesce(order_stats_subq.c.order_count, 0).label("order_count"),
+            )
+            .outerjoin(order_stats_subq, Customer.id == order_stats_subq.c.customer_id)
             .filter(Customer.tenant_id == tenant_id)
-            .order_by(Customer.total_spend.desc())
+            .order_by(effective_spend_expr.desc(), Customer.id.desc())
             .limit(limit)
             .all()
         )
+        return [
+            {
+                "id": c.id,
+                "name": c.name,
+                "email": c.email,
+                "phone": c.phone,
+                "customer_id": c.id,
+                "customer_name": c.name,
+                "total_spend": float(eff_spend) if eff_spend else 0.0,
+                "loyalty_points": c.loyalty_points,
+                "status": c.status,
+                "order_count": int(ord_cnt or 0),
+            }
+            for c, eff_spend, ord_cnt in rows
+        ]
 
     def get_retention_report(
         self,
@@ -1368,6 +1557,8 @@ class CustomerService:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
     ):
+        self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+
         query = self.db.query(Customer).filter(Customer.tenant_id == tenant_id)
         if from_date:
             query = query.filter(Customer.created_at >= datetime.combine(from_date, datetime.min.time()))
@@ -1395,6 +1586,8 @@ class CustomerService:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
     ):
+        self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+
         query = self.db.query(Customer).filter(Customer.tenant_id == tenant_id)
         if from_date:
             query = query.filter(Customer.created_at >= datetime.combine(from_date, datetime.min.time()))
@@ -1402,14 +1595,45 @@ class CustomerService:
             query = query.filter(Customer.created_at <= datetime.combine(to_date, datetime.max.time()))
 
         customers = query.order_by(Customer.total_spend.desc()).all()
+        if not customers:
+            return []
+
+        customer_ids = [c.id for c in customers]
+        order_rows = (
+            self.db.query(
+                Order.customer_id,
+                func.coalesce(func.sum(Order.total_amount), Decimal("0.00")),
+                func.count(Order.id),
+            )
+            .filter(
+                Order.tenant_id == tenant_id,
+                Order.customer_id.in_(customer_ids),
+                Order.status.in_([
+                    OrderStatus.CONFIRMED.value,
+                    OrderStatus.PROCESSING.value,
+                    OrderStatus.SHIPPED.value,
+                    OrderStatus.DELIVERED.value,
+                ]),
+            )
+            .group_by(Order.customer_id)
+            .all()
+        )
+        order_stats = {cid: (Decimal(str(s or "0.00")), int(cnt or 0)) for cid, s, cnt in order_rows}
+
         result = []
         for customer in customers:
+            ord_spend, ord_count = order_stats.get(customer.id, (Decimal("0.00"), 0))
+            stored_spend = Decimal(str(customer.total_spend or 0))
+            ltv = max(stored_spend, ord_spend).quantize(Decimal("0.01"))
             result.append({
                 "customer_id": customer.id,
                 "customer_name": customer.name,
-                "total_spend": customer.total_spend,
+                "total_spend": float(ltv),
                 "loyalty_points": customer.loyalty_points,
+                "lifetime_value": ltv,
+                "total_orders": ord_count,
             })
+        result.sort(key=lambda item: item["total_spend"], reverse=True)
         return result
 
     def get_loyalty_report(
@@ -1418,6 +1642,8 @@ class CustomerService:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
     ):
+        self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+
         query = (
             self.db.query(LoyaltyPoint)
             .join(Customer, Customer.id == LoyaltyPoint.customer_id)
@@ -1446,6 +1672,17 @@ class CustomerService:
         status="all",
         format="excel",
     ):
+        if status not in {"all", "active", "inactive"}:
+            raise AppException(
+                "Invalid status filter. Allowed: all, active, inactive",
+                status_code=422,
+            )
+        if format not in {"excel", "pdf"}:
+            raise AppException(
+                "Invalid export format. Allowed: excel, pdf",
+                status_code=422,
+            )
+
         customers = get_customers_for_export(
             self.db,
             tenant_id,
@@ -1453,10 +1690,137 @@ class CustomerService:
         )
         if format == "excel":
             return self._create_excel(customers)
-        elif format == "pdf":
-            return self._create_pdf(customers)
+        return self._create_pdf(customers)
 
-        raise ValueError("Invalid format")
+    def export_directory_preview_png(
+        self,
+        tenant_id: int,
+        status: str = "all",
+        format: str = "excel",
+    ) -> bytes:
+        """Render a visual PNG table preview of the customer directory export."""
+        if status not in {"all", "active", "inactive"}:
+            raise AppException(
+                "Invalid status filter. Allowed: all, active, inactive",
+                status_code=422,
+            )
+        if format not in {"excel", "pdf"}:
+            raise AppException(
+                "Invalid export format. Allowed: excel, pdf",
+                status_code=422,
+            )
+
+        customers = get_customers_for_export(self.db, tenant_id, status)
+        return self._create_directory_preview_png(customers, status=status, source_format=format)
+
+    @staticmethod
+    def _load_preview_fonts():
+        from PIL import ImageFont
+
+        for bold_name, reg_name in (
+            ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf"),
+            ("arialbd.ttf", "arial.ttf"),
+        ):
+            try:
+                return (
+                    ImageFont.truetype(bold_name, 20),
+                    ImageFont.truetype(bold_name, 13),
+                    ImageFont.truetype(reg_name, 13),
+                    ImageFont.truetype(reg_name, 12),
+                )
+            except Exception:
+                continue
+        default_font = ImageFont.load_default()
+        return default_font, default_font, default_font, default_font
+
+    def _create_directory_preview_png(
+        self,
+        customers,
+        status: str = "all",
+        source_format: str = "excel",
+    ) -> bytes:
+        from PIL import Image, ImageDraw
+
+        width = 980
+        padding = 24
+        max_preview_rows = 25
+        preview_rows = list(customers[:max_preview_rows])
+        row_h = 30
+        header_h = 84
+        table_head_h = 34
+        body_rows = max(len(preview_rows), 1)
+        footer_h = 40 if len(customers) > max_preview_rows else 20
+        height = padding * 2 + header_h + table_head_h + (body_rows * row_h) + footer_h
+
+        img = Image.new("RGB", (width, height), color=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        font_title, font_bold, font_reg, font_small = self._load_preview_fonts()
+
+        draw.rectangle([(8, 8), (width - 9, height - 9)], outline=(210, 214, 220), width=1)
+
+        y = padding
+        draw.text((padding, y), "CUSTOMER DIRECTORY PREVIEW", font=font_title, fill=(24, 34, 48))
+        y += 30
+        subtitle = (
+            f"Status: {status.upper()}   |   Format: {source_format.upper()}   |   "
+            f"Total Customers: {len(customers)}"
+        )
+        draw.text((padding, y), subtitle, font=font_small, fill=(95, 108, 125))
+        y += 32
+
+        cols = [
+            ("ID", 60),
+            ("Name", 220),
+            ("Email", 260),
+            ("Phone", 150),
+            ("Status", 110),
+            ("Points", 132),
+        ]
+        table_left = padding
+        table_right = width - padding
+
+        # Table header
+        draw.rectangle([(table_left, y), (table_right, y + table_head_h)], fill=(45, 58, 75))
+        cx = table_left + 10
+        for label, col_w in cols:
+            draw.text((cx, y + 9), label, font=font_bold, fill=(255, 255, 255))
+            cx += col_w
+        y += table_head_h
+
+        if not preview_rows:
+            draw.rectangle([(table_left, y), (table_right, y + row_h)], fill=(248, 250, 252), outline=(226, 232, 240))
+            draw.text((table_left + 14, y + 8), f"No customers found for status '{status}'.", font=font_reg, fill=(100, 116, 139))
+            y += row_h
+        else:
+            for idx, customer in enumerate(preview_rows):
+                bg = (255, 255, 255) if idx % 2 == 0 else (246, 248, 250)
+                draw.rectangle([(table_left, y), (table_right, y + row_h)], fill=bg, outline=(226, 232, 240))
+                values = [
+                    str(customer.id),
+                    str(customer.name or "")[:24],
+                    str(customer.email or "-")[:29],
+                    str(customer.phone or "-")[:16],
+                    str(customer.status or "-"),
+                    str(customer.loyalty_points or 0),
+                ]
+                cx = table_left + 10
+                for (_, col_w), val in zip(cols, values):
+                    draw.text((cx, y + 8), val, font=font_reg, fill=(30, 41, 59))
+                    cx += col_w
+                y += row_h
+
+        if len(customers) > max_preview_rows:
+            draw.text(
+                (padding, y + 10),
+                f"Showing first {max_preview_rows} of {len(customers)} customers. Use mode='download' for complete file.",
+                font=font_small,
+                fill=(100, 116, 139),
+            )
+
+        out = BytesIO()
+        img.save(out, format="PNG")
+        out.seek(0)
+        return out.getvalue()
 
     def _create_excel(
         self,
@@ -1636,6 +2000,14 @@ class CustomerService:
             self.db.flush()
         return ledger_entry
 
+    @classmethod
+    def _validate_ledger_date_range(
+        cls,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+    ) -> None:
+        cls._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+
     def get_customer_ledger(
         self,
         tenant_id: int,
@@ -1643,6 +2015,7 @@ class CustomerService:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
     ) -> CustomerLedgerStatementResponse:
+        self._validate_ledger_date_range(from_date=from_date, to_date=to_date)
         customer = self.get_customer(tenant_id, customer_id)
         query = (
             self.db.query(CustomerLedgerEntry)
@@ -1658,7 +2031,13 @@ class CustomerService:
 
         entries = query.order_by(CustomerLedgerEntry.created_at.asc()).all()
 
-        if not entries and customer.outstanding_balance and customer.outstanding_balance != Decimal("0.00"):
+        if (
+            not entries
+            and from_date is None
+            and to_date is None
+            and customer.outstanding_balance
+            and customer.outstanding_balance != Decimal("0.00")
+        ):
             ob_balance = Decimal(str(customer.outstanding_balance))
             ob_type = "DEBIT" if ob_balance > Decimal("0.00") else "CREDIT"
             ob_notes = (
@@ -1691,55 +2070,6 @@ class CustomerService:
             total_debit=total_debit,
             total_credit=total_credit,
             entries=entries,
-        )
-
-    def get_feedback_analytics(
-        self,
-        tenant_id: int,
-        from_date: Optional[date] = None,
-        to_date: Optional[date] = None,
-    ) -> FeedbackAnalyticsResponse:
-        query = (
-            self.db.query(CustomerFeedback)
-            .join(Customer, Customer.id == CustomerFeedback.customer_id)
-            .filter(Customer.tenant_id == tenant_id)
-        )
-        if from_date:
-            query = query.filter(CustomerFeedback.created_at >= datetime.combine(from_date, datetime.min.time()))
-        if to_date:
-            query = query.filter(CustomerFeedback.created_at <= datetime.combine(to_date, datetime.max.time()))
-
-        feedbacks = query.all()
-        total = len(feedbacks)
-        if total == 0:
-            return FeedbackAnalyticsResponse(
-                success=True,
-                total_feedbacks=0,
-                average_rating=0.0,
-                rating_breakdown={"1": 0, "2": 0, "3": 0, "4": 0, "5": 0},
-                nps_score=0.0,
-            )
-
-        breakdown = {str(i): 0 for i in range(1, 6)}
-        for fb in feedbacks:
-            r_str = str(int(fb.rating))
-            if r_str in breakdown:
-                breakdown[r_str] += 1
-            else:
-                breakdown[r_str] = 1
-
-        avg_rating = round(sum(fb.rating for fb in feedbacks) / total, 2)
-        # Promoters: 4 & 5 stars, Detractors: 1 & 2 stars, Passives: 3 stars
-        promoters = sum(1 for fb in feedbacks if fb.rating >= 4)
-        detractors = sum(1 for fb in feedbacks if fb.rating <= 2)
-        nps = round(((promoters - detractors) / total) * 100, 2)
-
-        return FeedbackAnalyticsResponse(
-            success=True,
-            total_feedbacks=total,
-            average_rating=avg_rating,
-            rating_breakdown=breakdown,
-            nps_score=nps,
         )
 
     def delete_customer(
@@ -1822,7 +2152,7 @@ class CustomerService:
         else:
             data.append(["No ledger transactions found", "", "", "", ""])
 
-        table = Table(data, colWidths=[110, 65, 120, 110, 130])
+        table = Table(data, colWidths=[110, 65, 120, 110, 130], repeatRows=6)
         table.setStyle(
             TableStyle([
                 ("SPAN", (0, 0), (-1, 0)),
@@ -1848,10 +2178,12 @@ class CustomerService:
         channel: str = "WHATSAPP",
     ) -> dict:
         customer = self.get_customer(tenant_id, customer_id)
+        comm_type = channel.strip().upper() if channel else "WHATSAPP"
+        self._validate_communication_target(customer, comm_type)
+
         # Generate the PDF to ensure it builds correctly
         self.export_ledger_pdf(tenant_id, customer_id)
 
-        comm_type = channel.strip().upper() if channel else "WHATSAPP"
         message_body = (
             f"Dear {customer.name}, your account khata statement has been generated. "
             f"Current Outstanding Dues: Rs. {customer.outstanding_balance:,.2f}. "
@@ -1863,6 +2195,7 @@ class CustomerService:
             communication_type=comm_type,
             message=message_body,
             delivery_status="SENT",
+            sent_at=datetime.utcnow(),
         )
         self.db.add(communication)
         self.db.commit()

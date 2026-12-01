@@ -1,9 +1,11 @@
 from datetime import date
+import re
 from typing import Literal, Optional
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Path as FastAPIPath, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.exceptions import AppException
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.security import require_operational_write, require_permission
 from app.models.user import User
@@ -166,7 +168,7 @@ def get_purchase_order_grns(
     },
 )
 def get_purchase_order_pdf(
-    purchase_order_id: int,
+    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
     format: Literal["pdf", "excel", "csv"] = Query(default="pdf", description="Export format: 'pdf', 'excel', or 'csv'"),
     mode: Optional[Literal["preview", "download"]] = Query(
         default="preview",
@@ -176,44 +178,50 @@ def get_purchase_order_pdf(
     db: Session = Depends(get_db),
 ):
     effective_mode = "download" if mode == "download" else "preview"
-    po = PurchaseOrderService(db).get_purchase_order(
+    service = PurchaseOrderService(db)
+    po = service.get_purchase_order(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
     )
 
+    safe_order_no = re.sub(r"[^A-Za-z0-9._-]", "_", str(po.order_number or purchase_order_id)).strip("_") or str(purchase_order_id)
+    filename_base = f"PO-{safe_order_no}"
+
     if format == "pdf":
-        file_bytes = PurchaseOrderService(db).generate_pdf(
+        file_bytes = service.generate_pdf(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
         )
         return render_pdf_or_preview(
             pdf_content=file_bytes,
-            filename_base=f"PO-{po.order_number}",
+            filename_base=filename_base,
             mode=effective_mode,
         )
     elif format == "excel":
-        file_bytes = PurchaseOrderService(db).generate_excel(
+        file_bytes = service.generate_excel(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
         )
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
+        disposition = "attachment"
     elif format == "csv":
-        file_bytes = PurchaseOrderService(db).generate_single_csv(
+        file_bytes = service.generate_single_csv(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
         )
-        media_type = "text/csv"
+        media_type = "text/csv; charset=utf-8"
         ext = "csv"
+        disposition = "inline" if effective_mode == "preview" else "attachment"
     else:
         raise AppException(f"Unsupported export format '{format}'. Choose from: pdf, excel, csv")
 
-    disposition = "attachment"
     return Response(
         content=file_bytes,
         media_type=media_type,
         headers={
-            "Content-Disposition": f"{disposition}; filename=PO-{po.order_number}.{ext}"
+            "Content-Disposition": f"{disposition}; filename={filename_base}.{ext}",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
@@ -242,8 +250,8 @@ def update_purchase_order(
     dependencies=[Depends(require_operational_write)],
 )
 def receive_purchase_order(
-    purchase_order_id: int,
-    data: PurchaseOrderReceive,
+    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
+    data: PurchaseOrderReceive = ...,
     user: User = Depends(require_permission("purchase_orders:create")),
     db: Session = Depends(get_db),
 ):
@@ -258,10 +266,16 @@ def receive_purchase_order(
     "/{purchase_order_id}/status",
     response_model=PurchaseOrderResponse,
     dependencies=[Depends(require_operational_write)],
+    summary="Update Purchase Order Status",
+    description=(
+        "Reopens an unreceived 'approved' purchase order back to 'draft' for editing. "
+        "Workflow transitions ('approved', 'partially_received', 'received', 'cancelled') must use "
+        "POST /approve, POST /receive, and POST /cancel."
+    ),
 )
 def update_purchase_order_status(
-    purchase_order_id: int,
-    data: PurchaseOrderStatusUpdate,
+    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
+    data: PurchaseOrderStatusUpdate = ...,
     user: User = Depends(require_permission("purchase_orders:update")),
     db: Session = Depends(get_db),
 ):
@@ -280,7 +294,7 @@ def update_purchase_order_status(
     description="Marks a draft purchase order as approved and ready for supplier dispatch.",
 )
 def approve_purchase_order(
-    purchase_order_id: int,
+    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
     data: PurchaseOrderApproveRequest = PurchaseOrderApproveRequest(),
     user: User = Depends(require_permission("purchase_orders:create")),
     db: Session = Depends(get_db),
@@ -301,8 +315,8 @@ def approve_purchase_order(
     description="Cancels an unreceived purchase order with a mandatory cancellation reason.",
 )
 def cancel_purchase_order(
-    purchase_order_id: int,
-    data: PurchaseOrderCancelRequest,
+    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
+    data: PurchaseOrderCancelRequest = ...,
     user: User = Depends(require_permission("purchase_orders:create")),
     db: Session = Depends(get_db),
 ):

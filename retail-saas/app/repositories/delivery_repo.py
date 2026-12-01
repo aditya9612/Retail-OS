@@ -308,7 +308,7 @@ class DeliveryRepository:
         )
         if is_active is not None:
             query = query.filter(DeliveryMethod.is_active == is_active)
-        return query.order_by(DeliveryMethod.id.asc()).all()
+        return query.order_by(DeliveryMethod.created_at.desc(), DeliveryMethod.id.desc()).all()
 
     def get_method_by_id(
         self,
@@ -372,7 +372,7 @@ class DeliveryRepository:
         )
         if is_active is not None:
             query = query.filter(DeliveryZone.is_active == is_active)
-        return query.order_by(DeliveryZone.id.asc()).all()
+        return query.order_by(DeliveryZone.created_at.desc(), DeliveryZone.id.desc()).all()
 
     def get_zone_by_id(
         self,

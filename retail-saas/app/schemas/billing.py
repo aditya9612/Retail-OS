@@ -5,7 +5,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Optional
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 VALID_REFUND_METHODS = ["cash", "upi", "store_credit"]
 VALID_PAYMENT_MODES = [
@@ -156,7 +156,75 @@ class InvoicePdfStatusResponse(BaseModel):
     pdf_url: Optional[str] = None
 
 
+def _validate_meaningful_billing_text(
+    v,
+    field_name: str = "Reason",
+    min_length: int = 3,
+    max_length: int = 500,
+    empty_as_none: bool = False,
+    strict_whitespace: bool = False,
+) -> Optional[str]:
+    """Validate optional billing reason/notes text against empty, whitespace, placeholder, symbol spam, and gibberish inputs."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError(f"{field_name} must be a string")
+
+    if strict_whitespace:
+        if not v.strip():
+            raise ValueError(f"{field_name} cannot be empty or whitespace")
+        if v != v.strip():
+            raise ValueError(f"{field_name} cannot start or end with whitespace")
+        if re.search(r"\s{2,}", v) or any(ch in "\t\r\n" for ch in v):
+            raise ValueError(f"{field_name} cannot contain consecutive or control whitespace")
+    else:
+        v = v.strip()
+        if not v:
+            if empty_as_none:
+                return None
+            raise ValueError(f"{field_name} cannot be empty or whitespace")
+
+    if len(v) < min_length or len(v) > max_length:
+        raise ValueError(f"{field_name} must be between {min_length} and {max_length} characters")
+
+    clean_norm = re.sub(r"[^a-zA-Z]", "", v.lower())
+    extra_placeholders = DISALLOWED_REFUND_PLACEHOLDERS | {"notes", "note", "reason", "invalid", "fake"}
+    if v.lower() in extra_placeholders or clean_norm in extra_placeholders:
+        raise ValueError(f"Please provide a valid {field_name.lower()}")
+
+    if v.isdigit():
+        raise ValueError(f"{field_name} cannot contain only numbers")
+
+    alpha_chars = [c.lower() for c in v if c.isalpha()]
+    if len(alpha_chars) < 3:
+        raise ValueError(f"{field_name} must contain at least 3 alphabetic letters")
+
+    if len(set(alpha_chars)) < 2:
+        raise ValueError(f"{field_name} cannot consist of repetitive characters")
+
+    if re.search(r"[-+*/=_./\\|@#$%^&*!~`?;:]{2,}", v):
+        raise ValueError(f"{field_name} cannot contain consecutive special characters")
+
+    if not re.fullmatch(r"[A-Za-z0-9\s,./#&'()\-:!?%₹]+", v):
+        raise ValueError(f"{field_name} contains invalid special characters")
+
+    for word in v.split():
+        if len(word) > 25:
+            raise ValueError(f"{field_name} cannot contain excessively long unbroken words or random gibberish")
+
+    for token in re.findall(r"[A-Za-z]+", v):
+        tok_low = token.lower()
+        if (len(tok_low) >= 6 and not any(ch in "aeiouy" for ch in tok_low)) or re.search(
+            r"[bcdfghjklmnpqrstvwxz]{6,}", tok_low
+        ):
+            raise ValueError(f"{field_name} contains unrecognizable random characters")
+
+    return v
+
+
 class RefundCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     invoice_id: int = Field(gt=0, description="Invoice ID must be positive")
     refund_amount: Decimal = Field(
         gt=0,
@@ -165,11 +233,6 @@ class RefundCreate(BaseModel):
     )
     refund_method: str = Field(description="Must be cash, upi or store_credit")
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
-    approved_by: Optional[int] = Field(
-        default=None,
-        validation_alias=AliasChoices("approved_by", "approver_id"),
-        description="Approver user ID",
-    )
 
     @field_validator("refund_method")
     @classmethod
@@ -183,52 +246,13 @@ class RefundCreate(BaseModel):
     @field_validator("reason", mode="before")
     @classmethod
     def validate_reason(cls, v):
-        if v is None:
-            return v
-        if not isinstance(v, str):
-            raise ValueError("Reason must be a string")
-        v = v.strip()
-        if not v:
-            return None
-        if len(v) < 3 or len(v) > 500:
-            raise ValueError(
-                "Reason must be between 3 and 500 characters"
-            )
-
-        clean_norm = re.sub(r"[^a-zA-Z]", "", v.lower())
-        if v.lower() in DISALLOWED_REFUND_PLACEHOLDERS or clean_norm in DISALLOWED_REFUND_PLACEHOLDERS:
-            raise ValueError("Please provide a valid refund reason")
-
-        if v.isdigit():
-            raise ValueError("Reason cannot contain only numbers")
-
-        alpha_chars = [c.lower() for c in v if c.isalpha()]
-        if len(alpha_chars) < 3:
-            raise ValueError("Reason must contain at least 3 alphabetic letters")
-
-        if len(set(alpha_chars)) < 2:
-            raise ValueError("Reason cannot consist of repetitive characters")
-
-        if re.search(r"[-+*/=_./\\|@#$%^&*!~`?]{2,}", v):
-            raise ValueError("Reason cannot contain consecutive special characters")
-
-        if not re.fullmatch(r"[A-Za-z0-9\s,./#&'()\-:;!?]+", v):
-            raise ValueError("Reason contains invalid characters")
-
-        return v
-
-    @field_validator("approved_by", mode="before")
-    @classmethod
-    def validate_approved_by(cls, v):
-        if v is None or v == "":
-            return None
-        try:
-            val = int(v)
-            if val <= 0:
-                raise ValueError("approved_by must be a positive integer")
-            return val
-        except (ValueError, TypeError):
-            raise ValueError("approved_by must be a valid user ID integer")
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Reason",
+            min_length=3,
+            max_length=500,
+            empty_as_none=True,
+        )
 
 
 class RefundRejectRequest(BaseModel):
@@ -307,6 +331,8 @@ class CreditNoteResponse(BaseModel):
 
 
 class CreditNoteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     invoice_id: int = Field(gt=0, description="Invoice ID must be positive")
     refund_amount: Decimal = Field(
         gt=0,
@@ -314,24 +340,47 @@ class CreditNoteCreate(BaseModel):
         description="Refund amount must be greater than 0",
     )
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
-    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit, cash, upi, bank_transfer")
+    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit, cash, upi")
     valid_days: Optional[int] = Field(default=90, ge=1, le=365, description="Validity period in days (default: 90)")
-    notes: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[str] = Field(default=None, min_length=3, max_length=500)
+
+    @field_validator("refund_method", mode="before")
+    @classmethod
+    def validate_refund_method(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("refund_method must be a string")
+        v_clean = v.strip().lower()
+        if not v_clean:
+            raise ValueError("refund_method cannot be empty or whitespace")
+        if v_clean not in VALID_REFUND_METHODS:
+            raise ValueError(f"refund_method must be one of {VALID_REFUND_METHODS}")
+        return v_clean
 
     @field_validator("reason", mode="before")
     @classmethod
     def validate_reason(cls, v):
-        if v is None:
-            return v
-        if isinstance(v, str):
-            v = v.strip()
-            if len(v) < 3:
-                raise ValueError(
-                    "Reason must contain at least 3 non-whitespace characters"
-                )
-            if len(v) > 500:
-                raise ValueError("Reason cannot exceed 500 characters")
-        return v
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Reason",
+            min_length=3,
+            max_length=500,
+            empty_as_none=False,
+            strict_whitespace=True,
+        )
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def validate_notes(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Notes",
+            min_length=3,
+            max_length=500,
+            empty_as_none=False,
+            strict_whitespace=True,
+        )
 
 
 class CreditNoteValidateRequest(BaseModel):
@@ -356,11 +405,39 @@ class CreditNoteValidateResponse(BaseModel):
 
 
 class CreditNoteRedeemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     credit_note_no: str = Field(min_length=1, max_length=50, description="Credit note number to redeem")
     amount_to_redeem: Decimal = Field(gt=0, le=Decimal("999999.99"), description="Amount to deduct from credit note balance")
-    invoice_id: Optional[int] = Field(default=None, gt=0, description="Invoice ID where credit note is being applied")
-    order_id: Optional[int] = Field(default=None, gt=0, description="Order ID where credit note is being applied")
-    notes: Optional[str] = Field(default=None, max_length=255, description="Optional redemption notes")
+    invoice_id: Optional[StrictInt] = Field(default=None, gt=0, description="Invoice ID where credit note is being applied")
+    order_id: Optional[StrictInt] = Field(default=None, gt=0, description="Order ID where credit note is being applied")
+    notes: Optional[str] = Field(default=None, min_length=3, max_length=255, description="Optional redemption notes")
+
+    @field_validator("credit_note_no", mode="before")
+    @classmethod
+    def validate_credit_note_no(cls, v):
+        if v is None:
+            raise ValueError("Credit note number is required")
+        if not isinstance(v, str):
+            raise ValueError("Credit note number must be a string")
+        v_clean = v.strip()
+        if not v_clean:
+            raise ValueError("Credit note number cannot be empty or whitespace")
+        if v_clean.lower() in {"string", "null", "none", "undefined", "test"}:
+            raise ValueError(f"Credit note number cannot be placeholder '{v_clean}'")
+        return v_clean
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def validate_notes(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Notes",
+            min_length=3,
+            max_length=255,
+            empty_as_none=False,
+            strict_whitespace=True,
+        )
 
 
 class CreditNoteRedeemResponse(BaseModel):

@@ -18,6 +18,7 @@ from app.schemas.document_setting import (
     DocumentLogoDeleteResponse,
     DocumentLogoUploadResponse,
     DocumentSettingDeleteResponse,
+    DocumentSettingFetchResponse,
     DocumentSettingResponse,
     DocumentSettingUpdate,
 )
@@ -65,14 +66,28 @@ def _require_tenant_id(user: User) -> int:
     return user.tenant_id
 
 
-@router.get("", response_model=Optional[DocumentSettingResponse], summary="Get Document & Store Settings")
+@router.get(
+    "",
+    response_model=DocumentSettingFetchResponse,
+    summary="Get Document & Store Settings",
+    description=(
+        "Retrieves the configured DocumentSetting & unified storefront record for the authenticated tenant "
+        "(and optional store). Returns a structured response with `configured=false`, "
+        "`data=null`, and a clear message when settings have not been configured yet."
+    ),
+)
 def get_document_setting(
-    store_id: int | None = Query(default=None, gt=0, description="Optional store ID (> 0). If omitted, retrieves tenant-wide company setting."),
+    store_id: int | None = Query(
+        default=None,
+        gt=0,
+        description="Optional positive Store ID (> 0). If omitted, retrieves tenant-wide company setting.",
+    ),
     user: User = Depends(require_settings_read),
     db: Session = Depends(get_db),
 ):
     """
-    Retrieves the unified document branding and website storefront settings.
+    Retrieves the configured DocumentSetting and unified website storefront settings
+    for the authenticated tenant (and optional store), or a structured empty response.
     """
     tenant_id = _require_tenant_id(user)
     if store_id is not None:
@@ -88,8 +103,14 @@ def get_document_setting(
         tenant_id=tenant_id,
         store_id=store_id,
     )
-    if not setting:
-        return None
+    if setting is None:
+        scope_label = f"store {store_id}" if store_id is not None else "this tenant"
+        return DocumentSettingFetchResponse(
+            configured=False,
+            message=f"No document settings configured for {scope_label}.",
+            store_id=store_id,
+            data=None,
+        )
 
     res = DocumentSettingResponse.model_validate(setting)
     from app.models.storefront_setting import StorefrontSetting
@@ -111,7 +132,14 @@ def get_document_setting(
             val = getattr(sf_setting, attr, None)
             if val is not None:
                 setattr(res, attr, val)
-    return res
+
+    scope_label = f"store {store_id}" if store_id is not None else "tenant"
+    return DocumentSettingFetchResponse(
+        configured=True,
+        message=f"Document settings retrieved successfully for {scope_label}.",
+        store_id=store_id,
+        data=res,
+    )
 
 
 @router.get("/effective", response_model=BrandingContext, summary="Get Effective Branding")

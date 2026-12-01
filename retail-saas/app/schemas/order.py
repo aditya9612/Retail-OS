@@ -79,6 +79,33 @@ INVALID_STRING_VALUES = [
 FORBIDDEN_VARIANT_SYMBOLS = set(r"\|[]{}<>~`^")
 
 
+def validate_delivery_pincode_value(v: Optional[str]) -> Optional[str]:
+    """Normalize and validate an optional 6-digit Indian delivery pincode."""
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return None
+    if v.lower() in INVALID_STRING_VALUES:
+        raise ValueError("Invalid delivery pincode")
+    if not re.fullmatch(r"^[1-9]\d{5}$", v):
+        raise ValueError("Delivery pincode must be a valid 6-digit pincode starting with 1-9")
+    return v
+
+
+def validate_order_items_list(v: List["OrderItemCreate"]) -> List["OrderItemCreate"]:
+    """Ensure order items list is non-empty and has no duplicate (product_id, variant_id) entries."""
+    if not v:
+        raise ValueError("Order must contain at least one item")
+    item_keys = [
+        (item.product_id, getattr(item, "variant_id", None))
+        for item in v
+    ]
+    if len(item_keys) != len(set(item_keys)):
+        raise ValueError("Order cannot contain duplicate products or variants")
+    return v
+
+
 class OrderItemCreate(BaseModel):
 
     model_config = ConfigDict(
@@ -490,19 +517,7 @@ class OrderCreate(BaseModel):
         cls,
         v: Optional[str],
     ) -> Optional[str]:
-
-        if v is None:
-            return None
-
-        v = v.strip()
-
-        if not v:
-            return None
-
-        if v.lower() in INVALID_STRING_VALUES:
-            raise ValueError("Invalid delivery pincode")
-
-        return validate_single_pincode(v)
+        return validate_delivery_pincode_value(v)
 
     @field_validator("notes")
     @classmethod
@@ -530,19 +545,7 @@ class OrderCreate(BaseModel):
         cls,
         v: List[OrderItemCreate],
     ) -> List[OrderItemCreate]:
-
-        if not v:
-            raise ValueError("Order must contain at least one item")
-
-        item_keys = [
-            (item.product_id, getattr(item, "variant_id", None))
-            for item in v
-        ]
-
-        if len(item_keys) != len(set(item_keys)):
-            raise ValueError("Order cannot contain duplicate products or variants")
-
-        return v
+        return validate_order_items_list(v)
 
 
 class OrderUpdate(BaseModel):
@@ -552,7 +555,7 @@ class OrderUpdate(BaseModel):
         str_strip_whitespace=True,
     )
 
-    customer_id: Optional[int] = Field(
+    customer_id: Optional[StrictInt] = Field(
         default=None,
         gt=0,
         description="Customer ID must be positive",
@@ -613,8 +616,20 @@ class OrderUpdate(BaseModel):
 
     items: Optional[List[OrderItemCreate]] = Field(
         default=None,
-        description="Optional replacement items for draft order",
+        min_length=1,
+        max_length=100,
+        description="Optional replacement items for draft order (1 to 100 items)",
     )
+
+    @field_validator("items")
+    @classmethod
+    def validate_items(
+        cls,
+        v: Optional[List[OrderItemCreate]],
+    ) -> Optional[List[OrderItemCreate]]:
+        if v is None:
+            return None
+        return validate_order_items_list(v)
 
     @field_validator("coupon_code")
     @classmethod
@@ -687,19 +702,7 @@ class OrderUpdate(BaseModel):
         cls,
         v: Optional[str],
     ) -> Optional[str]:
-
-        if v is None:
-            return None
-
-        v = v.strip()
-
-        if not v:
-            return None
-
-        if v.lower() in INVALID_STRING_VALUES:
-            raise ValueError("Invalid delivery pincode")
-
-        return validate_single_pincode(v)
+        return validate_delivery_pincode_value(v)
 
     @field_validator("notes")
     @classmethod
@@ -1243,9 +1246,16 @@ class OrderStatsResponse(BaseModel):
     total_orders: int
     total_revenue: Decimal
     draft_orders: int
+    pending_orders: int = 0
     confirmed_orders: int
+    processing_orders: int = 0
+    shipped_orders: int = 0
     completed_orders: int
     cancelled_orders: int
+    partially_returned_orders: int = 0
+    returned_orders: int = 0
+    refunded_orders: int = 0
+    other_orders: int = 0
     average_order_value: Decimal
 
     model_config = {

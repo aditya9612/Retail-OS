@@ -1,7 +1,7 @@
 from app.core.exceptions import NotFoundException
 from app.core.security import is_tenant_wide_authorized
 import csv
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import io
 from typing import Any, Dict, List, Optional, Union
@@ -25,8 +25,12 @@ from app.models.invoice import Invoice
 from app.models.invoice_item import InvoiceItem
 from app.models.order import Order
 from app.models.order_item import OrderItem
+from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 from app.models.payment import Payment
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
+from app.models.product_variant import ProductVariant
+from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.refund import Refund
 from app.models.store import Store
 from app.models.store_expense import StoreExpense
@@ -116,12 +120,47 @@ class ReportService:
 
         return tenant_id, None
 
+    _MIN_REPORT_DATE = date(2000, 1, 1)
+    _IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
+
     def _validate_date_range(self, start_date: date, end_date: date) -> None:
         if start_date > end_date:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="start_date must be before or equal to end_date",
             )
+
+    def _validate_optional_report_date_range(
+        self,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        disallow_future: bool = True,
+    ) -> None:
+        """Validate optional report start/end dates against historical bounds, future IST dates, and ordering."""
+        today_ist = datetime.now(self._IST_OFFSET).date()
+        if start_date is not None and start_date < self._MIN_REPORT_DATE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"start_date cannot be earlier than {self._MIN_REPORT_DATE.isoformat()}",
+            )
+        if end_date is not None and end_date < self._MIN_REPORT_DATE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"end_date cannot be earlier than {self._MIN_REPORT_DATE.isoformat()}",
+            )
+        if disallow_future:
+            if start_date is not None and start_date > today_ist:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="start_date cannot be a future date",
+                )
+            if end_date is not None and end_date > today_ist:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="end_date cannot be a future date",
+                )
+        if start_date is not None and end_date is not None:
+            self._validate_date_range(start_date, end_date)
 
     # =========================================================================
     # A. SALES REPORTS
@@ -836,8 +875,7 @@ class ReportService:
         limit: int = 10,
         store_id: Optional[int] = None,
     ) -> dict:
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -886,6 +924,12 @@ class ReportService:
 
         return {
             "limit": limit,
+            "data_found": bool(products),
+            "message": (
+                "Top selling products retrieved successfully"
+                if products
+                else "No data found"
+            ),
             "products": products,
             "store_id": resolved_store_id,
         }
@@ -897,23 +941,27 @@ class ReportService:
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
         store_id: Optional[int] = None,
+        include_zero_sales: bool = False,
     ) -> dict:
         """
         Returns products with sales quantity <= caller-supplied threshold.
-        No hardcoded default threshold is used.
+        By default excludes zero-sales catalog items unless include_zero_sales=True.
         """
         if threshold is None or threshold < 0:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Threshold must be a non-negative integer",
             )
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        if threshold > 100000:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Threshold cannot exceed 100000",
+            )
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
 
-        # Build subquery or join for quantity sold per product in confirmed orders
         sold_q = (
             self.db.query(
                 OrderItem.product_id,
@@ -936,7 +984,14 @@ class ReportService:
 
         sold_subq = sold_q.group_by(OrderItem.product_id).subquery()
 
-        # Join active products with sold subquery
+        filters = [
+            Product.tenant_id == tenant_id,
+            Product.is_active == True,
+            func.coalesce(sold_subq.c.qty_sold, 0) <= threshold,
+        ]
+        if not include_zero_sales:
+            filters.append(func.coalesce(sold_subq.c.qty_sold, 0) > 0)
+
         prod_q = (
             self.db.query(
                 Product.id,
@@ -947,11 +1002,7 @@ class ReportService:
                 func.coalesce(sold_subq.c.ord_cnt, 0),
             )
             .outerjoin(sold_subq, Product.id == sold_subq.c.product_id)
-            .filter(
-                Product.tenant_id == tenant_id,
-                Product.is_active == True,
-                func.coalesce(sold_subq.c.qty_sold, 0) <= threshold,
-            )
+            .filter(*filters)
             .order_by(func.coalesce(sold_subq.c.qty_sold, 0).asc())
         )
 
@@ -970,9 +1021,56 @@ class ReportService:
 
         return {
             "threshold": threshold,
+            "data_found": bool(products),
+            "message": (
+                "Slow moving products retrieved successfully"
+                if products
+                else "No data found"
+            ),
             "products": products,
             "store_id": resolved_store_id,
         }
+
+    def _resolve_fallback_product_cost_map(
+        self, tenant_id: int, product_ids: set[int]
+    ) -> dict[int, Decimal]:
+        """Resolve latest positive unit cost from batches or purchase orders for products missing cost_price."""
+        cost_map: dict[int, Decimal] = {}
+        if not product_ids:
+            return cost_map
+
+        batch_rows = (
+            self.db.query(ProductBatch.product_id, ProductBatch.unit_cost)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.product_id.in_(product_ids),
+                ProductBatch.unit_cost > 0,
+            )
+            .order_by(ProductBatch.id.desc())
+            .all()
+        )
+        for pid, ucost in batch_rows:
+            if pid not in cost_map and ucost is not None:
+                cost_map[pid] = Decimal(str(ucost))
+
+        missing_ids = product_ids - set(cost_map.keys())
+        if missing_ids:
+            po_rows = (
+                self.db.query(PurchaseOrderItem.product_id, PurchaseOrderItem.unit_cost)
+                .join(PurchaseOrder, PurchaseOrderItem.purchase_order_id == PurchaseOrder.id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrderItem.product_id.in_(missing_ids),
+                    PurchaseOrderItem.unit_cost > 0,
+                )
+                .order_by(PurchaseOrderItem.id.desc())
+                .all()
+            )
+            for pid, ucost in po_rows:
+                if pid not in cost_map and ucost is not None:
+                    cost_map[pid] = Decimal(str(ucost))
+
+        return cost_map
 
     def product_profitability(
         self,
@@ -982,26 +1080,28 @@ class ReportService:
         store_id: Optional[int] = None,
     ) -> dict:
         """
-        Computes product-level profitability using current Product.cost_price * quantity sold.
-        Historical unit cost snapshots are not available in current database schema.
+        Computes product-level profitability using batch allocation unit_cost when present,
+        else variant/product cost_price, with fallback to latest batch or PO purchase cost.
         """
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
 
         q = (
             self.db.query(
+                OrderItem.id,
                 Product.id,
                 Product.name,
                 Product.sku,
                 Product.cost_price,
-                func.coalesce(func.sum(OrderItem.quantity), 0),
-                func.coalesce(func.sum(OrderItem.total_amount), Decimal("0.00")),
+                ProductVariant.cost_price,
+                OrderItem.quantity,
+                OrderItem.total_amount,
             )
-            .join(OrderItem, Product.id == OrderItem.product_id)
             .join(Order, OrderItem.order_id == Order.id)
+            .join(Product, OrderItem.product_id == Product.id)
+            .outerjoin(ProductVariant, OrderItem.variant_id == ProductVariant.id)
             .filter(
                 Order.tenant_id == tenant_id,
                 Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
@@ -1014,19 +1114,80 @@ class ReportService:
         if end_date:
             q = q.filter(Order.created_at <= datetime.combine(end_date, datetime.max.time()))
 
-        rows = q.group_by(Product.id, Product.name, Product.sku, Product.cost_price).all()
+        item_rows = q.all()
+
+        order_item_ids = [r[0] for r in item_rows]
+        alloc_map: dict[int, tuple[Decimal, Decimal]] = {}
+        if order_item_ids:
+            alloc_rows = (
+                self.db.query(
+                    OrderItemBatchAllocation.order_item_id,
+                    OrderItemBatchAllocation.quantity,
+                    OrderItemBatchAllocation.returned_quantity,
+                    OrderItemBatchAllocation.unit_cost,
+                )
+                .filter(OrderItemBatchAllocation.order_item_id.in_(order_item_ids))
+                .all()
+            )
+            for oi_id, alloc_qty, ret_qty, alloc_cost in alloc_rows:
+                net_qty = max(Decimal("0"), Decimal(str(alloc_qty or 0)) - Decimal(str(ret_qty or 0)))
+                prev_qty, prev_cost = alloc_map.get(oi_id, (Decimal("0"), Decimal("0.00")))
+                alloc_map[oi_id] = (
+                    prev_qty + net_qty,
+                    prev_cost + (net_qty * Decimal(str(alloc_cost or 0))),
+                )
+
+        zero_cost_pids = {
+            r[1]
+            for r in item_rows
+            if Decimal(str(r[4] or "0.00")) <= Decimal("0.00")
+            and Decimal(str(r[5] or "0.00")) <= Decimal("0.00")
+        }
+        fallback_cost_map = self._resolve_fallback_product_cost_map(tenant_id, zero_cost_pids)
+
+        agg: dict[int, dict] = {}
+        for oi_id, p_id, p_name, p_sku, prod_cost, var_cost, qty_sold, rev in item_rows:
+            qty = int(qty_sold or 0)
+            revenue = Decimal(str(rev or "0.00"))
+
+            if var_cost is not None and Decimal(str(var_cost)) > Decimal("0.00"):
+                fallback_unit_cost = Decimal(str(var_cost))
+            elif prod_cost is not None and Decimal(str(prod_cost)) > Decimal("0.00"):
+                fallback_unit_cost = Decimal(str(prod_cost))
+            else:
+                fallback_unit_cost = fallback_cost_map.get(p_id, Decimal("0.00"))
+
+            alloc_qty, alloc_cost_sum = alloc_map.get(oi_id, (Decimal("0"), Decimal("0.00")))
+            if alloc_qty > Decimal("0"):
+                unallocated_qty = max(Decimal("0"), Decimal(qty) - alloc_qty)
+                item_cost = alloc_cost_sum + (unallocated_qty * fallback_unit_cost)
+            else:
+                item_cost = fallback_unit_cost * Decimal(qty)
+
+            entry = agg.setdefault(
+                p_id,
+                {
+                    "product_id": p_id,
+                    "product_name": p_name,
+                    "sku": p_sku,
+                    "quantity_sold": 0,
+                    "revenue": Decimal("0.00"),
+                    "estimated_cost": Decimal("0.00"),
+                },
+            )
+            entry["quantity_sold"] += qty
+            entry["revenue"] += revenue
+            entry["estimated_cost"] += item_cost
 
         total_revenue = Decimal("0.00")
         total_estimated_cost = Decimal("0.00")
         total_estimated_profit = Decimal("0.00")
         products = []
 
-        for p_id, p_name, p_sku, cost_price, qty_sold, rev in rows:
-            qty = int(qty_sold or 0)
-            revenue = Decimal(str(rev or "0.00"))
-            unit_cost = Decimal(str(cost_price or "0.00"))
-            est_cost = (unit_cost * qty).quantize(Decimal("0.01"))
-            est_profit = revenue - est_cost
+        for entry in agg.values():
+            revenue = entry["revenue"].quantize(Decimal("0.01"))
+            est_cost = entry["estimated_cost"].quantize(Decimal("0.01"))
+            est_profit = (revenue - est_cost).quantize(Decimal("0.01"))
             margin_pct = (
                 round(float(est_profit / revenue * 100), 2)
                 if revenue > Decimal("0.00")
@@ -1038,10 +1199,10 @@ class ReportService:
             total_estimated_profit += est_profit
 
             products.append({
-                "product_id": p_id,
-                "product_name": p_name,
-                "sku": p_sku,
-                "quantity_sold": qty,
+                "product_id": entry["product_id"],
+                "product_name": entry["product_name"],
+                "sku": entry["sku"],
+                "quantity_sold": entry["quantity_sold"],
                 "revenue": revenue,
                 "estimated_cost": est_cost,
                 "estimated_gross_profit": est_profit,
@@ -1054,7 +1215,10 @@ class ReportService:
             "total_estimated_profit": total_estimated_profit,
             "products": products,
             "store_id": resolved_store_id,
-            "data_limitation_note": "Estimated cost is computed using current Product.cost_price * quantity sold.",
+            "data_limitation_note": (
+                "Estimated cost uses FIFO/FEFO batch allocations when recorded, "
+                "else variant/product cost_price or latest purchase cost."
+            ),
         }
 
     # =========================================================================
@@ -1097,33 +1261,91 @@ class ReportService:
             "total_spend_all_customers": total_spend,
         }
 
-    def customers_retention(self, user_or_tenant: Union[User, int]) -> dict:
+    def customers_retention(
+        self,
+        user_or_tenant: Union[User, int],
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        store_id: Optional[int] = None,
+    ) -> dict:
         """
         Uses authoritative Customer.status == 'active'.
         Does not invent an unapproved rolling time window.
+        When store_id and/or start_date/end_date are provided, scopes retention
+        metrics to customers who have confirmed/delivered orders in that store
+        and/or reporting period.
         """
-        tenant_id, _ = self._resolve_tenant_and_store(user_or_tenant)
+        if start_date and end_date:
+            self._validate_date_range(start_date, end_date)
 
-        total_customers = (
-            self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id)
-            .scalar()
-            or 0
+        if store_id is not None and store_id <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="store_id must be a positive integer",
+            )
+
+        tenant_id, resolved_store_id = self._resolve_tenant_and_store(
+            user_or_tenant,
+            requested_store_id=store_id,
         )
-        active_customers = (
-            self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id, Customer.status == "active")
-            .scalar()
-            or 0
-        )
+
+        valid_statuses = [OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]
+        order_filters = [
+            Order.tenant_id == tenant_id,
+            Order.customer_id.isnot(None),
+            Order.status.in_(valid_statuses),
+        ]
+        if resolved_store_id is not None:
+            order_filters.append(Order.store_id == resolved_store_id)
+        if start_date is not None:
+            order_filters.append(Order.created_at >= datetime.combine(start_date, datetime.min.time()))
+        if end_date is not None:
+            order_filters.append(Order.created_at <= datetime.combine(end_date, datetime.max.time()))
+
+        is_scoped = resolved_store_id is not None or start_date is not None or end_date is not None
+        if is_scoped:
+            scoped_customers_subq = (
+                self.db.query(Order.customer_id)
+                .filter(*order_filters)
+                .distinct()
+                .subquery()
+            )
+            total_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(
+                    Customer.tenant_id == tenant_id,
+                    Customer.id.in_(self.db.query(scoped_customers_subq.c.customer_id)),
+                )
+                .scalar()
+                or 0
+            )
+            active_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(
+                    Customer.tenant_id == tenant_id,
+                    Customer.status == "active",
+                    Customer.id.in_(self.db.query(scoped_customers_subq.c.customer_id)),
+                )
+                .scalar()
+                or 0
+            )
+        else:
+            total_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(Customer.tenant_id == tenant_id)
+                .scalar()
+                or 0
+            )
+            active_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(Customer.tenant_id == tenant_id, Customer.status == "active")
+                .scalar()
+                or 0
+            )
 
         repeat_subq = (
             self.db.query(Order.customer_id)
-            .filter(
-                Order.tenant_id == tenant_id,
-                Order.customer_id.isnot(None),
-                Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
-            )
+            .filter(*order_filters)
             .group_by(Order.customer_id)
             .having(func.count(Order.id) > 1)
             .subquery()
@@ -1149,6 +1371,9 @@ class ReportService:
             "repeat_customers": repeat_customers,
             "repeat_purchase_rate": repeat_rate,
             "retention_rate": retention_rate,
+            "store_id": resolved_store_id,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
         }
 
     def customers_lifetime_value(
@@ -1156,45 +1381,67 @@ class ReportService:
     ) -> dict:
         tenant_id, _ = self._resolve_tenant_and_store(user_or_tenant)
 
-        avg_spend = (
-            self.db.query(
-                func.coalesce(func.avg(Customer.total_spend), Decimal("0.00"))
-            )
-            .filter(Customer.tenant_id == tenant_id)
-            .scalar()
-            or Decimal("0.00")
-        )
-        avg_ltv = Decimal(str(avg_spend)).quantize(Decimal("0.01"))
+        valid_statuses = [
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+            OrderStatus.SHIPPED.value,
+            OrderStatus.DELIVERED.value,
+        ]
 
-        # Top customers with their order count
-        order_counts_subq = (
+        # Authoritative per-customer order spend & count
+        order_stats_subq = (
             self.db.query(
-                Order.customer_id,
+                Order.customer_id.label("customer_id"),
+                func.coalesce(func.sum(Order.total_amount), Decimal("0.00")).label("ord_spend"),
                 func.count(Order.id).label("ord_cnt"),
             )
             .filter(
                 Order.tenant_id == tenant_id,
-                Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
+                Order.customer_id.isnot(None),
+                Order.status.in_(valid_statuses),
             )
             .group_by(Order.customer_id)
             .subquery()
         )
 
-        rows = (
+        # Use Customer.total_spend when populated, otherwise fall back to confirmed order totals
+        stored_spend_expr = func.coalesce(Customer.total_spend, 0)
+        order_spend_expr = func.coalesce(order_stats_subq.c.ord_spend, Decimal("0.00"))
+        effective_spend_expr = case(
+            (stored_spend_expr > 0, stored_spend_expr),
+            else_=order_spend_expr,
+        )
+
+        all_rows = (
             self.db.query(
                 Customer.id,
                 Customer.name,
                 Customer.email,
                 Customer.phone,
-                Customer.total_spend,
-                func.coalesce(order_counts_subq.c.ord_cnt, 0),
+                Customer.status,
+                effective_spend_expr.label("effective_spend"),
+                func.coalesce(order_stats_subq.c.ord_cnt, 0).label("ord_cnt"),
             )
-            .outerjoin(order_counts_subq, Customer.id == order_counts_subq.c.customer_id)
+            .outerjoin(order_stats_subq, Customer.id == order_stats_subq.c.customer_id)
             .filter(Customer.tenant_id == tenant_id)
-            .order_by(Customer.total_spend.desc())
-            .limit(limit)
+            .order_by(effective_spend_expr.desc(), Customer.id.asc())
             .all()
         )
+
+        # Compute Average CLV over paying/active customers (exclude inactive/zero-spend rows)
+        paying_spends = [
+            Decimal(str(r[5] or "0.00"))
+            for r in all_rows
+            if Decimal(str(r[5] or "0.00")) > Decimal("0.00")
+        ]
+        if paying_spends:
+            total_spend_sum = sum(paying_spends, Decimal("0.00"))
+            counted_customers = len(paying_spends)
+            avg_ltv = (total_spend_sum / Decimal(counted_customers)).quantize(Decimal("0.01"))
+        else:
+            total_spend_sum = Decimal("0.00")
+            counted_customers = 0
+            avg_ltv = Decimal("0.00")
 
         top_customers = [
             {
@@ -1202,14 +1449,16 @@ class ReportService:
                 "name": r[1],
                 "email": r[2],
                 "phone": r[3],
-                "total_spend": Decimal(str(r[4] or "0.00")),
-                "orders_count": int(r[5]),
+                "total_spend": Decimal(str(r[5] or "0.00")).quantize(Decimal("0.01")),
+                "orders_count": int(r[6] or 0),
             }
-            for r in rows
+            for r in all_rows[:limit]
         ]
 
         return {
             "average_lifetime_value": avg_ltv,
+            "total_customers_counted": counted_customers,
+            "total_spend": total_spend_sum.quantize(Decimal("0.01")),
             "top_customers": top_customers,
         }
 
@@ -1256,7 +1505,7 @@ class ReportService:
         - gross_profit
         - net_profit
         """
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -1702,9 +1951,21 @@ class ReportService:
             ]
 
         elif rtype == "customers_retention":
-            res = self.customers_retention(user)
+            res = self.customers_retention(
+                user,
+                start_date=data.start_date,
+                end_date=data.end_date,
+                store_id=data.store_id,
+            )
             title = "Customer Retention Report"
-            metadata = {"Generated": date.today().isoformat()}
+            metadata = {
+                "Generated": date.today().isoformat(),
+                "Store ID": res["store_id"] if res.get("store_id") is not None else "All Stores",
+            }
+            if res.get("start_date"):
+                metadata["Start Date"] = res["start_date"]
+            if res.get("end_date"):
+                metadata["End Date"] = res["end_date"]
             kpis = [
                 {"label": "Total Customers", "value": res["total_customers"]},
                 {"label": "Active Customers", "value": res["active_customers"]},
@@ -2116,7 +2377,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )

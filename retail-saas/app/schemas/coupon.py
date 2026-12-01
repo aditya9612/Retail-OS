@@ -7,10 +7,13 @@ from typing import Any, Optional
 from pydantic import (
     BaseModel,
     Field,
+    StrictInt,
     field_serializer,
     field_validator,
     model_validator,
 )
+
+from app.schemas.customer import validate_phone_number
 
 DISALLOWED_CODE_PLACEHOLDERS = {
     "string",
@@ -531,7 +534,8 @@ class CouponResponse(BaseModel):
     }
 
 
-class ValidateCouponRequest(BaseModel):
+class CouponApplicationRequestBase(BaseModel):
+    """Shared validated payload fields for coupon validation and application."""
 
     coupon_code: str = Field(
         ...,
@@ -544,9 +548,21 @@ class ValidateCouponRequest(BaseModel):
         gt=0,
         description="Order amount must be greater than 0",
     )
-    customer_id: Optional[int] = Field(default=None, gt=0)
-    customer_phone: Optional[str] = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$")
-    store_id: Optional[int] = Field(default=None, gt=0)
+    customer_id: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="Customer ID must be a positive integer",
+    )
+    customer_phone: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        description="Customer mobile number (10 digits starting with 6-9 or +91 followed by 10 digits)",
+    )
+    store_id: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="Store ID must be a positive integer",
+    )
 
     @field_validator("coupon_code")
     @classmethod
@@ -557,6 +573,17 @@ class ValidateCouponRequest(BaseModel):
     @classmethod
     def validate_order_amount_field(cls, value: Any) -> Decimal:
         return validate_decimal_amount(value, "Order amount", allow_zero=False)
+
+    @field_validator("customer_phone", mode="before")
+    @classmethod
+    def validate_customer_phone_field(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_phone_number(value)
+
+
+class ValidateCouponRequest(CouponApplicationRequestBase):
+    """Request payload for POST /api/v1/coupons/validate."""
 
 
 class ValidateCouponResponse(BaseModel):
@@ -565,32 +592,8 @@ class ValidateCouponResponse(BaseModel):
     message: str
 
 
-class ApplyCouponRequest(BaseModel):
-
-    coupon_code: str = Field(
-        ...,
-        min_length=3,
-        max_length=50,
-    )
-
-    order_amount: Decimal = Field(
-        ...,
-        gt=0,
-        description="Order amount must be greater than 0",
-    )
-    customer_id: Optional[int] = Field(default=None, gt=0)
-    customer_phone: Optional[str] = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$")
-    store_id: Optional[int] = Field(default=None, gt=0)
-
-    @field_validator("coupon_code")
-    @classmethod
-    def validate_coupon_code(cls, value: str) -> str:
-        return validate_coupon_code_value(value)
-
-    @field_validator("order_amount", mode="before")
-    @classmethod
-    def validate_order_amount_field(cls, value: Any) -> Decimal:
-        return validate_decimal_amount(value, "Order amount", allow_zero=False)
+class ApplyCouponRequest(CouponApplicationRequestBase):
+    """Request payload for POST /api/v1/coupons/apply."""
 
 
 class ApplyCouponResponse(BaseModel):

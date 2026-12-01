@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Optional
 import csv
 from datetime import datetime
 from decimal import Decimal
@@ -15,12 +15,13 @@ from app.models.delivery_method import DeliveryMethod
 from app.models.delivery_zone import DeliveryZone
 from app.models.delivery_partner import DeliveryPartner
 from app.models.order import Order, OrderTracking
+from app.models.store import Store
 from app.repositories.delivery_repo import DeliveryRepository
 from app.schemas.delivery import (
     DeliveryLabelData,
     DeliveryMethodCreate,
     DeliveryMethodUpdate,
-    DeliveryPartnerConnect,
+    DeliveryPartnerCreate,
     DeliveryPartnerUpdate,
     DeliveryStatsData,
     DeliveryStatsResponse,
@@ -31,6 +32,7 @@ from app.schemas.delivery import (
     ServiceabilityUploadData,
 )
 from app.utils.barcode_generator import generate_barcode
+from app.utils.constants import OrderStatus
 
 
 DELIVERY_STATUS_TRANSITIONS: dict[str, set[str]] = {
@@ -134,6 +136,20 @@ class DeliveryService:
 
         if delivery.order:
             delivery.order.delivery_status = target_status
+            current_order_status = (delivery.order.status or "").strip().lower()
+            if target_status == "delivered" and current_order_status in {
+                OrderStatus.CONFIRMED.value,
+                OrderStatus.PROCESSING.value,
+                OrderStatus.SHIPPED.value,
+            }:
+                delivery.order.status = OrderStatus.DELIVERED.value
+            elif target_status == "out_for_delivery" and current_order_status in {
+                OrderStatus.CONFIRMED.value,
+                OrderStatus.PROCESSING.value,
+            }:
+                delivery.order.status = OrderStatus.SHIPPED.value
+            elif target_status == "assigned" and current_order_status == OrderStatus.CONFIRMED.value:
+                delivery.order.status = OrderStatus.PROCESSING.value
 
         tracking = OrderTracking(
             order_id=delivery.order_id,
@@ -895,6 +911,48 @@ class DeliveryService:
             data=data,
         )
 
+    @staticmethod
+    def _sanitize_csv_cell(value: Any) -> Any:
+        """Neutralizes CSV formula injection and strips null bytes for safe spreadsheet viewing."""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            cleaned = value.replace("\x00", "")
+            if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r") and cleaned != "-":
+                return f"'{cleaned}"
+            return cleaned
+        return value
+
+    @staticmethod
+    def _build_export_table(
+        deliveries: list[Delivery],
+        empty_placeholder: str = "",
+    ) -> tuple[list[str], list[list[Any]]]:
+        """Builds unified headers and tabular rows for Excel, CSV, and PDF delivery exports."""
+        headers = [
+            "ID",
+            "Order Number",
+            "Status",
+            "Delivery Person",
+            "Tracking Number",
+            "Delivery Address",
+            "Delivered At",
+            "Created At",
+        ]
+        rows: list[list[Any]] = []
+        for d in deliveries:
+            rows.append([
+                d.id,
+                (d.order.order_number if d.order and d.order.order_number else None) or empty_placeholder,
+                d.status or empty_placeholder,
+                d.delivery_person or empty_placeholder,
+                d.tracking_number or empty_placeholder,
+                (d.order.delivery_address if d.order and d.order.delivery_address else None) or empty_placeholder,
+                d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else empty_placeholder,
+                d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else empty_placeholder,
+            ])
+        return headers, rows
+
     def export_deliveries(
         self,
         tenant_id: int,
@@ -902,31 +960,21 @@ class DeliveryService:
         format: str = "excel",
         store_id: Optional[int] = None,
     ) -> tuple[BytesIO, str, str]:
+        if store_id is not None:
+            if not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+            store_exists = (
+                self.db.query(Store.id)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store_exists:
+                raise NotFoundException(f"Store with ID {store_id} not found for this tenant")
+
         deliveries = self.repo.get_for_export(tenant_id, status=status, store_id=store_id)
 
         if format == "excel":
-            headers = [
-                "ID",
-                "Order Number",
-                "Status",
-                "Delivery Person",
-                "Tracking Number",
-                "Delivery Address",
-                "Delivered At",
-                "Created At",
-            ]
-            rows = []
-            for d in deliveries:
-                rows.append([
-                    d.id,
-                    d.order.order_number if d.order else "",
-                    d.status,
-                    d.delivery_person or "",
-                    d.tracking_number or "",
-                    (d.order.delivery_address or "") if d.order else "",
-                    d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else "",
-                    d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else "",
-                ])
+            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
             output = ExcelExportService().export_to_stream(
                 sheet_title="Deliveries",
                 headers=headers,
@@ -939,34 +987,34 @@ class DeliveryService:
             )
 
         elif format == "csv":
+            headers, rows = self._build_export_table(deliveries, empty_placeholder="-")
             str_output = StringIO()
             writer = csv.writer(str_output)
-            writer.writerow([
-                "ID",
-                "Order Number",
-                "Status",
-                "Delivery Person",
-                "Tracking Number",
-                "Delivery Address",
-                "Delivered At",
-                "Created At",
-            ])
-            for d in deliveries:
-                writer.writerow([
-                    d.id,
-                    d.order.order_number if d.order else "",
-                    d.status,
-                    d.delivery_person or "",
-                    d.tracking_number or "",
-                    (d.order.delivery_address or "") if d.order else "",
-                    d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else "",
-                    d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else "",
-                ])
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            writer.writerow(["DELIVERIES EXPORT REPORT"])
+            writer.writerow(["Status Filter", status.replace("_", " ").upper() if status else "ALL"])
+            writer.writerow(["Store ID", str(store_id) if store_id is not None else "ALL STORES"])
+            writer.writerow(["Total Records", str(len(deliveries))])
+            writer.writerow(["Exported At", datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")])
+            writer.writerow([])
+            writer.writerow(["DELIVERY RECORDS"])
+            writer.writerow(headers)
+            if rows:
+                for row in rows:
+                    writer.writerow([self._sanitize_csv_cell(cell) for cell in row])
+            else:
+                writer.writerow(["No delivery records found matching the selected filters."])
+            writer.writerow([])
+            writer.writerow(["EXPORT SUMMARY"])
+            writer.writerow(["Total Deliveries", len(deliveries)])
+            for status_key in ("pending", "assigned", "out_for_delivery", "delivered", "cancelled"):
+                count = sum(1 for d in deliveries if (d.status or "").lower() == status_key)
+                writer.writerow([status_key.replace("_", " ").title(), count])
+
+            bytes_output = BytesIO(str_output.getvalue().encode("utf-8-sig"))
             bytes_output.seek(0)
             return (
                 bytes_output,
-                "text/csv",
+                "text/csv; charset=utf-8",
                 "deliveries.csv",
             )
 
@@ -978,32 +1026,12 @@ class DeliveryService:
             try:
                 branding = DocumentSettingsService(self.db).resolve_branding(
                     tenant_id=tenant_id,
+                    store_id=store_id,
                 )
             except Exception:
                 branding = None
 
-            headers = [
-                "ID",
-                "Order Number",
-                "Status",
-                "Delivery Person",
-                "Tracking Number",
-                "Delivery Address",
-                "Delivered At",
-                "Created At",
-            ]
-            rows = []
-            for d in deliveries:
-                rows.append([
-                    d.id,
-                    d.order.order_number if d.order else "",
-                    d.status,
-                    d.delivery_person or "",
-                    d.tracking_number or "",
-                    (d.order.delivery_address or "") if d.order else "",
-                    d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else "",
-                    d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else "",
-                ])
+            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
 
             metadata = {
                 "Tenant ID": str(tenant_id),
@@ -1038,6 +1066,8 @@ class DeliveryService:
         tenant_id: int,
         is_active: bool | None = None,
     ) -> list[DeliveryMethod]:
+        if is_active is not None and not isinstance(is_active, bool):
+            raise AppException("is_active filter must be a boolean or None", status_code=422)
         return self.repo.list_methods(tenant_id, is_active=is_active)
 
     def get_method(
@@ -1112,15 +1142,6 @@ class DeliveryService:
 
         return self.repo.update_method(method)
 
-    def toggle_method(
-        self,
-        tenant_id: int,
-        method_id: int,
-    ) -> DeliveryMethod:
-        method = self.get_method(tenant_id, method_id)
-        method.is_active = not method.is_active
-        return self.repo.update_method(method)
-
     def delete_method(
         self,
         tenant_id: int,
@@ -1134,6 +1155,8 @@ class DeliveryService:
         tenant_id: int,
         is_active: bool | None = None,
     ) -> list[DeliveryZone]:
+        if is_active is not None and not isinstance(is_active, bool):
+            raise AppException("is_active filter must be a boolean or None", status_code=422)
         return self.repo.list_zones(tenant_id, is_active=is_active)
 
     def get_zone(
@@ -1268,7 +1291,7 @@ class DeliveryService:
     def create_partner(
         self,
         tenant_id: int,
-        data: DeliveryPartnerConnect,
+        data: DeliveryPartnerCreate,
     ) -> DeliveryPartner:
         existing = self.repo.get_partner_by_code(data.code, tenant_id)
         if existing:

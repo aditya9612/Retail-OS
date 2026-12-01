@@ -34,6 +34,7 @@ from app.models.user import User
 from app.models.coupon import Coupon
 from app.models.order import Order, OrderTracking
 from app.models.order_item import OrderItem
+from app.models.order_return import OrderReturn
 from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 from app.models.product import Product
 from app.models.product_batch import ProductBatch
@@ -670,6 +671,58 @@ class OrderService:
 
         return order
 
+    @staticmethod
+    def _validate_date_range(
+        date_from: Optional[datetime],
+        date_to: Optional[datetime],
+    ) -> None:
+        if date_from is not None and date_to is not None:
+            df_cmp = date_from.replace(tzinfo=None) if date_from.tzinfo is not None else date_from
+            dt_cmp = date_to.replace(tzinfo=None) if date_to.tzinfo is not None else date_to
+            if df_cmp > dt_cmp:
+                raise AppException("date_from cannot be greater than date_to", status_code=422)
+
+    def _validate_order_filters(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        status: Optional[str] = None,
+        order_type: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
+        if store_id is not None:
+            if isinstance(store_id, bool) or not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+            self._get_store(tenant_id, store_id)
+
+        from app.schemas.order import VALID_ORDER_STATUSES, VALID_ORDER_TYPES
+
+        normalized_status: Optional[str] = None
+        if status is not None:
+            s_clean = status.strip().lower()
+            allowed_list_statuses = set(VALID_ORDER_STATUSES) | {"completed"}
+            if not s_clean or s_clean not in allowed_list_statuses:
+                raise AppException(
+                    f"Invalid order status filter '{status}'",
+                    status_code=422,
+                )
+            normalized_status = s_clean
+
+        normalized_order_type: Optional[str] = None
+        if order_type is not None:
+            ot_clean = order_type.strip().lower()
+            allowed_order_types = set(VALID_ORDER_TYPES) | {"exchange"}
+            if not ot_clean or ot_clean not in allowed_order_types:
+                raise AppException(
+                    f"Invalid order_type filter '{order_type}'",
+                    status_code=422,
+                )
+            normalized_order_type = ot_clean
+
+        self._validate_date_range(date_from, date_to)
+        return normalized_status, normalized_order_type
+
     def list_orders(
         self,
         tenant_id: int,
@@ -694,11 +747,14 @@ class OrderService:
                 "Page size must be greater than 0"
             )
 
-        if store_id is not None:
-            self._get_store(
-                tenant_id,
-                store_id,
-            )
+        status, order_type = self._validate_order_filters(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            status=status,
+            order_type=order_type,
+            date_from=date_from,
+            date_to=date_to,
+        )
 
         skip = (
             page - 1
@@ -795,11 +851,15 @@ class OrderService:
             )
 
         if "status" in update_data:
-            raise AppException(
-                "Order status must be updated "
-                "using the order status endpoint"
-            )
+            requested_status = update_data["status"]
+            if requested_status is not None and requested_status != order.status:
+                raise AppException(
+                    "Order status must be updated using the order status endpoint",
+                    status_code=422,
+                )
+            del update_data["status"]
 
+        items_replaced = False
         if "items" in update_data and update_data["items"] is not None:
             if order.status != OrderStatus.DRAFT.value:
                 raise AppException("Line items can only be modified for draft orders")
@@ -826,11 +886,18 @@ class OrderService:
                         )
                         .first()
                     )
-                    if not variant or variant.product_id != product.id:
+                    if not variant:
+                        raise NotFoundException(f"ProductVariant {variant_id} not found")
+                    if variant.product_id != product.id:
                         raise AppException(f"ProductVariant {variant_id} does not belong to product {product.id}")
                 order.items.append(
                     self._calculate_item_totals(product, item_data, same_state=same_state)
                 )
+            order.subtotal = sum(
+                (item.unit_price * item.quantity - item.discount for item in order.items),
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01"))
+            items_replaced = True
             del update_data["items"]
 
         if "customer_id" in update_data:
@@ -911,6 +978,13 @@ class OrderService:
                         update_data["discount_amount"],
                     )
                 )
+
+        elif items_replaced and order.coupon_code:
+            self._validate_coupon(
+                tenant_id=tenant_id,
+                coupon_code=order.coupon_code,
+                order_amount=order.subtotal,
+            )
 
         if "delivery_address" in update_data and "delivery_pincode" not in update_data:
             import re
@@ -1230,9 +1304,15 @@ class OrderService:
             },
             OrderStatus.SHIPPED.value: {
                 OrderStatus.DELIVERED.value,
+                OrderStatus.PARTIALLY_RETURNED.value,
                 OrderStatus.RETURNED.value,
             },
             OrderStatus.DELIVERED.value: {
+                OrderStatus.PARTIALLY_RETURNED.value,
+                OrderStatus.RETURNED.value,
+                OrderStatus.REFUNDED.value,
+            },
+            OrderStatus.PARTIALLY_RETURNED.value: {
                 OrderStatus.RETURNED.value,
                 OrderStatus.REFUNDED.value,
             },
@@ -1720,6 +1800,15 @@ class OrderService:
             self.db.rollback()
             raise
 
+    _REVENUE_ORDER_STATUSES = {
+        OrderStatus.CONFIRMED.value,
+        OrderStatus.PROCESSING.value,
+        OrderStatus.SHIPPED.value,
+        OrderStatus.DELIVERED.value,
+        OrderStatus.PARTIALLY_RETURNED.value,
+        "completed",
+    }
+
     def get_order_stats(
         self,
         tenant_id: int,
@@ -1727,7 +1816,28 @@ class OrderService:
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
     ) -> dict:
-        query = self.db.query(Order).filter(Order.tenant_id == tenant_id)
+        if store_id is not None:
+            if isinstance(store_id, bool) or not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+            store = (
+                self.db.query(Store.id)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store:
+                raise NotFoundException(f"Store with ID {store_id} not found")
+
+        self._validate_date_range(date_from, date_to)
+
+        status_expr = func.lower(func.trim(func.coalesce(Order.status, "")))
+        query = (
+            self.db.query(
+                status_expr.label("status_key"),
+                func.count(Order.id).label("order_count"),
+                func.coalesce(func.sum(Order.total_amount), Decimal("0.00")).label("revenue_sum"),
+            )
+            .filter(Order.tenant_id == tenant_id)
+        )
         if store_id is not None:
             query = query.filter(Order.store_id == store_id)
         if date_from is not None:
@@ -1735,28 +1845,111 @@ class OrderService:
         if date_to is not None:
             query = query.filter(Order.created_at <= date_to)
 
-        orders = query.all()
-        total_orders = len(orders)
-        draft_orders = sum(1 for o in orders if o.status == OrderStatus.DRAFT.value)
-        confirmed_orders = sum(1 for o in orders if o.status == OrderStatus.CONFIRMED.value)
-        completed_orders = sum(1 for o in orders if o.status in (OrderStatus.DELIVERED.value, "completed"))
-        cancelled_orders = sum(1 for o in orders if o.status == OrderStatus.CANCELLED.value)
+        grouped_rows = query.group_by(status_expr).all()
 
-        revenue_orders = [o for o in orders if o.status not in (OrderStatus.CANCELLED.value, OrderStatus.DRAFT.value)]
-        total_revenue = sum((o.total_amount for o in revenue_orders), Decimal("0.00")).quantize(Decimal("0.01"))
+        counts_by_status: dict[str, int] = {}
+        revenue_order_count = 0
+        total_revenue = Decimal("0.00")
+
+        for status_key, count_val, rev_val in grouped_rows:
+            norm_key = (status_key or "").strip().lower()
+            count_int = int(count_val or 0)
+            counts_by_status[norm_key] = counts_by_status.get(norm_key, 0) + count_int
+            if norm_key in self._REVENUE_ORDER_STATUSES:
+                revenue_order_count += count_int
+                total_revenue += Decimal(str(rev_val or 0))
+
+        total_revenue = total_revenue.quantize(Decimal("0.01"))
         avg_order_value = (
-            (total_revenue / Decimal(len(revenue_orders))).quantize(Decimal("0.01"))
-            if revenue_orders
+            (total_revenue / Decimal(revenue_order_count)).quantize(Decimal("0.01"))
+            if revenue_order_count > 0
             else Decimal("0.00")
+        )
+
+        draft_orders = counts_by_status.get(OrderStatus.DRAFT.value, 0)
+        pending_orders = counts_by_status.get(OrderStatus.PENDING.value, 0)
+        confirmed_orders = counts_by_status.get(OrderStatus.CONFIRMED.value, 0)
+        processing_orders = counts_by_status.get(OrderStatus.PROCESSING.value, 0)
+        shipped_orders = counts_by_status.get(OrderStatus.SHIPPED.value, 0)
+        completed_orders = (
+            counts_by_status.get(OrderStatus.DELIVERED.value, 0)
+            + counts_by_status.get("completed", 0)
+        )
+        cancelled_orders = counts_by_status.get(OrderStatus.CANCELLED.value, 0)
+        partially_returned_orders = counts_by_status.get(OrderStatus.PARTIALLY_RETURNED.value, 0)
+        returned_orders = counts_by_status.get(OrderStatus.RETURNED.value, 0)
+        refunded_orders = counts_by_status.get(OrderStatus.REFUNDED.value, 0)
+
+        # Deduct completed refunds for partially_returned orders so total_revenue reflects net retained sales
+        if partially_returned_orders > 0:
+            refund_query = (
+                self.db.query(func.coalesce(func.sum(OrderReturn.refund_amount), Decimal("0.00")))
+                .join(Order, Order.id == OrderReturn.order_id)
+                .filter(
+                    OrderReturn.tenant_id == tenant_id,
+                    Order.tenant_id == tenant_id,
+                    OrderReturn.status == "completed",
+                    status_expr == OrderStatus.PARTIALLY_RETURNED.value,
+                )
+            )
+            if store_id is not None:
+                refund_query = refund_query.filter(Order.store_id == store_id)
+            if date_from is not None:
+                refund_query = refund_query.filter(Order.created_at >= date_from)
+            if date_to is not None:
+                refund_query = refund_query.filter(Order.created_at <= date_to)
+            partial_refund_sum = Decimal(str(refund_query.scalar() or 0))
+            total_revenue = max(Decimal("0.00"), total_revenue - partial_refund_sum).quantize(Decimal("0.01"))
+            avg_order_value = (
+                (total_revenue / Decimal(revenue_order_count)).quantize(Decimal("0.01"))
+                if revenue_order_count > 0
+                else Decimal("0.00")
+            )
+
+        known_statuses = {
+            OrderStatus.DRAFT.value,
+            OrderStatus.PENDING.value,
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+            OrderStatus.SHIPPED.value,
+            OrderStatus.DELIVERED.value,
+            "completed",
+            OrderStatus.CANCELLED.value,
+            OrderStatus.PARTIALLY_RETURNED.value,
+            OrderStatus.RETURNED.value,
+            OrderStatus.REFUNDED.value,
+        }
+        other_orders = sum(
+            cnt for key, cnt in counts_by_status.items() if key not in known_statuses
+        )
+        total_orders = (
+            draft_orders
+            + pending_orders
+            + confirmed_orders
+            + processing_orders
+            + shipped_orders
+            + completed_orders
+            + cancelled_orders
+            + partially_returned_orders
+            + returned_orders
+            + refunded_orders
+            + other_orders
         )
 
         return {
             "total_orders": total_orders,
             "total_revenue": total_revenue,
             "draft_orders": draft_orders,
+            "pending_orders": pending_orders,
             "confirmed_orders": confirmed_orders,
+            "processing_orders": processing_orders,
+            "shipped_orders": shipped_orders,
             "completed_orders": completed_orders,
             "cancelled_orders": cancelled_orders,
+            "partially_returned_orders": partially_returned_orders,
+            "returned_orders": returned_orders,
+            "refunded_orders": refunded_orders,
+            "other_orders": other_orders,
             "average_order_value": avg_order_value,
         }
 
@@ -2230,6 +2423,18 @@ class OrderService:
 
         raise AppException(f"Unsupported delivery mode: '{mode_val}'")
 
+    @staticmethod
+    def _sanitize_csv_cell(value: Any) -> Any:
+        """Neutralize CSV formula injection and strip null bytes."""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            cleaned = value.replace("\x00", "")
+            if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r") and cleaned != "-":
+                return f"'{cleaned}"
+            return cleaned
+        return value
+
     def export_orders(
         self,
         tenant_id: int,
@@ -2240,6 +2445,26 @@ class OrderService:
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
     ) -> tuple[BytesIO, str, str]:
+        if not isinstance(format, str):
+            raise AppException("Export format must be a string", status_code=422)
+        f_clean = format.strip().lower()
+        if not f_clean:
+            raise AppException("Export format cannot be empty or whitespace", status_code=422)
+        if f_clean not in {"excel", "csv"}:
+            raise AppException(
+                f"Unsupported export format: '{format}'. Supported formats are: excel, csv",
+                status_code=422,
+            )
+
+        status, order_type = self._validate_order_filters(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            status=status,
+            order_type=order_type,
+            date_from=date_from,
+            date_to=date_to,
+        )
+
         orders = self.repo.list_orders(
             tenant_id=tenant_id,
             store_id=store_id,
@@ -2251,10 +2476,20 @@ class OrderService:
             limit=10000,
         )
 
+        store_ids = {o.store_id for o in orders if o.store_id is not None}
+        store_names: dict[int, str] = {}
+        if store_ids:
+            store_rows = (
+                self.db.query(Store.id, Store.name)
+                .filter(Store.tenant_id == tenant_id, Store.id.in_(store_ids))
+                .all()
+            )
+            store_names = {sid: sname for sid, sname in store_rows if sname}
+
         headers = [
             "Order ID",
             "Order Number",
-            "Store ID",
+            "Store Name",
             "Order Type",
             "Status",
             "Payment Status",
@@ -2272,20 +2507,20 @@ class OrderService:
             rows.append([
                 o.id,
                 o.order_number,
-                o.store_id,
+                store_names.get(o.store_id) or "-",
                 o.order_type,
                 o.status,
                 o.payment_status,
-                o.payment_method or "",
+                o.payment_method or "-",
                 len(o.items),
                 float(o.subtotal),
                 float(o.discount_amount),
                 float(o.tax_amount),
                 float(o.total_amount),
-                o.created_at.strftime("%Y-%m-%d %H:%M:%S") if o.created_at else "",
+                o.created_at.strftime("%Y-%m-%d %H:%M:%S") if o.created_at else "-",
             ])
 
-        if format == "excel":
+        if f_clean == "excel":
             output = ExcelExportService().export_to_stream(
                 sheet_title="Orders",
                 headers=headers,
@@ -2296,21 +2531,20 @@ class OrderService:
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 "orders.xlsx",
             )
-        elif format == "csv":
-            import csv
-            from io import StringIO
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow(headers)
-            writer.writerows(rows)
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
-            bytes_output.seek(0)
-            return (
-                bytes_output,
-                "text/csv",
-                "orders.csv",
-            )
-        else:
-            raise AppException("Unsupported export format", status_code=400)
+
+        import csv
+        from io import StringIO
+        str_output = StringIO()
+        writer = csv.writer(str_output)
+        writer.writerow(headers)
+        for row in rows:
+            writer.writerow([self._sanitize_csv_cell(cell) for cell in row])
+        bytes_output = BytesIO(str_output.getvalue().encode("utf-8-sig"))
+        bytes_output.seek(0)
+        return (
+            bytes_output,
+            "text/csv; charset=utf-8",
+            "orders.csv",
+        )
 
 from app.services.customer_service import CustomerService

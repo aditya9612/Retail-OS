@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 from app.core.exceptions import AppException
@@ -48,17 +48,8 @@ def _build_filtered_customers_query(
 
     if segment:
         seg_lower = segment.strip().lower()
-        if seg_lower == "vip":
-            query = query.filter(Customer.total_spend > 50000)
-        elif seg_lower == "active":
-            query = query.filter(func.lower(Customer.status) == "active")
-        elif seg_lower == "inactive":
-            query = query.filter(func.lower(Customer.status) == "inactive")
-        elif seg_lower == "new":
-            last_30_days = datetime.utcnow() - timedelta(days=30)
-            query = query.filter(Customer.created_at >= last_30_days)
-        elif seg_lower == "regular":
-            query = query.filter(func.lower(Customer.segment) == "regular")
+        if seg_lower in ("new", "regular", "vip", "inactive"):
+            query = query.filter(func.lower(Customer.segment) == seg_lower)
 
     return query.order_by(Customer.id.desc())
 
