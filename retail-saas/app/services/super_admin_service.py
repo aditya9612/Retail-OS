@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Union, Tuple, List, Dict, Any
 import math
 import re
@@ -262,25 +262,40 @@ class SuperAdminService:
         if not super_admin.is_active:
             raise UnauthorizedException("Super Admin account is disabled")
 
-        otp = "123456"
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        is_dev_or_test = getattr(settings, "APP_ENV", "production").lower() in {
+            "development",
+            "dev",
+            "testing",
+            "test",
+        }
+        if getattr(settings, "AUTH_FIXED_OTP_ENABLED", False) or is_dev_or_test:
+            otp = getattr(settings, "AUTH_FIXED_OTP", "123456")
+        else:
+            otp = f"{secrets.randbelow(1_000_000):06d}"
 
         stored = False
         try:
             from app.core.redis_client import get_redis
             r = get_redis()
             r.setex(f"sa:otp:{clean_id}", 300, otp)
+            r.setex(f"sa:otp:id:{super_admin.id}", 300, otp)
             stored = True
         except Exception:
             pass
 
         if not stored:
-            from datetime import timedelta
-            _IN_MEMORY_OTP_STORE[clean_id] = (otp, datetime.utcnow() + timedelta(seconds=300))
+            expires_at = datetime.utcnow() + timedelta(seconds=300)
+            _IN_MEMORY_OTP_STORE[clean_id] = (otp, expires_at)
+            _IN_MEMORY_OTP_STORE[f"id:{super_admin.id}"] = (otp, expires_at)
 
+        expose_dev_otp = is_dev_or_test and getattr(settings, "AUTH_EXPOSE_OTP_IN_DEVELOPMENT", True)
         return {
             "message": f"OTP sent successfully to {data.identifier}",
             "expires_in": 300,
-            "dev_otp": otp,
+            "dev_otp": otp if expose_dev_otp else None,
         }
 
     def verify_otp_and_login(
@@ -310,7 +325,7 @@ class SuperAdminService:
         if not super_admin.is_active:
             raise UnauthorizedException("Super Admin account is disabled")
 
-        if not self._verify_otp(clean_id, data.otp):
+        if not self._verify_otp(clean_id, data.otp, super_admin_id=super_admin.id):
             raise UnauthorizedException("Invalid or expired OTP")
 
         token_data = {
@@ -324,25 +339,42 @@ class SuperAdminService:
             "token_type": "bearer",
         }
 
-    def _verify_otp(self, clean_id: str, otp: str) -> bool:
+    def _verify_otp(
+        self,
+        clean_id: str,
+        otp: str,
+        super_admin_id: Optional[int] = None,
+    ) -> bool:
         clean_otp = str(otp).strip()
         otp_valid = False
+        candidate_keys = [clean_id]
+        if super_admin_id is not None:
+            candidate_keys.append(f"id:{super_admin_id}")
 
         try:
             from app.core.redis_client import get_redis
             r = get_redis()
-            val = r.get(f"sa:otp:{clean_id}")
-            if val and str(val).strip() == clean_otp:
-                otp_valid = True
-                r.delete(f"sa:otp:{clean_id}")
+            for key_suffix in candidate_keys:
+                val = r.get(f"sa:otp:{key_suffix}")
+                if val and str(val).strip() == clean_otp:
+                    otp_valid = True
+                    break
+            if otp_valid:
+                for key_suffix in candidate_keys:
+                    r.delete(f"sa:otp:{key_suffix}")
         except Exception:
             pass
 
-        if not otp_valid and clean_id in _IN_MEMORY_OTP_STORE:
-            stored_otp, expires = _IN_MEMORY_OTP_STORE[clean_id]
-            if datetime.utcnow() <= expires and str(stored_otp).strip() == clean_otp:
-                otp_valid = True
-                _IN_MEMORY_OTP_STORE.pop(clean_id, None)
+        if not otp_valid:
+            for key_suffix in candidate_keys:
+                if key_suffix in _IN_MEMORY_OTP_STORE:
+                    stored_otp, expires = _IN_MEMORY_OTP_STORE[key_suffix]
+                    if datetime.utcnow() <= expires and str(stored_otp).strip() == clean_otp:
+                        otp_valid = True
+                        break
+            if otp_valid:
+                for key_suffix in candidate_keys:
+                    _IN_MEMORY_OTP_STORE.pop(key_suffix, None)
 
         if not otp_valid:
             from app.core.config import get_settings
@@ -444,7 +476,7 @@ class SuperAdminService:
         if not super_admin.is_active:
             raise UnauthorizedException("Super Admin account is disabled")
 
-        if not self._verify_otp(clean_id, data.otp):
+        if not self._verify_otp(clean_id, data.otp, super_admin_id=super_admin.id):
             raise UnauthorizedException("Invalid or expired OTP")
 
         clean_pin = data.new_pin.strip()
@@ -2238,6 +2270,9 @@ class SuperAdminService:
             "subscription_cycle",
             "plan_upgrade",
             "manual_renewal",
+            "offline_payment",
+            "promotional",
+            "enterprise_deal",
         }
         if billing_reason:
             norm_reason = billing_reason.strip().lower()
@@ -2428,7 +2463,10 @@ class SuperAdminService:
             "store_id": user.store_id,
             "impersonated_by": current_super_admin.id,
         }
-        token = create_access_token(token_data)
+        token = create_access_token(
+            token_data,
+            expires_delta=timedelta(seconds=3600),
+        )
 
         try:
             AuditService(self.db).log(
@@ -2578,8 +2616,12 @@ class SuperAdminService:
 
         new_end = base_dt + timedelta(days=data.extension_days)
         sub.trial_end_date = new_end
+        sub.current_period_end = new_end
         sub.status = "trialing"
+        sub.cancel_at_period_end = False
+        sub.cancelled_at = None
 
+        tenant.current_subscription_id = sub.id
         tenant.subscription_status = "trial"
         tenant.subscription_end_date = new_end
 
@@ -2644,10 +2686,13 @@ class SuperAdminService:
             sub.current_period_start = now
             sub.current_period_end = end_date
             sub.unit_price = plan.price
+            sub.currency = plan.currency
             sub.billing_interval = plan.billing_interval
             sub.pending_plan_id = None
             sub.scheduled_plan_id = None
             sub.cancel_at_period_end = False
+            sub.cancelled_at = None
+            tenant.current_subscription_id = sub.id
 
         tenant.plan = plan.code
         tenant.subscription_status = "active"
@@ -2725,10 +2770,12 @@ class SuperAdminService:
         elif redis_component["status"] != "healthy" or db_component["status"] != "healthy":
             overall_status = "degraded"
 
+        from app.core.config import get_settings
+
         return {
             "status": overall_status,
             "timestamp": now,
-            "environment": "production",
+            "environment": get_settings().APP_ENV,
             "version": "1.0.0",
             "database": db_component,
             "redis": redis_component,
@@ -2789,13 +2836,29 @@ class SuperAdminService:
                 "expires_at": None,
                 "created_by_super_admin_id": None,
             }
+
+        expires_at = (
+            datetime.fromisoformat(raw["expires_at"])
+            if raw.get("expires_at") and isinstance(raw["expires_at"], str)
+            else raw.get("expires_at")
+        )
+        is_active = bool(raw.get("is_active", True))
+        if is_active and expires_at is not None:
+            expires_cmp = (
+                expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+                if expires_at.tzinfo is not None
+                else expires_at
+            )
+            if expires_cmp <= datetime.utcnow():
+                is_active = False
+
         return {
             "title": raw["title"],
             "message": raw["message"],
             "level": raw.get("level", "info"),
-            "is_active": raw.get("is_active", True),
+            "is_active": is_active,
             "created_at": datetime.fromisoformat(raw["created_at"]) if isinstance(raw["created_at"], str) else raw["created_at"],
-            "expires_at": datetime.fromisoformat(raw["expires_at"]) if raw.get("expires_at") and isinstance(raw["expires_at"], str) else raw.get("expires_at"),
+            "expires_at": expires_at,
             "created_by_super_admin_id": raw.get("created_by_super_admin_id"),
         }
 

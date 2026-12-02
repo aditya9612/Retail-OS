@@ -18,6 +18,35 @@ from app.utils.phone import normalize_phone_number
 
 
 
+def _validate_super_admin_full_name(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError("Full name cannot be empty")
+    if len(value) < 2:
+        raise ValueError("Full name must contain at least 2 characters")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z .'-]*", value):
+        raise ValueError(
+            "Full name can contain only letters, spaces, dots, apostrophes and hyphens"
+        )
+    return value
+
+
+def _validate_strong_password(value: str) -> str:
+    if value != value.strip():
+        raise ValueError("Password cannot start or end with whitespace")
+    if any(char.isspace() for char in value):
+        raise ValueError("Password cannot contain whitespace")
+    if not re.search(r"[A-Z]", value):
+        raise ValueError("Password must contain at least one uppercase letter")
+    if not re.search(r"[a-z]", value):
+        raise ValueError("Password must contain at least one lowercase letter")
+    if not re.search(r"\d", value):
+        raise ValueError("Password must contain at least one number")
+    if not re.search(r"[^A-Za-z0-9]", value):
+        raise ValueError("Password must contain at least one special character")
+    return value
+
+
 class SuperAdminRefreshToken(BaseModel):
     refresh_token: str = Field(..., min_length=1, description="Super Admin refresh token")
 
@@ -44,65 +73,12 @@ class SuperAdminCreate(BaseModel):
     @field_validator("full_name")
     @classmethod
     def validate_full_name(cls, value: str) -> str:
-        value = value.strip()
-
-        if not value:
-            raise ValueError(
-                "Full name cannot be empty"
-            )
-
-        if len(value) < 2:
-            raise ValueError(
-                "Full name must contain at least 2 characters"
-            )
-
-        if not re.fullmatch(
-            r"[A-Za-z][A-Za-z .'-]*",
-            value,
-        ):
-            raise ValueError(
-                "Full name can contain only letters, spaces, dots, apostrophes and hyphens"
-            )
-
-        return value
+        return _validate_super_admin_full_name(value)
 
     @field_validator("password")
     @classmethod
     def validate_password(cls, value: str) -> str:
-        if value != value.strip():
-            raise ValueError(
-                "Password cannot start or end with whitespace"
-            )
-
-        if any(char.isspace() for char in value):
-            raise ValueError(
-                "Password cannot contain whitespace"
-            )
-
-        if not re.search(r"[A-Z]", value):
-            raise ValueError(
-                "Password must contain at least one uppercase letter"
-            )
-
-        if not re.search(r"[a-z]", value):
-            raise ValueError(
-                "Password must contain at least one lowercase letter"
-            )
-
-        if not re.search(r"\d", value):
-            raise ValueError(
-                "Password must contain at least one number"
-            )
-
-        if not re.search(
-            r"[^A-Za-z0-9]",
-            value,
-        ):
-            raise ValueError(
-                "Password must contain at least one special character"
-            )
-
-        return value
+        return _validate_strong_password(value)
 
     @field_validator("phone")
     @classmethod
@@ -184,23 +160,7 @@ class SuperAdminUpdate(BaseModel):
     ) -> str | None:
         if value is None:
             return None
-
-        value = value.strip()
-
-        if not value:
-            raise ValueError(
-                "Full name cannot be empty"
-            )
-
-        if not re.fullmatch(
-            r"[A-Za-z][A-Za-z .'-]*",
-            value,
-        ):
-            raise ValueError(
-                "Full name can contain only letters, spaces, dots, apostrophes and hyphens"
-            )
-
-        return value
+        return _validate_super_admin_full_name(value)
 
     @field_validator("phone")
     @classmethod
@@ -246,60 +206,43 @@ class SuperAdminChangePassword(BaseModel):
         cls,
         value: str,
     ) -> str:
-        if value != value.strip():
-            raise ValueError(
-                "Password cannot start or end with whitespace"
-            )
-
-        if any(char.isspace() for char in value):
-            raise ValueError(
-                "Password cannot contain whitespace"
-            )
-
-        if not re.search(r"[A-Z]", value):
-            raise ValueError(
-                "Password must contain at least one uppercase letter"
-            )
-
-        if not re.search(r"[a-z]", value):
-            raise ValueError(
-                "Password must contain at least one lowercase letter"
-            )
-
-        if not re.search(r"\d", value):
-            raise ValueError(
-                "Password must contain at least one number"
-            )
-
-        if not re.search(
-            r"[^A-Za-z0-9]",
-            value,
-        ):
-            raise ValueError(
-                "Password must contain at least one special character"
-            )
-
-        return value
+        return _validate_strong_password(value)
 
 
 class SuperAdminProfileUpdate(BaseModel):
     full_name: Optional[str] = Field(None, min_length=2, max_length=255, description="Full name of Super Admin")
-    phone: Optional[str] = Field(None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$", description="10-digit Indian phone number (e.g. 9876543210)")
+    phone: Optional[str] = Field(None, min_length=10, max_length=15, description="10-digit Indian mobile number (accepts +91/91/0 prefix)")
     email: Optional[EmailStr] = Field(None, description="Email address")
     password: Optional[str] = Field(None, min_length=8, max_length=128, description="New password (min 8 chars, 1 uppercase, 1 lowercase, 1 digit, 1 special char)")
     pin: Optional[str] = Field(None, min_length=4, max_length=6, description="4 or 6 digit security PIN")
 
-    @field_validator("phone")
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _validate_super_admin_full_name(v)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: Optional[EmailStr]) -> Optional[str]:
+        if v is None:
+            return None
+        return validate_email_address(str(v), field_name="Super admin email", required=False)
+
+    @field_validator("phone", mode="before")
     @classmethod
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and v.strip():
-            clean = v.strip().replace(" ", "").replace("-", "")
-            if clean.startswith("+91"):
-                clean = clean[3:]
-            if not re.fullmatch(r"[6-9]\d{9}", clean):
-                raise ValueError("Phone must be a valid 10-digit Indian mobile number")
-            return clean
-        return v
+        if v is None:
+            return None
+        return normalize_phone_number(v)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _validate_strong_password(v)
 
     @field_validator("pin")
     @classmethod
@@ -994,9 +937,17 @@ class SuperAdminExtendTrialRequest(BaseModel):
 
 class SuperAdminOverridePlanRequest(BaseModel):
     plan_code: str = Field(..., min_length=1, max_length=50, description="Target SaaS plan code (e.g. pro, enterprise)")
-    billing_reason: str = Field(default="offline_payment", description="Billing reason (offline_payment, promotional, enterprise_deal)")
+    billing_reason: str = Field(default="offline_payment", min_length=1, max_length=30, description="Billing reason (offline_payment, promotional, enterprise_deal)")
     duration_months: int = Field(default=1, ge=1, le=36, description="Duration in months")
     notes: Optional[str] = Field(None, max_length=500, description="Internal notes / payment reference")
+
+    @field_validator("billing_reason")
+    @classmethod
+    def validate_billing_reason(cls, v: str) -> str:
+        clean = v.strip().lower()
+        if not clean:
+            raise ValueError("Billing reason cannot be empty")
+        return clean
 
 
 class SystemHealthComponent(BaseModel):
@@ -1020,6 +971,14 @@ class BroadcastAnnouncementRequest(BaseModel):
     level: str = Field(default="info", description="Severity level: info, warning, critical")
     is_active: bool = Field(default=True, description="Whether the banner is actively broadcasted")
     expires_at: Optional[datetime] = Field(None, description="Optional automatic expiration timestamp")
+
+    @field_validator("level")
+    @classmethod
+    def validate_level(cls, v: str) -> str:
+        clean = v.strip().lower()
+        if clean not in {"info", "warning", "critical"}:
+            raise ValueError("Announcement level must be one of: info, warning, critical")
+        return clean
 
 
 class BroadcastAnnouncementResponse(BaseModel):

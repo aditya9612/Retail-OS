@@ -11,6 +11,7 @@ from app.core.security import (
     create_super_admin_refresh_token,
     decode_token,
     get_current_super_admin,
+    is_token_blacklisted,
     super_admin_security_scheme,
 )
 from app.models.super_admin import SuperAdmin
@@ -112,6 +113,10 @@ def refresh_super_admin_token(
     db: Session = Depends(get_db),
 ):
     refresh_token = data.refresh_token
+    if is_token_blacklisted(refresh_token):
+        raise UnauthorizedException(
+            "Super Admin refresh token has been revoked"
+        )
     payload = decode_token(refresh_token)
 
     if payload.get("type") != "super_admin_refresh":
@@ -979,7 +984,7 @@ def list_invoices(
     page: int = Query(1, ge=1, description="Page number (1-indexed)"),
     page_size: int = Query(20, ge=1, le=100, description="Items per page (1-100)"),
     status: str | None = Query(None, description="Filter by invoice status (unpaid, paid, cancelled)"),
-    billing_reason: str | None = Query(None, description="Filter by billing reason (trial_conversion, subscription_cycle, plan_upgrade, manual_renewal)"),
+    billing_reason: str | None = Query(None, description="Filter by billing reason (trial_conversion, subscription_cycle, plan_upgrade, manual_renewal, offline_payment, promotional, enterprise_deal)"),
     tenant_id: int | None = Query(None, ge=1, description="Filter by tenant ID"),
     search: str | None = Query(None, description="Search by invoice number"),
     current_super_admin: SuperAdmin = Depends(get_current_super_admin),
