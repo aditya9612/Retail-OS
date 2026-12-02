@@ -4,6 +4,13 @@ from typing import Optional
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
+
 from app.models.customer import Customer
 from app.models.order import Order
 from app.models.order_item import OrderItem
@@ -227,6 +234,18 @@ class ReviewService:
         tenant_id: int,
         current_user: Optional[User] = None,
     ) -> Review:
+        if current_user is not None and (
+            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
+        ):
+            data.store_id = resolve_authorized_store_id(
+                self.db,
+                current_user,
+                data.store_id,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create review for another store",
+                not_found_msg="Store not found",
+            )
         # Validate Customer
         self._get_customer(
             data.customer_id,
@@ -303,6 +322,7 @@ class ReviewService:
         self,
         review_id: int,
         tenant_id: int,
+        current_user: Optional[User] = None,
     ) -> Review:
         if review_id <= 0:
             raise HTTPException(
@@ -321,6 +341,17 @@ class ReviewService:
                 detail="Review not found",
             )
 
+        if current_user is not None and (
+            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
+        ):
+            enforce_single_store_access(
+                self.db,
+                current_user,
+                review.store_id,
+                cross_store_msg="Access denied: review belongs to another store",
+                not_found_msg="Review not found",
+            )
+
         return review
 
     def list_reviews(
@@ -332,11 +363,21 @@ class ReviewService:
         status_filter: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        current_user: Optional[User] = None,
     ) -> ReviewListResponse:
         if rating is not None and (rating < 1 or rating > 5):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Rating must be between 1 and 5",
+            )
+        if current_user is not None and (
+            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
+        ):
+            store_id = resolve_effective_store_id(
+                self.db,
+                current_user,
+                store_id,
+                cross_store_msg="Access denied: cannot view reviews for another store",
             )
 
         page = max(1, page)
@@ -386,6 +427,8 @@ class ReviewService:
         rating: Optional[int] = None,
         page: int = 1,
         page_size: int = 20,
+        store_id: Optional[int] = None,
+        current_user: Optional[User] = None,
     ) -> ReviewListResponse:
         if product_id <= 0:
             raise HTTPException(
@@ -401,9 +444,11 @@ class ReviewService:
         return self.list_reviews(
             tenant_id=tenant_id,
             product_id=product_id,
+            store_id=store_id,
             rating=rating,
             page=page,
             page_size=page_size,
+            current_user=current_user,
         )
 
     def get_by_store(
@@ -413,6 +458,7 @@ class ReviewService:
         rating: Optional[int] = None,
         page: int = 1,
         page_size: int = 20,
+        current_user: Optional[User] = None,
     ) -> ReviewListResponse:
         if store_id <= 0:
             raise HTTPException(
@@ -431,6 +477,7 @@ class ReviewService:
             rating=rating,
             page=page,
             page_size=page_size,
+            current_user=current_user,
         )
 
     def get_summary(
@@ -438,6 +485,8 @@ class ReviewService:
         target_type: str,
         target_id: int,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        current_user: Optional[User] = None,
     ) -> ReviewSummaryResponse:
         if target_id <= 0:
             raise HTTPException(
@@ -449,12 +498,32 @@ class ReviewService:
 
         if target_type_clean == "product":
             self._get_product(target_id, tenant_id)
+            effective_store_id = store_id
+            if current_user is not None and (
+                current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
+            ):
+                effective_store_id = resolve_effective_store_id(
+                    self.db,
+                    current_user,
+                    store_id,
+                    cross_store_msg="Access denied: cannot view review summary for another store",
+                )
             res = self.repo.get_summary(
                 tenant_id=tenant_id,
                 product_id=target_id,
+                store_id=effective_store_id,
             )
         elif target_type_clean == "store":
             self._get_store(target_id, tenant_id)
+            if current_user is not None and (
+                current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
+            ):
+                resolve_effective_store_id(
+                    self.db,
+                    current_user,
+                    target_id,
+                    cross_store_msg="Access denied: cannot view review summary for another store",
+                )
             res = self.repo.get_summary(
                 tenant_id=tenant_id,
                 store_id=target_id,
@@ -483,6 +552,7 @@ class ReviewService:
         review = self.get_by_id(
             review_id,
             tenant_id,
+            current_user=current_user,
         )
 
         update_data = data.model_dump(
@@ -511,6 +581,7 @@ class ReviewService:
         review = self.get_by_id(
             review_id,
             tenant_id,
+            current_user=current_user,
         )
 
         self.repo.soft_delete(review)
@@ -525,6 +596,7 @@ class ReviewService:
         review = self.get_by_id(
             review_id,
             tenant_id,
+            current_user=current_user,
         )
 
         review.merchant_reply = data.merchant_reply
@@ -545,6 +617,7 @@ class ReviewService:
         review = self.get_by_id(
             review_id,
             tenant_id,
+            current_user=current_user,
         )
 
         review.status = data.status

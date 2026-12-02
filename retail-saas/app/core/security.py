@@ -13,9 +13,11 @@ from app.core.database import get_db
 from app.core.exceptions import AppException, ForbiddenException, NotFoundException, UnauthorizedException
 from app.core.redis_client import get_redis
 from app.core.tenant import (
+    get_request_store_id_ctx,
     set_current_store_id,
     set_current_tenant_id,
     set_current_user_id,
+    set_request_store_id_ctx,
 )
 from app.models.user import User
 
@@ -228,6 +230,28 @@ def blacklist_token(
         pass
 
 
+def parse_store_id_header(raw_value: Optional[str]) -> Optional[int]:
+    """Parse optional X-Store-Id request header into a positive integer or None."""
+    if raw_value is None:
+        return None
+    cleaned = str(raw_value).strip()
+    if not cleaned or cleaned.lower() in {"all", "null", "none", "undefined"}:
+        return None
+    try:
+        parsed = int(cleaned)
+    except (TypeError, ValueError) as exc:
+        raise AppException(
+            "Invalid X-Store-Id header: must be a positive integer",
+            status_code=422,
+        ) from exc
+    if parsed <= 0:
+        raise AppException(
+            "Invalid X-Store-Id header: must be a positive integer",
+            status_code=422,
+        )
+    return parsed
+
+
 def get_current_user(
     request: Request,
     credentials: Optional[
@@ -344,9 +368,13 @@ def get_current_user(
                 "Store account is disabled"
             )
 
+    header_store_id = parse_store_id_header(
+        request.headers.get("x-store-id") if request is not None else None
+    )
     set_current_user_id(user.id)
     set_current_tenant_id(user.tenant_id)
     set_current_store_id(user.store_id)
+    set_request_store_id_ctx(header_store_id)
 
     return user
 
@@ -539,12 +567,15 @@ def resolve_authorized_store_id(
     not_found_msg: Optional[str] = None,
     missing_store_is_forbidden: bool = True,
     allow_unscoped_if_tenant_wide: bool = False,
+    use_header_fallback: bool = True,
 ) -> Optional[int]:
     """
     Resolve and validate an effective store_id for an authenticated user.
+    - Explicit requested_store_id takes precedence, else optional X-Store-Id header.
     - Tenant-wide admins (admin, owner, superadmin, or '*' wildcard role) can access
       any active store in their tenant (and auto-resolve the main/first active store
-      when allow_tenant_default=True and no store_id was passed).
+      when allow_tenant_default=True and no store_id was passed, or None when
+      allow_unscoped_if_tenant_wide=True).
     - Non-admin branch staff must have user.store_id assigned and can only access
       their assigned store.
     """
@@ -553,17 +584,27 @@ def resolve_authorized_store_id(
     if not user or user.tenant_id is None:
         raise ForbiddenException("Access denied: tenant context required")
 
+    effective_requested = requested_store_id
+    if effective_requested is None and use_header_fallback:
+        effective_requested = get_request_store_id_ctx()
+
     tenant_wide = is_tenant_wide_authorized(user, db)
     if not tenant_wide:
         if user.store_id is None:
             if missing_store_is_forbidden:
                 raise ForbiddenException(missing_store_msg)
             raise AppException(missing_store_msg)
-        if requested_store_id is not None and requested_store_id != user.store_id:
+        if effective_requested is not None and effective_requested != user.store_id:
             raise ForbiddenException(cross_store_msg)
         return int(user.store_id)
 
-    effective_store_id = requested_store_id or user.store_id
+    if effective_requested is not None:
+        effective_store_id = effective_requested
+    elif allow_unscoped_if_tenant_wide and not allow_tenant_default:
+        return None
+    else:
+        effective_store_id = user.store_id
+
     if effective_store_id is None and allow_tenant_default:
         default_store = (
             db.query(Store)
@@ -589,6 +630,74 @@ def resolve_authorized_store_id(
         raise NotFoundException(not_found_msg or f"Store {effective_store_id} not found")
 
     return int(effective_store_id)
+
+
+def resolve_effective_store_id(
+    db: Session,
+    user: Optional[User],
+    requested_store_id: Optional[int] = None,
+    *,
+    require_active: bool = False,
+    missing_store_msg: str = "Access denied: user has no assigned store",
+    cross_store_msg: str = "Access denied: cannot access another store",
+    not_found_msg: Optional[str] = None,
+    use_header_fallback: bool = True,
+) -> Optional[int]:
+    """
+    Standardized helper for read/list/analytics endpoints:
+    - Branch staff -> forced to user.store_id (403 on foreign store_id or X-Store-Id).
+    - Tenant-wide admin -> None (All Stores) when omitted, or validated tenant Store ID.
+    """
+    return resolve_authorized_store_id(
+        db,
+        user,
+        requested_store_id,
+        allow_tenant_default=False,
+        allow_unscoped_if_tenant_wide=True,
+        require_active=require_active,
+        missing_store_msg=missing_store_msg,
+        cross_store_msg=cross_store_msg,
+        not_found_msg=not_found_msg,
+        use_header_fallback=use_header_fallback,
+    )
+
+
+def enforce_single_store_access(
+    db: Session,
+    user: Optional[User],
+    record_store_id: Optional[int],
+    *,
+    alt_record_store_id: Optional[int] = None,
+    active_store_id: Optional[int] = None,
+    cross_store_msg: str = "Access denied: cannot access record of another store",
+    not_found_msg: str = "Record not found",
+) -> None:
+    """
+    Enforce single-record store isolation for detail/update/delete routes:
+    - Non-admin branch staff can only access records belonging to user.store_id (403 otherwise).
+    - When an admin has an active global/query store filter, records from other stores
+      are hidden with 404 Not Found so no cross-store data leaks across pages.
+    """
+    if not user or user.tenant_id is None:
+        raise ForbiddenException("Access denied: tenant context required")
+
+    valid_ids = {sid for sid in (record_store_id, alt_record_store_id) if sid is not None}
+
+    if not is_tenant_wide_authorized(user, db):
+        if user.store_id is None:
+            raise ForbiddenException("Access denied: user has no assigned store")
+        if not valid_ids or int(user.store_id) not in valid_ids:
+            raise ForbiddenException(cross_store_msg)
+        return
+
+    scoped_store_id = resolve_effective_store_id(
+        db,
+        user,
+        active_store_id,
+        cross_store_msg=cross_store_msg,
+    )
+    if scoped_store_id is not None and scoped_store_id not in valid_ids:
+        raise NotFoundException(not_found_msg)
 
 
 def get_current_customer(
@@ -805,6 +914,7 @@ def get_authenticated_entity(
             raise UnauthorizedException("Customer account not found or inactive")
         if customer.tenant_id:
             set_current_tenant_id(customer.tenant_id)
+        set_request_store_id_ctx(None)
         return customer
     else:
         return get_current_user(request=request, credentials=credentials, db=db)

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import AppException
-from app.core.security import require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.delivery import (
     CODCollectRequest,
@@ -83,6 +83,7 @@ def create_delivery(
             delivery_slot=data.delivery_slot,
             estimated_delivery_time=data.estimated_delivery_time,
             dispatched_at=data.dispatched_at,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,
@@ -114,6 +115,12 @@ def list_deliveries(
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view deliveries for another store",
+    )
     service = DeliveryService(db)
     deliveries, total = service.list_deliveries(
         tenant_id=user.tenant_id,
@@ -127,9 +134,10 @@ def list_deliveries(
         date_from=date_from,
         date_to=date_to,
         search=search,
-        store_id=store_id,
+        store_id=effective_store_id,
+        user=user,
     )
-    stats = service.repo.get_stats(user.tenant_id, store_id=store_id)
+    stats = service.repo.get_stats(user.tenant_id, store_id=effective_store_id)
     counts = DeliveryCounts(
         total=stats["total_deliveries"],
         pending=stats["pending_deliveries"],
@@ -172,7 +180,7 @@ def get_delivery_stats(
     db: Session = Depends(get_db),
 ):
     try:
-        return DeliveryService(db).get_stats(tenant_id=user.tenant_id, store_id=store_id)
+        return DeliveryService(db).get_stats(tenant_id=user.tenant_id, store_id=store_id, user=user)
     except AppException as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -244,6 +252,7 @@ def export_deliveries(
             status=filter_status,
             format=export_format,
             store_id=store_id,
+            user=user,
         )
         return StreamingResponse(
             buffer,
@@ -280,6 +289,7 @@ def get_cod_reconciliation(
             date_from=date_from,
             date_to=date_to,
             store_id=store_id,
+            user=user,
         )
         return CODReconciliationResponse(
             success=True,
@@ -895,6 +905,7 @@ def get_delivery_label(
         label = DeliveryService(db).get_label(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
+            user=user,
         )
         return DeliveryLabelResponse(
             success=True,
@@ -924,6 +935,7 @@ def get_delivery_tracking(
         tracking_data = DeliveryService(db).get_tracking(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
+            user=user,
         )
         return DeliveryTrackingResponse(
             success=True,
@@ -953,6 +965,7 @@ def get_delivery_history(
         history = DeliveryService(db).get_history(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
+            user=user,
         )
         if not history:
             return DeliveryHistoryResponse(
@@ -991,6 +1004,7 @@ def get_delivery(
         delivery = DeliveryService(db).get_delivery(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,
@@ -1022,6 +1036,7 @@ def update_delivery_status(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
             status=data.status,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,
@@ -1053,6 +1068,7 @@ def cancel_delivery(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
             reason=data.reason,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,
@@ -1086,6 +1102,7 @@ def assign_delivery_partner(
             delivery_person=data.delivery_person,
             tracking_number=data.tracking_number,
             partner_id=data.partner_id,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,
@@ -1117,6 +1134,7 @@ def update_delivery_address(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
             delivery_address=data.delivery_address,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,
@@ -1177,6 +1195,7 @@ def get_thermal_delivery_label(
             image_bytes = service.get_thermal_label_image(
                 tenant_id=user.tenant_id,
                 delivery_id=delivery_id,
+                user=user,
             )
             return Response(
                 content=image_bytes,
@@ -1184,7 +1203,7 @@ def get_thermal_delivery_label(
                 headers={"Content-Disposition": "inline"},
             )
 
-        delivery = service.get_delivery(user.tenant_id, delivery_id)
+        delivery = service.get_delivery(user.tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order and delivery.order_id:
             from app.models.order import Order
@@ -1205,6 +1224,7 @@ def get_thermal_delivery_label(
             text_payload = service.get_thermal_label_text(
                 tenant_id=user.tenant_id,
                 delivery_id=delivery_id,
+                user=user,
             )
             return Response(
                 content=text_payload.encode("utf-8"),
@@ -1220,6 +1240,7 @@ def get_thermal_delivery_label(
             pdf_bytes = service.get_thermal_label_pdf(
                 tenant_id=user.tenant_id,
                 delivery_id=delivery_id,
+                user=user,
             )
             filename = f"shipping_label_{order_number}.pdf"
             return Response(
@@ -1232,6 +1253,7 @@ def get_thermal_delivery_label(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
             auto_print=(mode == ThermalLabelMode.view),
+            user=user,
         )
 
         if mode == ThermalLabelMode.json:
@@ -1274,6 +1296,7 @@ def record_failed_delivery_attempt(
             reason=data.reason,
             remarks=data.remarks,
             reschedule_date=data.reschedule_date,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,
@@ -1304,6 +1327,7 @@ def collect_delivery_cod(
             tenant_id=user.tenant_id,
             delivery_id=delivery_id,
             amount_collected=amount,
+            user=user,
         )
         return SingleDeliveryResponse(
             success=True,

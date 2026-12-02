@@ -5,8 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.exceptions import ForbiddenException
-from app.core.security import is_tenant_wide_authorized, require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.dashboard import (
     DashboardOverviewResponse,
@@ -22,18 +21,16 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
 
 def _resolve_effective_store_id(
+    db: Session,
     user: User,
     store_id: Optional[int],
 ) -> Optional[int]:
-    if user.store_id is not None and not is_tenant_wide_authorized(user):
-        if store_id is not None and store_id != user.store_id:
-            raise ForbiddenException(
-                "Store staff are not authorized to access other stores' dashboard data"
-            )
-
-        return user.store_id
-
-    return store_id
+    return resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Store staff are not authorized to access other stores' dashboard data",
+    )
 
 
 @router.get(
@@ -56,6 +53,7 @@ def dashboard(
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -87,6 +85,7 @@ def dashboard_overview(
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -118,6 +117,7 @@ def revenue_vs_cost(
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -155,6 +155,7 @@ def top_products(
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -188,6 +189,7 @@ def recent_transactions(
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )

@@ -6,6 +6,7 @@ from sqlalchemy import case, distinct, func
 from sqlalchemy.orm import Session
 
 from app.core.security import is_tenant_wide_authorized
+from app.core.tenant import get_request_store_id_ctx
 from app.models.invoice import Invoice
 from app.models.inventory import Inventory
 from app.models.order import Order
@@ -76,16 +77,22 @@ class MultiStoreAnalyticsService:
             return [assigned_store]
 
         # Tenant Owner / Admin path
-        if store_ids is not None:
-            if not store_ids:
+        effective_store_ids = store_ids
+        if effective_store_ids is None:
+            ctx_store_id = get_request_store_id_ctx()
+            if ctx_store_id is not None:
+                effective_store_ids = [ctx_store_id]
+
+        if effective_store_ids is not None:
+            if not effective_store_ids:
                 return []
-            for sid in store_ids:
+            for sid in effective_store_ids:
                 if sid not in tenant_store_map:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Store not found: {sid}",
                     )
-            return [tenant_store_map[sid] for sid in store_ids]
+            return [tenant_store_map[sid] for sid in effective_store_ids]
 
         # Default to all active stores
         return [s for s in all_tenant_stores if s.is_active is True]

@@ -4,7 +4,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.ai import (
     AIChatQueryRequest,
@@ -37,7 +37,14 @@ def reorder_prediction(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
-    return AIService(db).reorder_prediction(user.tenant_id, store_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
+    return AIService(db).reorder_prediction(user.tenant_id, effective_store_id)
 
 
 @router.get(
@@ -53,7 +60,14 @@ def demand_forecast(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
-    return AIService(db).demand_forecast(user.tenant_id, product_id, days=days, store_id=store_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
+    return AIService(db).demand_forecast(user.tenant_id, product_id, days=days, store_id=effective_store_id)
 
 
 @router.get(
@@ -72,8 +86,15 @@ def best_sellers(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
     return AIService(db).best_selling_products(
-        user.tenant_id, limit, store_id=store_id, period=period, sort_by=sort_by
+        user.tenant_id, limit, store_id=effective_store_id, period=period, sort_by=sort_by
     )
 
 
@@ -85,10 +106,20 @@ def best_sellers(
 )
 def customer_patterns(
     customer_id: int,
+    store_id: Optional[int] = Query(None, gt=0, description="Filter customer patterns by store ID"),
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
-    return AIService(db).customer_purchase_patterns(user.tenant_id, customer_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
+    return AIService(db).customer_purchase_patterns(
+        user.tenant_id, customer_id, store_id=effective_store_id
+    )
 
 
 @router.get(
@@ -99,10 +130,20 @@ def customer_patterns(
 )
 def offer_recommendations(
     customer_id: int,
+    store_id: Optional[int] = Query(None, gt=0, description="Filter offer recommendations by store ID"),
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
-    return AIService(db).smart_offer_recommendations(user.tenant_id, customer_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
+    return AIService(db).smart_offer_recommendations(
+        user.tenant_id, customer_id, store_id=effective_store_id
+    )
 
 
 @router.get(
@@ -118,7 +159,16 @@ def frequently_bought_together(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
-    return AIService(db).frequently_bought_together(user.tenant_id, product_id, limit=limit, store_id=store_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
+    return AIService(db).frequently_bought_together(
+        user.tenant_id, product_id, limit=limit, store_id=effective_store_id
+    )
 
 
 @router.get(
@@ -134,8 +184,15 @@ def customer_churn_risk(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
     return AIService(db).customer_churn_risk(
-        user.tenant_id, inactive_days=inactive_days, limit=limit, store_id=store_id
+        user.tenant_id, inactive_days=inactive_days, limit=limit, store_id=effective_store_id
     )
 
 
@@ -153,8 +210,15 @@ def slow_moving_stock(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
     return AIService(db).slow_moving_stock(
-        user.tenant_id, days=days, threshold_sales=threshold_sales, store_id=store_id, limit=limit
+        user.tenant_id, days=days, threshold_sales=threshold_sales, store_id=effective_store_id, limit=limit
     )
 
 
@@ -174,7 +238,13 @@ def chat_query(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = user.store_id if user.store_id is not None else payload.store_id
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        payload.store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
     return AIService(db).chat_query(user.tenant_id, payload.query, store_id=effective_store_id)
 
 
@@ -200,7 +270,13 @@ def voice_query(
     user: User = Depends(require_permission("ai:read")),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = user.store_id if user.store_id is not None else payload.store_id
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        payload.store_id,
+        cross_store_msg="Access denied to requested store",
+        not_found_msg="Store not found",
+    )
     return AIService(db).voice_query(
         tenant_id=user.tenant_id,
         query_str=payload.query,

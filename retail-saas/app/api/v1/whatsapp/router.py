@@ -5,7 +5,12 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Res
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.customer import Customer
 from app.models.invoice import Invoice
 from app.models.user import User
@@ -53,19 +58,27 @@ router = APIRouter(prefix="/whatsapp", tags=["whatsapp"])
     description="Retrieves the Meta WhatsApp Cloud API credentials and automations for the current organization.",
 )
 def get_whatsapp_settings(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID"),
     user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
-    setting = (
-        db.query(WhatsAppSetting)
-        .filter(WhatsAppSetting.tenant_id == user.tenant_id, WhatsAppSetting.store_id.is_(None))
-        .first()
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view WhatsApp settings for another store",
     )
+    query = db.query(WhatsAppSetting).filter(WhatsAppSetting.tenant_id == user.tenant_id)
+    setting = None
+    if effective_store_id is not None:
+        setting = query.filter(WhatsAppSetting.store_id == effective_store_id).first()
+    if not setting:
+        setting = query.filter(WhatsAppSetting.store_id.is_(None)).first()
 
     if not setting:
         setting = WhatsAppSetting(
             tenant_id=user.tenant_id,
-            store_id=None,
+            store_id=effective_store_id,
             is_enabled=True,
             auto_send_invoice=True,
             auto_send_order_confirm=True,
@@ -93,19 +106,29 @@ def get_whatsapp_settings(
 )
 def update_whatsapp_settings(
     payload: WhatsAppSettingUpdate,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID"),
     user: User = Depends(require_permission("whatsapp:update")),
     db: Session = Depends(get_db),
 ):
-    setting = (
-        db.query(WhatsAppSetting)
-        .filter(WhatsAppSetting.tenant_id == user.tenant_id, WhatsAppSetting.store_id.is_(None))
-        .first()
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        store_id,
+        allow_unscoped_if_tenant_wide=True,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot update WhatsApp settings for another store",
+        not_found_msg="Store not found",
     )
+    query = db.query(WhatsAppSetting).filter(WhatsAppSetting.tenant_id == user.tenant_id)
+    if effective_store_id is not None:
+        setting = query.filter(WhatsAppSetting.store_id == effective_store_id).first()
+    else:
+        setting = query.filter(WhatsAppSetting.store_id.is_(None)).first()
 
     if not setting:
         setting = WhatsAppSetting(
             tenant_id=user.tenant_id,
-            store_id=None,
+            store_id=effective_store_id,
         )
         db.add(setting)
 
@@ -134,10 +157,17 @@ def update_whatsapp_settings(
 )
 def test_whatsapp_connection(
     payload: WhatsAppTestRequest,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID"),
     user: User = Depends(require_permission("whatsapp:create", "whatsapp:send")),
     db: Session = Depends(get_db),
 ):
-    service = WhatsAppService(db=db, tenant_id=user.tenant_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot test WhatsApp connection for another store",
+    )
+    service = WhatsAppService(db=db, tenant_id=user.tenant_id, store_id=effective_store_id)
     if not service.is_configured:
         raise HTTPException(
             status_code=400,
@@ -180,6 +210,13 @@ def send_invoice_via_whatsapp(
     )
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
+    enforce_single_store_access(
+        db,
+        user,
+        invoice.store_id,
+        cross_store_msg="Access denied: invoice belongs to another store",
+        not_found_msg="Invoice not found",
+    )
 
     recipient_phone = payload.recipient_phone if payload else None
     custom_note = payload.custom_message if payload else None
@@ -235,6 +272,15 @@ def ocr_grocery_list(
     user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        payload.store_id,
+        allow_unscoped_if_tenant_wide=True,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot run OCR grocery order for another store",
+        not_found_msg="Store not found",
+    )
     service = WhatsAppOrderingService(db=db)
     result = service.process_grocery_image_order(
         image_base64=payload.image_base64,
@@ -242,7 +288,7 @@ def ocr_grocery_list(
         from_phone=payload.recipient_phone,
         sender_name=payload.sender_name,
         auto_create_order=payload.auto_create_order,
-        store_id=payload.store_id or user.store_id,
+        store_id=effective_store_id,
         tenant_id=user.tenant_id,
     )
     return result
@@ -262,6 +308,15 @@ async def ocr_grocery_list_upload(
     user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        store_id,
+        allow_unscoped_if_tenant_wide=True,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot upload OCR grocery list for another store",
+        not_found_msg="Store not found",
+    )
     file_bytes = await file.read()
     b64_str = base64.b64encode(file_bytes).decode("ascii")
     mime = file.content_type or "image/jpeg"
@@ -272,7 +327,7 @@ async def ocr_grocery_list_upload(
         mime_type=mime,
         from_phone=recipient_phone,
         auto_create_order=auto_create_order,
-        store_id=store_id or user.store_id,
+        store_id=effective_store_id,
         tenant_id=user.tenant_id,
     )
     return result
@@ -297,13 +352,22 @@ def conversational_order(
     user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        payload.store_id,
+        allow_unscoped_if_tenant_wide=True,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot run conversational order for another store",
+        not_found_msg="Store not found",
+    )
     service = WhatsAppOrderingService(db=db)
     result = service.process_inbound_message(
         from_phone=payload.phone,
         message_body=payload.message,
         sender_name=payload.sender_name,
         tenant_id=user.tenant_id,
-        store_id=payload.store_id or user.store_id,
+        store_id=effective_store_id,
     )
     return WhatsAppChatOrderResponse(
         status=result.get("status", "success"),
@@ -332,7 +396,13 @@ def list_pending_khata_customers(
     user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
-    service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=store_id or user.store_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view pending Khata customers for another store",
+    )
+    service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=effective_store_id)
     return service.get_pending_khata_customers(min_balance=min_balance)
 
 
@@ -344,10 +414,17 @@ def list_pending_khata_customers(
 def send_khata_reminder_endpoint(
     customer_id: int,
     payload: Optional[KhataReminderRequest] = None,
+    store_id: Optional[int] = Query(default=None),
     user: User = Depends(require_permission("whatsapp:send")),
     db: Session = Depends(get_db),
 ):
-    service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=user.store_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot send Khata reminder for another store",
+    )
+    service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=effective_store_id)
     custom_note = payload.custom_note if payload else None
     return service.send_khata_reminder(customer_id=customer_id, custom_note=custom_note)
 
@@ -363,7 +440,12 @@ def broadcast_khata_reminders_endpoint(
     db: Session = Depends(get_db),
 ):
     min_bal = payload.min_balance if payload else 100.0
-    st_id = (payload.store_id if payload else None) or user.store_id
+    st_id = resolve_effective_store_id(
+        db,
+        user,
+        payload.store_id if payload else None,
+        cross_store_msg="Access denied: cannot broadcast Khata reminders for another store",
+    )
 
     task = broadcast_khata_reminders_task.delay(
         tenant_id=user.tenant_id,
@@ -384,10 +466,17 @@ def broadcast_khata_reminders_endpoint(
 )
 def process_khata_reply_endpoint(
     payload: KhataProcessReplyRequest,
+    store_id: Optional[int] = Query(default=None),
     user: User = Depends(require_permission("whatsapp:create")),
     db: Session = Depends(get_db),
 ):
-    service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=user.store_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot process Khata reply for another store",
+    )
+    service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=effective_store_id)
     return service.process_customer_khata_reply(
         customer_id=payload.customer_id,
         reply_text=payload.reply_message,
@@ -403,12 +492,21 @@ def process_khata_reply_endpoint(
 def list_khata_followups(
     status: Optional[str] = Query(default=None, description="Filter: reminder_sent, promised, paid, disputed"),
     customer_id: Optional[int] = Query(default=None),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter followups by store ID"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view Khata followups for another store",
+    )
     query = db.query(KhataFollowup).filter(KhataFollowup.tenant_id == user.tenant_id)
+    if effective_store_id is not None:
+        query = query.filter(KhataFollowup.store_id == effective_store_id)
     if status:
         query = query.filter(KhataFollowup.status == status.lower())
     if customer_id:
@@ -463,12 +561,21 @@ def list_whatsapp_logs(
     phone: Optional[str] = Query(default=None, description="Filter by recipient phone number"),
     date_from: Optional[datetime] = Query(default=None),
     date_to: Optional[datetime] = Query(default=None),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter logs by store ID"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     user: User = Depends(require_permission("whatsapp:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view WhatsApp logs for another store",
+    )
     query = db.query(WhatsAppLog).filter(WhatsAppLog.tenant_id == user.tenant_id)
+    if effective_store_id is not None:
+        query = query.filter(WhatsAppLog.store_id == effective_store_id)
 
     if status:
         query = query.filter(WhatsAppLog.status == status.lower())

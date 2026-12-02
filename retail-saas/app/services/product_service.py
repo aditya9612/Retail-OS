@@ -430,6 +430,8 @@ class ProductService:
         max_price: Optional[Decimal] = None,
         sort_by: Optional[str] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> list[Product]:
         if page <= 0:
             raise ConflictException(
@@ -443,7 +445,7 @@ class ProductService:
 
         skip = (page - 1) * page_size
 
-        return self.repo.list_products(
+        items = self.repo.list_products(
             tenant_id,
             skip,
             page_size,
@@ -455,7 +457,10 @@ class ProductService:
             max_price=max_price,
             sort_by=sort_by,
             search=search,
+            store_id=store_id,
+            in_store_only=in_store_only,
         )
+        return [self._enrich_product_metadata(p, tenant_id, store_id=store_id) for p in items]
 
     def search_products_with_counts(
         self,
@@ -502,6 +507,8 @@ class ProductService:
         max_price: Optional[Decimal] = None,
         sort_by: Optional[str] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
         if page <= 0:
@@ -522,7 +529,10 @@ class ProductService:
             max_price=max_price,
             sort_by=sort_by,
             search=search,
+            store_id=store_id,
+            in_store_only=in_store_only,
         )
+        items = [self._enrich_product_metadata(p, tenant_id, store_id=store_id) for p in items]
         return {
             "success": True,
             "message": "Products retrieved successfully" if items else "No products found",
@@ -939,44 +949,57 @@ class ProductService:
     def list_expiring_soon(
         self,
         tenant_id: int,
-        store_id: int,
+        store_id: Optional[int] = None,
         days: int = 30,
     ) -> list[Product]:
-        if store_id <= 0:
-            raise ConflictException(
-                "Store ID must be greater than 0"
-            )
-
         if days <= 0 or days > 365:
             raise ConflictException(
                 "Days must be between 1 and 365"
             )
 
-        store = (
-            self.db.query(Store)
-            .filter(
-                Store.id == store_id,
-                Store.tenant_id == tenant_id,
-                Store.is_active.is_(True),
+        target_store_id = store_id
+        if target_store_id is not None:
+            if target_store_id <= 0:
+                raise ConflictException(
+                    "Store ID must be greater than 0"
+                )
+            store = (
+                self.db.query(Store)
+                .filter(
+                    Store.id == target_store_id,
+                    Store.tenant_id == tenant_id,
+                    Store.is_active.is_(True),
+                )
+                .first()
             )
-            .first()
-        )
-
-        if not store:
-            raise NotFoundException(
-                "Store not found"
+            if not store:
+                raise NotFoundException(
+                    "Store not found"
+                )
+        else:
+            store = (
+                self.db.query(Store)
+                .filter(
+                    Store.tenant_id == tenant_id,
+                    Store.is_active.is_(True),
+                )
+                .order_by(Store.is_main.desc(), Store.id.asc())
+                .first()
             )
+            if not store:
+                return []
+            target_store_id = store.id
 
         return self.repo.list_expiring_soon(
             tenant_id,
-            store_id,
+            target_store_id,
             days,
         )
 
     def list_expiring_soon_with_counts(
         self,
         tenant_id: int,
-        store_id: int,
+        store_id: Optional[int] = None,
         days: int = 30,
     ) -> dict:
         items = self.list_expiring_soon(tenant_id, store_id, days)
@@ -1226,6 +1249,9 @@ class ProductService:
                 else:
                     conditions.append(Product.hsn_code.ilike(f"%{q}%"))
                 query = query.filter(or_(*conditions))
+
+        if store_id is not None:
+            query = query.filter(self.repo._store_product_scope_filter(tenant_id, store_id))
 
         products = query.order_by(Product.name.asc()).all()
 

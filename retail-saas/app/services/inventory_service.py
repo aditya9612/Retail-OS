@@ -921,12 +921,14 @@ class InventoryService:
     def expiry_inventory(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
     ):
-        inventories = (
-            self.db.query(Inventory)
-            .filter(Inventory.tenant_id == tenant_id)
-            .all()
-        )
+        if store_id is not None:
+            self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
+        query = self.db.query(Inventory).filter(Inventory.tenant_id == tenant_id)
+        if store_id is not None:
+            query = query.filter(Inventory.store_id == store_id)
+        inventories = query.all()
         today = date.today()
         def _is_expired(inv):
             exp = inv.expiry_date
@@ -1227,24 +1229,22 @@ class InventoryService:
         self,
         tenant_id: int,
         product_id: int,
+        store_id: Optional[int] = None,
     ) -> dict:
         product = self._get_product(tenant_id, product_id)
 
-        stores = (
-            self.db.query(Store)
-            .filter(Store.tenant_id == tenant_id)
-            .order_by(Store.name.asc())
-            .all()
-        )
+        store_query = self.db.query(Store).filter(Store.tenant_id == tenant_id)
+        if store_id is not None:
+            store_query = store_query.filter(Store.id == store_id)
+        stores = store_query.order_by(Store.name.asc()).all()
 
-        inventories = (
-            self.db.query(Inventory)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Inventory.product_id == product_id,
-            )
-            .all()
+        inv_query = self.db.query(Inventory).filter(
+            Inventory.tenant_id == tenant_id,
+            Inventory.product_id == product_id,
         )
+        if store_id is not None:
+            inv_query = inv_query.filter(Inventory.store_id == store_id)
+        inventories = inv_query.all()
         inv_map = {inv.store_id: inv for inv in inventories}
 
         store_positions = []

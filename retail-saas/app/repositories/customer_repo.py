@@ -11,6 +11,17 @@ from app.models.order import Order
 from app.utils.pagination import paginate_query
 
 
+def _store_customer_ids_subquery(db: Session, tenant_id: int, store_id: int):
+    return (
+        db.query(Order.customer_id)
+        .filter(
+            Order.tenant_id == tenant_id,
+            Order.store_id == store_id,
+            Order.customer_id.isnot(None),
+        )
+    )
+
+
 def _build_filtered_customers_query(
     db: Session,
     tenant_id: int,
@@ -19,8 +30,11 @@ def _build_filtered_customers_query(
     segment: Optional[str] = None,
     status: Optional[str] = None,
     search: Optional[str] = None,
+    store_id: Optional[int] = None,
 ):
     query = db.query(Customer).filter(Customer.tenant_id == tenant_id)
+    if store_id is not None:
+        query = query.filter(Customer.id.in_(_store_customer_ids_subquery(db, tenant_id, store_id)))
 
     if status:
         query = query.filter(func.lower(Customer.status) == status.strip().lower())
@@ -64,6 +78,7 @@ def get_filtered_customers(
     search: Optional[str] = None,
     page: Optional[int] = None,
     page_size: Optional[int] = None,
+    store_id: Optional[int] = None,
 ):
     query = _build_filtered_customers_query(
         db=db,
@@ -73,6 +88,7 @@ def get_filtered_customers(
         segment=segment,
         status=status,
         search=search,
+        store_id=store_id,
     )
 
     if page is not None or page_size is not None:
@@ -84,21 +100,24 @@ def get_filtered_customers(
     return query.all()
 
 
-def get_customer_counts(db: Session, tenant_id: int) -> dict[str, int]:
-    """Return tenant-level customer status and segment counts in one query."""
-    row = (
-        db.query(
-            func.count(Customer.id).label("total"),
-            func.count(case((Customer.status == "active", 1))).label("active"),
-            func.count(case((Customer.status == "inactive", 1))).label("inactive"),
-            func.count(case((Customer.status == "blocked", 1))).label("blocked"),
-            func.count(case(((Customer.segment == "new") & (Customer.total_spend <= 50000), 1))).label("new"),
-            func.count(case(((Customer.segment == "regular") & (Customer.total_spend <= 50000), 1))).label("regular"),
-            func.count(case((or_(Customer.segment == "vip", Customer.total_spend > 50000), 1))).label("vip"),
-        )
-        .filter(Customer.tenant_id == tenant_id)
-        .one()
-    )
+def get_customer_counts(
+    db: Session,
+    tenant_id: int,
+    store_id: Optional[int] = None,
+) -> dict[str, int]:
+    """Return tenant-level (or store-scoped) customer status and segment counts in one query."""
+    query = db.query(
+        func.count(Customer.id).label("total"),
+        func.count(case((Customer.status == "active", 1))).label("active"),
+        func.count(case((Customer.status == "inactive", 1))).label("inactive"),
+        func.count(case((Customer.status == "blocked", 1))).label("blocked"),
+        func.count(case(((Customer.segment == "new") & (Customer.total_spend <= 50000), 1))).label("new"),
+        func.count(case(((Customer.segment == "regular") & (Customer.total_spend <= 50000), 1))).label("regular"),
+        func.count(case((or_(Customer.segment == "vip", Customer.total_spend > 50000), 1))).label("vip"),
+    ).filter(Customer.tenant_id == tenant_id)
+    if store_id is not None:
+        query = query.filter(Customer.id.in_(_store_customer_ids_subquery(db, tenant_id, store_id)))
+    row = query.one()
     return {
         "total": int(row.total or 0),
         "active": int(row.active or 0),
@@ -120,6 +139,7 @@ def get_filtered_customers_with_counts(
     search: Optional[str] = None,
     page: Optional[int] = None,
     page_size: Optional[int] = None,
+    store_id: Optional[int] = None,
 ):
     query = _build_filtered_customers_query(
         db=db,
@@ -129,11 +149,12 @@ def get_filtered_customers_with_counts(
         segment=segment,
         status=status,
         search=search,
+        store_id=store_id,
     )
     items, total, eff_page, eff_size, total_pages = paginate_query(
         query, page=page, page_size=page_size
     )
-    counts = get_customer_counts(db, tenant_id)
+    counts = get_customer_counts(db, tenant_id, store_id=store_id)
     return items, total, eff_page, eff_size, total_pages, counts
 
 
@@ -161,25 +182,25 @@ def delete_customer(db: Session, tenant_id: int, customer_id: int):
     return customer
 
 
-def get_customer_stats(db: Session, tenant_id: int):
-    counts = get_customer_counts(db, tenant_id)
+def get_customer_stats(db: Session, tenant_id: int, store_id: Optional[int] = None):
+    counts = get_customer_counts(db, tenant_id, store_id=store_id)
     now = datetime.utcnow()
     start_of_month = datetime(now.year, now.month, 1)
 
-    new_this_month = (
-        db.query(func.count(Customer.id))
-        .filter(
-            Customer.tenant_id == tenant_id,
-            Customer.created_at >= start_of_month,
-        )
-        .scalar()
-    ) or 0
+    new_q = db.query(func.count(Customer.id)).filter(
+        Customer.tenant_id == tenant_id,
+        Customer.created_at >= start_of_month,
+    )
+    if store_id is not None:
+        new_q = new_q.filter(Customer.id.in_(_store_customer_ids_subquery(db, tenant_id, store_id)))
+    new_this_month = new_q.scalar() or 0
 
-    total_revenue = (
-        db.query(func.coalesce(func.sum(Order.total_amount), 0))
-        .filter(Order.tenant_id == tenant_id)
-        .scalar()
-    ) or 0
+    rev_q = db.query(func.coalesce(func.sum(Order.total_amount), 0)).filter(
+        Order.tenant_id == tenant_id
+    )
+    if store_id is not None:
+        rev_q = rev_q.filter(Order.store_id == store_id)
+    total_revenue = rev_q.scalar() or 0
 
     return {
         "total_customers": counts["total"],
@@ -194,10 +215,17 @@ def get_customer_stats(db: Session, tenant_id: int):
     }
 
 
-def get_customers_for_export(db: Session, tenant_id: int, status="all"):
+def get_customers_for_export(
+    db: Session,
+    tenant_id: int,
+    status="all",
+    store_id: Optional[int] = None,
+):
     query = db.query(Customer).filter(
         Customer.tenant_id == tenant_id
     )
+    if store_id is not None:
+        query = query.filter(Customer.id.in_(_store_customer_ids_subquery(db, tenant_id, store_id)))
 
     if status and status != "all":
         query = query.filter(Customer.status == status)

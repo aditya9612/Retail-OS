@@ -17,7 +17,12 @@ from app.core.exceptions import (
     NotFoundException,
     ConflictException,
 )
-from app.core.security import is_tenant_wide_authorized
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.customer import (
     Customer,
     CustomerFeedback,
@@ -454,11 +459,15 @@ class OrderService:
         if not user:
             raise ForbiddenException("Access denied: user context required")
 
-        if not is_tenant_wide_authorized(user, self.db):
-            if user.store_id is None:
-                raise ForbiddenException("Access denied: user has no assigned store")
-            if data.store_id != user.store_id:
-                raise ForbiddenException("Access denied: cannot create order for another store")
+        data.store_id = resolve_authorized_store_id(
+            self.db,
+            user,
+            data.store_id,
+            allow_tenant_default=False,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot create order for another store",
+            not_found_msg="Store not found",
+        )
 
         self._get_store(
             tenant_id,
@@ -657,6 +666,7 @@ class OrderService:
         self,
         tenant_id: int,
         order_id: int,
+        user: Optional[User] = None,
     ) -> Order:
 
         order = self.repo.get_by_id(
@@ -667,6 +677,15 @@ class OrderService:
         if not order:
             raise NotFoundException(
                 "Order not found"
+            )
+
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                order.store_id,
+                cross_store_msg="Access denied: order belongs to another store",
+                not_found_msg="Order not found",
             )
 
         return order
@@ -826,11 +845,13 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         data: OrderUpdate,
+        user: Optional[User] = None,
     ) -> Order:
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         if order.status not in (
@@ -1029,11 +1050,13 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         commit: bool = True,
+        user: Optional[User] = None,
     ) -> Order:
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         if order.status != OrderStatus.DRAFT.value:
@@ -1181,11 +1204,13 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         restore_stock: bool = False,
+        user: Optional[User] = None,
     ) -> Order:
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         if order.status not in (
@@ -1274,11 +1299,13 @@ class OrderService:
         order_id: int,
         status: str,
         remarks: str | None = None,
+        user: Optional[User] = None,
     ):
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         current_status = order.status
@@ -1385,11 +1412,13 @@ class OrderService:
         self,
         tenant_id: int,
         order_id: int,
+        user: Optional[User] = None,
     ):
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         return (
@@ -1408,6 +1437,8 @@ class OrderService:
         self,
         tenant_id: int,
         customer_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[User] = None,
     ):
 
         self._get_customer(
@@ -1415,12 +1446,25 @@ class OrderService:
             customer_id,
         )
 
-        orders = (
-            self.db.query(Order)
-            .filter(
-                Order.tenant_id == tenant_id,
-                Order.customer_id == customer_id,
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view customer history for another store",
             )
+            if user is not None
+            else store_id
+        )
+
+        orders_query = self.db.query(Order).filter(
+            Order.tenant_id == tenant_id,
+            Order.customer_id == customer_id,
+        )
+        if effective_store_id is not None:
+            orders_query = orders_query.filter(Order.store_id == effective_store_id)
+        orders = (
+            orders_query
             .order_by(
                 Order.created_at.desc()
             )
@@ -1448,8 +1492,9 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         items: list[OrderItemCreate],
+        user: Optional[User] = None,
     ) -> Order:
-        order = self.get_order(tenant_id, order_id)
+        order = self.get_order(tenant_id, order_id, user=user)
         if order.status != OrderStatus.DRAFT.value:
             raise AppException("Line items can only be added to draft orders")
 
@@ -1518,11 +1563,15 @@ class OrderService:
         if not user:
             raise ForbiddenException("Access denied: user context required")
 
-        if not is_tenant_wide_authorized(user, self.db):
-            if user.store_id is None:
-                raise ForbiddenException("Access denied: user has no assigned store")
-            if data.store_id != user.store_id:
-                raise ForbiddenException("Access denied: cannot create order for another store")
+        data.store_id = resolve_authorized_store_id(
+            self.db,
+            user,
+            data.store_id,
+            allow_tenant_default=False,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot create order for another store",
+            not_found_msg="Store not found",
+        )
 
         store = self._get_store(tenant_id, data.store_id)
         if data.customer_id is not None:
@@ -1957,8 +2006,9 @@ class OrderService:
         self,
         tenant_id: int,
         order_id: int,
+        user: Optional[User] = None,
     ) -> dict:
-        order = self.get_order(tenant_id, order_id)
+        order = self.get_order(tenant_id, order_id, user=user)
         store = self.db.query(Store).filter(Store.id == order.store_id, Store.tenant_id == tenant_id).first()
         store_name = store.name if store else "Retail Store"
         store_code = store.code if store else None
@@ -2348,7 +2398,7 @@ class OrderService:
         mode: Any = "preview",
         user: Optional[User] = None,
     ) -> Response:
-        data = self.get_order_receipt(tenant_id, order_id)
+        data = self.get_order_receipt(tenant_id, order_id, user=user)
         mode_val = str(getattr(mode, "value", mode) or "preview").lower().strip()
         ord_num = data.get("order_number", f"ORD-{order_id}")
 

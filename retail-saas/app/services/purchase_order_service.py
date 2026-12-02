@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
+from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.purchase_order import (
     PurchaseOrder,
     PurchaseOrderItem,
@@ -102,7 +103,30 @@ class PurchaseOrderService:
         tenant_id: int,
         data: PurchaseOrderCreate,
         user_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrder:
+        if user is not None:
+            resolved_wh_store = None
+            if data.store_id is None and data.warehouse_id is not None:
+                wh = (
+                    self.db.query(Warehouse)
+                    .filter(Warehouse.id == data.warehouse_id, Warehouse.tenant_id == tenant_id)
+                    .first()
+                )
+                resolved_wh_store = wh.store_id if wh else None
+            effective_store = resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id if data.store_id is not None else resolved_wh_store,
+                allow_tenant_default=False,
+                require_active=True,
+                allow_unscoped_if_tenant_wide=(data.warehouse_id is not None),
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create purchase order for another store",
+                not_found_msg="Store not found",
+            )
+            if data.store_id is None and resolved_wh_store is None:
+                data.store_id = effective_store
         supplier = (
             self.db.query(Supplier)
             .filter(
@@ -305,7 +329,15 @@ class PurchaseOrderService:
         to_date: Optional[date] = None,
         delivery_from_date: Optional[date] = None,
         delivery_to_date: Optional[date] = None,
+        user=None,
     ) -> list[PurchaseOrder]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase orders for another store",
+            )
         skip = (page - 1) * page_size
 
         return self.repo.list_purchase_orders(
@@ -337,8 +369,16 @@ class PurchaseOrderService:
         to_date: Optional[date] = None,
         delivery_from_date: Optional[date] = None,
         delivery_to_date: Optional[date] = None,
+        user=None,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase orders for another store",
+            )
         items = self.list_purchase_orders(
             tenant_id=tenant_id,
             page=page,
@@ -389,7 +429,15 @@ class PurchaseOrderService:
         to_date: Optional[date] = None,
         delivery_from_date: Optional[date] = None,
         delivery_to_date: Optional[date] = None,
+        user=None,
     ) -> int:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase orders for another store",
+            )
         return self.repo.count_purchase_orders(
             tenant_id=tenant_id,
             status=status,
@@ -447,6 +495,7 @@ class PurchaseOrderService:
         self,
         tenant_id: int,
         purchase_order_id: int,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.repo.get_by_id(
             purchase_order_id,
@@ -458,6 +507,18 @@ class PurchaseOrderService:
                 "Purchase Order not found"
             )
 
+        if user is not None:
+            po_store_id = purchase_order.store_id or (
+                purchase_order.warehouse.store_id if getattr(purchase_order, "warehouse", None) else None
+            )
+            enforce_single_store_access(
+                self.db,
+                user,
+                po_store_id,
+                cross_store_msg="Access denied: purchase order belongs to another store",
+                not_found_msg="Purchase Order not found",
+            )
+
         return self._enrich_po_received_batches(purchase_order)
 
     def update_purchase_order(
@@ -465,11 +526,24 @@ class PurchaseOrderService:
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderUpdate,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
+        if user is not None and data.store_id is not None:
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id,
+                allow_tenant_default=False,
+                require_active=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot move purchase order to another store",
+                not_found_msg="Store not found",
+            )
 
         if purchase_order.status != "draft":
             raise ConflictException(
@@ -634,10 +708,12 @@ class PurchaseOrderService:
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderReceive,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         if purchase_order.status == "received":
@@ -783,10 +859,12 @@ class PurchaseOrderService:
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderStatusUpdate,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         current_status = purchase_order.status
@@ -861,10 +939,12 @@ class PurchaseOrderService:
         purchase_order_id: int,
         data: PurchaseOrderApproveRequest,
         user_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         if purchase_order.status != "draft":
@@ -887,10 +967,12 @@ class PurchaseOrderService:
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderCancelRequest,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         if purchase_order.status in ("received", "partially_received"):
@@ -927,10 +1009,12 @@ class PurchaseOrderService:
         self,
         tenant_id: int,
         purchase_order_id: int,
+        user=None,
     ) -> dict:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         if purchase_order.status in ("received", "partially_received"):
@@ -978,7 +1062,15 @@ class PurchaseOrderService:
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrderStatsResponse:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase order stats for another store",
+            )
         q = (
             self.db.query(PurchaseOrder)
             .filter(
@@ -1030,9 +1122,10 @@ class PurchaseOrderService:
         self,
         tenant_id: int,
         purchase_order_id: int,
+        user=None,
     ) -> list:
         # Verify PO exists
-        self.get_purchase_order(tenant_id, purchase_order_id)
+        self.get_purchase_order(tenant_id, purchase_order_id, user=user)
 
         grns = (
             self.db.query(GRN)
@@ -1054,7 +1147,15 @@ class PurchaseOrderService:
         warehouse_id: Optional[int] = None,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        user=None,
     ) -> str:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export purchase orders for another store",
+            )
         orders = self.repo.list_purchase_orders(
             tenant_id=tenant_id,
             skip=0,
@@ -1131,12 +1232,12 @@ class PurchaseOrderService:
             return cleaned
         return value
 
-    def _validate_exportable_po(self, tenant_id: int, purchase_order_id: int) -> PurchaseOrder:
+    def _validate_exportable_po(self, tenant_id: int, purchase_order_id: int, user=None) -> PurchaseOrder:
         """Validate PO ID, tenant ownership, order number, and line-item integrity prior to export."""
         if not isinstance(purchase_order_id, int) or purchase_order_id <= 0:
             raise BadRequestException("Purchase order ID must be a positive integer")
 
-        po = self.get_purchase_order(tenant_id, purchase_order_id)
+        po = self.get_purchase_order(tenant_id, purchase_order_id, user=user)
 
         if not po.order_number or not str(po.order_number).strip():
             raise BadRequestException("Purchase order is missing an order number and cannot be exported")
@@ -1159,11 +1260,11 @@ class PurchaseOrderService:
 
         return po
 
-    def generate_pdf(self, tenant_id: int, purchase_order_id: int) -> bytes:
+    def generate_pdf(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
 
-        po = self._validate_exportable_po(tenant_id, purchase_order_id)
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
         supplier = po.supplier
         store_id = po.store_id
 
@@ -1211,12 +1312,12 @@ class PurchaseOrderService:
         renderer = DocumentRenderer()
         return renderer.render("purchase_order", data, branding)
 
-    def generate_excel(self, tenant_id: int, purchase_order_id: int) -> bytes:
+    def generate_excel(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
 
-        po = self._validate_exportable_po(tenant_id, purchase_order_id)
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
         supplier_name = po.supplier.name if po.supplier else "N/A"
         destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
         status_text = (po.status or "draft").upper()
@@ -1470,8 +1571,8 @@ class PurchaseOrderService:
         wb.save(stream)
         return stream.getvalue()
 
-    def generate_single_csv(self, tenant_id: int, purchase_order_id: int) -> bytes:
-        po = self._validate_exportable_po(tenant_id, purchase_order_id)
+    def generate_single_csv(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
         supplier_name = po.supplier.name if po.supplier else "N/A"
         destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
 

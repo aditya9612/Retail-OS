@@ -4,8 +4,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.exceptions import ForbiddenException
-from app.core.security import is_tenant_wide_authorized, require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.analytics import (
     CustomerAnalyticsResponse,
@@ -21,11 +20,12 @@ router = APIRouter(prefix="/analytics", tags=["analytics"])
 
 
 def _resolve_effective_store_id(user: User, store_id: Optional[int], db: Session) -> Optional[int]:
-    if user.store_id is not None and not is_tenant_wide_authorized(user, db):
-        if store_id is not None and store_id != user.store_id:
-            raise ForbiddenException("Store staff are not authorized to access other stores' analytics data")
-        return user.store_id
-    return store_id
+    return resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Store staff are not authorized to access other stores' analytics data",
+    )
 
 
 @router.get(

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.exceptions import ForbiddenException, NotFoundException
-from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission, resolve_authorized_store_id
+from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.store import Store
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
@@ -171,22 +171,12 @@ def list_invoices(
             detail="date_from must be earlier than or equal to date_to",
         )
 
-    effective_store_id = store_id
-    if user.store_id is not None and not is_tenant_wide_authorized(user, db):
-        if store_id is not None and store_id != user.store_id:
-            raise ForbiddenException("Access denied: store staff cannot query other stores' invoices")
-        effective_store_id = user.store_id
-    elif store_id is not None:
-        store = (
-            db.query(Store)
-            .filter(
-                Store.id == store_id,
-                Store.tenant_id == user.tenant_id,
-            )
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store {store_id} not found")
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: store staff cannot query other stores' invoices",
+    )
 
     return BillingService(db).list_invoices_with_counts(
         tenant_id=user.tenant_id,

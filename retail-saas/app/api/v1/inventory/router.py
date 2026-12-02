@@ -1,10 +1,19 @@
 from typing import Literal, Optional, Union
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, require_operational_write, require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    get_current_user,
+    is_tenant_wide_authorized,
+    require_operational_write,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
+from app.core.tenant import get_request_store_id_ctx
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.inventory import (
@@ -55,9 +64,15 @@ def list_inventory(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view inventory for another store",
+    )
     return InventoryService(db).list_inventory_with_counts(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
         product_id=product_id,
         category_id=category_id,
         supplier_id=supplier_id,
@@ -77,20 +92,37 @@ def get_near_expiry(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view near-expiry inventory for another store",
+    )
     return InventoryService(db).get_near_expiry_inventory(
         tenant_id=user.tenant_id,
         days=days,
-        store_id=store_id,
+        store_id=effective_store_id,
     )
 
 
 @router.get("/low-stock", response_model=LowStockResponse)
 def low_stock(
-    store_id: int = Query(..., gt=0, description="Store ID must be positive"),
+    store_id: Optional[int] = Query(None, gt=0, description="Store ID must be positive"),
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
-    return InventoryService(db).get_low_stock(user.tenant_id, store_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view low stock for another store",
+    )
+    if effective_store_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail="store_id query parameter or X-Store-Id header is required",
+        )
+    return InventoryService(db).get_low_stock(user.tenant_id, effective_store_id)
 
 
 @router.post("/stock-in", response_model=StockInResponse, status_code=201, dependencies=[Depends(require_operational_write)])
@@ -99,6 +131,14 @@ def stock_in(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
+    data.store_id = resolve_authorized_store_id(
+        db,
+        user,
+        data.store_id,
+        allow_tenant_default=False,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot perform stock-in for another store",
+    )
     return InventoryService(db).stock_in(user.tenant_id, data)
 
 
@@ -108,6 +148,14 @@ def stock_out(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
+    data.store_id = resolve_authorized_store_id(
+        db,
+        user,
+        data.store_id,
+        allow_tenant_default=False,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot perform stock-out for another store",
+    )
     return InventoryService(db).stock_out(user.tenant_id, data)
 
 
@@ -117,6 +165,23 @@ def transfer_stock(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
+    if not is_tenant_wide_authorized(user, db):
+        resolve_authorized_store_id(
+            db,
+            user,
+            data.from_store_id,
+            allow_tenant_default=False,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot transfer stock out from another store",
+        )
+    elif get_request_store_id_ctx() is not None:
+        enforce_single_store_access(
+            db,
+            user,
+            data.from_store_id,
+            alt_record_store_id=data.to_store_id,
+            cross_store_msg="Access denied: transfer does not involve the selected store",
+        )
     return InventoryService(db).transfer_stock(user.tenant_id, data)
 
 
@@ -126,6 +191,14 @@ def bulk_adjust_inventory(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
+    data.store_id = resolve_authorized_store_id(
+        db,
+        user,
+        data.store_id,
+        allow_tenant_default=False,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot adjust inventory for another store",
+    )
     return InventoryService(db).bulk_adjust_inventory(
         tenant_id=user.tenant_id,
         data=data,
@@ -138,9 +211,15 @@ def inventory_valuation_breakdown(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view inventory valuation for another store",
+    )
     return InventoryService(db).get_valuation_breakdown(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
     )
 
 
@@ -150,25 +229,39 @@ def inventory_valuation(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view inventory valuation for another store",
+    )
     return InventoryService(db).inventory_valuation(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
     )
 
 
 @router.get("/expiry", response_model=Union[list[InventoryResponse], ExpiryEmptyResponse])
 def expiry_inventory(
+    store_id: Optional[int] = Query(None, gt=0, description="Optional Store ID filter"),
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view expired inventory for another store",
+    )
     return InventoryService(db).expiry_inventory(
         user.tenant_id,
+        store_id=effective_store_id,
     )
 
 
 @router.get("/movements", response_model=Union[list[StockMovementResponse], StockMovementEmptyResponse])
 def list_movements(
-    store_id: int = Query(..., gt=0, description="Store ID must be positive"),
+    store_id: Optional[int] = Query(None, gt=0, description="Store ID must be positive"),
     product_id: Optional[int] = Query(None, gt=0, description="Optional Product ID filter"),
     movement_type: Optional[str] = Query(None, description="Optional movement type filter"),
     page: Optional[int] = Query(None, ge=1, description="Page number"),
@@ -176,9 +269,20 @@ def list_movements(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view inventory movements for another store",
+    )
+    if effective_store_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail="store_id query parameter or X-Store-Id header is required",
+        )
     return InventoryService(db).list_movements(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
         product_id=product_id,
         movement_type=movement_type,
         page=page,
@@ -192,6 +296,14 @@ def adjust_inventory(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
+    data.store_id = resolve_authorized_store_id(
+        db,
+        user,
+        data.store_id,
+        allow_tenant_default=False,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot adjust inventory for another store",
+    )
     return InventoryService(db).adjust_inventory(
         user.tenant_id,
         data,
@@ -204,9 +316,15 @@ def inventory_dashboard(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view inventory dashboard for another store",
+    )
     return InventoryService(db).get_dashboard(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
     )
 
 
@@ -216,9 +334,16 @@ def get_product_multi_store_stock(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        None,
+        cross_store_msg="Access denied: cannot view other stores' availability",
+    )
     return InventoryService(db).get_product_availability_across_stores(
         tenant_id=user.tenant_id,
         product_id=product_id,
+        store_id=effective_store_id,
     )
 
 
@@ -229,9 +354,15 @@ def get_inventory(
     user: User = Depends(require_permission("inventory:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view inventory for another store",
+    )
     return InventoryService(db).get_inventory_by_product(
         tenant_id=user.tenant_id,
         product_id=product_id,
-        store_id=store_id,
+        store_id=effective_store_id,
     )
 

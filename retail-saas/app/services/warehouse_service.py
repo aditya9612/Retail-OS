@@ -39,7 +39,35 @@ class WarehouseService:
         self,
         tenant_id: int,
         data: WarehouseCreate,
+        user=None,
     ) -> Warehouse:
+        if user is not None:
+            from app.core.security import is_tenant_wide_authorized, resolve_authorized_store_id
+
+            if data.store_id is not None or not is_tenant_wide_authorized(user, self.db):
+                data.store_id = resolve_authorized_store_id(
+                    self.db,
+                    user,
+                    data.store_id,
+                    allow_tenant_default=False,
+                    missing_store_msg="Access denied: user has no assigned store",
+                    cross_store_msg="Access denied: cannot create warehouse for another store",
+                    not_found_msg="Store not found",
+                )
+            else:
+                from app.core.tenant import get_request_store_id_ctx
+
+                req_store = get_request_store_id_ctx()
+                if req_store is not None:
+                    data.store_id = resolve_authorized_store_id(
+                        self.db,
+                        user,
+                        req_store,
+                        allow_tenant_default=False,
+                        missing_store_msg="Access denied: user has no assigned store",
+                        cross_store_msg="Access denied: cannot create warehouse for another store",
+                        not_found_msg="Store not found",
+                    )
         # 1. Per-tenant duplicate code check
         existing_code = self.repo.get_by_code(tenant_id, data.code)
         if existing_code:
@@ -117,7 +145,17 @@ class WarehouseService:
         store_id: Optional[int] = None,
         page: int = 1,
         page_size: int = 50,
+        user=None,
     ) -> list[Warehouse]:
+        if user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view warehouses for another store",
+            )
         query = self.db.query(Warehouse).filter(Warehouse.tenant_id == tenant_id)
 
         if search:
@@ -153,8 +191,19 @@ class WarehouseService:
         store_id: Optional[int] = None,
         page: int = 1,
         page_size: int = 50,
+        user=None,
     ) -> dict:
         from app.utils.pagination import count_boolean_flag, paginate_query
+
+        if user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view warehouses for another store",
+            )
 
         query = self.db.query(Warehouse).filter(Warehouse.tenant_id == tenant_id)
         if search:
@@ -174,7 +223,13 @@ class WarehouseService:
         )
         for w in warehouses:
             self._attach_store_name(w)
-        counts = count_boolean_flag(self.db, Warehouse, tenant_id, Warehouse.is_active)
+        counts = count_boolean_flag(
+            self.db,
+            Warehouse,
+            tenant_id,
+            Warehouse.is_active,
+            extra_filters=[Warehouse.store_id == store_id] if store_id is not None else None,
+        )
         return {
             "success": True,
             "message": "Warehouses retrieved successfully" if warehouses else "No warehouses found",
@@ -190,6 +245,7 @@ class WarehouseService:
         self,
         tenant_id: int,
         warehouse_id: int,
+        user=None,
     ) -> Warehouse:
         warehouse = self.repo.get_by_id(
             warehouse_id,
@@ -201,6 +257,17 @@ class WarehouseService:
                 "Warehouse not found"
             )
 
+        if user is not None:
+            from app.core.security import enforce_single_store_access
+
+            enforce_single_store_access(
+                self.db,
+                user,
+                warehouse.store_id,
+                cross_store_msg="Access denied: warehouse belongs to another store",
+                not_found_msg="Warehouse not found",
+            )
+
         return self._attach_store_name(warehouse)
 
     def update(
@@ -208,10 +275,12 @@ class WarehouseService:
         tenant_id: int,
         warehouse_id: int,
         data: WarehouseUpdate,
+        user=None,
     ) -> Warehouse:
         warehouse = self.get(
             tenant_id,
             warehouse_id,
+            user=user,
         )
 
         update_data = data.model_dump(
@@ -222,19 +291,32 @@ class WarehouseService:
         if "store_id" in update_data:
             new_store_id = update_data["store_id"]
             if new_store_id is not None:
-                store = (
-                    self.db.query(Store)
-                    .filter(
-                        Store.id == new_store_id,
-                        Store.tenant_id == tenant_id,
+                if user is not None:
+                    from app.core.security import resolve_authorized_store_id
+
+                    resolve_authorized_store_id(
+                        self.db,
+                        user,
+                        new_store_id,
+                        allow_tenant_default=False,
+                        missing_store_msg="Access denied: user has no assigned store",
+                        cross_store_msg="Access denied: cannot assign warehouse to another store",
+                        not_found_msg="Store not found",
                     )
-                    .first()
-                )
-                if not store:
-                    raise HTTPException(
-                        status_code=404,
-                        detail="Store not found",
+                else:
+                    store = (
+                        self.db.query(Store)
+                        .filter(
+                            Store.id == new_store_id,
+                            Store.tenant_id == tenant_id,
+                        )
+                        .first()
                     )
+                    if not store:
+                        raise HTTPException(
+                            status_code=404,
+                            detail="Store not found",
+                        )
 
         # 2. Duplicate code check for this tenant
         if "code" in update_data and update_data["code"] is not None:
@@ -314,8 +396,9 @@ class WarehouseService:
         tenant_id: int,
         warehouse_id: int,
         is_active: bool,
+        user=None,
     ) -> Warehouse:
-        warehouse = self.get(tenant_id, warehouse_id)
+        warehouse = self.get(tenant_id, warehouse_id, user=user)
         warehouse.is_active = is_active
         updated = self.repo.update(warehouse)
         return self._attach_store_name(updated)
@@ -324,10 +407,12 @@ class WarehouseService:
         self,
         tenant_id: int,
         warehouse_id: int,
+        user=None,
     ) -> dict:
         warehouse = self.get(
             tenant_id,
             warehouse_id,
+            user=user,
         )
 
         # If linked to a store, verify if there is active stock
@@ -372,8 +457,9 @@ class WarehouseService:
         search: Optional[str] = None,
         page: int = 1,
         page_size: int = 50,
+        user=None,
     ) -> dict:
-        warehouse = self.get(tenant_id, warehouse_id)
+        warehouse = self.get(tenant_id, warehouse_id, user=user)
 
         if not warehouse.store_id:
             return {
@@ -481,8 +567,9 @@ class WarehouseService:
         tenant_id: int,
         warehouse_id: int,
         limit: int = 50,
+        user=None,
     ) -> dict:
-        warehouse = self.get(tenant_id, warehouse_id)
+        warehouse = self.get(tenant_id, warehouse_id, user=user)
 
         if not warehouse.store_id:
             return {
@@ -538,19 +625,48 @@ class WarehouseService:
     def dashboard(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
-        total = self.repo.count(tenant_id)
-        active = self.repo.active_count(tenant_id)
+        if user is not None:
+            from app.core.security import resolve_effective_store_id
 
-        # Calculate stock across warehouses belonging to this tenant
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view warehouse dashboard for another store",
+            )
+
+        if store_id is not None:
+            total = (
+                self.db.query(Warehouse)
+                .filter(Warehouse.tenant_id == tenant_id, Warehouse.store_id == store_id)
+                .count()
+            )
+            active = (
+                self.db.query(Warehouse)
+                .filter(
+                    Warehouse.tenant_id == tenant_id,
+                    Warehouse.store_id == store_id,
+                    Warehouse.is_active == True,
+                )
+                .count()
+            )
+        else:
+            total = self.repo.count(tenant_id)
+            active = self.repo.active_count(tenant_id)
+
+        # Calculate stock across warehouses belonging to this tenant (or selected store)
+        wh_query = self.db.query(Warehouse.store_id).filter(
+            Warehouse.tenant_id == tenant_id,
+            Warehouse.store_id.isnot(None),
+        )
+        if store_id is not None:
+            wh_query = wh_query.filter(Warehouse.store_id == store_id)
         linked_store_ids = [
             w.store_id
-            for w in self.db.query(Warehouse.store_id)
-            .filter(
-                Warehouse.tenant_id == tenant_id,
-                Warehouse.store_id.isnot(None),
-            )
-            .all()
+            for w in wh_query.all()
             if w.store_id is not None
         ]
 

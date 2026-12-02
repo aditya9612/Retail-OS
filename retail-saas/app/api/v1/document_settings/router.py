@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.exceptions import ForbiddenException, NotFoundException
-from app.core.security import get_current_user, is_tenant_wide_authorized
+from app.core.security import (
+    get_current_user,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.store import Store
 from app.models.user import User
 from app.schemas.document_setting import (
@@ -66,6 +71,49 @@ def _require_tenant_id(user: User) -> int:
     return user.tenant_id
 
 
+def _resolve_setting_store_id(
+    db: Session,
+    user: User,
+    tenant_id: int,
+    requested_store_id: Optional[int],
+    *,
+    is_write: bool = False,
+) -> Optional[int]:
+    not_found_msg = (
+        f"Store with ID {requested_store_id} not found for this tenant."
+        if requested_store_id is not None
+        else "Store not found for this tenant."
+    )
+    if is_write:
+        resolved_store_id = resolve_authorized_store_id(
+            db,
+            user,
+            requested_store_id,
+            allow_tenant_default=False,
+            allow_unscoped_if_tenant_wide=True,
+            require_active=False,
+            cross_store_msg="Access denied to requested store settings.",
+            not_found_msg=not_found_msg,
+        )
+    else:
+        resolved_store_id = resolve_effective_store_id(
+            db,
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied to requested store settings.",
+            not_found_msg=not_found_msg,
+        )
+    if resolved_store_id is not None:
+        store = (
+            db.query(Store)
+            .filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id)
+            .first()
+        )
+        if not store:
+            raise NotFoundException(f"Store with ID {resolved_store_id} not found for this tenant.")
+    return resolved_store_id
+
+
 @router.get(
     "",
     response_model=DocumentSettingFetchResponse,
@@ -90,33 +138,26 @@ def get_document_setting(
     for the authenticated tenant (and optional store), or a structured empty response.
     """
     tenant_id = _require_tenant_id(user)
-    if store_id is not None:
-        store = (
-            db.query(Store)
-            .filter(Store.id == store_id, Store.tenant_id == tenant_id)
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
 
     setting = DocumentSettingsService(db).get_setting(
         tenant_id=tenant_id,
-        store_id=store_id,
+        store_id=resolved_store_id,
     )
     if setting is None:
-        scope_label = f"store {store_id}" if store_id is not None else "this tenant"
+        scope_label = f"store {resolved_store_id}" if resolved_store_id is not None else "this tenant"
         return DocumentSettingFetchResponse(
             configured=False,
             message=f"No document settings configured for {scope_label}.",
-            store_id=store_id,
+            store_id=resolved_store_id,
             data=None,
         )
 
     res = DocumentSettingResponse.model_validate(setting)
     from app.models.storefront_setting import StorefrontSetting
     sf_query = db.query(StorefrontSetting).filter(StorefrontSetting.tenant_id == tenant_id)
-    if store_id is not None:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id == store_id).first()
+    if resolved_store_id is not None:
+        sf_setting = sf_query.filter(StorefrontSetting.store_id == resolved_store_id).first()
     else:
         sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).first()
 
@@ -133,11 +174,11 @@ def get_document_setting(
             if val is not None:
                 setattr(res, attr, val)
 
-    scope_label = f"store {store_id}" if store_id is not None else "tenant"
+    scope_label = f"store {resolved_store_id}" if resolved_store_id is not None else "tenant"
     return DocumentSettingFetchResponse(
         configured=True,
         message=f"Document settings retrieved successfully for {scope_label}.",
-        store_id=store_id,
+        store_id=resolved_store_id,
         data=res,
     )
 
@@ -153,18 +194,11 @@ def get_effective_branding(
     Hierarchy: Store DocumentSetting > Tenant DocumentSetting > Store model > Tenant model > Defaults.
     """
     tenant_id = _require_tenant_id(user)
-    if store_id is not None:
-        store = (
-            db.query(Store)
-            .filter(Store.id == store_id, Store.tenant_id == tenant_id)
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
 
     return DocumentSettingsService(db).resolve_branding(
         tenant_id=tenant_id,
-        store_id=store_id,
+        store_id=resolved_store_id,
     )
 
 
@@ -179,24 +213,25 @@ def update_document_setting(
     Updates unified branding, display flags, sequence rules, terms, and storefront website settings.
     """
     tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
     res_setting = DocumentSettingsService(db).create_or_update_setting(
         tenant_id=tenant_id,
         data=payload,
-        store_id=store_id,
+        store_id=resolved_store_id,
     )
 
     # Auto-sync branding and contact info to StorefrontSetting
     from app.models.storefront_setting import StorefrontSetting
     sf_query = db.query(StorefrontSetting).filter(StorefrontSetting.tenant_id == tenant_id)
-    if store_id is not None:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id == store_id).first()
+    if resolved_store_id is not None:
+        sf_setting = sf_query.filter(StorefrontSetting.store_id == resolved_store_id).first()
     else:
         sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).first()
 
     if not sf_setting:
         sf_setting = StorefrontSetting(
             tenant_id=tenant_id,
-            store_id=store_id,
+            store_id=resolved_store_id,
             store_name=payload.business_name or "RetailOS Shop",
             address=payload.address,
             contact_phone=payload.phone,
@@ -236,10 +271,10 @@ def update_document_setting(
     db.refresh(sf_setting)
 
     # Auto-sync branding to the Store model so legacy code (thermal/PDF) picks it up
-    if store_id is not None:
+    if resolved_store_id is not None:
         store_obj = (
             db.query(Store)
-            .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+            .filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id)
             .first()
         )
         if store_obj:
@@ -295,8 +330,9 @@ def delete_document_setting(
     Deletes the DocumentSetting record for the store (or tenant), reverting to higher-level defaults.
     """
     tenant_id = _require_tenant_id(user)
-    DocumentSettingsService(db).delete_setting(tenant_id=tenant_id, store_id=store_id)
-    scope = f"store {store_id}" if store_id else "tenant"
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    DocumentSettingsService(db).delete_setting(tenant_id=tenant_id, store_id=resolved_store_id)
+    scope = f"store {resolved_store_id}" if resolved_store_id else "tenant"
     return {"message": f"Document settings for {scope} deleted successfully. Reverted to defaults."}
 
 
@@ -312,18 +348,11 @@ def preview_document(
     Generates a live preview PDF using current effective branding.
     """
     tenant_id = _require_tenant_id(user)
-    if store_id is not None:
-        store = (
-            db.query(Store)
-            .filter(Store.id == store_id, Store.tenant_id == tenant_id)
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
 
     branding = DocumentSettingsService(db).resolve_branding(
         tenant_id=tenant_id,
-        store_id=store_id,
+        store_id=resolved_store_id,
     )
     from app.services.document_renderer_service import DocumentRenderer
     now = datetime.utcnow()
@@ -414,14 +443,7 @@ async def upload_document_logo(
     - Automatically updates DocumentSetting.logo_path
     """
     tenant_id = _require_tenant_id(user)
-    if store_id is not None:
-        store = (
-            db.query(Store)
-            .filter(Store.id == store_id, Store.tenant_id == tenant_id)
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
 
     if not file.filename:
         raise HTTPException(
@@ -462,7 +484,7 @@ async def upload_document_logo(
     logos_dir = Path("uploads") / "logos"
     logos_dir.mkdir(parents=True, exist_ok=True)
 
-    scope_prefix = f"store_{store_id}" if store_id else "tenant"
+    scope_prefix = f"store_{resolved_store_id}" if resolved_store_id else "tenant"
     unique_filename = f"{tenant_id}_{scope_prefix}_{uuid.uuid4().hex[:8]}{file_ext}"
     target_path = (logos_dir / unique_filename).resolve()
 
@@ -477,7 +499,7 @@ async def upload_document_logo(
 
     # Clean up old logo file if present
     svc = DocumentSettingsService(db)
-    old_setting = svc.get_setting(tenant_id=tenant_id, store_id=store_id)
+    old_setting = svc.get_setting(tenant_id=tenant_id, store_id=resolved_store_id)
     if old_setting and old_setting.logo_path:
         old_raw = old_setting.logo_path.lstrip("/")
         old_path = Path(old_raw).resolve()
@@ -500,22 +522,22 @@ async def upload_document_logo(
     setting = svc.create_or_update_setting(
         tenant_id=tenant_id,
         data=DocumentSettingUpdate(logo_path=rel_logo_url),
-        store_id=store_id,
+        store_id=resolved_store_id,
     )
 
     # Auto-sync logo to StorefrontSetting and Store model
     from app.models.storefront_setting import StorefrontSetting
     sf_query = db.query(StorefrontSetting).filter(StorefrontSetting.tenant_id == tenant_id)
-    if store_id is not None:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id == store_id).first()
+    if resolved_store_id is not None:
+        sf_setting = sf_query.filter(StorefrontSetting.store_id == resolved_store_id).first()
     else:
         sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).first()
     if sf_setting:
         sf_setting.logo_url = rel_logo_url
         db.commit()
 
-    if store_id is not None:
-        store_rec = db.query(Store).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+    if resolved_store_id is not None:
+        store_rec = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
         if store_rec:
             store_rec.logo_url = rel_logo_url
             db.commit()
@@ -538,17 +560,10 @@ def delete_logo(
     from disk if it resides within the uploads directory.
     """
     tenant_id = _require_tenant_id(user)
-    if store_id is not None:
-        store = (
-            db.query(Store)
-            .filter(Store.id == store_id, Store.tenant_id == tenant_id)
-            .first()
-        )
-        if not store:
-            raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
 
     svc = DocumentSettingsService(db)
-    setting = svc.get_setting(tenant_id=tenant_id, store_id=store_id)
+    setting = svc.get_setting(tenant_id=tenant_id, store_id=resolved_store_id)
     if not setting or not setting.logo_path:
         raise NotFoundException("No logo found for this scope")
 
@@ -574,8 +589,8 @@ def delete_logo(
     # Auto-sync logo deletion to StorefrontSetting
     from app.models.storefront_setting import StorefrontSetting
     sf_query = db.query(StorefrontSetting).filter(StorefrontSetting.tenant_id == tenant_id)
-    if store_id is not None:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id == store_id).first()
+    if resolved_store_id is not None:
+        sf_setting = sf_query.filter(StorefrontSetting.store_id == resolved_store_id).first()
     else:
         sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).first()
 
@@ -605,9 +620,10 @@ def toggle_store_online_status(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
     return StorefrontService(db).toggle_online_status(
         tenant_id=tenant_id,
-        store_id=store_id,
+        store_id=resolved_store_id,
         is_online=data.is_online,
     )
 
@@ -625,17 +641,18 @@ async def upload_storefront_asset(
     Automatically updates both the online website and all billing documents (invoices/bills) in real time.
     """
     tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
     content = await file.read()
     res = StorefrontService(db).upload_asset(
         tenant_id=tenant_id,
-        store_id=store_id,
+        store_id=resolved_store_id,
         asset_type=asset_type,
         filename=file.filename or "",
         content=content,
     )
     if res.asset_type == "logo":
         res.logo_url = res.url
-        setting = DocumentSettingsService(db).get_setting(tenant_id=tenant_id, store_id=store_id)
+        setting = DocumentSettingsService(db).get_setting(tenant_id=tenant_id, store_id=resolved_store_id)
         if setting:
             res.setting = DocumentSettingResponse.model_validate(setting)
     return res
@@ -648,7 +665,8 @@ def get_seo_domain_settings(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).get_seo_domain(tenant_id=tenant_id, store_id=store_id)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
+    return StorefrontService(db).get_seo_domain(tenant_id=tenant_id, store_id=resolved_store_id)
 
 
 @router.put("/seo-domain", response_model=StorefrontSEODomainResponse, summary="Update SEO & Domain Settings")
@@ -659,7 +677,8 @@ def update_seo_domain_settings(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).update_seo_domain(tenant_id=tenant_id, store_id=store_id, data=data)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).update_seo_domain(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
 
 
 @router.get("/pages", response_model=StorefrontPagesResponse, summary="Get Store Pages (About Us, Contact, Privacy, Terms, Returns)")
@@ -669,7 +688,8 @@ def get_store_pages(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).get_pages(tenant_id=tenant_id, store_id=store_id)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
+    return StorefrontService(db).get_pages(tenant_id=tenant_id, store_id=resolved_store_id)
 
 
 @router.put("/pages", response_model=StorefrontPagesResponse, summary="Update Store Pages")
@@ -680,7 +700,8 @@ def update_store_pages(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).update_pages(tenant_id=tenant_id, store_id=store_id, data=data)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).update_pages(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
 
 
 @router.get("/contact-social", response_model=StorefrontContactSocialResponse, summary="Get Contact & Social Media Links")
@@ -690,7 +711,8 @@ def get_contact_social(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).get_contact_social(tenant_id=tenant_id, store_id=store_id)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
+    return StorefrontService(db).get_contact_social(tenant_id=tenant_id, store_id=resolved_store_id)
 
 
 @router.put("/contact-social", response_model=StorefrontContactSocialResponse, summary="Update Contact & Social Media Links")
@@ -701,7 +723,8 @@ def update_contact_social(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).update_contact_social(tenant_id=tenant_id, store_id=store_id, data=data)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).update_contact_social(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
 
 
 @router.get("/advanced", response_model=StorefrontAdvancedSettingsResponse, summary="Get Advanced Feature Switches (7 Toggles)")
@@ -711,7 +734,8 @@ def get_advanced_settings(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).get_advanced_settings(tenant_id=tenant_id, store_id=store_id)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
+    return StorefrontService(db).get_advanced_settings(tenant_id=tenant_id, store_id=resolved_store_id)
 
 
 @router.put("/advanced", response_model=StorefrontAdvancedSettingsResponse, summary="Update Advanced Feature Switches")
@@ -722,7 +746,8 @@ def update_advanced_settings(
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
-    return StorefrontService(db).update_advanced_settings(tenant_id=tenant_id, store_id=store_id, data=data)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).update_advanced_settings(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
 
 
 @router.get("/public", summary="Get public storefront profile (Customer-facing, no authentication)")

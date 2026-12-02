@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
+from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.pos_shift import POSShift
 from app.models.user import User
 from app.schemas.pos_shift import (
@@ -44,7 +44,17 @@ def open_shift(
     Opens a new POS shift session for the authenticated cashier at their assigned store.
     Records opening float cash in drawer and optional denominations breakdown & register ID.
     """
-    return POSShiftService(db).open_shift(user, payload)
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        getattr(payload, "store_id", None),
+        allow_tenant_default=True,
+        missing_store_msg="User must be assigned to a store to open a POS shift",
+        cross_store_msg="Access denied: cannot open shift for another store",
+        not_found_msg="Assigned store not found or is inactive",
+        missing_store_is_forbidden=False,
+    )
+    return POSShiftService(db).open_shift(user, payload, store_id=effective_store_id)
 
 
 @router.get(
@@ -59,6 +69,7 @@ def open_shift(
     include_in_schema=False,
 )
 def get_current_shift(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID filter"),
     user: User = Depends(require_permission("pos:shift_manage")),
     db: Session = Depends(get_db),
 ):
@@ -66,7 +77,13 @@ def get_current_shift(
     Retrieves the currently active open shift for the authenticated cashier.
     Secured so cashiers can only see their own active cashier shift.
     """
-    return POSShiftService(db).get_current_shift(user)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view active shift for another store",
+    )
+    return POSShiftService(db).get_current_shift(user, store_id=effective_store_id)
 
 
 @router.post(
@@ -293,20 +310,26 @@ def list_shifts(
     Lists historical POS shifts with optional store, cashier, register, status, and date range filtering.
     """
     user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot list shifts for another store",
+    )
     query = db.query(POSShift).filter(POSShift.tenant_id == user.tenant_id)
 
     if is_tenant_wide_authorized(user, db):
-        if store_id:
-            query = query.filter(POSShift.store_id == store_id)
+        if effective_store_id:
+            query = query.filter(POSShift.store_id == effective_store_id)
         if cashier_id:
             query = query.filter(POSShift.cashier_id == cashier_id)
     elif user_role_name == "manager":
-        query = query.filter(POSShift.store_id == user.store_id)
+        query = query.filter(POSShift.store_id == effective_store_id)
         if cashier_id:
             query = query.filter(POSShift.cashier_id == cashier_id)
     else:
         # Cashier
-        query = query.filter(POSShift.store_id == user.store_id, POSShift.cashier_id == user.id)
+        query = query.filter(POSShift.store_id == effective_store_id, POSShift.cashier_id == user.id)
 
     if register_id:
         query = query.filter(POSShift.register_id == register_id)

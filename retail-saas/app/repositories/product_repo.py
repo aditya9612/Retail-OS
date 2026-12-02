@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
-from sqlalchemy import case, func, or_
+from sqlalchemy import and_, case, exists, func, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.inventory import Inventory
@@ -177,20 +177,73 @@ class ProductRepository:
         counts = self.get_product_counts(tenant_id)
         return items, total, counts
 
-    def get_product_counts(self, tenant_id: int) -> dict[str, int]:
-        """Return tenant-level product status and stock status counts in one query."""
-        row = (
-            self.db.query(
-                func.count(Product.id).label("total"),
-                func.count(case((Product.is_active.is_(True), 1))).label("active"),
-                func.count(case((Product.is_active.is_(False), 1))).label("inactive"),
-                func.count(case((func.lower(Product.stock_status) == "in_stock", 1))).label("in_stock"),
-                func.count(case((func.lower(Product.stock_status) == "out_of_stock", 1))).label("out_of_stock"),
-                func.count(case((func.lower(Product.stock_status) == "low_stock", 1))).label("low_stock"),
-            )
-            .filter(Product.tenant_id == tenant_id)
-            .one()
+    def _store_product_scope_filter(
+        self,
+        tenant_id: int,
+        store_id: int,
+        in_store_only: bool = False,
+    ):
+        """Include products stocked in the target store (or unstocked globally unless in_store_only=True)."""
+        has_in_store = exists().where(
+            Inventory.tenant_id == tenant_id,
+            Inventory.product_id == Product.id,
+            Inventory.store_id == store_id,
         )
+        if in_store_only:
+            return has_in_store
+        has_any_inv = exists().where(
+            Inventory.tenant_id == tenant_id,
+            Inventory.product_id == Product.id,
+        )
+        return or_(has_in_store, ~has_any_inv)
+
+    def get_product_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
+    ) -> dict[str, int]:
+        """Return product status and stock status counts (store-scoped when store_id is set)."""
+        if store_id is not None:
+            inv_sub = (
+                self.db.query(
+                    Inventory.product_id,
+                    func.coalesce(func.sum(Inventory.quantity), 0).label("store_qty"),
+                )
+                .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                .group_by(Inventory.product_id)
+                .subquery()
+            )
+            qty_col = func.coalesce(inv_sub.c.store_qty, 0)
+            row = (
+                self.db.query(
+                    func.count(Product.id).label("total"),
+                    func.count(case((Product.is_active.is_(True), 1))).label("active"),
+                    func.count(case((Product.is_active.is_(False), 1))).label("inactive"),
+                    func.count(case((qty_col > Product.min_stock_alert, 1))).label("in_stock"),
+                    func.count(case((qty_col <= 0, 1))).label("out_of_stock"),
+                    func.count(case((and_(qty_col > 0, qty_col <= Product.min_stock_alert), 1))).label("low_stock"),
+                )
+                .outerjoin(inv_sub, Product.id == inv_sub.c.product_id)
+                .filter(
+                    Product.tenant_id == tenant_id,
+                    self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only),
+                )
+                .one()
+            )
+        else:
+            row = (
+                self.db.query(
+                    func.count(Product.id).label("total"),
+                    func.count(case((Product.is_active.is_(True), 1))).label("active"),
+                    func.count(case((Product.is_active.is_(False), 1))).label("inactive"),
+                    func.count(case((func.lower(Product.stock_status) == "in_stock", 1))).label("in_stock"),
+                    func.count(case((func.lower(Product.stock_status) == "out_of_stock", 1))).label("out_of_stock"),
+                    func.count(case((func.lower(Product.stock_status) == "low_stock", 1))).label("low_stock"),
+                )
+                .filter(Product.tenant_id == tenant_id)
+                .one()
+            )
         return {
             "total": int(row.total or 0),
             "active": int(row.active or 0),
@@ -211,6 +264,8 @@ class ProductRepository:
         max_price: Optional[Decimal] = None,
         sort_by: Optional[str] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ):
         query = (
             self.db.query(Product)
@@ -220,6 +275,11 @@ class ProductRepository:
             )
             .filter(Product.tenant_id == tenant_id)
         )
+
+        if store_id is not None:
+            query = query.filter(
+                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only)
+            )
 
         if not include_inactive:
             from datetime import date
@@ -248,7 +308,27 @@ class ProductRepository:
             query = query.filter(Product.brand.ilike(f"%{brand.strip()}%"))
 
         if stock_status:
-            query = query.filter(Product.stock_status == stock_status.strip().lower())
+            ss = stock_status.strip().lower()
+            if store_id is not None:
+                inv_sub = (
+                    self.db.query(
+                        Inventory.product_id,
+                        func.coalesce(func.sum(Inventory.quantity), 0).label("store_qty"),
+                    )
+                    .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                    .group_by(Inventory.product_id)
+                    .subquery()
+                )
+                qty_col = func.coalesce(inv_sub.c.store_qty, 0)
+                query = query.outerjoin(inv_sub, Product.id == inv_sub.c.product_id)
+                if ss == "in_stock":
+                    query = query.filter(qty_col > Product.min_stock_alert)
+                elif ss == "low_stock":
+                    query = query.filter(qty_col > 0, qty_col <= Product.min_stock_alert)
+                elif ss == "out_of_stock":
+                    query = query.filter(qty_col <= 0)
+            else:
+                query = query.filter(Product.stock_status == ss)
 
         if min_price is not None:
             query = query.filter(Product.selling_price >= min_price)
@@ -284,6 +364,8 @@ class ProductRepository:
         max_price: Optional[Decimal] = None,
         sort_by: Optional[str] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> List[Product]:
         return (
             self._build_list_products_query(
@@ -296,6 +378,8 @@ class ProductRepository:
                 max_price=max_price,
                 sort_by=sort_by,
                 search=search,
+                store_id=store_id,
+                in_store_only=in_store_only,
             )
             .offset(skip)
             .limit(limit)
@@ -315,6 +399,8 @@ class ProductRepository:
         max_price: Optional[Decimal] = None,
         sort_by: Optional[str] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> Tuple[List[Product], int, dict[str, int]]:
         q_obj = self._build_list_products_query(
             tenant_id=tenant_id,
@@ -326,10 +412,12 @@ class ProductRepository:
             max_price=max_price,
             sort_by=sort_by,
             search=search,
+            store_id=store_id,
+            in_store_only=in_store_only,
         )
         total = q_obj.count()
         items = q_obj.offset(skip).limit(limit).all()
-        counts = self.get_product_counts(tenant_id)
+        counts = self.get_product_counts(tenant_id, store_id=store_id, in_store_only=in_store_only)
         return items, total, counts
 
     def list_low_stock(
@@ -339,7 +427,7 @@ class ProductRepository:
         threshold: int = 10,
     ) -> List[Tuple[Product, int]]:
         from sqlalchemy import cast, Integer as SqlInteger
-        # Outer join Inventory so that products with 0 quantity also appear in low-stock
+        # Outer join Inventory so that products with 0 quantity also appear in low-stock (excluding items stocked only elsewhere)
         rows = (
             self.db.query(Product, func.coalesce(Inventory.quantity, 0))
             .options(
@@ -353,6 +441,10 @@ class ProductRepository:
             .filter(
                 Product.tenant_id == tenant_id,
                 Product.is_active.is_(True),
+                or_(
+                    Inventory.id.isnot(None),
+                    ~exists().where(Inventory.tenant_id == tenant_id, Inventory.product_id == Product.id),
+                ),
                 or_(
                     Inventory.id.is_(None),
                     Inventory.quantity <= threshold,
@@ -462,8 +554,10 @@ class ProductRepository:
         from datetime import date, timedelta
         from app.models.category import Category
 
-        # 1. Total, active, inactive, missing barcodes
+        # 1. Total, active, inactive, missing barcodes (scoped to store when store_id is set)
         base_query = self.db.query(Product).filter(Product.tenant_id == tenant_id)
+        if store_id is not None:
+            base_query = base_query.filter(self._store_product_scope_filter(tenant_id, store_id))
         total_products = base_query.count()
         active_products = base_query.filter(Product.is_active.is_(True)).count()
         inactive_products = total_products - active_products
@@ -493,7 +587,7 @@ class ProductRepository:
             inv_subquery = inv_subquery.filter(Inventory.store_id == store_id)
         inv_sub = inv_subquery.group_by(Inventory.product_id).subquery()
 
-        active_prods = (
+        active_prods_query = (
             self.db.query(
                 Product.id,
                 Product.min_stock_alert,
@@ -501,8 +595,10 @@ class ProductRepository:
             )
             .outerjoin(inv_sub, Product.id == inv_sub.c.product_id)
             .filter(Product.tenant_id == tenant_id, Product.is_active.is_(True))
-            .all()
         )
+        if store_id is not None:
+            active_prods_query = active_prods_query.filter(self._store_product_scope_filter(tenant_id, store_id))
+        active_prods = active_prods_query.all()
 
         out_of_stock_count = 0
         low_stock_count = 0
@@ -523,15 +619,16 @@ class ProductRepository:
         ).count()
 
         # 5. Category breakdown
-        cat_counts = (
+        cat_query = (
             self.db.query(
                 Product.category_id,
                 func.count(Product.id).label("count"),
             )
             .filter(Product.tenant_id == tenant_id, Product.is_active.is_(True))
-            .group_by(Product.category_id)
-            .all()
         )
+        if store_id is not None:
+            cat_query = cat_query.filter(self._store_product_scope_filter(tenant_id, store_id))
+        cat_counts = cat_query.group_by(Product.category_id).all()
         all_cats = {
             c.id: c.name
             for c in self.db.query(Category).filter(Category.tenant_id == tenant_id).all()

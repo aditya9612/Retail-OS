@@ -44,6 +44,7 @@ router = APIRouter(prefix="/reports")
 class MonthlyReportAsyncRequest(BaseModel):
     year: int = Field(..., ge=2000, le=2100)
     month: int = Field(..., ge=1, le=12)
+    store_id: Optional[int] = Field(default=None, description="Optional store ID to filter report by a specific store")
 
 
 class GSTReportAsyncRequest(BaseModel):
@@ -325,10 +326,11 @@ def get_product_profitability(
     description="High-level customer demographic and purchasing summary including total customers, active vs inactive ratios.",
 )
 def get_customers_overview(
+    store_id: Optional[int] = Query(default=None, description="Optional store ID to filter customer overview metrics"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
-    return ReportService(db).customers_overview(user_or_tenant=user)
+    return ReportService(db).customers_overview(user_or_tenant=user, store_id=store_id)
 
 
 @router.get(
@@ -372,11 +374,12 @@ def get_customers_retention(
 )
 def get_customers_lifetime_value(
     limit: int = Query(default=10, ge=1, le=100),
+    store_id: Optional[int] = Query(default=None, description="Optional store ID to filter customer lifetime value"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
     return ReportService(db).customers_lifetime_value(
-        user_or_tenant=user, limit=limit
+        user_or_tenant=user, limit=limit, store_id=store_id
     )
 
 
@@ -388,10 +391,11 @@ def get_customers_lifetime_value(
     description="RFM (Recency, Frequency, Monetary) customer segmentation distributions: Champions, Loyal, At Risk, Lost.",
 )
 def get_customers_segments(
+    store_id: Optional[int] = Query(default=None, description="Optional store ID to filter customer segments"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
-    return ReportService(db).customers_segments(user_or_tenant=user)
+    return ReportService(db).customers_segments(user_or_tenant=user, store_id=store_id)
 
 
 # ============================================================================
@@ -587,12 +591,19 @@ def payment_summary(
 def monthly_report_async(
     data: MonthlyReportAsyncRequest,
     user: User = Depends(require_permission("reports:read")),
+    db: Session = Depends(get_db),
 ):
-    task = generate_monthly_report_task.delay(user.tenant_id, data.year, data.month)
+    tenant_id, resolved_store_id = ReportService(db)._resolve_tenant_and_store(
+        user, data.store_id
+    )
+    task = generate_monthly_report_task.delay(
+        tenant_id, data.year, data.month, resolved_store_id
+    )
     return {
         "task_id": task.id,
         "status": "queued",
         "task_status": "queued",
+        "store_id": resolved_store_id,
         "message": "Monthly sales report generation task queued successfully",
     }
 

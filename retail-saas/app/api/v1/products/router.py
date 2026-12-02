@@ -23,7 +23,15 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
+from app.core.security import (
+    is_tenant_wide_authorized,
+    parse_store_id_header,
+    require_operational_write,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
+from app.core.tenant import get_request_store_id_ctx
 from app.models.product import ProductImage
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse, TotalCountOnly
@@ -101,11 +109,26 @@ def list_products(
         default=None,
         description="Sort products: name_asc, name_desc, price_asc, price_desc, created_asc, created_desc",
     ),
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID to filter stocked catalog and live available stock",
+    ),
+    in_store_only: bool = Query(
+        default=False,
+        description="When true with a selected store, return only products stocked in that store",
+    ),
     user: User = Depends(
         require_permission("products:read")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view products for another store",
+    )
     return ProductService(db).list_products_with_counts(
         user.tenant_id,
         page=page,
@@ -118,6 +141,8 @@ def list_products(
         max_price=max_price,
         sort_by=sort_by,
         search=search,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
     )
 
 
@@ -161,7 +186,12 @@ def list_low_stock(
                 detail="Days must be an integer between 1 and 365",
             )
 
-    target_store_id = store_id or user.store_id
+    target_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view low stock for another store",
+    )
 
     return ProductService(db).list_low_stock_with_counts(
         user.tenant_id,
@@ -175,8 +205,8 @@ def list_low_stock(
     response_model=ListWithCountsResponse[ProductResponse, TotalCountOnly],
 )
 def list_expiring_soon(
-    store_id: int = Query(
-        ...,
+    store_id: Optional[int] = Query(
+        default=None,
         gt=0,
     ),
     days: Optional[str] = Query(
@@ -204,9 +234,15 @@ def list_expiring_soon(
     else:
         days_val = 30
 
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view expiring products for another store",
+    )
     return ProductService(db).list_expiring_soon_with_counts(
         user.tenant_id,
-        store_id,
+        effective_store_id,
         days_val,
     )
 
@@ -227,7 +263,12 @@ def lookup_barcode(
     ),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = store_id if (user.store_id is None or is_tenant_wide_authorized(user, db)) else user.store_id
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot lookup products for another store",
+    )
     return ProductService(db).get_by_barcode(
         user.tenant_id,
         barcode,
@@ -741,10 +782,26 @@ async def create_product(
         except ValidationError as e:
             _raise_validation_error(e)
 
+        eff_store_for_create = None
+        if getattr(create_data, "store_id", None) is not None or getattr(create_data, "opening_stock", 0) or not is_tenant_wide_authorized(user, db):
+            candidate_store = getattr(create_data, "store_id", None)
+            if candidate_store is not None or getattr(create_data, "opening_stock", 0):
+                eff_store_for_create = resolve_authorized_store_id(
+                    db,
+                    user,
+                    candidate_store,
+                    allow_tenant_default=False,
+                    missing_store_msg="Access denied: user has no assigned store",
+                    cross_store_msg="Access denied: cannot create product stock for another store",
+                    not_found_msg="Store not found",
+                )
+            else:
+                eff_store_for_create = user.store_id
+
         product = ProductService(db).create_product(
             user.tenant_id,
             create_data,
-            user_store_id=user.store_id,
+            user_store_id=eff_store_for_create,
         )
         if product.image_url:
             _ensure_product_image_record(db, product.id, product.image_url)
@@ -881,10 +938,26 @@ async def create_product(
     except ValidationError as e:
         _raise_validation_error(e)
 
+    eff_store_for_create = None
+    if getattr(create_data, "store_id", None) is not None or getattr(create_data, "opening_stock", 0) or not is_tenant_wide_authorized(user, db):
+        candidate_store = getattr(create_data, "store_id", None)
+        if candidate_store is not None or getattr(create_data, "opening_stock", 0):
+            eff_store_for_create = resolve_authorized_store_id(
+                db,
+                user,
+                candidate_store,
+                allow_tenant_default=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create product stock for another store",
+                not_found_msg="Store not found",
+            )
+        else:
+            eff_store_for_create = user.store_id
+
     product = ProductService(db).create_product(
         user.tenant_id,
         create_data,
-        user_store_id=user.store_id,
+        user_store_id=eff_store_for_create,
     )
     img_added = False
     for idx, img_url in enumerate(uploaded_urls):
@@ -895,7 +968,7 @@ async def create_product(
         img_added = True
 
     if img_added:
-        effective_store_id = getattr(create_data, "store_id", None) or user.store_id
+        effective_store_id = getattr(create_data, "store_id", None) or eff_store_for_create
         product = ProductService(db).get_product(
             user.tenant_id,
             product.id,
@@ -972,14 +1045,15 @@ def export_products(
         except (ValueError, TypeError):
             cat_id_int = None
 
-    store_id_int: Optional[int] = None
-    if store_id is not None and str(store_id).strip():
-        try:
-            store_id_int = int(store_id)
-        except (ValueError, TypeError):
-            store_id_int = None
-
-    effective_store_id = store_id_int if store_id_int is not None else getattr(user, "store_id", None)
+    store_id_int: Optional[int] = parse_store_id_header(
+        str(store_id) if store_id is not None else None
+    )
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id_int,
+        cross_store_msg="Access denied: cannot export products for another store",
+    )
 
     fmt_clean = str(format).strip().lower() if format else "csv"
     if fmt_clean not in ["csv", "excel", "xlsx"]:
@@ -1018,9 +1092,15 @@ def get_catalog_summary(
     user: User = Depends(require_permission("products:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view catalog summary for another store",
+    )
     return ProductService(db).get_catalog_summary(
         tenant_id=user.tenant_id,
-        store_id=store_id,
+        store_id=effective_store_id,
     )
 
 
@@ -1040,7 +1120,12 @@ def get_product(
     ),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = store_id if (user.store_id is None or is_tenant_wide_authorized(user, db)) else user.store_id
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view product stock for another store",
+    )
     return ProductService(db).get_product(
         user.tenant_id,
         product_id,
@@ -1449,10 +1534,11 @@ async def update_product(
     )
     if uploaded_url:
         _ensure_product_image_record(db, product.id, uploaded_url)
+        effective_store_id = resolve_effective_store_id(db, user, None)
         product = ProductService(db).get_product(
             user.tenant_id,
             product.id,
-            store_id=user.store_id,
+            store_id=effective_store_id,
         )
     return product
 
@@ -1502,10 +1588,16 @@ def get_barcode_label(
     user: User = Depends(require_permission("products:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot generate barcode label for another store",
+    )
     label_data = ProductService(db).get_barcode_label(
         tenant_id=user.tenant_id,
         product_id=product_id,
-        store_id=store_id,
+        store_id=effective_store_id,
     )
     label = ProductBarcodeLabelResponse.model_validate(label_data) if isinstance(label_data, dict) else label_data
 
@@ -1515,7 +1607,7 @@ def get_barcode_label(
         sticker_bytes = ProductService(db).get_barcode_sticker_image(
             tenant_id=user.tenant_id,
             product_id=product_id,
-            store_id=store_id,
+            store_id=effective_store_id,
         )
         disposition = "inline" if selected_mode == "preview" else "attachment"
         return Response(
@@ -1724,12 +1816,18 @@ def download_product_label(
     user: User = Depends(require_permission("products:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot download label for another store",
+    )
     product = ProductService(db).get_product(user.tenant_id, product_id)
     if not product.barcode:
         product = ProductService(db).generate_barcode_for_product(user.tenant_id, product_id)
 
     sticker_bytes = ProductService(db).get_barcode_sticker_image(
-        user.tenant_id, product_id, store_id=store_id
+        user.tenant_id, product_id, store_id=effective_store_id
     )
     return Response(
         content=sticker_bytes,

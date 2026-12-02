@@ -41,12 +41,13 @@ def get_payment_service(
     return PaymentService(db, user.tenant_id)
 
 
-@router.post("", response_model=PaymentResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_operational_write), Depends(require_permission("payments:create"))])
+@router.post("", response_model=PaymentResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_operational_write)])
 def create_payment(
     data: PaymentCreate,
+    user: User = Depends(require_permission("payments:create")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.record_payment(data)
+    return service.record_payment(data, user=user)
 
 
 @router.get("", response_model=ListWithCountsResponse[PaymentResponse, PaymentCounts])
@@ -63,6 +64,7 @@ def list_payments(
         status=status,
         method=payment_method,
         store_id=store_id,
+        user=user,
     )
 
 
@@ -78,6 +80,7 @@ def payment_history(
         status=status,
         method=payment_method,
         store_id=store_id,
+        user=user,
     )
 
 
@@ -125,7 +128,7 @@ def generate_payment_qr(
     user: User = Depends(require_permission("payments:read")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    qr_data = service.generate_qr_payload(order_id=order_id, upi_id=upi_id, amount=amount)
+    qr_data = service.generate_qr_payload(order_id=order_id, upi_id=upi_id, amount=amount, user=user)
 
     if mode == "json":
         return qr_data
@@ -243,17 +246,17 @@ def create_payment_split(
     user: User = Depends(require_permission("payments:create")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.create_payment_split(data)
+    return service.create_payment_split(data, user=user)
 
 
 @router.get("/payment-splits", response_model=list[PaymentSplitResponse])
 def list_payment_splits(transaction_id: int | None = Query(default=None, gt=0), user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    return service.list_payment_splits(transaction_id=transaction_id)
+    return service.list_payment_splits(transaction_id=transaction_id, user=user)
 
 
 @router.get("/payment-splits/{split_id}", response_model=PaymentSplitResponse)
 def get_payment_split(split_id: int, user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    result = service.get_payment_split(split_id)
+    result = service.get_payment_split(split_id, user=user)
     if result is None:
         raise HTTPException(status_code=404, detail="Payment split not found")
     return result
@@ -306,7 +309,7 @@ def get_settlement(settlement_id: int, user: User = Depends(require_permission("
 
 @router.get("/{payment_id}", response_model=PaymentResponse)
 def get_payment(payment_id: int, user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    result = service.get_payment(payment_id)
+    result = service.get_payment(payment_id, user=user)
     if result is None:
         raise HTTPException(status_code=404, detail="Payment not found")
     return result
@@ -314,4 +317,4 @@ def get_payment(payment_id: int, user: User = Depends(require_permission("paymen
 
 @router.post("/{payment_id}/verify", response_model=PaymentResponse)
 def verify_payment(payment_id: int, data: PaymentVerify, user: User = Depends(require_permission("payments:create")), service: PaymentService = Depends(get_payment_service)):
-    return service.verify_payment_service(payment_id, data)
+    return service.verify_payment_service(payment_id, data, user=user)

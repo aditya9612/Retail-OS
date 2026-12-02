@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
-from app.core.security import require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.customer import (
@@ -86,6 +86,7 @@ def list_customers(
         pattern=r"^(active|inactive|blocked)$"
     ),
     search: Optional[str] = Query(None),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter customers by store ID"),
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
     user: User = Depends(require_permission("customers:read")),
@@ -131,6 +132,12 @@ def list_customers(
             raise HTTPException(status_code=422, detail="Invalid segment filter")
         segment = segment_clean
 
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view customers for another store",
+    )
     result = fetch_customers_with_counts(
         db=db,
         tenant_id=user.tenant_id,
@@ -141,6 +148,7 @@ def list_customers(
         search=search,
         page=page,
         page_size=page_size,
+        store_id=effective_store_id,
     )
 
     if (name is not None or search is not None) and not result["items"]:
@@ -155,12 +163,20 @@ def list_customers(
 
 @router.get("/stats", response_model=CustomerStatsResponse)
 def customer_stats(
+    store_id: Optional[int] = Query(None, gt=0, description="Filter customer stats by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view customer stats for another store",
+    )
     return fetch_customer_stats(
         db=db,
         tenant_id=user.tenant_id,
+        store_id=effective_store_id,
     )
 
 
@@ -261,6 +277,7 @@ def birthday_customers(
     ),
     month: Optional[int] = Query(None, ge=1, le=12, description="Month (1-12). Optional; defaults to today's IST date when omitted with day and customer_id."),
     day: Optional[int] = Query(None, ge=1, le=31, description="Day of month (1-31). Requires `month` to be provided."),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter birthday customers by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -283,6 +300,8 @@ def birthday_customers(
         month=target_month,
         day=target_day,
         customer_id=customer_id,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -438,6 +457,7 @@ def export_directory(
         default="download",
         description="Delivery mode: 'download' (attachment) or 'preview' (visual PNG preview in Swagger UI / browser)",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter exported customers by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db)
 ):
@@ -448,6 +468,8 @@ def export_directory(
             tenant_id=user.tenant_id,
             status=status.value,
             format=format.value,
+            store_id=store_id,
+            user=user,
         )
         return Response(
             content=png_bytes,
@@ -461,7 +483,9 @@ def export_directory(
     file = service.export_directory(
         tenant_id=user.tenant_id,
         status=status.value,
-        format=format.value
+        format=format.value,
+        store_id=store_id,
+        user=user,
     )
 
     if format.value == "excel":
@@ -488,10 +512,15 @@ def export_directory(
     description="Retrieves aggregated loyalty KPIs including active members, points in circulation, liability, and monthly redemption metrics.",
 )
 def get_loyalty_stats(
+    store_id: Optional[int] = Query(None, gt=0, description="Filter loyalty stats by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
-    stats_data = CustomerService(db).get_loyalty_stats(user.tenant_id)
+    stats_data = CustomerService(db).get_loyalty_stats(
+        user.tenant_id,
+        store_id=store_id,
+        user=user,
+    )
     return LoyaltyStatsResponse(
         success=True,
         message="Loyalty statistics retrieved successfully",
@@ -510,6 +539,7 @@ def list_loyalty_customers(
     page_size: Optional[int] = Query(20, ge=1, le=100, description="Items per page (1-100)"),
     search: Optional[str] = Query(None, description="Search by name, phone, or email"),
     min_points: Optional[int] = Query(None, ge=0, description="Filter by minimum loyalty points"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter loyalty customers by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -525,6 +555,8 @@ def list_loyalty_customers(
         page_size=page_size or 20,
         search=search,
         min_points=min_points,
+        store_id=store_id,
+        user=user,
     )
     return LoyaltyCustomerListResponse(**res)
 
@@ -532,10 +564,11 @@ def list_loyalty_customers(
 @router.get("/{customer_id}", response_model=CustomerResponse)
 def get_customer(
     customer_id: int = Path(..., gt=0),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
-    return CustomerService(db).get_customer(user.tenant_id, customer_id)
+    return CustomerService(db).get_customer(user.tenant_id, customer_id, user=user, store_id=store_id)
 
 
 @router.put("/{customer_id}", response_model=CustomerResponse)
@@ -545,6 +578,7 @@ def update_customer(
     user: User = Depends(require_permission("customers:update")),
     db: Session = Depends(get_db),
 ):
+    CustomerService(db).get_customer(user.tenant_id, customer_id, user=user)
     return CustomerService(db).update_customer(user.tenant_id, customer_id, data)
 
 
@@ -557,7 +591,7 @@ def delete_customer(
     user: User = Depends(require_permission("customers:delete")),
     db: Session = Depends(get_db),
 ):
-    return CustomerService(db).delete_customer(user.tenant_id, customer_id)
+    return CustomerService(db).delete_customer(user.tenant_id, customer_id, user=user)
 
 
 @router.get(
@@ -566,10 +600,17 @@ def delete_customer(
 )
 def customer_orders(
     customer_id: int = Path(..., gt=0),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter orders by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
-    return OrderService(db).get_customer_history(user.tenant_id, customer_id)
+    CustomerService(db).get_customer(user.tenant_id, customer_id, user=user, store_id=store_id)
+    return OrderService(db).get_customer_history(
+        user.tenant_id,
+        customer_id,
+        store_id=store_id,
+        user=user,
+    )
 
 
 @router.post("/{customer_id}/loyalty", response_model=LoyaltyResponse)
@@ -731,6 +772,7 @@ def get_customer_ledger(
     customer_id: int = Path(..., gt=0),
     from_date: Optional[date] = Query(None),
     to_date: Optional[date] = Query(None),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -739,6 +781,8 @@ def get_customer_ledger(
         customer_id,
         from_date=from_date,
         to_date=to_date,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -753,6 +797,7 @@ def record_customer_payment(
     user: User = Depends(require_permission("customers:create")),
     db: Session = Depends(get_db),
 ):
+    CustomerService(db).get_customer(user.tenant_id, customer_id, user=user)
     return CustomerService(db).record_customer_payment(
         user.tenant_id,
         customer_id,
@@ -778,6 +823,7 @@ def export_customer_ledger_pdf(
     customer_id: int = Path(..., gt=0),
     from_date: Optional[date] = Query(None),
     to_date: Optional[date] = Query(None),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     mode: Literal["download", "preview"] = Query(default="download", description="Delivery mode: 'download' or 'preview'"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
@@ -787,6 +833,8 @@ def export_customer_ledger_pdf(
         customer_id,
         from_date=from_date,
         to_date=to_date,
+        user=user,
+        store_id=store_id,
     )
     return render_pdf_or_preview(
         pdf_content=pdf_stream,
@@ -802,6 +850,7 @@ def export_customer_ledger_pdf(
 def send_customer_ledger_pdf(
     customer_id: int = Path(..., gt=0),
     channel: str = Query("WHATSAPP", pattern="^(WHATSAPP|SMS|EMAIL)$"),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:create")),
     db: Session = Depends(get_db),
 ):
@@ -809,6 +858,8 @@ def send_customer_ledger_pdf(
         user.tenant_id,
         customer_id,
         channel=channel,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -927,6 +978,7 @@ def top_customers(
     from_date: Optional[date] = Query(None),
     to_date: Optional[date] = Query(None),
     limit: Optional[int] = Query(10, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter top customers by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -935,6 +987,8 @@ def top_customers(
         from_date=from_date,
         to_date=to_date,
         limit=limit or 10,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -945,6 +999,7 @@ def top_customers(
 def retention_report(
     from_date: Optional[date] = Query(None),
     to_date: Optional[date] = Query(None),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter retention report by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -952,6 +1007,8 @@ def retention_report(
         user.tenant_id,
         from_date=from_date,
         to_date=to_date,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -962,6 +1019,7 @@ def retention_report(
 def lifetime_value(
     from_date: Optional[date] = Query(None),
     to_date: Optional[date] = Query(None),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter LTV report by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -969,6 +1027,8 @@ def lifetime_value(
         user.tenant_id,
         from_date=from_date,
         to_date=to_date,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -979,6 +1039,7 @@ def lifetime_value(
 def loyalty_report(
     from_date: Optional[date] = Query(None),
     to_date: Optional[date] = Query(None),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter loyalty report by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -986,4 +1047,6 @@ def loyalty_report(
         user.tenant_id,
         from_date=from_date,
         to_date=to_date,
+        store_id=store_id,
+        user=user,
     )

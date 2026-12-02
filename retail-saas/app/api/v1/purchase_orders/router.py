@@ -48,6 +48,7 @@ def create_purchase_order(
         tenant_id=user.tenant_id,
         data=data,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -84,6 +85,7 @@ def list_purchase_orders(
         to_date=to_date,
         delivery_from_date=delivery_from_date,
         delivery_to_date=delivery_to_date,
+        user=user,
     )
 
     if response is not None:
@@ -109,6 +111,7 @@ def get_purchase_order_stats(
     return PurchaseOrderService(db).get_stats(
         tenant_id=user.tenant_id,
         store_id=store_id,
+        user=user,
     )
 
 
@@ -125,6 +128,7 @@ def get_purchase_order(
     return PurchaseOrderService(db).get_purchase_order(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
+        user=user,
     )
 
 
@@ -142,6 +146,7 @@ def get_purchase_order_grns(
     return PurchaseOrderService(db).get_linked_grns(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
+        user=user,
     )
 
 
@@ -182,6 +187,7 @@ def get_purchase_order_pdf(
     po = service.get_purchase_order(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
+        user=user,
     )
 
     safe_order_no = re.sub(r"[^A-Za-z0-9._-]", "_", str(po.order_number or purchase_order_id)).strip("_") or str(purchase_order_id)
@@ -191,6 +197,7 @@ def get_purchase_order_pdf(
         file_bytes = service.generate_pdf(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
+            user=user,
         )
         return render_pdf_or_preview(
             pdf_content=file_bytes,
@@ -201,6 +208,7 @@ def get_purchase_order_pdf(
         file_bytes = service.generate_excel(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
+            user=user,
         )
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
@@ -209,6 +217,7 @@ def get_purchase_order_pdf(
         file_bytes = service.generate_single_csv(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
+            user=user,
         )
         media_type = "text/csv; charset=utf-8"
         ext = "csv"
@@ -241,6 +250,7 @@ def update_purchase_order(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
         data=data,
+        user=user,
     )
 
 
@@ -259,6 +269,7 @@ def receive_purchase_order(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
         data=data,
+        user=user,
     )
 
 
@@ -283,6 +294,7 @@ def update_purchase_order_status(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
         data=data,
+        user=user,
     )
 
 
@@ -304,6 +316,7 @@ def approve_purchase_order(
         purchase_order_id=purchase_order_id,
         data=data,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -324,6 +337,7 @@ def cancel_purchase_order(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
         data=data,
+        user=user,
     )
 
 
@@ -340,6 +354,7 @@ def delete_purchase_order(
     result = PurchaseOrderService(db).delete_purchase_order(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
+        user=user,
     )
     return {
         "success": True,

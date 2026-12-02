@@ -48,6 +48,7 @@ def create_purchase_order_return(
         tenant_id=user.tenant_id,
         data=data,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -84,6 +85,7 @@ def list_purchase_order_returns(
         from_date=from_date,
         to_date=to_date,
         search=search,
+        user=user,
     )
 
     response.headers["X-Total-Count"] = str(result["total"])
@@ -106,7 +108,7 @@ def get_purchase_order_returns_stats(
     ),
     db: Session = Depends(get_db),
 ):
-    return PurchaseOrderReturnService(db).get_stats(tenant_id=user.tenant_id, store_id=store_id)
+    return PurchaseOrderReturnService(db).get_stats(tenant_id=user.tenant_id, store_id=store_id, user=user)
 
 
 @router.get(
@@ -124,6 +126,7 @@ def get_purchase_order_return_by_number(
     return PurchaseOrderReturnService(db).get_by_number(
         tenant_id=user.tenant_id,
         return_number=return_number,
+        user=user,
     )
 
 
@@ -143,6 +146,7 @@ def get_purchase_order_return(
     ).get_return(
         tenant_id=user.tenant_id,
         return_id=return_id,
+        user=user,
     )
 
 
@@ -182,22 +186,22 @@ def get_purchase_order_return_pdf(
     db: Session = Depends(get_db),
 ):
     service = PurchaseOrderReturnService(db)
-    por = service.get_return(tenant_id=user.tenant_id, return_id=return_id)
+    por = service.get_return(tenant_id=user.tenant_id, return_id=return_id, user=user)
     safe_ret_no = re.sub(r"[^A-Za-z0-9._-]", "_", str(por.return_number or return_id)).strip("_") or str(return_id)
     filename_base = f"DebitNote-{safe_ret_no}"
 
     if format == "excel":
-        content_bytes = service.generate_excel(tenant_id=user.tenant_id, return_id=return_id)
+        content_bytes = service.generate_excel(tenant_id=user.tenant_id, return_id=return_id, user=user)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         filename = f"{filename_base}.xlsx"
         disposition = "attachment"
     elif format == "csv":
-        content_bytes = service.generate_csv(tenant_id=user.tenant_id, return_id=return_id)
+        content_bytes = service.generate_csv(tenant_id=user.tenant_id, return_id=return_id, user=user)
         media_type = "text/csv; charset=utf-8"
         filename = f"{filename_base}.csv"
         disposition = "inline" if mode == "preview" else "attachment"
     else:
-        content_bytes = service.generate_pdf(tenant_id=user.tenant_id, return_id=return_id)
+        content_bytes = service.generate_pdf(tenant_id=user.tenant_id, return_id=return_id, user=user)
         return render_pdf_or_preview(
             pdf_content=content_bytes,
             filename_base=filename_base,
@@ -233,6 +237,7 @@ def update_purchase_order_return(
         tenant_id=user.tenant_id,
         return_id=return_id,
         data=data,
+        user=user,
     )
 
 
@@ -262,6 +267,7 @@ def update_purchase_order_return_status(
         return_id=return_id,
         data=data,
         user_id=user.id,
+        user=user,
     )
 
 @router.delete(
@@ -282,6 +288,7 @@ def delete_purchase_order_return(
     ).delete_return(
         tenant_id=user.tenant_id,
         return_id=return_id,
+        user=user,
     )
     return PurchaseOrderReturnDeleteResponse(
         success=True,

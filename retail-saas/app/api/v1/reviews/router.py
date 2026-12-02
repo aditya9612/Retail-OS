@@ -69,6 +69,7 @@ def list_reviews(
         status_filter=status,
         page=page,
         page_size=page_size,
+        current_user=user,
     )
 
 
@@ -80,6 +81,7 @@ def list_reviews(
 )
 def get_product_reviews(
     product_id: int,
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
     rating: Optional[int] = Query(None, ge=1, le=5, description="Filter by star rating (1-5)"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(20, ge=1, le=100, description="Items per page"),
@@ -93,6 +95,8 @@ def get_product_reviews(
         rating=rating,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        current_user=user,
     )
 
 
@@ -104,6 +108,7 @@ def get_product_reviews(
 )
 def get_product_review_summary(
     product_id: int,
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("reviews:read")),
 ):
@@ -112,6 +117,8 @@ def get_product_review_summary(
         target_type="product",
         target_id=product_id,
         tenant_id=user.tenant_id,
+        store_id=store_id,
+        current_user=user,
     )
 
 
@@ -136,6 +143,7 @@ def get_store_reviews(
         rating=rating,
         page=page,
         page_size=page_size,
+        current_user=user,
     )
 
 
@@ -155,6 +163,7 @@ def get_store_review_summary(
         target_type="store",
         target_id=store_id,
         tenant_id=user.tenant_id,
+        current_user=user,
     )
 
 
@@ -173,6 +182,7 @@ def get_review(
     return service.get_by_id(
         review_id=review_id,
         tenant_id=user.tenant_id,
+        current_user=user,
     )
 
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.services.excel_export_service import ExcelExportService
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.delivery import Delivery
 from app.models.delivery_method import DeliveryMethod
 from app.models.delivery_zone import DeliveryZone
@@ -64,7 +65,15 @@ class DeliveryService:
         date_to: datetime | None = None,
         search: str | None = None,
         store_id: int | None = None,
+        user=None,
     ) -> tuple[list[Delivery], int]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view deliveries for another store",
+            )
         return self.repo.list_deliveries(
             tenant_id=tenant_id,
             page=page,
@@ -80,7 +89,7 @@ class DeliveryService:
             store_id=store_id,
         )
 
-    def get_delivery(self, tenant_id: int, delivery_id: int):
+    def get_delivery(self, tenant_id: int, delivery_id: int, user=None):
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
                 "Delivery ID must be a positive integer",
@@ -92,6 +101,23 @@ class DeliveryService:
         if not delivery:
             raise NotFoundException("Delivery not found")
 
+        if user is not None:
+            order_store_id = delivery.order.store_id if getattr(delivery, "order", None) else None
+            if order_store_id is None and delivery.order_id:
+                order_obj = (
+                    self.db.query(Order.store_id)
+                    .filter(Order.id == delivery.order_id, Order.tenant_id == tenant_id)
+                    .first()
+                )
+                order_store_id = order_obj[0] if order_obj else None
+            enforce_single_store_access(
+                self.db,
+                user,
+                order_store_id,
+                cross_store_msg="Access denied: delivery belongs to another store",
+                not_found_msg="Delivery not found",
+            )
+
         return delivery
 
     def update_status(
@@ -99,6 +125,7 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         status: str,
+        user=None,
     ):
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -109,6 +136,7 @@ class DeliveryService:
         delivery = self.get_delivery(
             tenant_id,
             delivery_id,
+            user=user,
         )
 
         target_status = status.strip().lower()
@@ -174,6 +202,7 @@ class DeliveryService:
         delivery_slot: str | None = None,
         estimated_delivery_time: datetime | None = None,
         dispatched_at: datetime | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(order_id, int) or order_id <= 0:
             raise AppException(
@@ -188,6 +217,15 @@ class DeliveryService:
         )
         if not order:
             raise NotFoundException("Order not found")
+
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                order.store_id,
+                cross_store_msg="Access denied: cannot create delivery for another store",
+                not_found_msg="Order not found",
+            )
 
         if order.delivery is not None:
             raise ConflictException(f"Delivery already exists for order {order_id}")
@@ -267,6 +305,7 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         reason: str | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -274,7 +313,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status == "cancelled":
@@ -310,6 +349,7 @@ class DeliveryService:
         delivery_person: str | None = None,
         tracking_number: str | None = None,
         partner_id: int | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -317,7 +357,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status in {"delivered", "cancelled"}:
@@ -364,6 +404,7 @@ class DeliveryService:
         reason: str,
         remarks: str | None = None,
         reschedule_date: datetime | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -371,7 +412,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status in {"delivered", "cancelled"}:
@@ -404,8 +445,9 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         auto_print: bool = True,
+        user=None,
     ) -> str:
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order:
             order = (
@@ -573,10 +615,11 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> bytes:
         from app.utils.barcode_generator import generate_thermal_shipping_label_image
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order:
             order = (
@@ -619,8 +662,9 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> bytes:
-        img_bytes = self.get_thermal_label_image(tenant_id, delivery_id)
+        img_bytes = self.get_thermal_label_image(tenant_id, delivery_id, user=user)
         from reportlab.pdfgen import canvas
         from reportlab.lib.units import inch
         from reportlab.lib.utils import ImageReader
@@ -637,8 +681,9 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> str:
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order and delivery.order_id:
             from app.models.order import Order
@@ -697,6 +742,7 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         amount_collected: Decimal | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -704,7 +750,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         if not delivery.is_cod:
             raise ConflictException("Delivery is not marked as Cash On Delivery (COD)")
 
@@ -733,7 +779,15 @@ class DeliveryService:
         date_from: datetime | None = None,
         date_to: datetime | None = None,
         store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view COD reconciliation for another store",
+            )
         return self.repo.get_cod_reconciliation(
             tenant_id=tenant_id,
             delivery_person=delivery_person,
@@ -749,6 +803,7 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         delivery_address: str,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -756,7 +811,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status in {"delivered", "cancelled"}:
@@ -789,6 +844,7 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> DeliveryLabelData:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -796,7 +852,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order:
             order = (
@@ -834,6 +890,7 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> DeliveryTrackingData:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -841,7 +898,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         latest_tracking = self.repo.get_latest_tracking(delivery.order_id)
 
         if latest_tracking:
@@ -871,6 +928,7 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> list[OrderTracking]:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -878,7 +936,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         raw_history = self.repo.get_tracking_history(delivery.order_id)
         valid_delivery_statuses = set(DELIVERY_STATUS_TRANSITIONS.keys())
         delivery_history = [
@@ -902,7 +960,14 @@ class DeliveryService:
 
         return delivery_history
 
-    def get_stats(self, tenant_id: int, store_id: Optional[int] = None) -> DeliveryStatsResponse:
+    def get_stats(self, tenant_id: int, store_id: Optional[int] = None, user=None) -> DeliveryStatsResponse:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery stats for another store",
+            )
         stats_dict = self.repo.get_stats(tenant_id, store_id=store_id)
         data = DeliveryStatsData(**stats_dict)
         return DeliveryStatsResponse(
@@ -959,10 +1024,20 @@ class DeliveryService:
         status: str | None = None,
         format: str = "excel",
         store_id: Optional[int] = None,
+        user=None,
     ) -> tuple[BytesIO, str, str]:
         if store_id is not None:
             if not isinstance(store_id, int) or store_id <= 0:
                 raise AppException("Store ID must be a positive integer", status_code=422)
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export deliveries for another store",
+                not_found_msg=f"Store with ID {store_id} not found for this tenant" if store_id is not None else None,
+            )
+        elif store_id is not None:
             store_exists = (
                 self.db.query(Store.id)
                 .filter(Store.id == store_id, Store.tenant_id == tenant_id)

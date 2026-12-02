@@ -39,12 +39,13 @@ class StoreTransferRepository:
         tenant_id: int,
         source_store_id: int | None = None,
         destination_store_id: int | None = None,
+        store_id: int | None = None,
         status: str | None = None,
         skip: int = 0,
         limit: int = 100,
         search: str | None = None,
     ):
-        from sqlalchemy import func
+        from sqlalchemy import func, or_
         from app.models.store import Store
         from app.models.store_transfer_item import StoreTransferItem
 
@@ -59,6 +60,14 @@ class StoreTransferRepository:
             .join(Store, StoreTransfer.source_store_id == Store.id)
             .filter(Store.tenant_id == tenant_id)
         )
+
+        if store_id is not None:
+            query = query.filter(
+                or_(
+                    StoreTransfer.source_store_id == store_id,
+                    StoreTransfer.destination_store_id == store_id,
+                )
+            )
 
         if source_store_id is not None:
             query = query.filter(

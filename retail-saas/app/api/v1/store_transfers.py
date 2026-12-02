@@ -4,7 +4,15 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, require_operational_write, require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    get_current_user,
+    is_tenant_wide_authorized,
+    require_operational_write,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.user import User
 from app.schemas.store_transfer import (
     StoreTransferCreate,
@@ -36,6 +44,25 @@ def create_transfer(
     current_user: User = Depends(require_permission("inventory:create")),
 ):
     try:
+        if not is_tenant_wide_authorized(current_user, db):
+            resolve_authorized_store_id(
+                db,
+                current_user,
+                data.source_store_id,
+                allow_tenant_default=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot initiate store transfer from another store",
+                not_found_msg="Store not found",
+            )
+        else:
+            enforce_single_store_access(
+                db,
+                current_user,
+                data.source_store_id,
+                alt_record_store_id=data.destination_store_id,
+                cross_store_msg="Access denied: transfer does not involve the selected store",
+                not_found_msg="Store not found",
+            )
         return StoreTransferService.create_transfer(
             db=db,
             source_store_id=data.source_store_id,
@@ -60,6 +87,11 @@ def create_transfer(
     response_model=List[StoreTransferResponse],
 )
 def list_transfers(
+    store_id: Optional[int] = Query(
+        None,
+        gt=0,
+        description="Filter transfers involving this store as source or destination (must be > 0)",
+    ),
     source_store_id: Optional[int] = Query(
         None,
         gt=0,
@@ -93,6 +125,24 @@ def list_transfers(
     current_user: User = Depends(require_permission("inventory:read")),
 ):
     try:
+        effective_store_id = resolve_effective_store_id(
+            db,
+            current_user,
+            store_id,
+            cross_store_msg="Access denied: cannot view transfers for another store",
+        )
+        if not is_tenant_wide_authorized(current_user, db):
+            # Branch user trying to filter exclusively to unrelated source/destination stores
+            if (
+                source_store_id is not None
+                and source_store_id != current_user.store_id
+                and destination_store_id is not None
+                and destination_store_id != current_user.store_id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access denied: cannot view transfers between other stores",
+                )
         status_value = status.value if hasattr(status, "value") else (str(status) if status is not None else None)
 
         return StoreTransferService.get_transfers(
@@ -100,6 +150,7 @@ def list_transfers(
             tenant_id=current_user.tenant_id,
             source_store_id=source_store_id,
             destination_store_id=destination_store_id,
+            store_id=effective_store_id,
             status=status_value,
             skip=skip,
             limit=limit,
@@ -132,10 +183,16 @@ def get_transfer_summary(
     current_user: User = Depends(require_permission("inventory:read")),
 ):
     try:
+        effective_store_id = resolve_effective_store_id(
+            db,
+            current_user,
+            store_id,
+            cross_store_msg="Access denied: cannot view transfer summary for another store",
+        )
         return StoreTransferService.get_summary(
             db=db,
             tenant_id=current_user.tenant_id,
-            store_id=store_id,
+            store_id=effective_store_id,
         )
     except ValueError as e:
         if "not found" in str(e).lower():
@@ -163,11 +220,20 @@ def get_transfer(
     current_user: User = Depends(require_permission("inventory:read")),
 ):
     try:
-        return StoreTransferService.get_transfer(
+        transfer = StoreTransferService.get_transfer(
             db,
             transfer_id,
             tenant_id=current_user.tenant_id,
         )
+        enforce_single_store_access(
+            db,
+            current_user,
+            transfer.source_store_id,
+            alt_record_store_id=transfer.destination_store_id,
+            cross_store_msg="Access denied: store transfer belongs to other stores",
+            not_found_msg="Store transfer not found",
+        )
+        return transfer
     except ValueError as e:
         if "not found" in str(e).lower():
             raise HTTPException(
@@ -198,6 +264,19 @@ def approve_transfer(
     current_user: User = Depends(require_permission("inventory:update")),
 ):
     try:
+        transfer = StoreTransferService.get_transfer(
+            db,
+            transfer_id,
+            tenant_id=current_user.tenant_id,
+        )
+        enforce_single_store_access(
+            db,
+            current_user,
+            transfer.source_store_id,
+            alt_record_store_id=transfer.destination_store_id,
+            cross_store_msg="Access denied: cannot approve store transfer for other stores",
+            not_found_msg="Store transfer not found",
+        )
         return StoreTransferService.approve_transfer(
             db=db,
             transfer_id=transfer_id,
@@ -232,6 +311,19 @@ def reject_transfer(
     current_user: User = Depends(require_permission("inventory:update")),
 ):
     try:
+        transfer = StoreTransferService.get_transfer(
+            db,
+            transfer_id,
+            tenant_id=current_user.tenant_id,
+        )
+        enforce_single_store_access(
+            db,
+            current_user,
+            transfer.source_store_id,
+            alt_record_store_id=transfer.destination_store_id,
+            cross_store_msg="Access denied: cannot reject store transfer for other stores",
+            not_found_msg="Store transfer not found",
+        )
         rejection_reason = data.rejection_reason if data else None
         return StoreTransferService.reject_transfer(
             db=db,
@@ -266,6 +358,19 @@ def dispatch_transfer(
     current_user: User = Depends(require_permission("inventory:update")),
 ):
     try:
+        transfer = StoreTransferService.get_transfer(
+            db,
+            transfer_id,
+            tenant_id=current_user.tenant_id,
+        )
+        enforce_single_store_access(
+            db,
+            current_user,
+            transfer.source_store_id,
+            alt_record_store_id=transfer.destination_store_id,
+            cross_store_msg="Access denied: cannot dispatch store transfer for other stores",
+            not_found_msg="Store transfer not found",
+        )
         return StoreTransferService.dispatch_transfer(
             db=db,
             transfer_id=transfer_id,
@@ -298,6 +403,19 @@ def receive_transfer(
     current_user: User = Depends(require_permission("inventory:update")),
 ):
     try:
+        transfer = StoreTransferService.get_transfer(
+            db,
+            transfer_id,
+            tenant_id=current_user.tenant_id,
+        )
+        enforce_single_store_access(
+            db,
+            current_user,
+            transfer.source_store_id,
+            alt_record_store_id=transfer.destination_store_id,
+            cross_store_msg="Access denied: cannot receive store transfer for other stores",
+            not_found_msg="Store transfer not found",
+        )
         return StoreTransferService.receive_transfer(
             db=db,
             transfer_id=transfer_id,
@@ -333,6 +451,19 @@ def receive_transfer_with_discrepancy(
     current_user: User = Depends(require_permission("inventory:create")),
 ):
     try:
+        transfer = StoreTransferService.get_transfer(
+            db,
+            transfer_id,
+            tenant_id=current_user.tenant_id,
+        )
+        enforce_single_store_access(
+            db,
+            current_user,
+            transfer.source_store_id,
+            alt_record_store_id=transfer.destination_store_id,
+            cross_store_msg="Access denied: cannot receive store transfer for other stores",
+            not_found_msg="Store transfer not found",
+        )
         return StoreTransferService.receive_with_discrepancy(
             db=db,
             transfer_id=transfer_id,

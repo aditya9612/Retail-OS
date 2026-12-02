@@ -695,6 +695,7 @@ class BulkGenerateCouponsRequest(BaseModel):
     maximum_discount: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999999.99"))
     usage_limit: int = Field(default=1, gt=0)
     usage_limit_per_customer: Optional[int] = Field(default=1, gt=0)
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID restriction")
     start_date: date
     end_date: date
 

@@ -9,7 +9,12 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
-from app.core.security import is_tenant_wide_authorized
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_effective_store_id,
+)
+from app.core.tenant import get_request_store_id_ctx
 from app.models.invoice import Invoice
 from app.models.order import Order
 from app.models.payment import Payment
@@ -44,7 +49,7 @@ class POSShiftService:
 
         is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        effective_store_id = getattr(data, "store_id", None) or store_id or user.store_id
+        effective_store_id = getattr(data, "store_id", None) or store_id or get_request_store_id_ctx() or user.store_id
         if effective_store_id is None and is_admin_or_owner:
             first_store = (
                 self.db.query(Store)
@@ -135,17 +140,24 @@ class POSShiftService:
         if user.tenant_id is None:
             raise NotFoundException("No active open shift found for this cashier or store")
 
-        # First check user's own active open shift
-        shift = (
-            self.db.query(POSShift)
-            .filter(
-                POSShift.tenant_id == user.tenant_id,
-                POSShift.cashier_id == user.id,
-                POSShift.status == "open",
-            )
-            .order_by(POSShift.opened_at.desc())
-            .first()
+        from app.core.security import resolve_effective_store_id
+
+        eff_store = resolve_effective_store_id(
+            self.db,
+            user,
+            store_id,
+            cross_store_msg="Access denied: cannot view active shift for another store",
         )
+
+        # First check user's own active open shift (scoped to selected store when set)
+        personal_query = self.db.query(POSShift).filter(
+            POSShift.tenant_id == user.tenant_id,
+            POSShift.cashier_id == user.id,
+            POSShift.status == "open",
+        )
+        if eff_store is not None:
+            personal_query = personal_query.filter(POSShift.store_id == eff_store)
+        shift = personal_query.order_by(POSShift.opened_at.desc()).first()
         if shift:
             return POSShiftResponse.model_validate(shift)
 
@@ -155,7 +167,6 @@ class POSShiftService:
                 POSShift.tenant_id == user.tenant_id,
                 POSShift.status == "open",
             )
-            eff_store = store_id or user.store_id
             if eff_store is not None:
                 query = query.filter(POSShift.store_id == eff_store)
             store_shift = query.order_by(POSShift.opened_at.desc()).first()
@@ -182,13 +193,19 @@ class POSShiftService:
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
         is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view shifts for their assigned store")
-            else:
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view their own shifts")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view shifts for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shifts"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view their own shifts")
 
         return POSShiftResponse.model_validate(shift)
 
@@ -210,13 +227,19 @@ class POSShiftService:
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
         is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view cash movements for their assigned store")
-            else:
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view cash movements for their own shifts")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view cash movements for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shifts"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view cash movements for their own shifts")
 
         movements = (
             self.db.query(POSCashMovement)
@@ -233,16 +256,22 @@ class POSShiftService:
         if user.tenant_id is None:
             raise NotFoundException("No active open shift found for this cashier")
 
-        shift = (
+        shift_q = (
             self.db.query(POSShift)
             .filter(
                 POSShift.tenant_id == user.tenant_id,
                 POSShift.cashier_id == user.id,
                 POSShift.status == "open",
             )
-            .with_for_update()
-            .first()
         )
+        eff_store = resolve_effective_store_id(
+            self.db,
+            user,
+            cross_store_msg="Access denied: cannot record cash movement for another store",
+        )
+        if eff_store is not None:
+            shift_q = shift_q.filter(POSShift.store_id == eff_store)
+        shift = shift_q.with_for_update().first()
         if not shift:
             raise NotFoundException("No active open shift found for this cashier")
 
@@ -284,16 +313,22 @@ class POSShiftService:
         if user.tenant_id is None:
             raise NotFoundException("No active open shift found to close")
 
-        shift = (
+        shift_q = (
             self.db.query(POSShift)
             .filter(
                 POSShift.tenant_id == user.tenant_id,
                 POSShift.cashier_id == user.id,
                 POSShift.status == "open",
             )
-            .with_for_update()
-            .first()
         )
+        eff_store = resolve_effective_store_id(
+            self.db,
+            user,
+            cross_store_msg="Access denied: cannot record cash movement for another store",
+        )
+        if eff_store is not None:
+            shift_q = shift_q.filter(POSShift.store_id == eff_store)
+        shift = shift_q.with_for_update().first()
         if not shift:
             raise NotFoundException("No active open shift found to close")
 
@@ -391,8 +426,13 @@ class POSShiftService:
         if not shift:
             raise NotFoundException("Shift not found")
 
-        if not is_admin_or_owner and is_manager and shift.store_id != user.store_id:
-            raise ForbiddenException("Managers can only force close shifts for their assigned store")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg="Managers can only force close shifts for their assigned store",
+            not_found_msg="Shift not found",
+        )
 
         if shift.status != "open":
             raise ConflictException(f"Cannot force close shift: shift is already {shift.status}")
@@ -470,13 +510,19 @@ class POSShiftService:
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
         is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view reports for their assigned store")
-            else:
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view their own shift reports")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view reports for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shift reports"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view their own shift reports")
 
         now_ts = datetime.utcnow()
         financials = self._calculate_shift_financials(shift, end_time=now_ts)
@@ -544,14 +590,19 @@ class POSShiftService:
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
         is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view Z-reports for their assigned store")
-            else:
-                # Cashier or staff
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view their own shift Z-reports")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view Z-reports for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shift Z-reports"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view their own shift Z-reports")
 
         end_time = shift.closed_at or datetime.utcnow()
         financials = self._calculate_shift_financials(shift, end_time=end_time)

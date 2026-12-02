@@ -45,6 +45,7 @@ def create_return(
         data=data,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
+        user=current_user,
     )
 
 
@@ -83,6 +84,7 @@ def list_returns(
         customer_id=customer_id,
         order_id=order_id,
         search=search,
+        user=current_user,
     )
 
 
@@ -100,6 +102,7 @@ def get_order_returns_stats(
         db=db,
         tenant_id=current_user.tenant_id,
         store_id=store_id,
+        user=current_user,
     )
 
 
@@ -121,6 +124,7 @@ def get_return(
         db=db,
         return_id=return_id,
         tenant_id=current_user.tenant_id,
+        user=current_user,
     )
 
 
@@ -145,6 +149,7 @@ def update_return(
         return_id=return_id,
         data=data,
         tenant_id=current_user.tenant_id,
+        user=current_user,
     )
 
 
@@ -170,6 +175,7 @@ def update_return_status(
         data=data,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
+        user=current_user,
     )
 
 
@@ -193,6 +199,7 @@ def approve_return(
         return_id=return_id,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
+        user=current_user,
     )
 
 
@@ -218,6 +225,7 @@ def reject_return(
         tenant_id=current_user.tenant_id,
         remarks=data.remarks,
         user_id=current_user.id,
+        user=current_user,
     )
 
 
@@ -241,6 +249,7 @@ def complete_return(
         return_id=return_id,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
+        user=current_user,
     )
 
 
@@ -266,6 +275,7 @@ def exchange_return(
         data=data,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
+        user=current_user,
     )
 
 
@@ -319,6 +329,7 @@ def get_return_slip(
             db=db,
             return_id=return_id,
             tenant_id=current_user.tenant_id,
+            user=current_user,
         )
         return Response(
             content=image_bytes,
@@ -330,6 +341,7 @@ def get_return_slip(
         db=db,
         return_id=return_id,
         tenant_id=current_user.tenant_id,
+        user=current_user,
     )
 
     if selected_mode in ("html", "view", "download"):

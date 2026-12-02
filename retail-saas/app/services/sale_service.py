@@ -8,7 +8,12 @@ import uuid
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.security import is_tenant_wide_authorized
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.sale import Sale, SaleItem
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
@@ -43,13 +48,16 @@ class SaleService:
                 raise ValueError("Store does not belong to the user's tenant")
             tenant_id = current_user.tenant_id
 
-            # Store scoping for assigned cashier/staff
-            if getattr(current_user, "store_id", None) is not None and data.store_id != current_user.store_id:
-                if not is_tenant_wide_authorized(current_user, db):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Access denied: cannot create sales for another store",
-                    )
+            # Store scoping for assigned cashier/staff or selected X-Store-Id
+            data.store_id = resolve_authorized_store_id(
+                db,
+                current_user,
+                data.store_id,
+                allow_tenant_default=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create sales for another store",
+                not_found_msg=f"Store with id {data.store_id} not found",
+            )
         else:
             if not store_exists.tenant_id:
                 raise ValueError(f"Store with id {data.store_id} is not associated with any tenant")
@@ -223,16 +231,16 @@ class SaleService:
         page_size: Optional[int] = None,
         user=None,
     ):
-        if user and getattr(user, "store_id", None) is not None:
-            if not is_tenant_wide_authorized(user, db):
-                if store_id is not None and store_id != user.store_id:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Access denied: cannot access sales for another store",
-                    )
-                store_id = user.store_id
-
-        if store_id is not None:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot access sales for another store",
+                not_found_msg="Store not found",
+            )
+        elif store_id is not None:
             store = db.query(Store).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
             if not store:
                 return []
@@ -260,12 +268,14 @@ class SaleService:
         if not sale:
             raise ValueError(f"Sale with id {sale_id} not found")
 
-        if user and getattr(user, "store_id", None) is not None:
-            if sale.store_id != user.store_id and not is_tenant_wide_authorized(user, db):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Access denied: cannot access sales for another store",
-                )
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                sale.store_id,
+                cross_store_msg="Access denied: cannot access sales for another store",
+                not_found_msg=f"Sale with id {sale_id} not found",
+            )
 
         return sale
 
@@ -284,12 +294,14 @@ class SaleService:
         if sale.payment_status in ("cancelled", "voided"):
             raise ValueError(f"Cannot update a {sale.payment_status} sale")
 
-        if user and getattr(user, "store_id", None) is not None:
-            if sale.store_id != user.store_id and not is_tenant_wide_authorized(user, db):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Access denied: cannot update sales for another store",
-                )
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                sale.store_id,
+                cross_store_msg="Access denied: cannot update sales for another store",
+                not_found_msg=f"Sale with id {sale_id} not found",
+            )
 
         target_store_id = sale.store_id
         if getattr(data, "store_id", None) is not None:
@@ -298,13 +310,18 @@ class SaleService:
                 raise ValueError(f"Store with id {data.store_id} not found")
             if store_exists.tenant_id != tenant_id:
                 raise ValueError("Store does not belong to the user's tenant")
-            if user and getattr(user, "store_id", None) is not None and data.store_id != user.store_id:
-                if not is_tenant_wide_authorized(user, db):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Access denied: cannot move sale to another store",
-                    )
-            target_store_id = data.store_id
+            if user is not None:
+                target_store_id = resolve_authorized_store_id(
+                    db,
+                    user,
+                    data.store_id,
+                    allow_tenant_default=False,
+                    missing_store_msg="Access denied: user has no assigned store",
+                    cross_store_msg="Access denied: cannot move sale to another store",
+                    not_found_msg="Store not found",
+                )
+            else:
+                target_store_id = data.store_id
 
         if getattr(data, "customer_id", None) is not None:
             from app.models.customer import Customer
@@ -503,12 +520,14 @@ class SaleService:
         if sale.payment_status in ("cancelled", "voided"):
             raise ValueError(f"Sale {sale_id} is already cancelled")
 
-        if user and getattr(user, "store_id", None) is not None:
-            if sale.store_id != user.store_id and not is_tenant_wide_authorized(user, db):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Access denied: cannot void sales for another store",
-                )
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                sale.store_id,
+                cross_store_msg="Access denied: cannot void sales for another store",
+                not_found_msg=f"Sale with id {sale_id} not found",
+            )
 
         try:
             for item in sale.items:
@@ -581,12 +600,14 @@ class SaleService:
         if not sale:
             raise ValueError(f"Sale with id {sale_id} not found")
 
-        if user and getattr(user, "store_id", None) is not None:
-            if sale.store_id != user.store_id and not is_tenant_wide_authorized(user, db):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Access denied: cannot delete sales for another store",
-                )
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                sale.store_id,
+                cross_store_msg="Access denied: cannot delete sales for another store",
+                not_found_msg=f"Sale with id {sale_id} not found",
+            )
 
         try:
             if sale.payment_status not in ("cancelled", "voided"):
@@ -658,14 +679,15 @@ class SaleService:
         end_date: Optional[date] = None,
         user=None,
     ):
-        if user and getattr(user, "store_id", None) is not None:
-            if not is_tenant_wide_authorized(user, db):
-                if store_id is not None and store_id != user.store_id:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Access denied: cannot access sales summary for another store",
-                    )
-                store_id = user.store_id
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot access sales summary for another store",
+                not_found_msg="Store not found",
+            )
 
         return SaleRepository.get_summary(
             db,

@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.order import Order
 from app.models.store import Store
 from app.models.payment import (
@@ -54,7 +55,30 @@ class PaymentService:
         self.db = db
         self.tenant_id = tenant_id
 
-    def record_payment(self, data: PaymentCreate):
+    def _enforce_order_store(self, user, order: Order | None, not_found_msg: str = "Payment not found"):
+        if user is None:
+            return
+        enforce_single_store_access(
+            self.db,
+            user,
+            order.store_id if order else None,
+            cross_store_msg="Access denied: payment belongs to another store",
+            not_found_msg=not_found_msg,
+        )
+
+    def _enforce_payment_store(self, user, payment: Payment | None, not_found_msg: str = "Payment not found"):
+        if user is None or payment is None:
+            return
+        order = None
+        if getattr(payment, "order_id", None) is not None:
+            order = (
+                self.db.query(Order)
+                .filter(Order.id == payment.order_id, Order.tenant_id == self.tenant_id)
+                .first()
+            )
+        self._enforce_order_store(user, order, not_found_msg=not_found_msg)
+
+    def record_payment(self, data: PaymentCreate, user=None):
         order = (
             self.db.query(Order)
             .filter(
@@ -69,6 +93,7 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Order not found",
             )
+        self._enforce_order_store(user, order, not_found_msg="Order not found")
 
         if data.amount < Decimal("1.00"):
             raise HTTPException(
@@ -189,8 +214,8 @@ class PaymentService:
 
         return payment
 
-    def get_payment(self, payment_id: int):
-        return (
+    def get_payment(self, payment_id: int, user=None):
+        payment = (
             self.db.query(Payment)
             .filter(
                 Payment.id == payment_id,
@@ -198,13 +223,25 @@ class PaymentService:
             )
             .first()
         )
+        self._enforce_payment_store(user, payment, not_found_msg="Payment not found")
+        return payment
 
-    def list_payments(self, order_id=None, status=None, method=None, store_id=None):
+    def list_payments(self, order_id=None, status=None, method=None, store_id=None, user=None):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payments for another store",
+            )
+            if user is not None
+            else store_id
+        )
         query = self.db.query(Payment).filter(
             Payment.tenant_id == self.tenant_id
         )
-        if store_id is not None:
-            query = query.join(Order, Payment.order_id == Order.id).filter(Order.store_id == store_id)
+        if effective_store_id is not None:
+            query = query.join(Order, Payment.order_id == Order.id).filter(Order.store_id == effective_store_id)
 
         if order_id is not None:
             order = (
@@ -221,6 +258,7 @@ class PaymentService:
                     status_code=404,
                     detail="Order not found",
                 )
+            self._enforce_order_store(user, order, not_found_msg="Order not found")
 
             query = query.filter(Payment.order_id == order_id)
 
@@ -249,13 +287,25 @@ class PaymentService:
         status=None,
         method=None,
         store_id=None,
+        user=None,
     ) -> dict:
         from app.utils.pagination import count_by_status
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payments for another store",
+            )
+            if user is not None
+            else store_id
+        )
         payments = self.list_payments(
             order_id=order_id,
             status=status,
             method=method,
-            store_id=store_id,
+            store_id=effective_store_id,
+            user=user,
         )
         total = len(payments)
         counts = count_by_status(
@@ -264,8 +314,8 @@ class PaymentService:
             self.tenant_id,
             Payment.status,
             statuses=("completed", "pending", "failed", "refunded"),
-            extra_filters=[Order.store_id == store_id] if store_id is not None else None,
-            joins=[(Order, Payment.order_id == Order.id)] if store_id is not None else None,
+            extra_filters=[Order.store_id == effective_store_id] if effective_store_id is not None else None,
+            joins=[(Order, Payment.order_id == Order.id)] if effective_store_id is not None else None,
         )
         return {
             "success": True,
@@ -278,8 +328,8 @@ class PaymentService:
             "counts": counts,
         }
 
-    def refund_payment(self, payment_id: int):
-        payment = self.get_payment(payment_id)
+    def refund_payment(self, payment_id: int, user=None):
+        payment = self.get_payment(payment_id, user=user)
 
         if payment is None:
             raise HTTPException(
@@ -306,11 +356,12 @@ class PaymentService:
 
         return payment
 
-    def payment_history(self, status=None, method=None, store_id=None):
+    def payment_history(self, status=None, method=None, store_id=None, user=None):
         return self.list_payments(
             status=status,
             method=method,
             store_id=store_id,
+            user=user,
         )
 
     def generate_qr_payload(
@@ -318,6 +369,7 @@ class PaymentService:
         order_id,
         upi_id=None,
         amount=None,
+        user=None,
     ):
         order = (
             self.db.query(Order)
@@ -333,6 +385,7 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Order not found",
             )
+        self._enforce_order_store(user, order, not_found_msg="Order not found")
 
         # 1. Determine effective UPI ID
         effective_upi = (upi_id or "").strip()
@@ -447,8 +500,9 @@ class PaymentService:
         self,
         payment_id,
         data: PaymentVerify,
+        user=None,
     ):
-        payment = self.get_payment(payment_id)
+        payment = self.get_payment(payment_id, user=user)
 
         if payment is None:
             raise HTTPException(
@@ -518,6 +572,7 @@ class PaymentService:
     def create_payment_split(
         self,
         data: PaymentSplitCreate,
+        user=None,
     ):
         payment = (
             self.db.query(Payment)
@@ -533,6 +588,7 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment not found",
             )
+        self._enforce_payment_store(user, payment, not_found_msg="Payment not found")
 
         existing_method = (
             self.db.query(PaymentSplit)
@@ -598,7 +654,7 @@ class PaymentService:
 
         return result
 
-    def list_payment_splits(self, transaction_id=None):
+    def list_payment_splits(self, transaction_id=None, user=None):
         if transaction_id is not None:
             payment = (
                 self.db.query(Payment)
@@ -614,6 +670,7 @@ class PaymentService:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Payment not found",
                 )
+            self._enforce_payment_store(user, payment, not_found_msg="Payment not found")
 
             return (
                 self.db.query(PaymentSplit)
@@ -624,12 +681,34 @@ class PaymentService:
                 .all()
             )
 
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                cross_store_msg="Access denied: cannot view payment splits for another store",
+            )
+            if user is not None
+            else None
+        )
+        if effective_store_id is not None:
+            return (
+                self.db.query(PaymentSplit)
+                .join(Payment, Payment.id == PaymentSplit.payment_id)
+                .join(Order, Payment.order_id == Order.id)
+                .filter(
+                    Payment.tenant_id == self.tenant_id,
+                    Order.store_id == effective_store_id,
+                )
+                .order_by(PaymentSplit.id.desc())
+                .all()
+            )
+
         return list_payment_splits(
             self.db,
             self.tenant_id,
         )
 
-    def get_payment_split(self, split_id):
+    def get_payment_split(self, split_id, user=None):
         result = get_payment_split(
             self.db,
             self.tenant_id,
@@ -641,6 +720,15 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment split not found",
             )
+        if user is not None:
+            payment_id = getattr(result, "payment_id", None) or getattr(result, "transaction_id", None)
+            if payment_id is not None:
+                payment = (
+                    self.db.query(Payment)
+                    .filter(Payment.id == payment_id, Payment.tenant_id == self.tenant_id)
+                    .first()
+                )
+                self._enforce_payment_store(user, payment, not_found_msg="Payment split not found")
 
         return result
 

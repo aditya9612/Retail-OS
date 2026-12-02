@@ -40,6 +40,7 @@ def create_warehouse(
     return WarehouseService(db).create(
         tenant_id=user.tenant_id,
         data=data,
+        user=user,
     )
 
 
@@ -84,6 +85,7 @@ def list_warehouses(
         store_id=store_id,
         page=page,
         page_size=page_size,
+        user=user,
     )
 
 
@@ -92,6 +94,11 @@ def list_warehouses(
     response_model=WarehouseDashboardResponse,
 )
 def warehouse_dashboard(
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Filter dashboard metrics by linked store ID",
+    ),
     user: User = Depends(
         require_permission("warehouses:read")
     ),
@@ -99,6 +106,8 @@ def warehouse_dashboard(
 ):
     return WarehouseService(db).dashboard(
         tenant_id=user.tenant_id,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -120,6 +129,7 @@ def get_warehouse(
     return WarehouseService(db).get(
         tenant_id=user.tenant_id,
         warehouse_id=warehouse_id,
+        user=user,
     )
 
 
@@ -143,6 +153,7 @@ def update_warehouse(
         tenant_id=user.tenant_id,
         warehouse_id=warehouse_id,
         data=data,
+        user=user,
     )
 
 
@@ -166,6 +177,7 @@ def update_warehouse_status(
         tenant_id=user.tenant_id,
         warehouse_id=warehouse_id,
         is_active=data.is_active,
+        user=user,
     )
 
 
@@ -205,6 +217,7 @@ def get_warehouse_stock(
         search=search,
         page=page,
         page_size=page_size,
+        user=user,
     )
 
 
@@ -233,6 +246,7 @@ def get_warehouse_transfers(
         tenant_id=user.tenant_id,
         warehouse_id=warehouse_id,
         limit=limit,
+        user=user,
     )
 
 
@@ -254,4 +268,5 @@ def delete_warehouse(
     return WarehouseService(db).delete(
         tenant_id=user.tenant_id,
         warehouse_id=warehouse_id,
+        user=user,
     )

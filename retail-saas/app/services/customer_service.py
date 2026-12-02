@@ -13,6 +13,7 @@ from app.core.exceptions import (
     ConflictException,
     NotFoundException,
 )
+from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.customer import (
     Customer,
     CustomerFeedback,
@@ -53,6 +54,7 @@ def fetch_customers(
     search: Optional[str] = None,
     page: Optional[int] = None,
     page_size: Optional[int] = None,
+    store_id: Optional[int] = None,
 ):
     return get_filtered_customers(
         db=db,
@@ -64,6 +66,7 @@ def fetch_customers(
         search=search,
         page=page,
         page_size=page_size,
+        store_id=store_id,
     )
 
 
@@ -77,6 +80,7 @@ def fetch_customers_with_counts(
     search: Optional[str] = None,
     page: Optional[int] = None,
     page_size: Optional[int] = None,
+    store_id: Optional[int] = None,
 ):
     items, total, eff_page, eff_size, total_pages, counts = get_filtered_customers_with_counts(
         db=db,
@@ -88,6 +92,7 @@ def fetch_customers_with_counts(
         search=search,
         page=page,
         page_size=page_size,
+        store_id=store_id,
     )
     return {
         "success": True,
@@ -104,10 +109,12 @@ def fetch_customers_with_counts(
 def fetch_customer_stats(
     db: Session,
     tenant_id: int,
+    store_id: Optional[int] = None,
 ):
     return get_customer_stats(
         db=db,
         tenant_id=tenant_id,
+        store_id=store_id,
     )
 
 
@@ -279,12 +286,39 @@ class CustomerService:
 
         return customer
 
+    def _store_customer_subquery(self, tenant_id: int, store_id: int):
+        return (
+            self.db.query(Order.customer_id)
+            .filter(
+                Order.tenant_id == tenant_id,
+                Order.store_id == store_id,
+                Order.customer_id.isnot(None),
+            )
+        )
+
+    def _resolve_store_scope(
+        self,
+        user=None,
+        store_id: Optional[int] = None,
+    ) -> Optional[int]:
+        if user is not None:
+            return resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view customer data for another store",
+            )
+        return store_id
+
     def get_customer(
         self,
         tenant_id: int,
         customer_id: int,
+        user=None,
+        store_id: Optional[int] = None,
     ) -> Customer:
 
+        effective_store_id = self._resolve_store_scope(user=user, store_id=store_id)
         customer = (
             self.db.query(Customer)
             .filter(
@@ -296,17 +330,49 @@ class CustomerService:
         if not customer:
             raise NotFoundException("Customer not found")
 
+        if effective_store_id is not None:
+            has_store_orders = (
+                self.db.query(Order.id)
+                .filter(
+                    Order.tenant_id == tenant_id,
+                    Order.customer_id == customer_id,
+                    Order.store_id == effective_store_id,
+                )
+                .first()
+                is not None
+            )
+            if not has_store_orders:
+                other_order = (
+                    self.db.query(Order.store_id)
+                    .filter(
+                        Order.tenant_id == tenant_id,
+                        Order.customer_id == customer_id,
+                        Order.store_id.isnot(None),
+                    )
+                    .first()
+                )
+                if other_order is not None:
+                    enforce_single_store_access(
+                        self.db,
+                        user,
+                        other_order[0],
+                        cross_store_msg="Access denied: customer belongs to another store",
+                        not_found_msg="Customer not found",
+                    )
+
         return customer
 
     def list_customers(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> list[Customer]:
-        return (
-            self.db.query(Customer)
-            .filter(Customer.tenant_id == tenant_id)
-            .all()
-        )
+        effective_store_id = self._resolve_store_scope(user=user, store_id=store_id)
+        query = self.db.query(Customer).filter(Customer.tenant_id == tenant_id)
+        if effective_store_id is not None:
+            query = query.filter(Customer.id.in_(self._store_customer_subquery(tenant_id, effective_store_id)))
+        return query.all()
 
     def update_customer(
         self,
@@ -437,8 +503,11 @@ class CustomerService:
         month: Optional[int] = None,
         day: Optional[int] = None,
         customer_id: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ):
-        """Return birthday customers filtered by optional customer_id, month, and day."""
+        """Return birthday customers filtered by optional customer_id, month, day, and store."""
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
         if day is not None and month is None:
             raise AppException("Month is required when day is provided", status_code=422)
 
@@ -457,7 +526,7 @@ class CustomerService:
                 )
 
         if customer_id is not None:
-            customer = self.get_customer(tenant_id, customer_id)
+            customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
             if customer.birthday is None:
                 return {
                     "success": True,
@@ -485,6 +554,8 @@ class CustomerService:
                 Customer.birthday.isnot(None),
             )
         )
+        if store_id is not None:
+            query = query.filter(Customer.id.in_(self._store_customer_subquery(tenant_id, store_id)))
         if month is not None:
             query = query.filter(func.extract("month", Customer.birthday) == month)
         if day is not None:
@@ -883,59 +954,65 @@ class CustomerService:
             }
         return history
 
-    def get_loyalty_stats(self, tenant_id: int) -> dict:
+    def get_loyalty_stats(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
+    ) -> dict:
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
+        store_cust_subq = self._store_customer_subquery(tenant_id, store_id) if store_id is not None else None
         now = datetime.now(timezone.utc)
         start_of_week = now - timedelta(days=now.weekday())
         start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
         # 1. Active loyalty members
-        active_members = (
-            self.db.query(func.count(Customer.id))
-            .filter(
-                Customer.tenant_id == tenant_id,
-                Customer.status == "active",
-                Customer.loyalty_points > 0,
-            )
-            .scalar() or 0
+        active_q = self.db.query(func.count(Customer.id)).filter(
+            Customer.tenant_id == tenant_id,
+            Customer.status == "active",
+            Customer.loyalty_points > 0,
         )
+        if store_cust_subq is not None:
+            active_q = active_q.filter(Customer.id.in_(store_cust_subq))
+        active_members = active_q.scalar() or 0
 
         # 2. New members this week
-        new_members_this_week = (
-            self.db.query(func.count(Customer.id))
-            .filter(
-                Customer.tenant_id == tenant_id,
-                Customer.status == "active",
-                Customer.loyalty_points > 0,
-                Customer.created_at >= start_of_week,
-            )
-            .scalar() or 0
+        new_q = self.db.query(func.count(Customer.id)).filter(
+            Customer.tenant_id == tenant_id,
+            Customer.status == "active",
+            Customer.loyalty_points > 0,
+            Customer.created_at >= start_of_week,
         )
+        if store_cust_subq is not None:
+            new_q = new_q.filter(Customer.id.in_(store_cust_subq))
+        new_members_this_week = new_q.scalar() or 0
 
         # 3. Points in circulation & liability
-        points_in_circulation = (
-            self.db.query(func.coalesce(func.sum(Customer.loyalty_points), 0))
-            .filter(
-                Customer.tenant_id == tenant_id,
-                Customer.status == "active",
-            )
-            .scalar() or 0
+        points_q = self.db.query(func.coalesce(func.sum(Customer.loyalty_points), 0)).filter(
+            Customer.tenant_id == tenant_id,
+            Customer.status == "active",
         )
+        if store_cust_subq is not None:
+            points_q = points_q.filter(Customer.id.in_(store_cust_subq))
+        points_in_circulation = points_q.scalar() or 0
         points_liability = (Decimal(str(points_in_circulation)) * Decimal("0.10")).quantize(Decimal("0.01"))
 
         # 4. Points redeemed this month
-        points_redeemed_this_month = (
+        redeemed_q = (
             self.db.query(func.coalesce(func.sum(LoyaltyPoint.points_redeemed), 0))
             .join(Customer, Customer.id == LoyaltyPoint.customer_id)
             .filter(
                 Customer.tenant_id == tenant_id,
                 LoyaltyPoint.created_at >= start_of_month,
             )
-            .scalar() or 0
         )
+        if store_cust_subq is not None:
+            redeemed_q = redeemed_q.filter(Customer.id.in_(store_cust_subq))
+        points_redeemed_this_month = redeemed_q.scalar() or 0
         amount_saved = (Decimal(str(points_redeemed_this_month)) * Decimal("0.10")).quantize(Decimal("0.01"))
 
         # 5. Average spend per member bill
-        avg_spend_member = (
+        avg_member_q = (
             self.db.query(func.coalesce(func.avg(Invoice.total_amount), Decimal("0.00")))
             .join(Order, Order.id == Invoice.order_id)
             .join(Customer, Customer.id == Order.customer_id)
@@ -943,10 +1020,12 @@ class CustomerService:
                 Invoice.tenant_id == tenant_id,
                 Customer.loyalty_points > 0,
             )
-            .scalar() or Decimal("0.00")
         )
+        if store_id is not None:
+            avg_member_q = avg_member_q.filter(Order.store_id == store_id)
+        avg_spend_member = avg_member_q.scalar() or Decimal("0.00")
 
-        avg_spend_non_member = (
+        avg_non_member_q = (
             self.db.query(func.coalesce(func.avg(Invoice.total_amount), Decimal("0.00")))
             .outerjoin(Order, Order.id == Invoice.order_id)
             .outerjoin(Customer, Customer.id == Order.customer_id)
@@ -954,8 +1033,10 @@ class CustomerService:
                 Invoice.tenant_id == tenant_id,
                 or_(Order.customer_id.is_(None), Customer.loyalty_points == 0),
             )
-            .scalar() or Decimal("0.00")
         )
+        if store_id is not None:
+            avg_non_member_q = avg_non_member_q.filter(or_(Invoice.store_id == store_id, Order.store_id == store_id))
+        avg_spend_non_member = avg_non_member_q.scalar() or Decimal("0.00")
 
         multiplier = Decimal("1.0")
         if avg_spend_non_member and Decimal(str(avg_spend_non_member)) > Decimal("0.00") and Decimal(str(avg_spend_member)) > Decimal("0.00"):
@@ -979,11 +1060,16 @@ class CustomerService:
         page_size: int = 20,
         search: Optional[str] = None,
         min_points: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
         query = self.db.query(Customer).filter(
             Customer.tenant_id == tenant_id,
             Customer.status == "active",
         )
+        if store_id is not None:
+            query = query.filter(Customer.id.in_(self._store_customer_subquery(tenant_id, store_id)))
 
         if min_points is not None:
             query = query.filter(Customer.loyalty_points >= min_points)
@@ -1445,8 +1531,11 @@ class CustomerService:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
         limit: int = 10,
+        store_id: Optional[int] = None,
+        user=None,
     ):
         self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
 
         valid_order_statuses = [
             OrderStatus.CONFIRMED.value,
@@ -1468,6 +1557,8 @@ class CustomerService:
                     Order.status.in_(valid_order_statuses),
                 )
             )
+            if store_id is not None:
+                order_query = order_query.filter(Order.store_id == store_id)
             if from_date:
                 order_query = order_query.filter(Order.created_at >= datetime.combine(from_date, datetime.min.time()))
             if to_date:
@@ -1502,7 +1593,7 @@ class CustomerService:
                 return top_list
             return []
 
-        order_stats_subq = (
+        order_stats_q = (
             self.db.query(
                 Order.customer_id.label("customer_id"),
                 func.coalesce(func.sum(Order.total_amount), 0).label("order_spend"),
@@ -1513,28 +1604,43 @@ class CustomerService:
                 Order.customer_id.isnot(None),
                 Order.status.in_(valid_order_statuses),
             )
-            .group_by(Order.customer_id)
-            .subquery()
         )
+        if store_id is not None:
+            order_stats_q = order_stats_q.filter(Order.store_id == store_id)
+        order_stats_subq = order_stats_q.group_by(Order.customer_id).subquery()
 
         stored_spend_expr = func.coalesce(Customer.total_spend, 0)
         order_spend_expr = func.coalesce(order_stats_subq.c.order_spend, 0)
-        effective_spend_expr = case(
-            (stored_spend_expr > order_spend_expr, stored_spend_expr),
-            else_=order_spend_expr,
-        )
-        rows = (
-            self.db.query(
-                Customer,
-                effective_spend_expr.label("effective_spend"),
-                func.coalesce(order_stats_subq.c.order_count, 0).label("order_count"),
+        if store_id is not None:
+            rows = (
+                self.db.query(
+                    Customer,
+                    order_spend_expr.label("effective_spend"),
+                    func.coalesce(order_stats_subq.c.order_count, 0).label("order_count"),
+                )
+                .join(order_stats_subq, Customer.id == order_stats_subq.c.customer_id)
+                .filter(Customer.tenant_id == tenant_id)
+                .order_by(order_spend_expr.desc(), Customer.id.desc())
+                .limit(limit)
+                .all()
             )
-            .outerjoin(order_stats_subq, Customer.id == order_stats_subq.c.customer_id)
-            .filter(Customer.tenant_id == tenant_id)
-            .order_by(effective_spend_expr.desc(), Customer.id.desc())
-            .limit(limit)
-            .all()
-        )
+        else:
+            effective_spend_expr = case(
+                (stored_spend_expr > order_spend_expr, stored_spend_expr),
+                else_=order_spend_expr,
+            )
+            rows = (
+                self.db.query(
+                    Customer,
+                    effective_spend_expr.label("effective_spend"),
+                    func.coalesce(order_stats_subq.c.order_count, 0).label("order_count"),
+                )
+                .outerjoin(order_stats_subq, Customer.id == order_stats_subq.c.customer_id)
+                .filter(Customer.tenant_id == tenant_id)
+                .order_by(effective_spend_expr.desc(), Customer.id.desc())
+                .limit(limit)
+                .all()
+            )
         return [
             {
                 "id": c.id,
@@ -1556,10 +1662,15 @@ class CustomerService:
         tenant_id: int,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ):
         self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
 
         query = self.db.query(Customer).filter(Customer.tenant_id == tenant_id)
+        if store_id is not None:
+            query = query.filter(Customer.id.in_(self._store_customer_subquery(tenant_id, store_id)))
         if from_date:
             query = query.filter(Customer.created_at >= datetime.combine(from_date, datetime.min.time()))
         if to_date:
@@ -1585,10 +1696,15 @@ class CustomerService:
         tenant_id: int,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ):
         self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
 
         query = self.db.query(Customer).filter(Customer.tenant_id == tenant_id)
+        if store_id is not None:
+            query = query.filter(Customer.id.in_(self._store_customer_subquery(tenant_id, store_id)))
         if from_date:
             query = query.filter(Customer.created_at >= datetime.combine(from_date, datetime.min.time()))
         if to_date:
@@ -1599,7 +1715,7 @@ class CustomerService:
             return []
 
         customer_ids = [c.id for c in customers]
-        order_rows = (
+        order_rows_q = (
             self.db.query(
                 Order.customer_id,
                 func.coalesce(func.sum(Order.total_amount), Decimal("0.00")),
@@ -1615,16 +1731,20 @@ class CustomerService:
                     OrderStatus.DELIVERED.value,
                 ]),
             )
-            .group_by(Order.customer_id)
-            .all()
         )
+        if store_id is not None:
+            order_rows_q = order_rows_q.filter(Order.store_id == store_id)
+        order_rows = order_rows_q.group_by(Order.customer_id).all()
         order_stats = {cid: (Decimal(str(s or "0.00")), int(cnt or 0)) for cid, s, cnt in order_rows}
 
         result = []
         for customer in customers:
             ord_spend, ord_count = order_stats.get(customer.id, (Decimal("0.00"), 0))
-            stored_spend = Decimal(str(customer.total_spend or 0))
-            ltv = max(stored_spend, ord_spend).quantize(Decimal("0.01"))
+            if store_id is not None:
+                ltv = ord_spend.quantize(Decimal("0.01"))
+            else:
+                stored_spend = Decimal(str(customer.total_spend or 0))
+                ltv = max(stored_spend, ord_spend).quantize(Decimal("0.01"))
             result.append({
                 "customer_id": customer.id,
                 "customer_name": customer.name,
@@ -1641,14 +1761,19 @@ class CustomerService:
         tenant_id: int,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ):
         self._validate_date_range_bounds(from_date=from_date, to_date=to_date)
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
 
         query = (
             self.db.query(LoyaltyPoint)
             .join(Customer, Customer.id == LoyaltyPoint.customer_id)
             .filter(Customer.tenant_id == tenant_id)
         )
+        if store_id is not None:
+            query = query.filter(Customer.id.in_(self._store_customer_subquery(tenant_id, store_id)))
         if from_date:
             query = query.filter(LoyaltyPoint.created_at >= datetime.combine(from_date, datetime.min.time()))
         if to_date:
@@ -1671,6 +1796,8 @@ class CustomerService:
         tenant_id: int,
         status="all",
         format="excel",
+        store_id: Optional[int] = None,
+        user=None,
     ):
         if status not in {"all", "active", "inactive"}:
             raise AppException(
@@ -1683,10 +1810,12 @@ class CustomerService:
                 status_code=422,
             )
 
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
         customers = get_customers_for_export(
             self.db,
             tenant_id,
             status,
+            store_id=store_id,
         )
         if format == "excel":
             return self._create_excel(customers)
@@ -1697,6 +1826,8 @@ class CustomerService:
         tenant_id: int,
         status: str = "all",
         format: str = "excel",
+        store_id: Optional[int] = None,
+        user=None,
     ) -> bytes:
         """Render a visual PNG table preview of the customer directory export."""
         if status not in {"all", "active", "inactive"}:
@@ -1710,7 +1841,8 @@ class CustomerService:
                 status_code=422,
             )
 
-        customers = get_customers_for_export(self.db, tenant_id, status)
+        store_id = self._resolve_store_scope(user=user, store_id=store_id)
+        customers = get_customers_for_export(self.db, tenant_id, status, store_id=store_id)
         return self._create_directory_preview_png(customers, status=status, source_format=format)
 
     @staticmethod
@@ -2014,9 +2146,11 @@ class CustomerService:
         customer_id: int,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        user=None,
+        store_id: Optional[int] = None,
     ) -> CustomerLedgerStatementResponse:
         self._validate_ledger_date_range(from_date=from_date, to_date=to_date)
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         query = (
             self.db.query(CustomerLedgerEntry)
             .filter(
@@ -2076,17 +2210,10 @@ class CustomerService:
         self,
         tenant_id: int,
         customer_id: int,
+        user=None,
+        store_id: Optional[int] = None,
     ) -> dict:
-        customer = (
-            self.db.query(Customer)
-            .filter(
-                Customer.id == customer_id,
-                Customer.tenant_id == tenant_id,
-            )
-            .first()
-        )
-        if not customer:
-            raise NotFoundException("Customer not found")
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         if customer.outstanding_balance and customer.outstanding_balance > Decimal("0.00"):
             raise AppException("Cannot deactivate customer with outstanding dues")
 
@@ -2105,6 +2232,8 @@ class CustomerService:
         customer_id: int,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        user=None,
+        store_id: Optional[int] = None,
     ) -> BytesIO:
         colors = import_module("reportlab.lib.colors")
         A4 = import_module("reportlab.lib.pagesizes").A4
@@ -2113,8 +2242,8 @@ class CustomerService:
         Table = platypus.Table
         TableStyle = platypus.TableStyle
 
-        statement = self.get_customer_ledger(tenant_id, customer_id, from_date, to_date)
-        customer = self.get_customer(tenant_id, customer_id)
+        statement = self.get_customer_ledger(tenant_id, customer_id, from_date, to_date, user=user, store_id=store_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
 
         output = BytesIO()
         document = SimpleDocTemplate(
@@ -2176,13 +2305,15 @@ class CustomerService:
         tenant_id: int,
         customer_id: int,
         channel: str = "WHATSAPP",
+        user=None,
+        store_id: Optional[int] = None,
     ) -> dict:
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         comm_type = channel.strip().upper() if channel else "WHATSAPP"
         self._validate_communication_target(customer, comm_type)
 
         # Generate the PDF to ensure it builds correctly
-        self.export_ledger_pdf(tenant_id, customer_id)
+        self.export_ledger_pdf(tenant_id, customer_id, user=user, store_id=store_id)
 
         message_body = (
             f"Dear {customer.name}, your account khata statement has been generated. "

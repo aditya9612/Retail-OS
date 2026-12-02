@@ -9,7 +9,14 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import get_current_user, is_tenant_wide_authorized, require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    get_current_user,
+    is_tenant_wide_authorized,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.user import User
 from app.schemas.common import BasicStatusCounts, ListWithCountsResponse
 from app.schemas.user import (
@@ -166,6 +173,41 @@ async def _save_user_file(
     return f"/uploads/users/{unique_filename}"
 
 
+def _resolve_user_create_store_id(
+    db: Session,
+    current_user: User,
+    requested_store_id: Optional[int],
+) -> tuple[Optional[int], Optional[int]]:
+    if not is_tenant_wide_authorized(current_user, db):
+        return current_user.store_id, current_user.store_id
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        current_user,
+        requested_store_id,
+        allow_tenant_default=False,
+        allow_unscoped_if_tenant_wide=True,
+        require_active=False,
+    )
+    return effective_store_id, None
+
+
+def _get_authorized_target_user(
+    db: Session,
+    current_user: User,
+    user_id: int,
+) -> tuple[User, Optional[int]]:
+    target_user = UserService(db).get_user(current_user.tenant_id, user_id)
+    enforce_single_store_access(
+        db,
+        current_user,
+        target_user.store_id,
+        cross_store_msg="Access denied to user of another store",
+        not_found_msg="User not found",
+    )
+    staff_scope = None if is_tenant_wide_authorized(current_user, db) else current_user.store_id
+    return target_user, staff_scope
+
+
 @router.post(
     "",
     response_model=UserResponse,
@@ -196,9 +238,9 @@ async def create_user(
         except ValidationError as e:
             raise RequestValidationError(e.errors())
 
-        is_tenant_wide = is_tenant_wide_authorized(current_user, db)
-        scoped_store_id = None if is_tenant_wide else current_user.store_id
-        effective_store_id = scoped_store_id if scoped_store_id is not None else user_data.store_id
+        effective_store_id, scoped_store_id = _resolve_user_create_store_id(
+            db, current_user, user_data.store_id
+        )
         if effective_store_id != user_data.store_id:
             user_data = user_data.model_copy(update={"store_id": effective_store_id})
 
@@ -289,9 +331,9 @@ async def create_user(
     except ValidationError as e:
         raise RequestValidationError(e.errors())
 
-    is_tenant_wide = is_tenant_wide_authorized(current_user, db)
-    scoped_store_id = None if is_tenant_wide else current_user.store_id
-    effective_store_id = scoped_store_id if scoped_store_id is not None else user_data.store_id
+    effective_store_id, scoped_store_id = _resolve_user_create_store_id(
+        db, current_user, user_data.store_id
+    )
     if effective_store_id != user_data.store_id:
         user_data = user_data.model_copy(update={"store_id": effective_store_id})
 
@@ -315,11 +357,13 @@ def list_users(
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = store_id
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
-        if store_id is not None and store_id != current_user.store_id:
-            raise ForbiddenException("Access denied to users of this store")
-        effective_store_id = current_user.store_id
+    effective_store_id = resolve_effective_store_id(
+        db,
+        current_user,
+        store_id,
+        cross_store_msg="Access denied to users of this store",
+        not_found_msg="Store not found",
+    )
 
     return UserService(db).list_users_with_counts(
         tenant_id=current_user.tenant_id,
@@ -382,10 +426,18 @@ def get_users_by_store(
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
+    staff_scope = None if is_tenant_wide_authorized(current_user, db) else current_user.store_id
+    effective_store_id = resolve_effective_store_id(
+        db,
+        current_user,
+        store_id,
+        cross_store_msg="Access denied to another store",
+        not_found_msg="Store not found or inactive",
+    )
     return UserService(db).get_users_by_store(
         tenant_id=current_user.tenant_id,
-        current_user_store_id=current_user.store_id,
-        store_id=store_id,
+        current_user_store_id=staff_scope,
+        store_id=effective_store_id,
         role=role,
         role_id=role_id,
         is_active=is_active,
@@ -403,12 +455,7 @@ def get_user(
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
-    user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db) and user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
+    user, _ = _get_authorized_target_user(db, current_user, user_id)
     return user
 
 
@@ -427,16 +474,19 @@ def update_user(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
-    scoped_store_id = None if is_tenant_wide_authorized(current_user, db) else current_user.store_id
-    if scoped_store_id is not None:
-        if target_user.store_id != scoped_store_id:
-            raise ForbiddenException("Access denied to user of another store")
-        if data.store_id is not None and data.store_id != scoped_store_id:
-            raise ForbiddenException("Cannot reassign user to another store")
+    _, scoped_store_id = _get_authorized_target_user(db, current_user, user_id)
+    if scoped_store_id is not None and data.store_id is not None and data.store_id != scoped_store_id:
+        raise ForbiddenException("Cannot reassign user to another store")
+    if data.store_id is not None and scoped_store_id is None:
+        resolve_authorized_store_id(
+            db,
+            current_user,
+            data.store_id,
+            allow_tenant_default=False,
+            allow_unscoped_if_tenant_wide=True,
+            require_active=False,
+            not_found_msg="Store not found",
+        )
     return UserService(db).update_user(
         current_user.tenant_id,
         user_id,
@@ -455,12 +505,7 @@ def activate_user(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db) and target_user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
+    _get_authorized_target_user(db, current_user, user_id)
     return UserService(db).activate_user(
         current_user.tenant_id,
         user_id,
@@ -476,12 +521,7 @@ def deactivate_user(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db) and target_user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
+    _get_authorized_target_user(db, current_user, user_id)
     return UserService(db).deactivate_user(
         current_user.tenant_id,
         user_id,
@@ -499,12 +539,7 @@ def delete_user(
     current_user: User = Depends(require_permission("users:delete")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db) and target_user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
+    _get_authorized_target_user(db, current_user, user_id)
     UserService(db).delete_user(
         current_user.tenant_id,
         user_id,
@@ -532,10 +567,21 @@ def assign_store(
     if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Admin can assign users to stores")
 
+    authorized_store_id = resolve_authorized_store_id(
+        db,
+        current_user,
+        data.store_id,
+        allow_tenant_default=False,
+        allow_unscoped_if_tenant_wide=False,
+        require_active=False,
+        cross_store_msg="Only Store Owner or Tenant Admin can assign users to stores",
+        not_found_msg="Store not found",
+    )
+
     user = UserService(db).assign_store(
         tenant_id=current_user.tenant_id,
         user_id=user_id,
-        store_id=data.store_id,
+        store_id=authorized_store_id,
     )
 
     store_name = user.store.name if getattr(user, "store", None) else None
@@ -567,19 +613,21 @@ def remove_store(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
+    _, staff_scope = _get_authorized_target_user(db, current_user, user_id)
 
     effective_store_id = data.store_id if data else None
 
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
-        if target_user.store_id != current_user.store_id:
-            raise ForbiddenException("Access denied to user of another store")
-        if effective_store_id is not None and effective_store_id != current_user.store_id:
+    if staff_scope is not None:
+        if effective_store_id is not None and effective_store_id != staff_scope:
             raise ForbiddenException("You can only remove users from your assigned store")
-        effective_store_id = current_user.store_id
+        effective_store_id = staff_scope
+    elif effective_store_id is None:
+        effective_store_id = resolve_effective_store_id(
+            db,
+            current_user,
+            None,
+            not_found_msg="Store not found",
+        )
 
     user, previous_store_id = UserService(db).remove_store(
         tenant_id=current_user.tenant_id,

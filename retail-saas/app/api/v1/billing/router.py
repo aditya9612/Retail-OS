@@ -6,7 +6,14 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
-from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission, resolve_authorized_store_id
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    require_operational_write,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.store import Store
@@ -419,13 +426,13 @@ def get_cart(
     ),
     db: Session = Depends(get_db),
 ):
-    if store_id is not None:
-        resolve_authorized_store_id(
-            db,
-            user,
-            store_id,
-            cross_store_msg="Access denied: cannot view another store's cart",
-        )
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot view another store's cart",
+    )
 
     cart = CartService(db).get_cart(
         user.tenant_id,
@@ -433,12 +440,12 @@ def get_cart(
     )
 
     cart_store_id = cart.get("store_id")
-    if store_id is not None and cart_store_id and cart_store_id != store_id:
+    if effective_store_id is not None and cart_store_id and cart_store_id != effective_store_id:
         raise ConflictException(
-            f"The active cart belongs to store {cart_store_id}, not store {store_id}"
+            f"The active cart belongs to store {cart_store_id}, not store {effective_store_id}"
         )
-    if store_id is not None and not cart_store_id:
-        cart["store_id"] = store_id
+    if effective_store_id is not None and not cart_store_id:
+        cart["store_id"] = effective_store_id
 
     return _to_cart_response(cart)
 

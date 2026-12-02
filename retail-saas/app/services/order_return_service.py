@@ -7,6 +7,8 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.security import enforce_single_store_access, resolve_effective_store_id
+
 from app.models.customer import Customer, CustomerWallet, WalletTransaction
 from app.models.inventory import Inventory, StockMovement
 from app.models.order import Order
@@ -103,6 +105,7 @@ class OrderReturnService:
         data: OrderReturnCreate,
         tenant_id: int,
         user_id: Optional[int] = None,
+        user=None,
     ) -> OrderReturn:
         if not tenant_id or tenant_id <= 0:
             raise HTTPException(
@@ -121,6 +124,15 @@ class OrderReturnService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Order with ID {data.order_id} not found",
+            )
+
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                order.store_id,
+                cross_store_msg="Access denied: cannot create return for another store",
+                not_found_msg=f"Order with ID {data.order_id} not found",
             )
 
         customer = db.scalar(
@@ -224,6 +236,7 @@ class OrderReturnService:
         db: Session,
         return_id: int,
         tenant_id: int,
+        user=None,
     ) -> OrderReturn:
         if return_id <= 0:
             raise HTTPException(
@@ -243,6 +256,19 @@ class OrderReturnService:
                 detail=f"Return with ID {return_id} not found",
             )
 
+        if user is not None:
+            order_store_id = order_return.order.store_id if getattr(order_return, "order", None) else None
+            if order_store_id is None and order_return.order_id:
+                ord_row = db.query(Order.store_id).filter(Order.id == order_return.order_id, Order.tenant_id == tenant_id).first()
+                order_store_id = ord_row[0] if ord_row else None
+            enforce_single_store_access(
+                db,
+                user,
+                order_store_id,
+                cross_store_msg="Access denied: order return belongs to another store",
+                not_found_msg=f"Return with ID {return_id} not found",
+            )
+
         return order_return
 
     @staticmethod
@@ -256,11 +282,20 @@ class OrderReturnService:
         customer_id: Optional[int] = None,
         order_id: Optional[int] = None,
         search: Optional[str] = None,
+        user=None,
     ) -> list[OrderReturn]:
         if tenant_id <= 0:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=400,
                 detail="Invalid tenant ID",
+            )
+
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view order returns for another store",
             )
 
         if skip < 0:
@@ -298,9 +333,17 @@ class OrderReturnService:
         customer_id: Optional[int] = None,
         order_id: Optional[int] = None,
         search: Optional[str] = None,
+        user=None,
     ) -> dict:
         from app.models.order_return import OrderReturn
         from app.utils.pagination import compute_total_pages, count_by_status
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view order returns for another store",
+            )
         items = OrderReturnService.list_returns(
             db=db,
             tenant_id=tenant_id,
@@ -351,7 +394,15 @@ class OrderReturnService:
         customer_id: Optional[int] = None,
         order_id: Optional[int] = None,
         search: Optional[str] = None,
+        user=None,
     ) -> int:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view order returns for another store",
+            )
         return OrderReturnRepository.count(
             db,
             tenant_id=tenant_id,
@@ -367,7 +418,15 @@ class OrderReturnService:
         db: Session,
         tenant_id: int,
         store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view order return stats for another store",
+            )
         return OrderReturnRepository.get_stats(
             db,
             tenant_id=tenant_id,
@@ -380,11 +439,13 @@ class OrderReturnService:
         return_id: int,
         data: OrderReturnUpdate,
         tenant_id: int,
+        user=None,
     ) -> OrderReturn:
         order_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
+            user=user,
         )
 
         if order_return.status in {"completed", "rejected"}:
@@ -451,6 +512,7 @@ class OrderReturnService:
         data: OrderReturnStatusUpdate,
         tenant_id: int,
         user_id: Optional[int] = None,
+        user=None,
     ) -> OrderReturn:
         new_status = data.status.strip().lower()
 
@@ -460,6 +522,7 @@ class OrderReturnService:
                 return_id=return_id,
                 tenant_id=tenant_id,
                 user_id=user_id,
+                user=user,
             )
         elif new_status == "rejected":
             return OrderReturnService.reject_return(
@@ -468,6 +531,7 @@ class OrderReturnService:
                 tenant_id=tenant_id,
                 remarks=data.remarks,
                 user_id=user_id,
+                user=user,
             )
         elif new_status == "completed":
             return OrderReturnService.complete_return(
@@ -475,12 +539,14 @@ class OrderReturnService:
                 return_id=return_id,
                 tenant_id=tenant_id,
                 user_id=user_id,
+                user=user,
             )
 
         order_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
+            user=user,
         )
         current_status = order_return.status
 
@@ -515,11 +581,13 @@ class OrderReturnService:
         return_id: int,
         tenant_id: int,
         user_id: Optional[int] = None,
+        user=None,
     ) -> OrderReturn:
         order_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
+            user=user,
         )
 
         if order_return.status != "requested":
@@ -544,11 +612,13 @@ class OrderReturnService:
         tenant_id: int,
         remarks: str,
         user_id: Optional[int] = None,
+        user=None,
     ) -> OrderReturn:
         order_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
+            user=user,
         )
 
         if order_return.status != "requested":
@@ -581,11 +651,13 @@ class OrderReturnService:
         return_id: int,
         tenant_id: int,
         user_id: Optional[int] = None,
+        user=None,
     ) -> OrderReturn:
         order_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
+            user=user,
         )
 
         if order_return.status != "approved":
@@ -699,11 +771,13 @@ class OrderReturnService:
         data: OrderReturnExchangeRequest,
         tenant_id: int,
         user_id: Optional[int] = None,
+        user=None,
     ) -> OrderReturn:
         order_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
+            user=user,
         )
 
         if order_return.status not in {"approved", "completed"}:
@@ -785,11 +859,13 @@ class OrderReturnService:
         db: Session,
         return_id: int,
         tenant_id: int,
+        user=None,
     ) -> OrderReturnSlipResponse:
         order_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
+            user=user,
         )
 
         slip_items = []
@@ -835,10 +911,11 @@ class OrderReturnService:
         db: Session,
         return_id: int,
         tenant_id: int,
+        user=None,
     ) -> bytes:
         from app.utils.barcode_generator import generate_order_return_slip_image
 
-        slip = OrderReturnService.get_return_slip(db, return_id, tenant_id)
+        slip = OrderReturnService.get_return_slip(db, return_id, tenant_id, user=user)
         return generate_order_return_slip_image(
             return_number=slip.return_number,
             order_number=slip.order_number or f"ORD-{slip.order_id}",

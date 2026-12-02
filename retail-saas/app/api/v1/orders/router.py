@@ -7,7 +7,14 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import is_tenant_wide_authorized, require_operational_write, require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    require_operational_write,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.order import (
@@ -36,13 +43,13 @@ def _resolve_scoped_store_id(
     requested_store_id: Optional[int],
 ) -> Optional[int]:
     """Enforce store-level access isolation while allowing tenant-wide admins full visibility."""
-    if is_tenant_wide_authorized(user, db):
-        return requested_store_id
-    if user.store_id is None:
-        raise ForbiddenException("Access denied: user has no assigned store")
-    if requested_store_id is not None and requested_store_id != user.store_id:
-        raise ForbiddenException("Access denied: cannot view orders for another store")
-    return user.store_id
+    return resolve_effective_store_id(
+        db,
+        user,
+        requested_store_id,
+        cross_store_msg="Access denied: cannot view orders for another store",
+        not_found_msg="Store not found",
+    )
 
 
 @router.get("", response_model=ListWithCountsResponse[OrderResponse, OrderCounts])
@@ -80,11 +87,16 @@ def create_order(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
-    if not is_tenant_wide_authorized(user, db):
-        if user.store_id is None:
-            raise ForbiddenException("Access denied: user has no assigned store")
-        if data.store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot create order for another store")
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        data.store_id,
+        allow_tenant_default=False,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot create order for another store",
+        not_found_msg="Store not found",
+    )
+    data.store_id = effective_store_id
     return OrderService(db).create_order(user.tenant_id, user.id, data)
 
 
@@ -94,6 +106,16 @@ def pos_checkout(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        data.store_id,
+        allow_tenant_default=False,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot create order for another store",
+        not_found_msg="Store not found",
+    )
+    data.store_id = effective_store_id
     return OrderService(db).pos_checkout(user.tenant_id, user.id, data)
 
 
@@ -163,7 +185,7 @@ def get_order(
     user: User = Depends(require_permission("orders:read")),
     db: Session = Depends(get_db),
 ):
-    return OrderService(db).get_order(user.tenant_id, order_id)
+    return OrderService(db).get_order(user.tenant_id, order_id, user=user)
 
 
 @router.patch("/{order_id}", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])
@@ -173,7 +195,7 @@ def update_order(
     user: User = Depends(require_permission("orders:update")),
     db: Session = Depends(get_db),
 ):
-    return OrderService(db).update_order(user.tenant_id, order_id, data)
+    return OrderService(db).update_order(user.tenant_id, order_id, data, user=user)
 
 
 @router.post("/{order_id}/items", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])
@@ -183,7 +205,7 @@ def add_order_items(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
-    return OrderService(db).add_order_items(user.tenant_id, order_id, data.items)
+    return OrderService(db).add_order_items(user.tenant_id, order_id, data.items, user=user)
 
 
 @router.get(
@@ -240,7 +262,7 @@ def get_order_receipt(
             mode=mode,
             user=user,
         )
-    return OrderService(db).get_order_receipt(user.tenant_id, order_id)
+    return OrderService(db).get_order_receipt(user.tenant_id, order_id, user=user)
 
 
 @router.post("/{order_id}/confirm", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])
@@ -249,7 +271,7 @@ def confirm_order(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
-    return OrderService(db).confirm_order(user.tenant_id, order_id)
+    return OrderService(db).confirm_order(user.tenant_id, order_id, user=user)
 
 
 @router.post("/{order_id}/cancel", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])
@@ -259,7 +281,7 @@ def cancel_order(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
-    return OrderService(db).cancel_order(user.tenant_id, order_id, restore_stock=restore_stock)
+    return OrderService(db).cancel_order(user.tenant_id, order_id, restore_stock=restore_stock, user=user)
 
 
 @router.patch("/{order_id}/status", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])
@@ -274,6 +296,7 @@ def update_order_status(
         order_id,
         data.status,
         data.remarks,
+        user=user,
     )
 
 
@@ -289,4 +312,5 @@ def order_tracking(
     return OrderService(db).get_order_tracking(
         user.tenant_id,
         order_id,
+        user=user,
     )

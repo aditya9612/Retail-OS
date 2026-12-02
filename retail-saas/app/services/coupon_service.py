@@ -17,6 +17,11 @@ from app.core.exceptions import (
     ConflictException,
     NotFoundException,
 )
+from app.core.security import (
+    enforce_single_store_access,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.coupon import Coupon, CouponRedemption
 from app.models.customer import Customer
 from app.models.order import Order
@@ -46,6 +51,7 @@ class CouponService:
         self,
         tenant_id: int,
         data: CouponCreate,
+        user=None,
     ) -> Coupon:
         code = data.code.strip().upper()
 
@@ -57,6 +63,18 @@ class CouponService:
         if existing_coupon:
             raise ConflictException(
                 "Coupon code already exists"
+            )
+
+        store_id = data.store_id
+        if user is not None:
+            store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create coupon for another store",
+                not_found_msg="Store not found",
             )
 
         coupon = Coupon(
@@ -72,7 +90,7 @@ class CouponService:
             usage_limit_per_customer=data.usage_limit_per_customer,
             applicable_categories=data.applicable_categories,
             applicable_products=data.applicable_products,
-            store_id=data.store_id,
+            store_id=store_id,
             first_order_only=data.first_order_only or False,
             is_deleted=False,
             start_date=data.start_date,
@@ -89,7 +107,16 @@ class CouponService:
         page_size: Optional[int] = None,
         is_active: Optional[bool] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> list[Coupon]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupons for another store",
+            )
         skip = (page - 1) * page_size if page_size else 0
         coupons = self.repo.list_coupons(
             tenant_id=tenant_id,
@@ -97,6 +124,7 @@ class CouponService:
             limit=page_size,
             is_active=is_active,
             search=search,
+            store_id=store_id,
         )
 
         if not coupons:
@@ -110,6 +138,7 @@ class CouponService:
         self,
         tenant_id: int,
         coupon_id: int,
+        user=None,
     ) -> Coupon:
         coupon = self.repo.get_by_id(
             coupon_id,
@@ -121,6 +150,15 @@ class CouponService:
                 "Coupon not found"
             )
 
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                coupon.store_id,
+                cross_store_msg="Access denied: coupon belongs to another store",
+                not_found_msg="Coupon not found",
+            )
+
         return coupon
 
     def update_coupon(
@@ -128,10 +166,12 @@ class CouponService:
         tenant_id: int,
         coupon_id: int,
         data: CouponUpdate,
+        user=None,
     ) -> Coupon:
         coupon = self.get_coupon(
             tenant_id,
             coupon_id,
+            user=user,
         )
 
         update_data = data.model_dump(
@@ -141,6 +181,17 @@ class CouponService:
         if not update_data:
             raise AppException(
                 "At least one field is required for update"
+            )
+
+        if user is not None and "store_id" in update_data:
+            update_data["store_id"] = resolve_authorized_store_id(
+                self.db,
+                user,
+                update_data["store_id"],
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot move coupon to another store",
+                not_found_msg="Store not found",
             )
 
         final_start_date = update_data.get(
@@ -234,10 +285,12 @@ class CouponService:
         self,
         tenant_id: int,
         coupon_id: int,
+        user=None,
     ):
         coupon = self.get_coupon(
             tenant_id,
             coupon_id,
+            user=user,
         )
 
         used_count = coupon.used_count
@@ -259,10 +312,12 @@ class CouponService:
         tenant_id: int,
         coupon_id: int,
         is_active: bool,
+        user=None,
     ):
         coupon = self.get_coupon(
             tenant_id,
             coupon_id,
+            user=user,
         )
 
         if coupon.is_active == is_active:
@@ -449,7 +504,15 @@ class CouponService:
         customer_id: Optional[int] = None,
         customer_phone: Optional[str] = None,
         store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot validate coupon for another store",
+            )
         self.get_valid_coupon(
             tenant_id=tenant_id,
             coupon_code=coupon_code,
@@ -474,7 +537,15 @@ class CouponService:
         store_id: Optional[int] = None,
         order_id: Optional[int] = None,
         record_redemption: bool = False,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot apply coupon for another store",
+            )
         coupon = self.get_valid_coupon(
             tenant_id=tenant_id,
             coupon_code=coupon_code,
@@ -536,9 +607,19 @@ class CouponService:
     def get_active_coupons(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view active coupons for another store",
+            )
         coupons = self.repo.get_active_coupons(
-            tenant_id
+            tenant_id,
+            store_id=store_id,
         )
 
         if not coupons:
@@ -551,9 +632,19 @@ class CouponService:
     def get_expired_coupons(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expired coupons for another store",
+            )
         coupons = self.repo.get_expired_coupons(
-            tenant_id
+            tenant_id,
+            store_id=store_id,
         )
 
         if not coupons:
@@ -566,10 +657,20 @@ class CouponService:
     def get_coupon_stats(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupon stats for another store",
+            )
         today = date.today()
         coupons = self.repo.list_all_for_stats(
-            tenant_id
+            tenant_id,
+            store_id=store_id,
         )
 
         total = len(coupons)
@@ -619,8 +720,12 @@ class CouponService:
             "total_used": total_used,
         }
 
-    def _build_coupon_counts(self, tenant_id: int) -> dict[str, int]:
-        stats = self.get_coupon_stats(tenant_id)
+    def _build_coupon_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> dict[str, int]:
+        stats = self.get_coupon_stats(tenant_id, store_id=store_id)
         return {
             "total": stats["total_coupons"],
             "active": stats["active_coupons"],
@@ -636,8 +741,17 @@ class CouponService:
         page_size: Optional[int] = None,
         is_active: Optional[bool] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupons for another store",
+            )
         skip = (page - 1) * page_size if page_size else 0
         coupons = self.repo.list_coupons(
             tenant_id=tenant_id,
@@ -645,6 +759,7 @@ class CouponService:
             limit=page_size,
             is_active=is_active,
             search=search,
+            store_id=store_id,
         )
         all_filtered = self.repo.list_coupons(
             tenant_id=tenant_id,
@@ -652,6 +767,7 @@ class CouponService:
             limit=None,
             is_active=is_active,
             search=search,
+            store_id=store_id,
         )
         total = len(all_filtered)
         eff_size = page_size if page_size else total
@@ -664,11 +780,23 @@ class CouponService:
             "page": page,
             "page_size": eff_size,
             "total_pages": total_pages,
-            "counts": self._build_coupon_counts(tenant_id),
+            "counts": self._build_coupon_counts(tenant_id, store_id=store_id),
         }
 
-    def get_active_coupons_with_counts(self, tenant_id: int) -> dict:
-        coupons = self.repo.get_active_coupons(tenant_id)
+    def get_active_coupons_with_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
+    ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view active coupons for another store",
+            )
+        coupons = self.repo.get_active_coupons(tenant_id, store_id=store_id)
         total = len(coupons)
         return {
             "success": True,
@@ -678,11 +806,23 @@ class CouponService:
             "page": 1,
             "page_size": total,
             "total_pages": 1 if total > 0 else 0,
-            "counts": self._build_coupon_counts(tenant_id),
+            "counts": self._build_coupon_counts(tenant_id, store_id=store_id),
         }
 
-    def get_expired_coupons_with_counts(self, tenant_id: int) -> dict:
-        coupons = self.repo.get_expired_coupons(tenant_id)
+    def get_expired_coupons_with_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
+    ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expired coupons for another store",
+            )
+        coupons = self.repo.get_expired_coupons(tenant_id, store_id=store_id)
         total = len(coupons)
         return {
             "success": True,
@@ -692,7 +832,7 @@ class CouponService:
             "page": 1,
             "page_size": total,
             "total_pages": 1 if total > 0 else 0,
-            "counts": self._build_coupon_counts(tenant_id),
+            "counts": self._build_coupon_counts(tenant_id, store_id=store_id),
         }
 
     # -------------------------------------------------------------
@@ -704,15 +844,25 @@ class CouponService:
         coupon_id: int,
         page: int = 1,
         page_size: int = 20,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> Union[list[CouponRedemption], CouponRedemptionEmptyResponse]:
-        # Ensure coupon exists
-        self.get_coupon(tenant_id, coupon_id)
+        # Ensure coupon exists & belongs to accessible store
+        self.get_coupon(tenant_id, coupon_id, user=user)
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupon redemptions for another store",
+            )
         skip = (page - 1) * page_size
         redemptions = self.repo.list_redemptions(
             tenant_id=tenant_id,
             coupon_id=coupon_id,
             skip=skip,
             limit=page_size,
+            store_id=store_id,
         )
         if not redemptions:
             return CouponRedemptionEmptyResponse(
@@ -726,7 +876,19 @@ class CouponService:
         self,
         tenant_id: int,
         data: BulkGenerateCouponsRequest,
+        user=None,
     ) -> BulkGenerateCouponsResponse:
+        effective_store_id = getattr(data, "store_id", None)
+        if user is not None:
+            effective_store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                effective_store_id,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot bulk generate coupons for another store",
+                not_found_msg="Store not found",
+            )
         prefix = data.prefix.strip().upper()
         coupons_to_create = []
 
@@ -751,6 +913,7 @@ class CouponService:
                 usage_limit=data.usage_limit,
                 used_count=0,
                 usage_limit_per_customer=data.usage_limit_per_customer,
+                store_id=effective_store_id,
                 start_date=data.start_date,
                 end_date=data.end_date,
                 is_active=True,
@@ -882,12 +1045,21 @@ class CouponService:
         tenant_id: int,
         status: Optional[str] = None,
         format: str = "excel",
+        store_id: Optional[int] = None,
+        user=None,
     ) -> tuple[BytesIO, str, str]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export coupons for another store",
+            )
         f_clean, normalized_status = self._validate_export_params(format, status)
         now_ist = self._ist_now()
         today = now_ist.date()
 
-        coupons = self.repo.get_for_export(tenant_id, status=normalized_status)
+        coupons = self.repo.get_for_export(tenant_id, status=normalized_status, store_id=store_id)
         rows = self._build_export_rows(coupons, today)
 
         if f_clean == "excel":
@@ -1052,7 +1224,15 @@ class CouponService:
         customer_id: Optional[int] = None,
         customer_phone: Optional[str] = None,
         store_id: Optional[int] = None,
+        user=None,
     ) -> ApplicableCouponsResponse:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view applicable coupons for another store",
+            )
         customer_id, customer_phone = self._resolve_and_validate_customer_store(
             tenant_id=tenant_id,
             customer_id=customer_id,

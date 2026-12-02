@@ -11,6 +11,7 @@ from app.core.config import get_settings
 from app.core.exceptions import NotFoundException, AppException
 from app.core.logger import logger
 from app.models.customer import Customer
+from app.models.order import Order
 from app.models.store import Store
 from app.models.whatsapp import WhatsAppSetting, WhatsAppLog, KhataFollowup
 from app.schemas.whatsapp import KhataPendingCustomerItem
@@ -72,28 +73,33 @@ class SmartKhataService:
         setting, _ = self.get_setting_and_store()
         threshold = Decimal(str(min_balance)) if min_balance is not None else (setting.khata_min_balance or Decimal("100.00"))
 
-        customers = (
-            self.db.query(Customer)
-            .filter(
-                Customer.tenant_id == self.tenant_id,
-                Customer.outstanding_balance >= threshold,
-                Customer.status == "active",
-            )
-            .order_by(Customer.outstanding_balance.desc())
-            .all()
+        cust_query = self.db.query(Customer).filter(
+            Customer.tenant_id == self.tenant_id,
+            Customer.outstanding_balance >= threshold,
+            Customer.status == "active",
         )
+        if self.store_id is not None:
+            store_cust_subq = (
+                self.db.query(Order.customer_id)
+                .filter(
+                    Order.tenant_id == self.tenant_id,
+                    Order.store_id == self.store_id,
+                    Order.customer_id.isnot(None),
+                )
+            )
+            cust_query = cust_query.filter(Customer.id.in_(store_cust_subq))
+
+        customers = cust_query.order_by(Customer.outstanding_balance.desc()).all()
 
         results = []
         for cust in customers:
-            latest_followup = (
-                self.db.query(KhataFollowup)
-                .filter(
-                    KhataFollowup.tenant_id == self.tenant_id,
-                    KhataFollowup.customer_id == cust.id,
-                )
-                .order_by(KhataFollowup.id.desc())
-                .first()
+            followup_q = self.db.query(KhataFollowup).filter(
+                KhataFollowup.tenant_id == self.tenant_id,
+                KhataFollowup.customer_id == cust.id,
             )
+            if self.store_id is not None:
+                followup_q = followup_q.filter(KhataFollowup.store_id == self.store_id)
+            latest_followup = followup_q.order_by(KhataFollowup.id.desc()).first()
 
             rec_status = "pending"
             last_reminder_at = None
@@ -155,6 +161,33 @@ class SmartKhataService:
 
         return message, upi_link
 
+    def _ensure_customer_in_store_scope(self, customer_id: int) -> None:
+        if self.store_id is None:
+            return
+        has_store_order = (
+            self.db.query(Order.id)
+            .filter(
+                Order.tenant_id == self.tenant_id,
+                Order.customer_id == customer_id,
+                Order.store_id == self.store_id,
+            )
+            .first()
+            is not None
+        )
+        if not has_store_order:
+            has_other_order = (
+                self.db.query(Order.id)
+                .filter(
+                    Order.tenant_id == self.tenant_id,
+                    Order.customer_id == customer_id,
+                    Order.store_id.isnot(None),
+                )
+                .first()
+                is not None
+            )
+            if has_other_order:
+                raise NotFoundException("Customer not found")
+
     def send_khata_reminder(
         self, customer_id: int, custom_note: Optional[str] = None
     ) -> dict:
@@ -166,6 +199,7 @@ class SmartKhataService:
         )
         if not customer:
             raise NotFoundException("Customer not found")
+        self._ensure_customer_in_store_scope(customer.id)
 
         if customer.outstanding_balance <= Decimal("0.00"):
             return {
@@ -356,6 +390,7 @@ class SmartKhataService:
         )
         if not customer:
             raise NotFoundException("Customer not found")
+        self._ensure_customer_in_store_scope(customer.id)
 
         # Parse intent
         ai_result = self.parse_reply_with_gemini(reply_text) or self.parse_reply_rule_based(reply_text)

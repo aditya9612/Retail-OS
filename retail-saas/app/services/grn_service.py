@@ -11,6 +11,7 @@ from reportlab.pdfgen import canvas
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
+from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
 
 from app.models.grn import GRN, GRNItem
 from app.models.product import Product
@@ -165,8 +166,10 @@ class GRNService:
         tenant_id: int,
         data: GRNCreate,
         user_id: Optional[int] = None,
+        user=None,
     ) -> GRN:
         # 1. Validate Warehouse if specified
+        warehouse = None
         if data.warehouse_id is not None:
             warehouse = (
                 self.db.query(Warehouse)
@@ -257,6 +260,29 @@ class GRNService:
                         raise NotFoundException(
                             f"Product with ID {item.product_id} not found"
                         )
+
+        if user is not None:
+            candidate_store = (
+                data.store_id
+                if data.store_id is not None
+                else (
+                    (warehouse.store_id if warehouse else None)
+                    or (po.store_id if po else None)
+                )
+            )
+            effective_store = resolve_authorized_store_id(
+                self.db,
+                user,
+                candidate_store,
+                allow_tenant_default=False,
+                require_active=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create GRN for another store",
+                not_found_msg="Store not found",
+            )
+            if data.store_id is None and candidate_store is None:
+                data.store_id = effective_store
 
         # 4. Prevent duplicate Supplier Invoice / Delivery Challan
         if data.invoice_number and data.invoice_number.strip():
@@ -421,7 +447,15 @@ class GRNService:
         page_size: Optional[int] = None,
         skip: Optional[int] = None,
         limit: Optional[int] = None,
+        user=None,
     ) -> list[GRN]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view GRNs for another store",
+            )
         return self.repo.list(
             tenant_id=tenant_id,
             purchase_order_id=purchase_order_id,
@@ -453,8 +487,16 @@ class GRNService:
         page_size: Optional[int] = None,
         skip: Optional[int] = None,
         limit: Optional[int] = None,
+        user=None,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view GRNs for another store",
+            )
         items = self.list(
             tenant_id=tenant_id,
             purchase_order_id=purchase_order_id,
@@ -501,6 +543,7 @@ class GRNService:
         self,
         tenant_id: int,
         grn_id: int,
+        user=None,
     ) -> GRN:
         grn = self.repo.get_by_id(
             grn_id=grn_id,
@@ -508,12 +551,26 @@ class GRNService:
         )
         if not grn:
             raise NotFoundException("GRN not found")
+        if user is not None:
+            grn_store_id = (
+                grn.store_id
+                or (grn.warehouse.store_id if getattr(grn, "warehouse", None) else None)
+                or (grn.purchase_order.store_id if getattr(grn, "purchase_order", None) else None)
+            )
+            enforce_single_store_access(
+                self.db,
+                user,
+                grn_store_id,
+                cross_store_msg="Access denied: GRN belongs to another store",
+                not_found_msg="GRN not found",
+            )
         return grn
 
     def get_by_number(
         self,
         tenant_id: int,
         grn_number: str,
+        user=None,
     ) -> GRN:
         grn = self.repo.get_by_number(
             grn_number=grn_number,
@@ -521,13 +578,35 @@ class GRNService:
         )
         if not grn:
             raise NotFoundException(f"GRN with number '{grn_number}' not found")
+        if user is not None:
+            grn_store_id = (
+                grn.store_id
+                or (grn.warehouse.store_id if getattr(grn, "warehouse", None) else None)
+                or (grn.purchase_order.store_id if getattr(grn, "purchase_order", None) else None)
+            )
+            enforce_single_store_access(
+                self.db,
+                user,
+                grn_store_id,
+                cross_store_msg="Access denied: GRN belongs to another store",
+                not_found_msg=f"GRN with number '{grn_number}' not found",
+            )
         return grn
 
     def stats(
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view GRN stats for another store",
+                not_found_msg="Store not found",
+            )
         if store_id is not None:
             store = (
                 self.db.query(Store)
@@ -546,10 +625,12 @@ class GRNService:
         tenant_id: int,
         grn_id: int,
         user_id: Optional[int] = None,
+        user=None,
     ) -> GRN:
         grn = self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
+            user=user,
         )
 
         if grn.status == "received":
@@ -665,10 +746,12 @@ class GRNService:
         grn_id: int,
         reason: Optional[str] = None,
         user_id: Optional[int] = None,
+        user=None,
     ) -> GRN:
         grn = self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
+            user=user,
         )
 
         if grn.status == "received":
@@ -693,10 +776,12 @@ class GRNService:
         tenant_id: int,
         grn_id: int,
         data: GRNQualityCheckRequest,
+        user=None,
     ) -> GRN:
         grn = self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
+            user=user,
         )
 
         if grn.status != "pending":
@@ -752,10 +837,12 @@ class GRNService:
         grn_id: int,
         data: GRNUpdate,
         user_id: Optional[int] = None,
+        user=None,
     ) -> GRN:
         grn = self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
+            user=user,
         )
 
         if grn.status in ("received", "rejected"):
@@ -859,10 +946,12 @@ class GRNService:
         self,
         tenant_id: int,
         grn_id: int,
+        user=None,
     ) -> dict:
         grn = self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
+            user=user,
         )
 
         if grn.status == "received":
@@ -879,10 +968,12 @@ class GRNService:
         self,
         tenant_id: int,
         grn_id: int,
+        user=None,
     ) -> dict:
         grn = self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
+            user=user,
         )
 
         timeline = [
@@ -926,18 +1017,21 @@ class GRNService:
         self,
         tenant_id: int,
         grn_id: int,
+        user=None,
     ) -> bytes:
         return self.generate_pdf(
             tenant_id=tenant_id,
             grn_id=grn_id,
+            user=user,
         )
 
     def generate_slip_html(
         self,
         tenant_id: int,
         grn_id: int,
+        user=None,
     ) -> str:
-        grn = self.get(tenant_id, grn_id)
+        grn = self.get(tenant_id, grn_id, user=user)
 
         rows_html = ""
         for idx, item in enumerate(grn.items, start=1):
@@ -1114,8 +1208,9 @@ class GRNService:
         self,
         tenant_id: int,
         grn_id: int,
+        user=None,
     ) -> bytes:
-        grn = self.get(tenant_id, grn_id)
+        grn = self.get(tenant_id, grn_id, user=user)
 
         from app.services.document_settings_service import DocumentSettingsService
         branding = None
@@ -1365,12 +1460,16 @@ class GRNService:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
         status: Optional[str] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> str:
         grns = self.list(
             tenant_id=tenant_id,
             from_date=from_date,
             to_date=to_date,
             status=status,
+            store_id=store_id,
+            user=user,
         )
 
         output = io.StringIO()
@@ -1421,10 +1520,10 @@ class GRNService:
 
         return output.getvalue()
 
-    def generate_excel(self, tenant_id: int, grn_id: int) -> bytes:
+    def generate_excel(self, tenant_id: int, grn_id: int, user=None) -> bytes:
         from app.services.excel_export_service import ExcelExportService
 
-        grn = self.get(tenant_id, grn_id)
+        grn = self.get(tenant_id, grn_id, user=user)
         supplier_name = grn.purchase_order.supplier.name if grn.purchase_order and grn.purchase_order.supplier else "N/A"
         destination = grn.warehouse.name if grn.warehouse else (grn.store.name if grn.store else "N/A")
 
@@ -1488,9 +1587,9 @@ class GRNService:
         wb.save(stream)
         return stream.getvalue()
 
-    def generate_single_csv(self, tenant_id: int, grn_id: int) -> bytes:
+    def generate_single_csv(self, tenant_id: int, grn_id: int, user=None) -> bytes:
         import csv
-        grn = self.get(tenant_id, grn_id)
+        grn = self.get(tenant_id, grn_id, user=user)
         supplier_name = grn.purchase_order.supplier.name if grn.purchase_order and grn.purchase_order.supplier else "N/A"
         destination = grn.warehouse.name if grn.warehouse else (grn.store.name if grn.store else "N/A")
 

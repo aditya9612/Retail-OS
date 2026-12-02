@@ -42,6 +42,7 @@ class PurchaseOrderReturnService:
         self,
         tenant_id: int,
         return_id: int,
+        user=None,
     ) -> PurchaseOrderReturn:
         if return_id <= 0:
             raise NotFoundException("Purchase Order Return not found")
@@ -53,6 +54,22 @@ class PurchaseOrderReturnService:
 
         if not purchase_order_return:
             raise NotFoundException("Purchase Order Return not found")
+
+        if user is not None:
+            from app.core.security import enforce_single_store_access
+
+            por_store_id = (
+                purchase_order_return.store_id
+                or (purchase_order_return.purchase_order.store_id if getattr(purchase_order_return, "purchase_order", None) else None)
+                or (purchase_order_return.warehouse.store_id if getattr(purchase_order_return, "warehouse", None) else None)
+            )
+            enforce_single_store_access(
+                self.db,
+                user,
+                por_store_id,
+                cross_store_msg="Access denied: purchase order return belongs to another store",
+                not_found_msg="Purchase Order Return not found",
+            )
 
         return purchase_order_return
 
@@ -117,11 +134,34 @@ class PurchaseOrderReturnService:
         tenant_id: int,
         data: PurchaseOrderReturnCreate,
         user_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrderReturn:
         purchase_order = self._get_purchase_order(
             tenant_id,
             data.purchase_order_id,
         )
+        if user is not None:
+            from app.core.security import resolve_authorized_store_id
+
+            po_wh_store = None
+            target_wh = data.warehouse_id or getattr(purchase_order, "warehouse_id", None)
+            if target_wh:
+                wh_obj = self.db.query(Warehouse).filter(Warehouse.id == target_wh, Warehouse.tenant_id == tenant_id).first()
+                po_wh_store = wh_obj.store_id if wh_obj else None
+            candidate_store = data.store_id if data.store_id is not None else (purchase_order.store_id or po_wh_store)
+            resolved = resolve_authorized_store_id(
+                self.db,
+                user,
+                candidate_store,
+                allow_tenant_default=False,
+                require_active=False,
+                allow_unscoped_if_tenant_wide=bool(target_wh),
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create return for another store",
+                not_found_msg="Store not found",
+            )
+            if data.store_id is None and candidate_store is None:
+                data.store_id = resolved
 
         # 1. Allow returning from received OR partially_received purchase orders
         if purchase_order.status not in {"received", "partially_received"}:
@@ -256,7 +296,17 @@ class PurchaseOrderReturnService:
         from_date: Optional[date | datetime] = None,
         to_date: Optional[date | datetime] = None,
         search: Optional[str] = None,
+        user=None,
     ) -> list[PurchaseOrderReturn]:
+        if user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase order returns for another store",
+            )
         if page < 1:
             page = 1
         if page_size < 1:
@@ -293,9 +343,22 @@ class PurchaseOrderReturnService:
         from_date: Optional[date | datetime] = None,
         to_date: Optional[date | datetime] = None,
         search: Optional[str] = None,
+        user=None,
     ) -> dict:
+        from sqlalchemy import or_
+        from app.models.purchase_order import PurchaseOrder
         from app.models.purchase_order_return import PurchaseOrderReturn
         from app.utils.pagination import compute_total_pages, count_by_status
+
+        if user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase order returns for another store",
+            )
         items = self.list_returns(
             tenant_id=tenant_id,
             page=page,
@@ -320,7 +383,16 @@ class PurchaseOrderReturnService:
             to_date=to_date,
             search=search,
         )
-        extra = [PurchaseOrderReturn.store_id == store_id] if store_id is not None else None
+        extra = (
+            [or_(PurchaseOrderReturn.store_id == store_id, PurchaseOrder.store_id == store_id)]
+            if store_id is not None
+            else None
+        )
+        joins = (
+            [(PurchaseOrder, PurchaseOrder.id == PurchaseOrderReturn.purchase_order_id)]
+            if store_id is not None
+            else None
+        )
         counts = count_by_status(
             self.db,
             PurchaseOrderReturn,
@@ -328,6 +400,7 @@ class PurchaseOrderReturnService:
             PurchaseOrderReturn.status,
             statuses=("requested", "approved", "completed", "rejected"),
             extra_filters=extra,
+            joins=joins,
         )
         return {
             "success": True,
@@ -368,16 +441,19 @@ class PurchaseOrderReturnService:
         self,
         tenant_id: int,
         return_id: int,
+        user=None,
     ) -> PurchaseOrderReturn:
         return self._get_return(
             tenant_id,
             return_id,
+            user=user,
         )
 
     def get_by_number(
         self,
         tenant_id: int,
         return_number: str,
+        user=None,
     ) -> PurchaseOrderReturn:
         por = self.repo.get_by_number(
             return_number=return_number,
@@ -385,6 +461,21 @@ class PurchaseOrderReturnService:
         )
         if not por:
             raise NotFoundException(f"Purchase order return '{return_number}' not found")
+        if user is not None:
+            from app.core.security import enforce_single_store_access
+
+            por_store_id = (
+                por.store_id
+                or (por.purchase_order.store_id if getattr(por, "purchase_order", None) else None)
+                or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
+            )
+            enforce_single_store_access(
+                self.db,
+                user,
+                por_store_id,
+                cross_store_msg="Access denied: purchase order return belongs to another store",
+                not_found_msg=f"Purchase order return '{return_number}' not found",
+            )
         return por
 
     def update_return(
@@ -392,10 +483,12 @@ class PurchaseOrderReturnService:
         tenant_id: int,
         return_id: int,
         data: PurchaseOrderReturnUpdate,
+        user=None,
     ) -> PurchaseOrderReturn:
         purchase_order_return = self._get_return(
             tenant_id,
             return_id,
+            user=user,
         )
 
         if purchase_order_return.status != "requested":
@@ -477,6 +570,7 @@ class PurchaseOrderReturnService:
         return_id: int,
         data: PurchaseOrderReturnStatusUpdate,
         user_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrderReturn:
         if not isinstance(return_id, int) or return_id <= 0:
             raise BadRequestException("Purchase order return ID must be a positive integer")
@@ -484,6 +578,7 @@ class PurchaseOrderReturnService:
         purchase_order_return = self._get_return(
             tenant_id,
             return_id,
+            user=user,
         )
 
         current_status = purchase_order_return.status
@@ -527,8 +622,9 @@ class PurchaseOrderReturnService:
         self,
         tenant_id: int,
         return_id: int,
+        user=None,
     ) -> dict:
-        por = self._get_return(tenant_id, return_id)
+        por = self._get_return(tenant_id, return_id, user=user)
 
         if por.status == "completed":
             raise ConflictException(
@@ -549,8 +645,17 @@ class PurchaseOrderReturnService:
 
         return return_data
 
-    def get_stats(self, tenant_id: int, store_id: Optional[int] = None) -> dict:
+    def get_stats(self, tenant_id: int, store_id: Optional[int] = None, user=None) -> dict:
         """Computes summary statistics and KPIs for vendor returns."""
+        if user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view return stats for another store",
+            )
         base_q = self.db.query(PurchaseOrderReturn).filter(PurchaseOrderReturn.tenant_id == tenant_id)
         if store_id is not None:
             base_q = base_q.filter(PurchaseOrderReturn.store_id == store_id)
@@ -619,14 +724,26 @@ class PurchaseOrderReturnService:
         from_date: Optional[date | datetime] = None,
         to_date: Optional[date | datetime] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> bytes:
         """Exports filtered purchase order returns to CSV format."""
+        if user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export purchase order returns for another store",
+            )
         returns = self.repo.list_returns(
             tenant_id=tenant_id,
             skip=0,
             limit=5000,
             purchase_order_id=purchase_order_id,
             supplier_id=supplier_id,
+            store_id=store_id,
             status=status,
             from_date=from_date,
             to_date=to_date,
@@ -690,11 +807,11 @@ class PurchaseOrderReturnService:
             return cleaned
         return value
 
-    def _validate_exportable_return(self, tenant_id: int, return_id: int) -> PurchaseOrderReturn:
+    def _validate_exportable_return(self, tenant_id: int, return_id: int, user=None) -> PurchaseOrderReturn:
         if not isinstance(return_id, int) or return_id <= 0:
             raise BadRequestException("Purchase order return ID must be a positive integer")
 
-        por = self.get_return(tenant_id, return_id)
+        por = self.get_return(tenant_id, return_id, user=user)
 
         if not por.return_number or not str(por.return_number).strip():
             raise BadRequestException("Purchase order return is missing a return number and cannot be exported")
@@ -714,9 +831,9 @@ class PurchaseOrderReturnService:
 
         return por
 
-    def generate_csv(self, tenant_id: int, return_id: int) -> bytes:
+    def generate_csv(self, tenant_id: int, return_id: int, user=None) -> bytes:
         """Exports a single Debit Note / Return Slip to structured CSV format."""
-        por = self._validate_exportable_return(tenant_id, return_id)
+        por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
         supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
         origin = por.store_name or por.warehouse_name or "N/A"
@@ -775,13 +892,13 @@ class PurchaseOrderReturnService:
         writer.writerow(["", "", "", "", "", "", "Total Debit Amount (INR)", f"{self._to_decimal(por.total_amount):.2f}"])
         return output.getvalue().encode("utf-8-sig")
 
-    def generate_excel(self, tenant_id: int, return_id: int) -> bytes:
+    def generate_excel(self, tenant_id: int, return_id: int, user=None) -> bytes:
         """Exports a single Debit Note / Return Slip to a single-sheet styled Excel (.xlsx) workbook."""
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
 
-        por = self._validate_exportable_return(tenant_id, return_id)
+        por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
         supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
         origin = por.store_name or por.warehouse_name or "N/A"
@@ -1017,12 +1134,13 @@ class PurchaseOrderReturnService:
         self,
         tenant_id: int,
         return_id: int,
+        user=None,
     ) -> bytes:
         """Generates formal A4 Debit Note / Vendor Return Slip PDF."""
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
 
-        por = self._validate_exportable_return(tenant_id, return_id)
+        por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
         supplier = por.supplier or (po.supplier if po else None)
         store_id = por.store_id or (po.store_id if po else None)

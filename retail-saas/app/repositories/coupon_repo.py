@@ -1,10 +1,11 @@
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, joinedload, noload
 
 from app.models.coupon import Coupon, CouponRedemption
+from app.models.order import Order
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -75,6 +76,7 @@ class CouponRepository:
         limit: Optional[int] = None,
         is_active: Optional[bool] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
     ) -> list[Coupon]:
         query = (
             self.db.query(Coupon)
@@ -83,6 +85,8 @@ class CouponRepository:
                 Coupon.is_deleted == False,
             )
         )
+        if store_id is not None:
+            query = query.filter(Coupon.store_id == store_id)
         if is_active is not None:
             query = query.filter(Coupon.is_active == is_active)
         if search:
@@ -129,9 +133,10 @@ class CouponRepository:
     def get_active_coupons(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
     ) -> list[Coupon]:
         today = date.today()
-        return (
+        query = (
             self.db.query(Coupon)
             .filter(
                 Coupon.tenant_id == tenant_id,
@@ -140,7 +145,11 @@ class CouponRepository:
                 Coupon.start_date <= today,
                 Coupon.end_date >= today,
             )
-            .order_by(
+        )
+        if store_id is not None:
+            query = query.filter(Coupon.store_id == store_id)
+        return (
+            query.order_by(
                 Coupon.end_date.asc()
             )
             .all()
@@ -149,16 +158,21 @@ class CouponRepository:
     def get_expired_coupons(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
     ) -> list[Coupon]:
         today = date.today()
-        return (
+        query = (
             self.db.query(Coupon)
             .filter(
                 Coupon.tenant_id == tenant_id,
                 Coupon.is_deleted == False,
                 Coupon.end_date < today,
             )
-            .order_by(
+        )
+        if store_id is not None:
+            query = query.filter(Coupon.store_id == store_id)
+        return (
+            query.order_by(
                 Coupon.end_date.desc()
             )
             .all()
@@ -167,15 +181,18 @@ class CouponRepository:
     def list_all_for_stats(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
     ) -> list[Coupon]:
-        return (
+        query = (
             self.db.query(Coupon)
             .filter(
                 Coupon.tenant_id == tenant_id,
                 Coupon.is_deleted == False,
             )
-            .all()
         )
+        if store_id is not None:
+            query = query.filter(Coupon.store_id == store_id)
+        return query.all()
 
     # -------------------------------------------------------------
     # Redemptions Repository Methods
@@ -195,6 +212,7 @@ class CouponRepository:
         coupon_id: Optional[int] = None,
         skip: int = 0,
         limit: int = 50,
+        store_id: Optional[int] = None,
     ) -> list[CouponRedemption]:
         query = (
             self.db.query(CouponRedemption)
@@ -202,6 +220,17 @@ class CouponRepository:
         )
         if coupon_id is not None:
             query = query.filter(CouponRedemption.coupon_id == coupon_id)
+        if store_id is not None:
+            query = (
+                query.outerjoin(Order, Order.id == CouponRedemption.order_id)
+                .outerjoin(Coupon, Coupon.id == CouponRedemption.coupon_id)
+                .filter(
+                    or_(
+                        Order.store_id == store_id,
+                        and_(Order.id.is_(None), Coupon.store_id == store_id),
+                    )
+                )
+            )
         return query.order_by(CouponRedemption.redeemed_at.desc()).offset(skip).limit(limit).all()
 
     def count_customer_redemptions(
@@ -231,6 +260,7 @@ class CouponRepository:
         self,
         tenant_id: int,
         status: Optional[str] = None,
+        store_id: Optional[int] = None,
     ) -> list[Coupon]:
         """Return non-deleted tenant coupons for export with consistent descending order."""
         today = _ist_today()
@@ -242,6 +272,8 @@ class CouponRepository:
                 Coupon.is_deleted == False,
             )
         )
+        if store_id is not None:
+            query = query.filter(Coupon.store_id == store_id)
         if status == "active":
             query = query.filter(
                 Coupon.is_active.is_(True),

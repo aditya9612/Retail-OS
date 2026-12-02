@@ -7,7 +7,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
-from app.core.security import is_tenant_wide_authorized, resolve_authorized_store_id
+from app.core.security import enforce_single_store_access, is_tenant_wide_authorized, resolve_authorized_store_id
 from app.models.customer import Customer
 from app.models.pos_held_cart import POSHeldCart
 from app.models.product import Product
@@ -28,20 +28,13 @@ class POSHeldCartService:
         self.db = db
 
     def _check_store_access(self, user: User, store_id: int) -> None:
-        if is_tenant_wide_authorized(user, self.db):
-            # Verify store belongs to tenant
-            store = (
-                self.db.query(Store)
-                .filter(Store.id == store_id, Store.tenant_id == user.tenant_id)
-                .first()
-            )
-            if not store:
-                raise NotFoundException("Store not found in tenant")
-            return
-
-        # Staff/manager/cashier: must match user.store_id
-        if user.store_id != store_id:
-            raise ForbiddenException("Access denied: You are not authorized for this store")
+        enforce_single_store_access(
+            self.db,
+            user,
+            store_id,
+            cross_store_msg="Access denied: You are not authorized for this store",
+            not_found_msg="Held cart not found",
+        )
 
     def hold_active_cart(self, user: User, data: POSHoldCartRequest) -> POSHeldCartResponse:
         if user.tenant_id is None:
@@ -134,19 +127,21 @@ class POSHeldCartService:
         if user.tenant_id is None:
             raise AppException("Tenant context required")
 
-        is_owner_or_admin = is_tenant_wide_authorized(user, self.db)
+        from app.core.security import resolve_effective_store_id
+
+        effective_store_id = resolve_effective_store_id(
+            self.db,
+            user,
+            store_id,
+            missing_store_msg="User not assigned to any store",
+            cross_store_msg="Access denied: You are not authorized for this store",
+        )
 
         query = self.db.query(POSHeldCart).filter(POSHeldCart.tenant_id == user.tenant_id)
 
         # Store scoping
-        if not is_owner_or_admin:
-            if user.store_id is None:
-                raise ForbiddenException("User not assigned to any store")
-            query = query.filter(POSHeldCart.store_id == user.store_id)
-        else:
-            if store_id is not None:
-                self._check_store_access(user, store_id)
-                query = query.filter(POSHeldCart.store_id == store_id)
+        if effective_store_id is not None:
+            query = query.filter(POSHeldCart.store_id == effective_store_id)
 
         # Status filter
         if status:
