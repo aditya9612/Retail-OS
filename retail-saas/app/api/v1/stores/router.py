@@ -46,9 +46,13 @@ def get_store_service(
     description="Store Owner sees all stores in their organization with optional filters. Store-assigned staff only sees their assigned store.",
 )
 def list_stores(
+    is_active: bool | None = Query(
+        None,
+        description="Filter stores by status: true = active only, false = inactive/deleted only (takes precedence over include_inactive)",
+    ),
     include_inactive: bool = Query(
         False,
-        description="Include deactivated or soft-deleted stores in the list",
+        description="Include deactivated or soft-deleted stores in the list when is_active is not set",
     ),
     search: str | None = Query(
         None,
@@ -80,6 +84,7 @@ def list_stores(
         tenant_id=user.tenant_id,
         store_id=None if is_tenant_wide_authorized(user, service.db) else user.store_id,
         include_inactive=include_inactive,
+        is_active=is_active,
         search=search,
         is_warehouse=is_warehouse,
         page=page,
@@ -184,7 +189,11 @@ def update_store(
     "/{store_id}",
     response_model=StoreDeleteResponse,
     summary="Delete Store",
-    description="Soft-deletes a store if it has no active inventory or stock movements. Requires store owner privileges.",
+    description=(
+        "Soft-deletes a store by default (permanent=false). "
+        "When permanent=true, permanently deletes an active or inactive store only if it is not the main store "
+        "and has zero linked records (staff, inventory, orders, invoices, settings, etc.)."
+    ),
 )
 def delete_store(
     store_id: Annotated[
@@ -195,6 +204,10 @@ def delete_store(
             description="Store ID must be a positive integer up to 999999",
         ),
     ],
+    permanent: bool = Query(
+        False,
+        description="Set true to permanently delete the store from the database (requires the store to be completely empty and not main)",
+    ),
     user: User = Depends(require_permission("stores:delete")),
     service: StoreService = Depends(get_store_service),
 ):
@@ -206,12 +219,18 @@ def delete_store(
     service.delete_store(
         user.tenant_id,
         store_id,
+        permanent=permanent,
     )
 
     return StoreDeleteResponse(
         success=True,
-        message="Store deleted successfully",
+        message=(
+            "Store permanently deleted successfully"
+            if permanent
+            else "Store deleted successfully"
+        ),
         store_id=store_id,
+        permanent=permanent,
     )
 
 

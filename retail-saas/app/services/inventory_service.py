@@ -1233,7 +1233,10 @@ class InventoryService:
     ) -> dict:
         product = self._get_product(tenant_id, product_id)
 
-        store_query = self.db.query(Store).filter(Store.tenant_id == tenant_id)
+        store_query = self.db.query(Store).filter(
+            Store.tenant_id == tenant_id,
+            Store.is_active.is_(True),
+        )
         if store_id is not None:
             store_query = store_query.filter(Store.id == store_id)
         stores = store_query.order_by(Store.name.asc()).all()

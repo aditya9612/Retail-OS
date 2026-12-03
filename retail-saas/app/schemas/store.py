@@ -497,6 +497,7 @@ class StoreDeleteResponse(BaseModel):
     success: bool = Field(default=True, examples=[True])
     message: str = Field(default="Store deleted successfully", examples=["Store deleted successfully"])
     store_id: int = Field(..., examples=[2])
+    permanent: bool = Field(default=False, examples=[False])
 
 
 class StoreStatusResponse(BaseModel):

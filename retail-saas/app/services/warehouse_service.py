@@ -101,6 +101,7 @@ class WarehouseService:
                 .filter(
                     Store.id == data.store_id,
                     Store.tenant_id == tenant_id,
+                    Store.is_active.is_(True),
                 )
                 .first()
             )
@@ -309,6 +310,7 @@ class WarehouseService:
                         .filter(
                             Store.id == new_store_id,
                             Store.tenant_id == tenant_id,
+                            Store.is_active.is_(True),
                         )
                         .first()
                     )

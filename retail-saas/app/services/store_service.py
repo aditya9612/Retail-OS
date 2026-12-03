@@ -1,19 +1,37 @@
 from datetime import datetime, time
 from decimal import Decimal
-from sqlalchemy import func
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from fastapi.exceptions import RequestValidationError
 from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
 from app.utils.location_verifier import verify_address_city_match
 from app.utils.india_districts import validate_state_district_match
+from app.models.coupon import Coupon
+from app.models.document_setting import DocumentSetting
+from app.models.grn import GRN
 from app.models.inventory import Inventory, StockMovement
+from app.models.invoice import Invoice
+from app.models.invoice_item_return import InvoiceItemReturn
 from app.models.order import Order
+from app.models.pos_held_cart import POSHeldCart
 from app.models.pos_shift import POSShift
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
+from app.models.purchase_order import PurchaseOrder
+from app.models.purchase_order_return import PurchaseOrderReturn
+from app.models.review import Review
 from app.models.saas_plan_entitlement import EntitlementDimension
+from app.models.sale import Sale
 from app.models.store import Store
+from app.models.store_expense import StoreExpense
+from app.models.store_target import StoreTarget
+from app.models.store_transfer import StoreTransfer
+from app.models.storefront_setting import StorefrontSetting
 from app.models.user import User
+from app.models.warehouse import Warehouse
+from app.models.whatsapp import KhataFollowup, WhatsAppLog, WhatsAppSetting
 from app.repositories.store_repo import StoreRepository
 from app.schemas.store import StoreCreate, StoreUpdate
 from app.services.saas_entitlement_service import SaaSEntitlementService
@@ -44,7 +62,7 @@ class StoreService:
         if self.repo.get_by_name(data.name, tenant_id):
             raise ConflictException("Store name already exists")
 
-        if self.repo.get_by_code(data.code, tenant_id):
+        if data.code and self.repo.get_by_code(data.code, tenant_id):
             raise ConflictException("Store code already exists")
 
         # Atomic tenant lock & quota check
@@ -88,12 +106,20 @@ class StoreService:
         tenant_id: int,
         store_id: int | None = None,
         include_inactive: bool = False,
+        is_active: bool | None = None,
         search: str | None = None,
         is_warehouse: bool | None = None,
     ) -> list[Store]:
         if store_id is not None:
-            store = self.repo.get_by_id(store_id, tenant_id, include_inactive=include_inactive)
+            effective_include_inactive = include_inactive or (is_active is False)
+            store = self.repo.get_by_id(
+                store_id,
+                tenant_id,
+                include_inactive=effective_include_inactive,
+            )
             if not store:
+                return []
+            if is_active is not None and store.is_active != is_active:
                 return []
             if search and search.strip():
                 term = search.strip().lower()
@@ -111,6 +137,7 @@ class StoreService:
         return self.repo.list_stores(
             tenant_id=tenant_id,
             include_inactive=include_inactive,
+            is_active=is_active,
             search=search,
             is_warehouse=is_warehouse,
         )
@@ -120,6 +147,7 @@ class StoreService:
         tenant_id: int,
         store_id: int | None = None,
         include_inactive: bool = False,
+        is_active: bool | None = None,
         search: str | None = None,
         is_warehouse: bool | None = None,
         page: int | None = None,
@@ -130,6 +158,7 @@ class StoreService:
             tenant_id=tenant_id,
             store_id=store_id,
             include_inactive=include_inactive,
+            is_active=is_active,
             search=search,
             is_warehouse=is_warehouse,
         )
@@ -173,6 +202,8 @@ class StoreService:
                 requested_amount=1,
                 lock_tenant=True,
             )
+        elif "is_active" in update_data and store.is_active and update_data["is_active"] is False:
+            self._ensure_main_store_can_deactivate(tenant_id, store)
 
         if "name" in update_data:
             if update_data["name"] is None:
@@ -270,9 +301,105 @@ class StoreService:
 
         return self.repo.update(store)
 
-    def delete_store(self, tenant_id: int, store_id: int) -> Store:
+    def _find_linked_store_records(self, store_id: int) -> list[str]:
+        """Return labels for any database records referencing this store."""
+        checks = [
+            ("assigned staff user(s)", User, User.store_id == store_id),
+            ("warehouse record(s)", Warehouse, Warehouse.store_id == store_id),
+            ("inventory record(s)", Inventory, Inventory.store_id == store_id),
+            ("stock movement(s)", StockMovement, StockMovement.store_id == store_id),
+            ("product batch(es)", ProductBatch, ProductBatch.store_id == store_id),
+            ("order(s)", Order, Order.store_id == store_id),
+            ("invoice(s)", Invoice, Invoice.store_id == store_id),
+            ("invoice item return(s)", InvoiceItemReturn, InvoiceItemReturn.store_id == store_id),
+            ("POS sale(s)", Sale, Sale.store_id == store_id),
+            ("POS shift(s)", POSShift, POSShift.store_id == store_id),
+            ("held POS cart(s)", POSHeldCart, POSHeldCart.store_id == store_id),
+            ("purchase order(s)", PurchaseOrder, PurchaseOrder.store_id == store_id),
+            ("purchase order return(s)", PurchaseOrderReturn, PurchaseOrderReturn.store_id == store_id),
+            ("GRN record(s)", GRN, GRN.store_id == store_id),
+            (
+                "store transfer(s)",
+                StoreTransfer,
+                or_(
+                    StoreTransfer.source_store_id == store_id,
+                    StoreTransfer.destination_store_id == store_id,
+                ),
+            ),
+            ("store expense(s)", StoreExpense, StoreExpense.store_id == store_id),
+            ("store target(s)", StoreTarget, StoreTarget.store_id == store_id),
+            ("storefront setting(s)", StorefrontSetting, StorefrontSetting.store_id == store_id),
+            ("document setting(s)", DocumentSetting, DocumentSetting.store_id == store_id),
+            ("coupon(s)", Coupon, Coupon.store_id == store_id),
+            ("product review(s)", Review, Review.store_id == store_id),
+            ("WhatsApp setting(s)", WhatsAppSetting, WhatsAppSetting.store_id == store_id),
+            ("WhatsApp log(s)", WhatsAppLog, WhatsAppLog.store_id == store_id),
+            ("Khata follow-up(s)", KhataFollowup, KhataFollowup.store_id == store_id),
+        ]
+        found: list[str] = []
+        for label, model, criterion in checks:
+            if self.db.query(model.id).filter(criterion).first() is not None:
+                found.append(label)
+        return found
 
-        store = self.get_store(tenant_id, store_id)
+    def _permanent_delete_store(self, tenant_id: int, store_id: int) -> None:
+        """Hard-delete a store only when it is non-main and has zero linked records."""
+        store = self.get_store(tenant_id, store_id, include_inactive=True)
+
+        if store.is_main:
+            raise ConflictException(
+                "Cannot permanently delete the main store. Please designate another store as main first."
+            )
+
+        linked = self._find_linked_store_records(store_id)
+        if linked:
+            refs = ", ".join(linked)
+            raise ConflictException(
+                f"Cannot permanently delete store because it still has linked records ({refs}). "
+                "Please remove or reassign all linked data first, or keep the store inactive."
+            )
+
+        try:
+            self.repo.hard_delete(store)
+        except IntegrityError:
+            self.db.rollback()
+            raise ConflictException(
+                "Cannot permanently delete store because linked database records exist. "
+                "Please remove or reassign all linked data first, or keep the store inactive."
+            )
+
+    def _ensure_main_store_can_deactivate(self, tenant_id: int, store: Store) -> None:
+        """Prevent deactivating/soft-deleting the main store while other active stores exist."""
+        if not store.is_main:
+            return
+        other_active = self.db.query(Store).filter(
+            Store.tenant_id == tenant_id,
+            Store.id != store.id,
+            Store.is_active == True,
+        ).first()
+        if other_active:
+            raise ConflictException(
+                "Cannot deactivate the main store. Please designate another store as main first."
+            )
+
+    def delete_store(
+        self,
+        tenant_id: int,
+        store_id: int,
+        permanent: bool = False,
+    ) -> Store | None:
+        if permanent:
+            self._permanent_delete_store(tenant_id, store_id)
+            return None
+
+        store = self.get_store(tenant_id, store_id, include_inactive=True)
+        if not store.is_active:
+            raise ConflictException(
+                "Store is already deactivated/soft-deleted. Pass permanent=true to permanently delete it (if empty), "
+                "or use PATCH /activate to restore it."
+            )
+
+        self._ensure_main_store_can_deactivate(tenant_id, store)
 
         inventory_exists = (
             self.db.query(Inventory)
@@ -360,17 +487,7 @@ class StoreService:
                 "is_active": False,
             }
 
-        if store.is_main:
-            # Check if there are other active stores
-            other_active = self.db.query(Store).filter(
-                Store.tenant_id == tenant_id,
-                Store.id != store_id,
-                Store.is_active == True,
-            ).first()
-            if other_active:
-                raise ConflictException(
-                    "Cannot deactivate the main store. Please designate another store as main first."
-                )
+        self._ensure_main_store_can_deactivate(tenant_id, store)
 
         active_shifts = (
             self.db.query(POSShift)
