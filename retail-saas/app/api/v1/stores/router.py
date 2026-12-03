@@ -35,6 +35,30 @@ def get_store_service(
     return StoreService(db)
 
 
+def _ensure_tenant_wide_store_admin(
+    user: User,
+    db: Session,
+    error_msg: str,
+) -> None:
+    """Allow only verified tenant-wide admins; reject unassigned non-admin staff."""
+    if not is_tenant_wide_authorized(user, db):
+        raise ForbiddenException(error_msg)
+
+
+def _ensure_store_access(
+    user: User,
+    db: Session,
+    store_id: int,
+) -> None:
+    """Allow tenant-wide admins any store, or assigned staff strictly their assigned store."""
+    if is_tenant_wide_authorized(user, db):
+        return
+    if user.store_id is None:
+        raise ForbiddenException("Access denied: user has no assigned store")
+    if user.store_id != store_id:
+        raise ForbiddenException("Access denied to this store")
+
+
 # ============================================================
 # STORE APIs
 # ============================================================
@@ -80,9 +104,13 @@ def list_stores(
         get_store_service
     ),
 ):
+    tenant_wide = is_tenant_wide_authorized(user, service.db)
+    if not tenant_wide and user.store_id is None:
+        raise ForbiddenException("Access denied: user has no assigned store")
+
     return service.list_stores_with_counts(
         tenant_id=user.tenant_id,
-        store_id=None if is_tenant_wide_authorized(user, service.db) else user.store_id,
+        store_id=None if tenant_wide else user.store_id,
         include_inactive=include_inactive,
         is_active=is_active,
         search=search,
@@ -107,10 +135,9 @@ def create_store(
     user: User = Depends(require_permission("stores:create")),
     service: StoreService = Depends(get_store_service),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db):
-        raise ForbiddenException(
-            "Only Store Owner can create new stores"
-        )
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can create new stores"
+    )
 
     return service.create_store(
         user.tenant_id,
@@ -140,8 +167,7 @@ def get_store(
         get_store_service
     ),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db) and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store(
         user.tenant_id,
@@ -175,8 +201,14 @@ def update_store(
     user: User = Depends(require_permission("stores:update")),
     service: StoreService = Depends(get_store_service),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db) and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
+    if (
+        ("is_active" in data.model_fields_set or "is_main" in data.model_fields_set)
+        and not is_tenant_wide_authorized(user, service.db)
+    ):
+        raise ForbiddenException(
+            "Only Store Owner can change store status or main store designation"
+        )
 
     return service.update_store(
         user.tenant_id,
@@ -211,10 +243,9 @@ def delete_store(
     user: User = Depends(require_permission("stores:delete")),
     service: StoreService = Depends(get_store_service),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db):
-        raise ForbiddenException(
-            "Only Store Owner can delete stores"
-        )
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can delete stores"
+    )
 
     service.delete_store(
         user.tenant_id,
@@ -260,8 +291,7 @@ def get_store_summary(
         get_store_service
     ),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db) and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_summary(
         user.tenant_id,
@@ -291,8 +321,7 @@ def get_store_staff(
         get_store_service
     ),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db) and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_staff(
         user.tenant_id,
@@ -316,14 +345,15 @@ def set_main_store(
         ),
     ],
     user: User = Depends(
-        require_permission("stores:create")
+        require_permission("stores:update")
     ),
     service: StoreService = Depends(
         get_store_service
     ),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db):
-        raise ForbiddenException("Only Store Owner can designate the main store")
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can designate the main store"
+    )
 
     return service.set_main_store(
         user.tenant_id,
@@ -353,8 +383,9 @@ def activate_store(
         get_store_service
     ),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db):
-        raise ForbiddenException("Only Store Owner can activate stores")
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can activate stores"
+    )
 
     return service.activate_store(
         user.tenant_id,
@@ -384,8 +415,9 @@ def deactivate_store(
         get_store_service
     ),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db):
-        raise ForbiddenException("Only Store Owner can deactivate stores")
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can deactivate stores"
+    )
 
     return service.deactivate_store(
         user.tenant_id,
@@ -415,8 +447,7 @@ def get_store_inventory_summary(
         get_store_service
     ),
 ):
-    if user.store_id is not None and not is_tenant_wide_authorized(user, service.db) and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_inventory_summary(
         user.tenant_id,

@@ -43,6 +43,16 @@ class StoreService:
         self.db = db
         self.repo = StoreRepository(db)
 
+    def _enforce_store_quota(self, tenant_id: int) -> None:
+        """Enforce SaaS STORES entitlement limit with tenant row lock."""
+        entitlement_svc = SaaSEntitlementService(self.db)
+        entitlement_svc.require_limit(
+            tenant_id=tenant_id,
+            dimension=EntitlementDimension.STORES,
+            requested_amount=1,
+            lock_tenant=True,
+        )
+
     def _unset_other_main_stores(self, tenant_id: int, exclude_store_id: int | None = None) -> int | None:
         """Demote existing main store(s) to guarantee only one main store exists per tenant."""
         query = self.db.query(Store).filter(
@@ -66,13 +76,7 @@ class StoreService:
             raise ConflictException("Store code already exists")
 
         # Atomic tenant lock & quota check
-        entitlement_svc = SaaSEntitlementService(self.db)
-        entitlement_svc.require_limit(
-            tenant_id=tenant_id,
-            dimension=EntitlementDimension.STORES,
-            requested_amount=1,
-            lock_tenant=True,
-        )
+        self._enforce_store_quota(tenant_id)
 
         if data.is_main:
             self._unset_other_main_stores(tenant_id)
@@ -193,17 +197,25 @@ class StoreService:
 
         update_data = data.model_dump(exclude_unset=True)
 
-        # Quota check only when reactivating: False -> True
-        if "is_active" in update_data and not store.is_active and update_data["is_active"] is True:
-            entitlement_svc = SaaSEntitlementService(self.db)
-            entitlement_svc.require_limit(
-                tenant_id=tenant_id,
-                dimension=EntitlementDimension.STORES,
-                requested_amount=1,
-                lock_tenant=True,
+        # Reject explicit nulls for non-nullable DB boolean columns
+        for bool_field in ("is_main", "is_active", "is_warehouse"):
+            if bool_field in update_data and update_data[bool_field] is None:
+                raise BadRequestException(f"{bool_field} cannot be null")
+
+        effective_is_active = update_data.get("is_active", store.is_active)
+
+        # Prevent setting an inactive store as main (already inactive or deactivated in same call)
+        if update_data.get("is_main") is True and not effective_is_active:
+            raise ConflictException(
+                "Cannot set an inactive store as main store. Please activate it first."
             )
-        elif "is_active" in update_data and store.is_active and update_data["is_active"] is False:
+
+        # Quota check only when reactivating: False -> True
+        if not store.is_active and effective_is_active is True:
+            self._enforce_store_quota(tenant_id)
+        elif store.is_active and effective_is_active is False:
             self._ensure_main_store_can_deactivate(tenant_id, store)
+            self._ensure_no_open_pos_shifts(tenant_id, store_id, action="deactivate")
 
         if "name" in update_data:
             if update_data["name"] is None:
@@ -282,16 +294,6 @@ class StoreService:
                         }
                     ]
                 )
-
-        if "code" in update_data:
-            existing = self.repo.get_by_code(update_data["code"], tenant_id)
-            if existing and existing.id != store_id:
-                raise ConflictException("Store code already exists")
-
-        if "is_warehouse" in update_data:
-            wh_val = update_data.get("is_warehouse")
-            if wh_val is not None:
-                store.is_warehouse = wh_val
 
         if update_data.get("is_main") is True:
             self._unset_other_main_stores(tenant_id, exclude_store_id=store_id)
@@ -382,6 +384,27 @@ class StoreService:
                 "Cannot deactivate the main store. Please designate another store as main first."
             )
 
+    def _ensure_no_open_pos_shifts(
+        self,
+        tenant_id: int,
+        store_id: int,
+        action: str = "deactivate",
+    ) -> None:
+        """Prevent deactivating or soft-deleting a store while open POS shifts exist."""
+        active_shifts = (
+            self.db.query(POSShift)
+            .filter(
+                POSShift.store_id == store_id,
+                POSShift.tenant_id == tenant_id,
+                POSShift.status == "open",
+            )
+            .count()
+        )
+        if active_shifts > 0:
+            raise ConflictException(
+                f"Cannot {action} store with {active_shifts} active POS shift(s). Please close open shifts first."
+            )
+
     def delete_store(
         self,
         tenant_id: int,
@@ -400,6 +423,7 @@ class StoreService:
             )
 
         self._ensure_main_store_can_deactivate(tenant_id, store)
+        self._ensure_no_open_pos_shifts(tenant_id, store_id, action="delete")
 
         inventory_exists = (
             self.db.query(Inventory)
@@ -459,13 +483,7 @@ class StoreService:
             }
 
         # Quota check
-        entitlement_svc = SaaSEntitlementService(self.db)
-        entitlement_svc.require_limit(
-            tenant_id=tenant_id,
-            dimension=EntitlementDimension.STORES,
-            requested_amount=1,
-            lock_tenant=True,
-        )
+        self._enforce_store_quota(tenant_id)
 
         store.is_active = True
         self.db.commit()
@@ -488,20 +506,7 @@ class StoreService:
             }
 
         self._ensure_main_store_can_deactivate(tenant_id, store)
-
-        active_shifts = (
-            self.db.query(POSShift)
-            .filter(
-                POSShift.store_id == store_id,
-                POSShift.tenant_id == tenant_id,
-                POSShift.status == "open",
-            )
-            .count()
-        )
-        if active_shifts > 0:
-            raise ConflictException(
-                f"Cannot deactivate store with {active_shifts} active POS shift(s). Please close open shifts first."
-            )
+        self._ensure_no_open_pos_shifts(tenant_id, store_id, action="deactivate")
 
         store.is_active = False
         self.db.commit()
