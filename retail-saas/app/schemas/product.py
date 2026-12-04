@@ -1622,6 +1622,7 @@ class ProductCounts(BaseModel):
     total: int = 0
     active: int = 0
     inactive: int = 0
+    expired: int = 0
     in_stock: int = 0
     out_of_stock: int = 0
     low_stock: int = 0
