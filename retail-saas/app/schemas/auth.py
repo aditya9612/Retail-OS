@@ -3,6 +3,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 import re
 
+from app.schemas.category import CategoryTemplateType
 from app.utils.phone import normalize_phone_number
 from app.utils.validators import validate_email_address
 
@@ -36,6 +37,14 @@ class RegisterRequest(BaseModel):
     phone: str | None = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$", description="Administrator/Owner phone number")
     plan_id: int | None = Field(default=None, description="Optional subscription plan ID")
     plan_code: str | None = Field(default=None, max_length=50, description="Optional subscription plan code")
+    seed_default_categories: bool = Field(
+        default=True,
+        description="Automatically seed default retail categories and subcategories for the new tenant",
+    )
+    category_templates: Optional[list[CategoryTemplateType]] = Field(
+        default=None,
+        description="Optional default category templates to seed (defaults to all templates when omitted)",
+    )
 
     # Store Owner aliases
     store_name: Optional[str] = Field(default=None, max_length=255)

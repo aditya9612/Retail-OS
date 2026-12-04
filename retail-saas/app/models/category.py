@@ -14,4 +14,5 @@ class Category(Base, TimestampMixin):
     description: Mapped[str | None] = mapped_column(String(500), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
+    parent: Mapped["Category | None"] = relationship("Category", remote_side=[id])
     products: Mapped[list["Product"]] = relationship("Product", back_populates="category")

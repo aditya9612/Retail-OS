@@ -5,9 +5,11 @@ from typing import List, Optional, Tuple
 from sqlalchemy import and_, case, exists, func, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.models.category import Category
 from app.models.inventory import Inventory
 from app.models.product import Product, ProductImage
 from app.models.product_variant import ProductVariant
+from app.utils.pagination import escape_like
 
 
 class ProductRepository:
@@ -24,7 +26,7 @@ class ProductRepository:
             .options(
                 selectinload(Product.images),
                 selectinload(Product.variant_list),
-                joinedload(Product.category),
+                joinedload(Product.category).joinedload(Category.parent),
             )
             .filter(
                 Product.id == product_id,
@@ -42,7 +44,7 @@ class ProductRepository:
             self.db.query(Product)
             .options(
                 selectinload(Product.images),
-                joinedload(Product.category),
+                joinedload(Product.category).joinedload(Category.parent),
             )
             .filter(
                 func.upper(Product.sku) == sku.strip().upper(),
@@ -63,7 +65,7 @@ class ProductRepository:
             .options(
                 selectinload(Product.images),
                 selectinload(Product.variant_list),
-                joinedload(Product.category),
+                joinedload(Product.category).joinedload(Category.parent),
             )
             .filter(
                 Product.barcode == b,
@@ -89,7 +91,7 @@ class ProductRepository:
                 .options(
                     selectinload(Product.images),
                     selectinload(Product.variant_list),
-                    joinedload(Product.category),
+                    joinedload(Product.category).joinedload(Category.parent),
                 )
                 .filter(
                     Product.id == variant.product_id,
@@ -129,7 +131,7 @@ class ProductRepository:
             .options(
                 selectinload(Product.images),
                 selectinload(Product.variant_list),
-                joinedload(Product.category),
+                joinedload(Product.category).joinedload(Category.parent),
             )
             .filter(
                 Product.tenant_id == tenant_id,
@@ -276,11 +278,13 @@ class ProductRepository:
             "low_stock": int(row.low_stock or 0),
         }
 
-    def _build_list_products_query(
+    def apply_product_catalog_filters(
         self,
+        query,
+        *,
         tenant_id: int,
-        include_inactive: bool = False,
         category_id: Optional[int] = None,
+        category_ids: Optional[List[int]] = None,
         brand: Optional[str] = None,
         stock_status: Optional[str] = None,
         min_price: Optional[Decimal] = None,
@@ -288,47 +292,29 @@ class ProductRepository:
         sort_by: Optional[str] = None,
         search: Optional[str] = None,
         store_id: Optional[int] = None,
-        in_store_only: bool = False,
+        default_sort: str = "created_desc",
     ):
-        query = (
-            self.db.query(Product)
-            .options(
-                selectinload(Product.images),
-                joinedload(Product.category),
-            )
-            .filter(Product.tenant_id == tenant_id)
-        )
-
-        if store_id is not None:
-            query = query.filter(
-                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only)
-            )
-
-        if not include_inactive:
-            from datetime import date
-            today = date.today()
-            query = query.filter(
-                Product.is_active.is_(True),
-                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
-            )
-
         if search and search.strip():
             s = search.strip()
+            escaped_s = escape_like(s)
             search_conditions = [
-                Product.name.ilike(f"%{s}%"),
-                Product.sku.ilike(f"%{s}%"),
-                Product.barcode.ilike(f"%{s}%"),
-                Product.brand.ilike(f"%{s}%"),
+                Product.name.ilike(f"%{escaped_s}%", escape="\\"),
+                Product.sku.ilike(f"%{escaped_s}%", escape="\\"),
+                Product.barcode.ilike(f"%{escaped_s}%", escape="\\"),
+                Product.brand.ilike(f"%{escaped_s}%", escape="\\"),
             ]
             if s.isdigit():
                 search_conditions.append(Product.hsn_code.like(f"{s}%"))
             query = query.filter(or_(*search_conditions))
 
-        if category_id is not None:
+        if category_ids is not None:
+            query = query.filter(Product.category_id.in_(category_ids))
+        elif category_id is not None:
             query = query.filter(Product.category_id == category_id)
 
-        if brand:
-            query = query.filter(Product.brand.ilike(f"%{brand.strip()}%"))
+        if brand and brand.strip():
+            escaped_brand = escape_like(brand.strip())
+            query = query.filter(Product.brand.ilike(f"%{escaped_brand}%", escape="\\"))
 
         if stock_status:
             ss = stock_status.strip().lower()
@@ -359,20 +345,128 @@ class ProductRepository:
         if max_price is not None:
             query = query.filter(Product.selling_price <= max_price)
 
-        if sort_by == "name_asc":
+        eff_sort = sort_by or default_sort
+        if eff_sort == "name_asc":
             query = query.order_by(Product.name.asc())
-        elif sort_by == "name_desc":
+        elif eff_sort == "name_desc":
             query = query.order_by(Product.name.desc())
-        elif sort_by == "price_asc":
+        elif eff_sort == "price_asc":
             query = query.order_by(Product.selling_price.asc())
-        elif sort_by == "price_desc":
+        elif eff_sort == "price_desc":
             query = query.order_by(Product.selling_price.desc())
-        elif sort_by == "created_asc":
+        elif eff_sort == "created_asc":
             query = query.order_by(Product.id.asc())
         else:
             query = query.order_by(Product.id.desc())
 
         return query
+
+    def get_store_stock_map(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product_ids: List[int],
+    ) -> dict[int, Decimal]:
+        if not product_ids:
+            return {}
+        rows = (
+            self.db.query(
+                Inventory.product_id,
+                func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000")),
+            )
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.store_id == store_id,
+                Inventory.product_id.in_(product_ids),
+            )
+            .group_by(Inventory.product_id)
+            .all()
+        )
+        return {pid: Decimal(str(qty or 0)) for pid, qty in rows}
+
+    @staticmethod
+    def get_category_descendant_ids(db: Session, tenant_id: int, root_id: int) -> List[int]:
+        """Collect root_id and all nested descendant category IDs for a tenant."""
+        rows = (
+            db.query(Category.id, Category.parent_id)
+            .filter(Category.tenant_id == tenant_id)
+            .all()
+        )
+        children_map: dict[int, list[int]] = {}
+        for cid, pid in rows:
+            if pid is not None:
+                children_map.setdefault(pid, []).append(cid)
+
+        collected: list[int] = []
+        seen: set[int] = set()
+        stack: list[int] = [root_id]
+        while stack:
+            curr = stack.pop()
+            if curr in seen:
+                continue
+            seen.add(curr)
+            collected.append(curr)
+            stack.extend(children_map.get(curr, []))
+        return collected
+
+    def _build_list_products_query(
+        self,
+        tenant_id: int,
+        include_inactive: bool = False,
+        category_id: Optional[int] = None,
+        include_subcategories: bool = True,
+        brand: Optional[str] = None,
+        stock_status: Optional[str] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
+        sort_by: Optional[str] = None,
+        search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
+    ):
+        query = (
+            self.db.query(Product)
+            .options(
+                selectinload(Product.images),
+                joinedload(Product.category).joinedload(Category.parent),
+            )
+            .filter(Product.tenant_id == tenant_id)
+        )
+
+        if store_id is not None:
+            query = query.filter(
+                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only)
+            )
+
+        if not include_inactive:
+            from datetime import date
+            today = date.today()
+            query = query.filter(
+                Product.is_active.is_(True),
+                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
+            )
+
+        cat_ids: Optional[List[int]] = None
+        if category_id is not None:
+            cat_ids = (
+                self.get_category_descendant_ids(self.db, tenant_id, category_id)
+                if include_subcategories
+                else [category_id]
+            )
+
+        return self.apply_product_catalog_filters(
+            query,
+            tenant_id=tenant_id,
+            category_ids=cat_ids,
+            brand=brand,
+            stock_status=stock_status,
+            min_price=min_price,
+            max_price=max_price,
+            sort_by=sort_by,
+            search=search,
+            store_id=store_id,
+            default_sort="created_desc",
+        )
 
     def list_products(
         self,
@@ -381,6 +475,7 @@ class ProductRepository:
         limit: int = 20,
         include_inactive: bool = False,
         category_id: Optional[int] = None,
+        include_subcategories: bool = True,
         brand: Optional[str] = None,
         stock_status: Optional[str] = None,
         min_price: Optional[Decimal] = None,
@@ -395,6 +490,7 @@ class ProductRepository:
                 tenant_id=tenant_id,
                 include_inactive=include_inactive,
                 category_id=category_id,
+                include_subcategories=include_subcategories,
                 brand=brand,
                 stock_status=stock_status,
                 min_price=min_price,
@@ -416,6 +512,7 @@ class ProductRepository:
         limit: int = 20,
         include_inactive: bool = False,
         category_id: Optional[int] = None,
+        include_subcategories: bool = True,
         brand: Optional[str] = None,
         stock_status: Optional[str] = None,
         min_price: Optional[Decimal] = None,
@@ -429,6 +526,7 @@ class ProductRepository:
             tenant_id=tenant_id,
             include_inactive=include_inactive,
             category_id=category_id,
+            include_subcategories=include_subcategories,
             brand=brand,
             stock_status=stock_status,
             min_price=min_price,
@@ -813,43 +911,93 @@ class ProductRepository:
         self.db.refresh(variant)
         return variant
 
+    def has_variant_transactions(self, variant_id: int) -> bool:
+        """Check if variant has any invoice, order, or batch records preventing hard delete."""
+        from app.models.invoice_item import InvoiceItem
+        from app.models.order_item import OrderItem
+        from app.models.product_batch import ProductBatch
+
+        for model in (InvoiceItem, OrderItem, ProductBatch):
+            if self.db.query(model.id).filter(model.variant_id == variant_id).first() is not None:
+                return True
+        return False
+
     def delete_variant(self, variant: ProductVariant) -> None:
-        variant.is_active = False
+        self.db.delete(variant)
         self.db.commit()
 
-    def list_variants(
+    def _build_variants_query(
         self,
-        product_id: int,
         tenant_id: int,
-        include_inactive: bool = False,
-        skip: int = 0,
-        limit: int = 50,
-    ) -> List[ProductVariant]:
-        query = (
-            self.db.query(ProductVariant)
-            .options(joinedload(ProductVariant.product))
-            .filter(
-                ProductVariant.product_id == product_id,
-                ProductVariant.tenant_id == tenant_id,
-            )
+        product_id: Optional[int] = None,
+        search: Optional[str] = None,
+        size: Optional[str] = None,
+        color: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        has_barcode: Optional[bool] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
+        with_product_options: bool = False,
+    ):
+        query = self.db.query(ProductVariant).join(
+            Product, ProductVariant.product_id == Product.id
         )
-        if not include_inactive:
-            query = query.filter(ProductVariant.is_active.is_(True))
-        return query.order_by(ProductVariant.id.asc()).offset(skip).limit(limit).all()
+        if with_product_options:
+            query = query.options(joinedload(ProductVariant.product))
 
-    def count_variants(
-        self,
-        product_id: int,
-        tenant_id: int,
-        include_inactive: bool = False,
-    ) -> int:
-        query = self.db.query(ProductVariant).filter(
-            ProductVariant.product_id == product_id,
+        query = query.filter(
             ProductVariant.tenant_id == tenant_id,
+            Product.tenant_id == tenant_id,
         )
-        if not include_inactive:
-            query = query.filter(ProductVariant.is_active.is_(True))
-        return query.count()
+
+        if store_id is not None:
+            query = query.filter(
+                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only)
+            )
+
+        if product_id is not None:
+            query = query.filter(ProductVariant.product_id == product_id)
+
+        if is_active is not None:
+            query = query.filter(ProductVariant.is_active.is_(is_active))
+
+        if has_barcode is True:
+            query = query.filter(
+                ProductVariant.barcode.isnot(None),
+                ProductVariant.barcode != "",
+            )
+        elif has_barcode is False:
+            query = query.filter(
+                or_(ProductVariant.barcode.is_(None), ProductVariant.barcode == "")
+            )
+
+        if size and size.strip():
+            query = query.filter(func.lower(ProductVariant.size) == size.strip().lower())
+
+        if color and color.strip():
+            query = query.filter(func.lower(ProductVariant.color) == color.strip().lower())
+
+        effective_price = func.coalesce(ProductVariant.selling_price, Product.selling_price)
+        if min_price is not None:
+            query = query.filter(effective_price >= min_price)
+        if max_price is not None:
+            query = query.filter(effective_price <= max_price)
+
+        if search and search.strip():
+            escaped = escape_like(search.strip())
+            search_pattern = f"%{escaped}%"
+            query = query.filter(
+                or_(
+                    ProductVariant.variant_name.ilike(search_pattern, escape="\\"),
+                    ProductVariant.sku.ilike(search_pattern, escape="\\"),
+                    ProductVariant.barcode.ilike(search_pattern, escape="\\"),
+                    Product.name.ilike(search_pattern, escape="\\"),
+                )
+            )
+
+        return query
 
     def list_all_variants(
         self,
@@ -859,49 +1007,47 @@ class ProductRepository:
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
+        has_barcode: Optional[bool] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
+        sort_by: Optional[str] = None,
         skip: int = 0,
         limit: int = 20,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
     ) -> List[ProductVariant]:
-        from sqlalchemy import func, or_
-
-        query = (
-            self.db.query(ProductVariant)
-            .options(joinedload(ProductVariant.product))
-            .filter(ProductVariant.tenant_id == tenant_id)
+        query = self._build_variants_query(
+            tenant_id=tenant_id,
+            product_id=product_id,
+            search=search,
+            size=size,
+            color=color,
+            is_active=is_active,
+            has_barcode=has_barcode,
+            min_price=min_price,
+            max_price=max_price,
+            store_id=store_id,
+            in_store_only=in_store_only,
+            with_product_options=True,
         )
 
-        if store_id is not None:
-            scoped_product_ids = self.db.query(Product.id).filter(
-                Product.tenant_id == tenant_id,
-                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only),
-            )
-            query = query.filter(ProductVariant.product_id.in_(scoped_product_ids))
+        effective_price = func.coalesce(ProductVariant.selling_price, Product.selling_price)
+        if sort_by == "oldest":
+            query = query.order_by(ProductVariant.id.asc())
+        elif sort_by == "name_asc":
+            query = query.order_by(func.lower(ProductVariant.variant_name).asc(), ProductVariant.id.asc())
+        elif sort_by == "name_desc":
+            query = query.order_by(func.lower(ProductVariant.variant_name).desc(), ProductVariant.id.desc())
+        elif sort_by == "sku_asc":
+            query = query.order_by(func.lower(ProductVariant.sku).asc(), ProductVariant.id.asc())
+        elif sort_by == "price_asc":
+            query = query.order_by(effective_price.asc(), ProductVariant.id.asc())
+        elif sort_by == "price_desc":
+            query = query.order_by(effective_price.desc(), ProductVariant.id.desc())
+        else:
+            query = query.order_by(ProductVariant.id.desc())
 
-        if product_id is not None:
-            query = query.filter(ProductVariant.product_id == product_id)
-
-        if is_active is not None:
-            query = query.filter(ProductVariant.is_active.is_(is_active))
-
-        if size is not None:
-            query = query.filter(func.lower(ProductVariant.size) == size.strip().lower())
-
-        if color is not None:
-            query = query.filter(func.lower(ProductVariant.color) == color.strip().lower())
-
-        if search:
-            search_pattern = f"%{search.strip()}%"
-            query = query.filter(
-                or_(
-                    ProductVariant.variant_name.ilike(search_pattern),
-                    ProductVariant.sku.ilike(search_pattern),
-                    ProductVariant.barcode.ilike(search_pattern),
-                )
-            )
-
-        return query.order_by(ProductVariant.id.desc()).offset(skip).limit(limit).all()
+        return query.offset(skip).limit(limit).all()
 
     def count_all_variants(
         self,
@@ -911,40 +1057,23 @@ class ProductRepository:
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
+        has_barcode: Optional[bool] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
     ) -> int:
-        from sqlalchemy import func, or_
-
-        query = self.db.query(ProductVariant).filter(ProductVariant.tenant_id == tenant_id)
-
-        if store_id is not None:
-            scoped_product_ids = self.db.query(Product.id).filter(
-                Product.tenant_id == tenant_id,
-                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only),
-            )
-            query = query.filter(ProductVariant.product_id.in_(scoped_product_ids))
-
-        if product_id is not None:
-            query = query.filter(ProductVariant.product_id == product_id)
-
-        if is_active is not None:
-            query = query.filter(ProductVariant.is_active.is_(is_active))
-
-        if size is not None:
-            query = query.filter(func.lower(ProductVariant.size) == size.strip().lower())
-
-        if color is not None:
-            query = query.filter(func.lower(ProductVariant.color) == color.strip().lower())
-
-        if search:
-            search_pattern = f"%{search.strip()}%"
-            query = query.filter(
-                or_(
-                    ProductVariant.variant_name.ilike(search_pattern),
-                    ProductVariant.sku.ilike(search_pattern),
-                    ProductVariant.barcode.ilike(search_pattern),
-                )
-            )
-
-        return query.count()
+        return self._build_variants_query(
+            tenant_id=tenant_id,
+            product_id=product_id,
+            search=search,
+            size=size,
+            color=color,
+            is_active=is_active,
+            has_barcode=has_barcode,
+            min_price=min_price,
+            max_price=max_price,
+            store_id=store_id,
+            in_store_only=in_store_only,
+            with_product_options=False,
+        ).count()

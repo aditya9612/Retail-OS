@@ -23,6 +23,7 @@ from app.schemas.storefront import (
     StorefrontCartItemUpdate,
     StorefrontCartResponse,
     StorefrontCategoryItem,
+    StorefrontCategoryListResponse,
     StorefrontCheckoutRequest,
     StorefrontCheckoutResponse,
     StorefrontCustomerProfileResponse,
@@ -50,9 +51,9 @@ router = APIRouter(prefix="/storefront", tags=["Customer Storefront & Online Sho
 
 @router.get(
     "/categories",
-    response_model=ListWithCountsResponse[StorefrontCategoryItem, TotalCountOnly],
+    response_model=StorefrontCategoryListResponse,
     summary="List Store Categories",
-    description="Browse all available product categories in the store.",
+    description="Browse active product categories and subcategories separated cleanly for the storefront.",
 )
 def list_categories(
     customer: Customer = Depends(get_current_customer),

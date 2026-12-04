@@ -1,5 +1,6 @@
-from typing import Any, Optional
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from typing import Any, List, Literal, Optional
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from app.schemas.common import ListWithCountsResponse, TotalCountOnly
 
 
 # ============================================================
@@ -303,16 +304,27 @@ class StorefrontUploadResponse(BaseModel):
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import List, Literal
-from pydantic import ConfigDict
 
 
 class StorefrontCategoryItem(BaseModel):
     id: int
     name: str
     description: Optional[str] = None
+    parent_id: Optional[int] = None
+    parent_name: Optional[str] = None
+    subcategory_count: int = 0
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class StorefrontCategoryCounts(TotalCountOnly):
+    categories_count: int = 0
+    subcategories_count: int = 0
+
+
+class StorefrontCategoryListResponse(ListWithCountsResponse[StorefrontCategoryItem, StorefrontCategoryCounts]):
+    categories: list[StorefrontCategoryItem] = Field(default_factory=list)
+    subcategories: list[StorefrontCategoryItem] = Field(default_factory=list)
 
 
 class StorefrontProductItem(BaseModel):

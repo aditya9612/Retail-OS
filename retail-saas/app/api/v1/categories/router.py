@@ -1,6 +1,7 @@
+from decimal import Decimal
 import re
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -9,19 +10,29 @@ from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.category import (
     PLACEHOLDER_VALUES,
+    CategoryBulkImportRequest,
+    CategoryBulkImportResponse,
     CategoryCreate,
     CategoryDeleteResponse,
     CategoryDetailResponse,
     CategoryExportFormat,
     CategoryExportIsActive,
     CategoryListResponse,
+    CategoryProductSortBy,
+    CategoryProductStockStatus,
     CategoryProductsResponse,
     CategoryResponse,
+    CategorySeedRequest,
+    CategorySeedResponse,
+    CategorySortBy,
     CategorySubcategoryListResponse,
+    CategoryTemplateListResponse,
+    CategoryTemplateType,
     CategoryTreeResponse,
     CategoryUpdate,
 )
 from app.services.category_service import CategoryService
+from app.utils.pagination import compute_total_pages, resolve_optional_pagination
 
 
 router = APIRouter(prefix="/categories", tags=["categories"])
@@ -31,6 +42,8 @@ router = APIRouter(prefix="/categories", tags=["categories"])
     "",
     response_model=CategoryResponse,
     status_code=status.HTTP_201_CREATED,
+    summary="Create Category",
+    description="Creates a new product category or subcategory under an optional parent category.",
 )
 def create_category(
     data: CategoryCreate,
@@ -46,28 +59,52 @@ def create_category(
 @router.get(
     "",
     response_model=CategoryListResponse,
+    summary="List Categories",
+    description="Lists categories with search, active status, hierarchy, sorting, store-scoped product counts, and pagination.",
 )
 def list_categories(
-    search: Optional[str] = Query(None, description="Search category name"),
+    search: Optional[str] = Query(None, description="Search category name or description"),
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
     root_only: bool = Query(False, description="Filter root categories only"),
+    subcategories_only: bool = Query(False, description="Filter subcategories only (categories with a parent)"),
     parent_id: Optional[int] = Query(None, gt=0, description="Filter by parent category ID"),
+    sort_by: Optional[CategorySortBy] = Query(
+        None,
+        description="Sort categories: newest, oldest, name_asc, name_desc",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter product_count by store ID"),
+    in_store_only: bool = Query(
+        False,
+        description="When true with a selected store, count only products stocked in that store",
+    ),
     page: Optional[int] = Query(None, ge=1, description="Page number"),
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Items per page"),
     user: User = Depends(require_permission("categories:read")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view category catalog for another store",
+    )
     categories, total, counts = CategoryService(db).list_categories(
         tenant_id=user.tenant_id,
         search=search,
         is_active=is_active,
         root_only=root_only,
+        subcategories_only=subcategories_only,
         parent_id=parent_id,
+        sort_by=sort_by.value if sort_by else None,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
         page=page,
         page_size=page_size,
     )
-    from app.utils.pagination import compute_total_pages
-    total_pages = compute_total_pages(total, page_size) if page_size else (1 if total > 0 else 0)
+    eff_page, eff_size, total_pages = resolve_optional_pagination(total, page, page_size)
+    root_categories = [c for c in categories if c.parent_id is None]
+    subcategories = [c for c in categories if c.parent_id is not None]
+
     return {
         "success": True,
         "message": (
@@ -76,10 +113,12 @@ def list_categories(
             else "No categories found"
         ),
         "total": total,
-        "page": page,
-        "page_size": page_size,
+        "page": eff_page,
+        "page_size": eff_size,
         "total_pages": total_pages,
         "counts": counts,
+        "categories": root_categories,
+        "subcategories": subcategories,
         "data": categories,
     }
 
@@ -87,12 +126,39 @@ def list_categories(
 @router.get(
     "/tree",
     response_model=CategoryTreeResponse,
+    summary="Get Category Tree",
+    description="Returns hierarchical category tree with active, search, sort filters and store-scoped product counts.",
 )
 def get_category_tree(
+    is_active: Optional[bool] = Query(None, description="Filter tree nodes by active status"),
+    search: Optional[str] = Query(None, description="Filter matching categories while preserving ancestor paths"),
+    sort_by: Optional[CategorySortBy] = Query(
+        None,
+        description="Sort sibling nodes: newest, oldest, name_asc, name_desc",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Scope product counts to a store ID"),
+    in_store_only: bool = Query(
+        False,
+        description="When true with a selected store, count only products stocked in that store",
+    ),
     user: User = Depends(require_permission("categories:read")),
     db: Session = Depends(get_db),
 ):
-    tree = CategoryService(db).get_category_tree(user.tenant_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view category tree for another store",
+    )
+    tree = CategoryService(db).get_category_tree(
+        user.tenant_id,
+        is_active=is_active,
+        search=search,
+        sort_by=sort_by.value if sort_by else None,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
+    )
+    categories_count, subcategories_count = CategoryService.count_tree_breakdown(tree)
     return {
         "success": True,
         "message": (
@@ -100,19 +166,46 @@ def get_category_tree(
             if tree
             else "No categories found"
         ),
+        "categories_count": categories_count,
+        "subcategories_count": subcategories_count,
         "data": tree,
     }
 
 
 @router.get(
     "/export",
-    summary="Export categories report to Excel or CSV",
-    description="Exports tenant categories with hierarchy, status, product counts, and timestamps.",
+    summary="Export Categories Report",
+    description="Exports tenant categories report to Excel or CSV with hierarchy, status, store-scoped product counts, and timestamps.",
+    responses={
+        200: {
+            "description": "Categories export file (Excel .xlsx or CSV)",
+            "content": {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                    "schema": {"type": "string", "format": "binary"}
+                },
+                "text/csv": {
+                    "schema": {"type": "string", "format": "binary"}
+                },
+            },
+        }
+    },
 )
 def export_categories(
     format: CategoryExportFormat = Query(..., description="Export format (required: 'excel', 'csv')"),
     is_active: CategoryExportIsActive = Query(..., description="Filter by active status: 'all', 'true', 'false'"),
-    search: Optional[str] = Query(None, description="Optional search keyword in category name"),
+    search: Optional[str] = Query(None, description="Optional search keyword in category name or description"),
+    root_only: bool = Query(False, description="Export root categories only"),
+    subcategories_only: bool = Query(False, description="Export subcategories only (categories with a parent)"),
+    parent_id: Optional[int] = Query(None, gt=0, description="Filter export by parent category ID"),
+    sort_by: Optional[CategorySortBy] = Query(
+        None,
+        description="Sort exported categories: newest, oldest, name_asc, name_desc",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Scope product counts to a store ID"),
+    in_store_only: bool = Query(
+        False,
+        description="When true with a selected store, count only products stocked in that store",
+    ),
     user: User = Depends(require_permission("categories:read")),
     db: Session = Depends(get_db),
 ):
@@ -127,6 +220,13 @@ def export_categories(
             raise HTTPException(status_code=422, detail="Search query must contain alphanumeric characters")
         cleaned_search = s
 
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot export categories for another store",
+    )
+
     is_active_val: Optional[bool] = None
     if is_active == CategoryExportIsActive.true or str(is_active).lower() == "true":
         is_active_val = True
@@ -137,6 +237,12 @@ def export_categories(
         tenant_id=user.tenant_id,
         is_active=is_active_val,
         search=cleaned_search,
+        root_only=root_only,
+        subcategories_only=subcategories_only,
+        parent_id=parent_id,
+        sort_by=sort_by.value if sort_by else None,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
         format=format.value,
     )
     return StreamingResponse(
@@ -147,8 +253,129 @@ def export_categories(
 
 
 @router.get(
+    "/templates",
+    response_model=CategoryTemplateListResponse,
+    summary="List Default Retail Category Templates",
+    description=(
+        "Preview built-in multi-industry retail category hierarchies "
+        "(Grocery, Fashion, Electronics, Home & Kitchen, Beauty & Personal Care, "
+        "Pharmacy, Books & Stationery, Sports & Toys, Automotive) along with current tenant seeding status."
+    ),
+)
+def get_category_templates(
+    template: Optional[CategoryTemplateType] = Query(
+        default=None,
+        description="Optional template key filter (e.g. 'grocery', 'fashion')",
+    ),
+    search: Optional[str] = Query(
+        default=None,
+        description="Search templates or category names within templates",
+    ),
+    user: User = Depends(require_permission("categories:read")),
+    db: Session = Depends(get_db),
+):
+    result = CategoryService(db).get_default_templates(
+        tenant_id=user.tenant_id,
+        template=template,
+        search=search,
+    )
+    return {
+        "success": True,
+        "message": "Default category templates fetched successfully",
+        **result,
+    }
+
+
+@router.post(
+    "/seed-defaults",
+    response_model=CategorySeedResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Seed Default Retail Categories",
+    description=(
+        "Seed ready-made multi-industry retail category hierarchies for the current tenant. "
+        "Call without a body (or template='all') to add all retail verticals, or pass specific "
+        "templates such as ['grocery', 'fashion']. Existing categories are skipped safely."
+    ),
+)
+def seed_default_categories(
+    template: Optional[CategoryTemplateType] = Query(
+        default=None,
+        description="Optional single template shortcut when no specific JSON body templates list is supplied",
+    ),
+    payload: Optional[CategorySeedRequest] = Body(default=None),
+    user: User = Depends(require_permission("categories:create")),
+    db: Session = Depends(get_db),
+):
+    if payload is not None:
+        if (
+            template is not None
+            and template != CategoryTemplateType.ALL
+            and payload.templates == [CategoryTemplateType.ALL]
+        ):
+            templates = [template]
+        elif template is not None and "templates" not in payload.model_fields_set:
+            templates = [template]
+        else:
+            templates = payload.templates
+        include_subcategories = payload.include_subcategories
+        is_active = payload.is_active
+    else:
+        templates = [template] if template is not None else [CategoryTemplateType.ALL]
+        include_subcategories = True
+        is_active = True
+
+    data = CategoryService(db).seed_default_categories(
+        tenant_id=user.tenant_id,
+        templates=templates,
+        include_subcategories=include_subcategories,
+        is_active=is_active,
+    )
+    return {
+        "success": True,
+        "message": (
+            f"Seeded {data['seeded_count']} categories "
+            f"({data['skipped_count']} skipped)"
+        ),
+        "data": data,
+    }
+
+
+@router.post(
+    "/bulk-import",
+    response_model=CategoryBulkImportResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Bulk Create or Update Categories",
+    description=(
+        "Create or update multiple categories and subcategories in one atomic request. "
+        "Supports nested 'subcategories' arrays as well as flat rows linked via 'parent_id' or 'parent_name'."
+    ),
+)
+def bulk_import_categories(
+    payload: CategoryBulkImportRequest,
+    user: User = Depends(require_permission("categories:create")),
+    db: Session = Depends(get_db),
+):
+    data = CategoryService(db).bulk_import_categories(
+        tenant_id=user.tenant_id,
+        data=payload,
+    )
+    return {
+        "success": True,
+        "message": (
+            f"Processed {data['total_processed']} categories: "
+            f"{data['created_count']} created, "
+            f"{data['updated_count']} updated, "
+            f"{data['skipped_count']} skipped"
+        ),
+        "data": data,
+    }
+
+
+@router.get(
     "/{category_id}",
     response_model=CategoryDetailResponse,
+    summary="Get Category Details",
+    description="Retrieves a single category with parent name, subcategory count, and store-scoped product count.",
 )
 def get_category(
     category_id: int = Path(
@@ -156,18 +383,33 @@ def get_category(
         gt=0,
         description="Category ID must be greater than 0",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Scope product_count to a store ID"),
+    in_store_only: bool = Query(
+        False,
+        description="When true with a selected store, count only products stocked in that store",
+    ),
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("categories:read")),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view category details for another store",
+    )
     return CategoryService(db).get_category(
         tenant_id=user.tenant_id,
         category_id=category_id,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
     )
 
 
 @router.get(
     "/{category_id}/subcategories",
     response_model=CategorySubcategoryListResponse,
+    summary="Get Category Subcategories",
+    description="Lists direct child subcategories with search, active status, sorting, store-scoped product counts, and optional pagination.",
 )
 def get_subcategories(
     category_id: int = Path(
@@ -175,13 +417,48 @@ def get_subcategories(
         gt=0,
         description="Category ID must be greater than 0",
     ),
+    search: Optional[str] = Query(None, description="Search subcategory name or description"),
+    is_active: Optional[bool] = Query(None, description="Filter subcategories by active status"),
+    sort_by: Optional[CategorySortBy] = Query(
+        None,
+        description="Sort subcategories: name_asc (default), name_desc, newest, oldest",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Scope product_count to a store ID"),
+    in_store_only: bool = Query(
+        False,
+        description="When true with a selected store, count only products stocked in that store",
+    ),
+    page: Optional[int] = Query(None, ge=1, description="Optional page number"),
+    page_size: Optional[int] = Query(None, ge=1, le=100, description="Optional items per page"),
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("categories:read")),
 ):
-    subcats = CategoryService(db).get_subcategories(
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view subcategories for another store",
+    )
+    subcats, total = CategoryService(db).get_subcategories(
         tenant_id=user.tenant_id,
         category_id=category_id,
+        search=search,
+        is_active=is_active,
+        sort_by=sort_by.value if sort_by else None,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
+        page=page,
+        page_size=page_size,
     )
+    if page is not None or page_size is not None:
+        eff_page: Optional[int] = page if page is not None else 1
+        eff_size: Optional[int] = page_size if page_size is not None else 20
+        total_pages: Optional[int] = compute_total_pages(total, eff_size)
+    else:
+        eff_page = None
+        eff_size = None
+        total_pages = None
+
     return {
         "success": True,
         "message": (
@@ -189,6 +466,10 @@ def get_subcategories(
             if subcats
             else "No subcategories found"
         ),
+        "total": total,
+        "page": eff_page,
+        "page_size": eff_size,
+        "total_pages": total_pages,
         "data": subcats,
     }
 
@@ -196,6 +477,8 @@ def get_subcategories(
 @router.get(
     "/{category_id}/products",
     response_model=CategoryProductsResponse,
+    summary="Get Category Products",
+    description="Lists products under a category (optionally including child subcategories) with search, brand, price, stock status, sorting, and store-scoped stock.",
 )
 def get_category_products(
     category_id: int = Path(
@@ -203,9 +486,24 @@ def get_category_products(
         gt=0,
         description="Category ID must be greater than 0",
     ),
-    search: Optional[str] = Query(None, description="Search product name or SKU"),
+    search: Optional[str] = Query(None, description="Search product name, SKU, barcode, or brand"),
     is_active: Optional[bool] = Query(None, description="Filter product by active status"),
-    store_id: Optional[int] = Query(None, gt=0, description="Filter products by store ID"),
+    brand: Optional[str] = Query(None, description="Filter products by brand name"),
+    stock_status: Optional[CategoryProductStockStatus] = Query(
+        None,
+        description="Filter by stock status: in_stock, low_stock, out_of_stock",
+    ),
+    min_price: Optional[Decimal] = Query(None, ge=0, description="Minimum selling price"),
+    max_price: Optional[Decimal] = Query(None, ge=0, description="Maximum selling price"),
+    sort_by: Optional[CategoryProductSortBy] = Query(
+        None,
+        description="Sort products: name_asc (default), name_desc, price_asc, price_desc, created_asc, created_desc",
+    ),
+    include_subcategories: bool = Query(
+        True,
+        description="Include products from all nested child subcategories (defaults to true)",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter products and live stock by store ID"),
     in_store_only: bool = Query(False, description="When true with a selected store, return only products stocked in that store"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(50, ge=1, le=100, description="Items per page"),
@@ -223,6 +521,12 @@ def get_category_products(
         category_id=category_id,
         search=search,
         is_active=is_active,
+        brand=brand,
+        stock_status=stock_status.value if stock_status else None,
+        min_price=min_price,
+        max_price=max_price,
+        sort_by=sort_by.value if sort_by else None,
+        include_subcategories=include_subcategories,
         page=page,
         page_size=page_size,
         store_id=effective_store_id,
@@ -233,6 +537,8 @@ def get_category_products(
 @router.put(
     "/{category_id}",
     response_model=CategoryResponse,
+    summary="Update Category",
+    description="Updates a category's name, description, parent hierarchy, or active status.",
 )
 def update_category(
     data: CategoryUpdate,
@@ -254,12 +560,18 @@ def update_category(
 @router.patch(
     "/{category_id}/activate",
     response_model=CategoryResponse,
+    summary="Activate Category",
+    description="Marks a category active (optionally cascading to all child subcategories when cascade=true).",
 )
 def activate_category(
     category_id: int = Path(
         ...,
         gt=0,
         description="Category ID must be greater than 0",
+    ),
+    cascade: bool = Query(
+        False,
+        description="When true, also activates all descendant subcategories",
     ),
     user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
@@ -268,18 +580,25 @@ def activate_category(
         tenant_id=user.tenant_id,
         category_id=category_id,
         is_active=True,
+        cascade=cascade,
     )
 
 
 @router.patch(
     "/{category_id}/deactivate",
     response_model=CategoryResponse,
+    summary="Deactivate Category",
+    description="Marks a category inactive (optionally cascading to all child subcategories when cascade=true).",
 )
 def deactivate_category(
     category_id: int = Path(
         ...,
         gt=0,
         description="Category ID must be greater than 0",
+    ),
+    cascade: bool = Query(
+        False,
+        description="When true, also deactivates all descendant subcategories",
     ),
     user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
@@ -288,12 +607,15 @@ def deactivate_category(
         tenant_id=user.tenant_id,
         category_id=category_id,
         is_active=False,
+        cascade=cascade,
     )
 
 
 @router.delete(
     "/{category_id}",
     response_model=CategoryDeleteResponse,
+    summary="Delete Category",
+    description="Deletes a category when unused, or moves its products to reassign_to_category_id before deleting.",
 )
 def delete_category(
     category_id: int = Path(
@@ -301,12 +623,18 @@ def delete_category(
         gt=0,
         description="Category ID must be greater than 0",
     ),
+    reassign_to_category_id: Optional[int] = Query(
+        None,
+        gt=0,
+        description="Optional target category ID to move existing products before deleting",
+    ),
     user: User = Depends(require_permission("categories:delete")),
     db: Session = Depends(get_db),
 ):
     result = CategoryService(db).delete_category(
         tenant_id=user.tenant_id,
         category_id=category_id,
+        reassign_to_category_id=reassign_to_category_id,
     )
     return {
         "success": True,

@@ -85,7 +85,11 @@ def list_products(
     category_id: Optional[int] = Query(
         default=None,
         gt=0,
-        description="Filter products by category ID",
+        description="Filter products by category or subcategory ID",
+    ),
+    include_subcategories: bool = Query(
+        default=True,
+        description="When filtering by category_id, also include products from its child subcategories",
     ),
     brand: Optional[str] = Query(
         default=None,
@@ -135,6 +139,7 @@ def list_products(
         page_size=page_size,
         include_inactive=include_inactive,
         category_id=category_id,
+        include_subcategories=include_subcategories,
         brand=brand,
         stock_status=stock_status,
         min_price=min_price,
@@ -1031,6 +1036,7 @@ def export_products(
     format: str = Query("csv", description="Export format: 'csv' or 'excel'"),
     search: Optional[str] = Query(None, description="Optional search query in name, SKU, barcode, brand, or HSN"),
     category_id: Optional[Union[int, str]] = Query(None, description="Optional category filter ID"),
+    include_subcategories: bool = Query(True, description="When filtering by category_id, also include products from its child subcategories"),
     brand: Optional[str] = Query(None, description="Optional brand filter"),
     is_active: Optional[str] = Query(None, description="Filter by active status ('all', 'true', 'false', 'active', 'inactive')"),
     store_id: Optional[Union[int, str]] = Query(None, description="Store filter for stock"),
@@ -1078,6 +1084,7 @@ def export_products(
         tenant_id=user.tenant_id,
         search=cleaned_search,
         category_id=cat_id_int,
+        include_subcategories=include_subcategories,
         brand=brand,
         is_active=is_active_val,
         store_id=effective_store_id,

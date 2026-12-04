@@ -192,6 +192,18 @@ class Product(Base, TimestampMixin):
     def category_name(self) -> Optional[str]:
         return self.category.name if self.category else None
 
+    @property
+    def parent_category_id(self) -> Optional[int]:
+        if self.category and self.category.parent_id is not None:
+            return self.category.parent_id
+        return None
+
+    @property
+    def parent_category_name(self) -> Optional[str]:
+        if self.category and self.category.parent is not None:
+            return self.category.parent.name
+        return None
+
     category: Mapped["Category | None"] = relationship(
         "Category",
         back_populates="products"

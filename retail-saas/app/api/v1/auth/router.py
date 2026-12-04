@@ -138,6 +138,7 @@ def register(
     phone: Optional[str] = Query(None, include_in_schema=False),
     plan_id: Optional[int] = Query(None, include_in_schema=False),
     plan_code: Optional[str] = Query(None, include_in_schema=False),
+    seed_default_categories: bool = Query(True, include_in_schema=False),
     db: Session = Depends(get_db),
 ):
     if data is None:
@@ -152,6 +153,7 @@ def register(
             phone=phone,
             plan_id=plan_id,
             plan_code=plan_code,
+            seed_default_categories=seed_default_categories,
         )
 
     user = AuthService(db).register_tenant(data)

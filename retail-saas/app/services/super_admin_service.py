@@ -77,7 +77,9 @@ from app.schemas.super_admin import (
     SystemHealthResponse,
     TenantImpersonationResponse,
 )
+from app.schemas.category import CategoryTemplateType
 from app.services.audit_service import AuditService
+from app.services.category_service import CategoryService
 from app.services.saas_entitlement_service import SaaSEntitlementService
 from app.services.saas_subscription_service import SaaSSubscriptionService
 from app.utils.constants import DEFAULT_ROLE_PERMISSIONS, DEFAULT_ROLE_DESCRIPTIONS, UserRole
@@ -1083,6 +1085,20 @@ class SuperAdminService:
                 plan_id=getattr(data, "plan_id", None),
                 plan_code=data.plan_code,
             )
+
+            if getattr(data, "seed_default_categories", True):
+                raw_templates = getattr(data, "category_templates", None) or [CategoryTemplateType.ALL]
+                templates = [
+                    tpl if isinstance(tpl, CategoryTemplateType) else CategoryTemplateType(tpl)
+                    for tpl in raw_templates
+                ]
+                CategoryService(self.db).seed_default_categories(
+                    tenant_id=tenant.id,
+                    templates=templates,
+                    include_subcategories=True,
+                    is_active=True,
+                    commit=False,
+                )
 
             self.db.commit()
             return self.get_tenant(tenant.id)

@@ -26,6 +26,7 @@ from app.api.v1.order_returns.router import router as order_returns_router
 from app.api.v1.payments.router import router as payments_router
 from app.api.v1.products.router import router as products_router
 from app.api.v1.categories.router import router as categories_router
+from app.api.v1.subcategories.router import router as subcategories_router
 from app.api.v1.purchase_orders.router import router as purchase_orders_router
 from app.api.v1.purchase_order_returns.router import router as purchase_order_returns_router
 from app.api.v1.reviews.router import router as reviews_router
@@ -126,6 +127,10 @@ openapi_tags = [
     {
         "name": "categories",
         "description": "Product categorization, hierarchy, and taxonomy.",
+    },
+    {
+        "name": "subcategories",
+        "description": "Dedicated CRUD management for product subcategories linked to parent categories.",
     },
     {
         "name": "inventory",
@@ -497,6 +502,7 @@ app.include_router(store_expenses_router, prefix=API_PREFIX)
 app.include_router(sales_router, prefix=API_PREFIX)
 app.include_router(products_router, prefix=API_PREFIX)
 app.include_router(categories_router, prefix=API_PREFIX)
+app.include_router(subcategories_router, prefix=API_PREFIX)
 app.include_router(inventory_router, prefix=API_PREFIX)
 app.include_router(suppliers_router, prefix=API_PREFIX)
 app.include_router(purchase_orders_router, prefix=API_PREFIX)

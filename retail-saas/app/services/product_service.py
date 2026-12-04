@@ -155,6 +155,8 @@ class ProductService:
             ).first()
             if not cat:
                 raise ConflictException("Category not found or does not belong to this tenant")
+            if not cat.is_active:
+                raise ConflictException("Cannot assign product to an inactive category")
 
         if not barcode:
             for _ in range(10):
@@ -504,6 +506,7 @@ class ProductService:
         page_size: int = 20,
         include_inactive: bool = False,
         category_id: Optional[int] = None,
+        include_subcategories: bool = True,
         brand: Optional[str] = None,
         stock_status: Optional[str] = None,
         min_price: Optional[Decimal] = None,
@@ -531,6 +534,7 @@ class ProductService:
             page_size,
             include_inactive,
             category_id=category_id,
+            include_subcategories=include_subcategories,
             brand=brand,
             stock_status=stock_status,
             min_price=min_price,
@@ -590,6 +594,7 @@ class ProductService:
         page_size: int = 20,
         include_inactive: bool = False,
         category_id: Optional[int] = None,
+        include_subcategories: bool = True,
         brand: Optional[str] = None,
         stock_status: Optional[str] = None,
         min_price: Optional[Decimal] = None,
@@ -612,6 +617,7 @@ class ProductService:
             limit=page_size,
             include_inactive=include_inactive,
             category_id=category_id,
+            include_subcategories=include_subcategories,
             brand=brand,
             stock_status=stock_status,
             min_price=min_price,
@@ -659,6 +665,8 @@ class ProductService:
             ).first()
             if not cat:
                 raise ConflictException("Category not found or does not belong to this tenant")
+            if not cat.is_active and update_data["category_id"] != product.category_id:
+                raise ConflictException("Cannot assign product to an inactive category")
 
         if "sku" in update_data:
             sku = update_data["sku"]
@@ -1315,6 +1323,7 @@ class ProductService:
         tenant_id: int,
         search: Optional[str] = None,
         category_id: Optional[int] = None,
+        include_subcategories: bool = True,
         brand: Optional[str] = None,
         is_active: Optional[bool] = None,
         store_id: Optional[int] = None,
@@ -1336,7 +1345,7 @@ class ProductService:
             self.db.query(Product)
             .options(
                 selectinload(Product.images),
-                joinedload(Product.category),
+                joinedload(Product.category).joinedload(Category.parent),
             )
             .filter(Product.tenant_id == tenant_id)
         )
@@ -1345,7 +1354,12 @@ class ProductService:
             query = query.filter(Product.is_active.is_(is_active))
 
         if category_id is not None:
-            query = query.filter(Product.category_id == category_id)
+            cat_ids = (
+                self.repo.get_category_descendant_ids(self.db, tenant_id, category_id)
+                if include_subcategories
+                else [category_id]
+            )
+            query = query.filter(Product.category_id.in_(cat_ids))
 
         if brand:
             query = query.filter(Product.brand.ilike(f"%{brand.strip()}%"))
@@ -1388,6 +1402,7 @@ class ProductService:
             "SKU",
             "Barcode",
             "Category",
+            "Subcategory",
             "Brand",
             "HSN Code",
             "Cost Price",
@@ -1402,7 +1417,12 @@ class ProductService:
 
         rows = []
         for p in products:
-            cat_name = p.category.name if p.category else ""
+            if p.parent_category_name:
+                cat_name = p.parent_category_name
+                subcat_name = p.category.name if p.category else ""
+            else:
+                cat_name = p.category.name if p.category else ""
+                subcat_name = ""
             status_str = "Active" if p.is_active else "Inactive"
             stock_qty = float(inv_map.get(p.id, 0))
             cost_p = float(p.cost_price) if p.cost_price is not None else 0.0
@@ -1418,6 +1438,7 @@ class ProductService:
                 p.sku,
                 p.barcode or "",
                 cat_name,
+                subcat_name,
                 p.brand or "",
                 p.hsn_code or "",
                 cost_p,

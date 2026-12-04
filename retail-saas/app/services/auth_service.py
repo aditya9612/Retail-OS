@@ -32,6 +32,8 @@ from app.models.tenant import Tenant
 from app.models.customer import Customer
 from app.models.user import User
 from app.repositories.user_repo import UserRepository
+from app.schemas.category import CategoryTemplateType
+from app.services.category_service import CategoryService
 from app.services.saas_subscription_service import SaaSSubscriptionService
 from app.schemas.auth import (
     ChangePasswordRequest,
@@ -453,6 +455,8 @@ class AuthService:
     ) -> User:
         plan_id = None
         plan_code = None
+        seed_default_categories = True
+        category_templates = None
         if hasattr(data_or_name, "tenant_name"):
             tenant_name = data_or_name.tenant_name
             domain_val = getattr(data_or_name, "domain", None) or getattr(data_or_name, "slug", None)
@@ -462,6 +466,8 @@ class AuthService:
             phone = data_or_name.phone
             plan_id = getattr(data_or_name, "plan_id", None)
             plan_code = getattr(data_or_name, "plan_code", None)
+            seed_default_categories = getattr(data_or_name, "seed_default_categories", True)
+            category_templates = getattr(data_or_name, "category_templates", None)
         elif isinstance(data_or_name, dict):
             tenant_name = data_or_name.get("tenant_name", "")
             domain_val = data_or_name.get("domain") or data_or_name.get("slug", "")
@@ -471,6 +477,8 @@ class AuthService:
             phone = data_or_name.get("phone")
             plan_id = data_or_name.get("plan_id")
             plan_code = data_or_name.get("plan_code")
+            seed_default_categories = data_or_name.get("seed_default_categories", True)
+            category_templates = data_or_name.get("category_templates")
         else:
             tenant_name = data_or_name
             domain_val = domain
@@ -613,6 +621,19 @@ class AuthService:
                 plan_id=plan_id,
                 plan_code=plan_code,
             )
+
+            if seed_default_categories:
+                templates = [
+                    tpl if isinstance(tpl, CategoryTemplateType) else CategoryTemplateType(tpl)
+                    for tpl in (category_templates or [CategoryTemplateType.ALL])
+                ]
+                CategoryService(self.db).seed_default_categories(
+                    tenant_id=tenant.id,
+                    templates=templates,
+                    include_subcategories=True,
+                    is_active=True,
+                    commit=False,
+                )
 
             self.db.commit()
             self.db.refresh(user)
