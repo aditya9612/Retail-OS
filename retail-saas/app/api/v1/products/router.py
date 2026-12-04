@@ -273,6 +273,7 @@ def lookup_barcode(
         user.tenant_id,
         barcode,
         store_id=effective_store_id,
+        user=user,
     )
 
 
@@ -985,11 +986,23 @@ async def create_product(
     dependencies=[Depends(require_operational_write)],
 )
 def generate_missing_barcodes(
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID filter",
+    ),
     user: User = Depends(require_permission("products:create")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot generate barcodes for another store",
+    )
     return ProductService(db).generate_missing_barcodes(
         user.tenant_id,
+        store_id=effective_store_id,
     )
 
 
@@ -1130,6 +1143,7 @@ def get_product(
         user.tenant_id,
         product_id,
         store_id=effective_store_id,
+        user=user,
     )
 
 
@@ -1414,6 +1428,7 @@ async def update_product(
             user.tenant_id,
             product_id,
             update_data,
+            user=user,
         )
 
     # 2. Multipart / Form-data handling
@@ -1531,6 +1546,7 @@ async def update_product(
         user.tenant_id,
         product_id,
         update_data,
+        user=user,
     )
     if uploaded_url:
         _ensure_product_image_record(db, product.id, uploaded_url)
@@ -1539,6 +1555,7 @@ async def update_product(
             user.tenant_id,
             product.id,
             store_id=effective_store_id,
+            user=user,
         )
     return product
 
@@ -1558,6 +1575,7 @@ def toggle_product_status(
     return ProductService(db).toggle_status(
         user.tenant_id,
         product_id,
+        user=user,
     )
 
 
@@ -1598,6 +1616,7 @@ def get_barcode_label(
         tenant_id=user.tenant_id,
         product_id=product_id,
         store_id=effective_store_id,
+        user=user,
     )
     label = ProductBarcodeLabelResponse.model_validate(label_data) if isinstance(label_data, dict) else label_data
 
@@ -1608,6 +1627,7 @@ def get_barcode_label(
             tenant_id=user.tenant_id,
             product_id=product_id,
             store_id=effective_store_id,
+            user=user,
         )
         disposition = "inline" if selected_mode == "preview" else "attachment"
         return Response(
@@ -1788,14 +1808,36 @@ def get_barcode_label(
 )
 def download_product_barcode(
     product_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(require_permission("products:read")),
     db: Session = Depends(get_db),
 ):
-    product = ProductService(db).get_product(user.tenant_id, product_id)
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot download barcode for another store",
+    )
+    product = ProductService(db).get_product(
+        user.tenant_id,
+        product_id,
+        store_id=effective_store_id,
+        user=user,
+    )
     if not product.barcode:
-        product = ProductService(db).generate_barcode_for_product(user.tenant_id, product_id)
+        product = ProductService(db).generate_barcode_for_product(
+            user.tenant_id,
+            product_id,
+            store_id=effective_store_id,
+            user=user,
+        )
 
-    image_bytes = ProductService(db).get_barcode_image(user.tenant_id, product_id)
+    image_bytes = ProductService(db).get_barcode_image(
+        user.tenant_id,
+        product_id,
+        store_id=effective_store_id,
+        user=user,
+    )
     return Response(
         content=image_bytes,
         media_type="image/png",
@@ -1822,12 +1864,22 @@ def download_product_label(
         store_id,
         cross_store_msg="Access denied: cannot download label for another store",
     )
-    product = ProductService(db).get_product(user.tenant_id, product_id)
+    product = ProductService(db).get_product(
+        user.tenant_id,
+        product_id,
+        store_id=effective_store_id,
+        user=user,
+    )
     if not product.barcode:
-        product = ProductService(db).generate_barcode_for_product(user.tenant_id, product_id)
+        product = ProductService(db).generate_barcode_for_product(
+            user.tenant_id,
+            product_id,
+            store_id=effective_store_id,
+            user=user,
+        )
 
     sticker_bytes = ProductService(db).get_barcode_sticker_image(
-        user.tenant_id, product_id, store_id=effective_store_id
+        user.tenant_id, product_id, store_id=effective_store_id, user=user
     )
     return Response(
         content=sticker_bytes,
@@ -1861,6 +1913,7 @@ def generate_product_barcode(
         user.tenant_id,
         product_id,
         overwrite=overwrite,
+        user=user,
     )
 
 
@@ -1884,6 +1937,7 @@ def delete_product(
     ProductService(db).delete_product(
         user.tenant_id,
         product_id,
+        user=user,
     )
 
 
@@ -1961,6 +2015,7 @@ async def add_product_image(
     product = ProductService(db).get_product(
         user.tenant_id,
         product_id,
+        user=user,
     )
 
     content_type = request.headers.get("content-type", "").lower()
@@ -2084,6 +2139,7 @@ def list_product_images(
     product = ProductService(db).get_product(
         user.tenant_id,
         product_id,
+        user=user,
     )
 
     return (
@@ -2120,6 +2176,7 @@ def delete_product_image(
     product = ProductService(db).get_product(
         user.tenant_id,
         product_id,
+        user=user,
     )
 
     image = (

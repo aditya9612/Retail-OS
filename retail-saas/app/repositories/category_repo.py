@@ -191,6 +191,8 @@ class CategoryRepository:
         is_active: Optional[bool] = None,
         page: int = 1,
         page_size: int = 50,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> tuple[list[Product], int]:
         query = (
             self.db.query(Product)
@@ -199,6 +201,14 @@ class CategoryRepository:
                 Product.category_id == category_id,
             )
         )
+
+        if store_id is not None:
+            from app.repositories.product_repo import ProductRepository
+
+            scope_filter = ProductRepository(self.db)._store_product_scope_filter(
+                tenant_id, store_id, in_store_only=in_store_only
+            )
+            query = query.filter(scope_filter)
 
         if search:
             query = query.filter(

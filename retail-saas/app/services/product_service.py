@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictException, NotFoundException
+from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.category import Category
 from app.models.inventory import Inventory
 from app.models.product import Product
@@ -64,6 +65,63 @@ class ProductService:
         else:
             product.available_stock = None
         return product
+
+    def _enforce_store_product_access(
+        self,
+        tenant_id: int,
+        product_id: int,
+        *,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+        cross_store_msg: str = "Access denied: cannot access product of another store",
+        not_found_msg: str = "Product not found",
+    ) -> Optional[int]:
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg=cross_store_msg,
+            )
+            if user is not None
+            else store_id
+        )
+        if effective_store_id is None:
+            return None
+
+        has_store_inv = (
+            self.db.query(Inventory.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.product_id == product_id,
+                Inventory.store_id == effective_store_id,
+            )
+            .first()
+            is not None
+        )
+        if not has_store_inv:
+            other_inv = (
+                self.db.query(Inventory.store_id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.product_id == product_id,
+                    Inventory.store_id.isnot(None),
+                )
+                .first()
+            )
+            if other_inv is not None:
+                if user is not None:
+                    enforce_single_store_access(
+                        self.db,
+                        user,
+                        other_inv[0],
+                        active_store_id=effective_store_id,
+                        cross_store_msg=cross_store_msg,
+                        not_found_msg=not_found_msg,
+                    )
+                else:
+                    raise NotFoundException(not_found_msg)
+        return effective_store_id
 
     def create_product(
         self,
@@ -324,6 +382,7 @@ class ProductService:
         tenant_id: int,
         product_id: int,
         store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Product:
         if product_id <= 0:
             raise NotFoundException(
@@ -340,13 +399,22 @@ class ProductService:
                 "Product not found"
             )
 
-        return self._enrich_product_metadata(product, tenant_id, store_id=store_id)
+        effective_store_id = self._enforce_store_product_access(
+            tenant_id,
+            product.id,
+            store_id=store_id,
+            user=user,
+            cross_store_msg="Access denied: cannot view product for another store",
+            not_found_msg="Product not found",
+        )
+        return self._enrich_product_metadata(product, tenant_id, store_id=effective_store_id)
 
     def get_by_barcode(
         self,
         tenant_id: int,
         barcode: str,
         store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Product:
         barcode = barcode.strip()
 
@@ -380,7 +448,15 @@ class ProductService:
                 "Product not found for barcode"
             )
 
-        return self._enrich_product_metadata(product, tenant_id, store_id=store_id)
+        effective_store_id = self._enforce_store_product_access(
+            tenant_id,
+            product.id,
+            store_id=store_id,
+            user=user,
+            cross_store_msg="Access denied: cannot lookup product for another store",
+            not_found_msg="Product not found for barcode",
+        )
+        return self._enrich_product_metadata(product, tenant_id, store_id=effective_store_id)
 
     def search_products(
         self,
@@ -389,6 +465,8 @@ class ProductService:
         page: int = 1,
         page_size: int = 20,
         include_inactive: bool = True,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> list[Product]:
         if page <= 0:
             raise ConflictException(
@@ -415,8 +493,10 @@ class ProductService:
             skip,
             page_size,
             include_inactive=include_inactive,
+            store_id=store_id,
+            in_store_only=in_store_only,
         )
-        return products or []
+        return [self._enrich_product_metadata(p, tenant_id, store_id=store_id) for p in products] or []
     def list_products(
         self,
         tenant_id: int,
@@ -469,6 +549,8 @@ class ProductService:
         page: int = 1,
         page_size: int = 20,
         include_inactive: bool = True,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
         if page <= 0:
@@ -481,8 +563,15 @@ class ProductService:
 
         skip = (page - 1) * page_size
         items, total, counts = self.repo.search_products_with_meta(
-            tenant_id, query, skip, page_size, include_inactive=include_inactive
+            tenant_id,
+            query,
+            skip,
+            page_size,
+            include_inactive=include_inactive,
+            store_id=store_id,
+            in_store_only=in_store_only,
         )
+        items = [self._enrich_product_metadata(p, tenant_id, store_id=store_id) for p in items]
         return {
             "success": True,
             "message": "Products retrieved successfully" if items else "No products found",
@@ -549,10 +638,14 @@ class ProductService:
         tenant_id: int,
         product_id: int,
         data: ProductUpdate,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Product:
         product = self.get_product(
             tenant_id,
             product_id,
+            store_id=store_id,
+            user=user,
         )
 
         update_data = data.model_dump(
@@ -770,16 +863,15 @@ class ProductService:
         self,
         tenant_id: int,
         product_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Product:
-        product = self.repo.get_by_id(
-            product_id,
+        product = self.get_product(
             tenant_id,
+            product_id,
+            store_id=store_id,
+            user=user,
         )
-
-        if not product:
-            raise NotFoundException(
-                "Product not found"
-            )
 
         # Quota check only when toggling inactive -> active
         if not product.is_active:
@@ -803,10 +895,14 @@ class ProductService:
         self,
         tenant_id: int,
         product_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> None:
         product = self.get_product(
             tenant_id,
             product_id,
+            store_id=store_id,
+            user=user,
         )
 
         if self.repo.has_transactions(product.id):
@@ -838,10 +934,14 @@ class ProductService:
         self,
         tenant_id: int,
         product_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> bytes:
         product = self.get_product(
             tenant_id,
             product_id,
+            store_id=store_id,
+            user=user,
         )
 
         if not product.barcode:
@@ -1020,10 +1120,14 @@ class ProductService:
         tenant_id: int,
         product_id: int,
         overwrite: bool = False,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Product:
         product = self.get_product(
             tenant_id,
             product_id,
+            store_id=store_id,
+            user=user,
         )
 
         # If product already has a barcode and overwrite is false,
@@ -1044,15 +1148,20 @@ class ProductService:
     def generate_missing_barcodes(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> dict:
-        products_without_barcode = (
-            self.db.query(Product)
-            .filter(
-                Product.tenant_id == tenant_id,
-                (Product.barcode.is_(None) | (Product.barcode == "")),
-            )
-            .all()
+        query = self.db.query(Product).filter(
+            Product.tenant_id == tenant_id,
+            (Product.barcode.is_(None) | (Product.barcode == "")),
         )
+        if store_id is not None:
+            query = query.filter(
+                self.repo._store_product_scope_filter(
+                    tenant_id, store_id, in_store_only=in_store_only
+                )
+            )
+        products_without_barcode = query.all()
 
         updated_count = 0
         for p in products_without_barcode:
@@ -1100,12 +1209,15 @@ class ProductService:
         tenant_id: int,
         product_id: int,
         store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> dict:
-        product = self.get_product(tenant_id, product_id)
+        product = self.get_product(tenant_id, product_id, store_id=store_id, user=user)
 
         # If product has no barcode, auto-generate one
         if not product.barcode:
-            product = self.generate_barcode_for_product(tenant_id, product_id)
+            product = self.generate_barcode_for_product(
+                tenant_id, product_id, store_id=store_id, user=user
+            )
 
         store_name = None
         if store_id is not None:
@@ -1158,10 +1270,13 @@ class ProductService:
         tenant_id: int,
         product_id: int,
         store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> bytes:
-        product = self.get_product(tenant_id, product_id)
+        product = self.get_product(tenant_id, product_id, store_id=store_id, user=user)
         if not product.barcode:
-            product = self.generate_barcode_for_product(tenant_id, product_id)
+            product = self.generate_barcode_for_product(
+                tenant_id, product_id, store_id=store_id, user=user
+            )
 
         store_name = None
         if store_id is not None:

@@ -5,7 +5,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import AppException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.core.redis_client import get_redis
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
@@ -114,6 +114,31 @@ class CartService:
 
         if not saved:
             self._memory_set(key, payload)
+
+    def _has_active_cart_state(self, cart: dict) -> bool:
+        return bool(
+            cart.get("items")
+            or cart.get("customer_id")
+            or Decimal(str(cart.get("discount_amount", "0.00"))) > ZERO
+            or cart.get("coupon_code")
+        )
+
+    def _enforce_store_product_access(
+        self,
+        tenant_id: int,
+        product_id: int,
+        store_id: int | None,
+    ) -> None:
+        if store_id is None:
+            return
+        from app.services.product_service import ProductService
+
+        ProductService(self.db)._enforce_store_product_access(
+            tenant_id,
+            product_id,
+            store_id=store_id,
+            not_found_msg=f"Product {product_id} not found",
+        )
 
     def _get_product(
         self,
@@ -420,6 +445,7 @@ class CartService:
             tenant_id,
             product_id,
         )
+        self._enforce_store_product_access(tenant_id, product_id, store_id)
         variant = self._get_variant(tenant_id, product_id, variant_id)
         default_price = (
             variant.selling_price
@@ -439,6 +465,20 @@ class CartService:
             discount,
         )
 
+        cart = self._load_cart(
+            tenant_id,
+            user_id,
+        )
+        existing_store_id = cart.get("store_id")
+        if (
+            existing_store_id is not None
+            and int(existing_store_id) != int(store_id)
+            and self._has_active_cart_state(cart)
+        ):
+            raise ConflictException(
+                f"The active cart belongs to store {existing_store_id}, not store {store_id}"
+            )
+
         if quantity is not None and Decimal(str(quantity)) == Decimal("0"):
             return self.remove_item(
                 tenant_id,
@@ -446,11 +486,6 @@ class CartService:
                 product_id,
                 variant_id=variant_id,
             )
-
-        cart = self._load_cart(
-            tenant_id,
-            user_id,
-        )
 
         cart["_tenant_id"] = tenant_id
         cart["store_id"] = store_id
@@ -688,6 +723,8 @@ class CartService:
         if not cart["items"]:
             cart["discount_amount"] = "0.00"
             cart["coupon_code"] = None
+            if not cart.get("customer_id"):
+                cart["store_id"] = None
 
         self._build_summary(cart)
 
@@ -709,6 +746,8 @@ class CartService:
         discount_type: str,
         value: Decimal,
         coupon_code: str | None = None,
+        store_id: int | None = None,
+        user=None,
     ) -> dict:
         discount_type = discount_type.strip().lower()
         value = Decimal(str(value))
@@ -750,6 +789,9 @@ class CartService:
                 tenant_id,
                 coupon_code,
                 subtotal,
+                customer_id=cart.get("customer_id"),
+                store_id=store_id or cart.get("store_id"),
+                user=user,
             )
             discount_amount = _money(
                 Decimal(str(coupon_result["discount_amount"]))
@@ -1082,5 +1124,11 @@ class CartService:
         cart = self._load_cart(tenant_id, user_id)
         cart["_tenant_id"] = tenant_id
         cart["customer_id"] = None
+        if (
+            not cart.get("items")
+            and Decimal(str(cart.get("discount_amount", "0.00"))) == ZERO
+            and not cart.get("coupon_code")
+        ):
+            cart["store_id"] = None
         self._save_cart(tenant_id, user_id, cart)
         return self.get_cart(tenant_id, user_id)

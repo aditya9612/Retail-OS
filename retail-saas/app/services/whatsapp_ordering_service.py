@@ -102,8 +102,6 @@ class WhatsAppOrderingService:
                 setting = query.filter(WhatsAppSetting.store_id == store_id).first()
             if not setting:
                 setting = query.filter(WhatsAppSetting.store_id.is_(None)).first()
-            if not setting:
-                setting = query.first()
 
             if not setting:
                 setting = WhatsAppSetting(
@@ -136,16 +134,25 @@ class WhatsAppOrderingService:
         effective_tenant_id = setting.tenant_id
         store = None
         if store_id:
-            store = self.db.query(Store).filter(Store.id == store_id, Store.tenant_id == effective_tenant_id).first()
-        if not store and setting.store_id:
-            store = self.db.query(Store).filter(Store.id == setting.store_id).first()
-        if not store:
             store = (
                 self.db.query(Store)
-                .filter(Store.tenant_id == effective_tenant_id, Store.is_active.is_(True))
-                .order_by(Store.is_main.desc(), Store.id.asc())
+                .filter(Store.id == store_id, Store.tenant_id == effective_tenant_id)
                 .first()
             )
+        else:
+            if setting.store_id:
+                store = (
+                    self.db.query(Store)
+                    .filter(Store.id == setting.store_id, Store.tenant_id == effective_tenant_id)
+                    .first()
+                )
+            if not store:
+                store = (
+                    self.db.query(Store)
+                    .filter(Store.tenant_id == effective_tenant_id, Store.is_active.is_(True))
+                    .order_by(Store.is_main.desc(), Store.id.asc())
+                    .first()
+                )
         return setting, store
 
     def get_or_create_customer(
@@ -399,20 +406,27 @@ class WhatsAppOrderingService:
     # 3. PRODUCT MATCHING IN STORE CATALOG
     # --------------------------------------------------------------------------
 
+    def _catalog_product_query(self, tenant_id: int, store_id: Optional[int] = None):
+        q = self.db.query(Product).filter(
+            Product.tenant_id == tenant_id,
+            Product.is_active.is_(True),
+        )
+        if store_id is not None:
+            from app.repositories.product_repo import ProductRepository
+
+            q = q.filter(ProductRepository(self.db)._store_product_scope_filter(tenant_id, store_id))
+        return q
+
     def match_product_in_catalog(
-        self, tenant_id: int, query_name: str
+        self, tenant_id: int, query_name: str, store_id: Optional[int] = None
     ) -> Optional[Product]:
         """Fuzzy/Synonym search in store's active product catalog."""
         clean_q = query_name.lower().strip()
 
         # Direct exact or substring match
         product = (
-            self.db.query(Product)
-            .filter(
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
-                Product.name.ilike(f"%{clean_q}%"),
-            )
+            self._catalog_product_query(tenant_id, store_id)
+            .filter(Product.name.ilike(f"%{clean_q}%"))
             .first()
         )
         if product:
@@ -423,12 +437,8 @@ class WhatsAppOrderingService:
             if any(syn in clean_q for syn in synonyms):
                 for syn in synonyms:
                     product = (
-                        self.db.query(Product)
-                        .filter(
-                            Product.tenant_id == tenant_id,
-                            Product.is_active.is_(True),
-                            Product.name.ilike(f"%{syn}%"),
-                        )
+                        self._catalog_product_query(tenant_id, store_id)
+                        .filter(Product.name.ilike(f"%{syn}%"))
                         .first()
                     )
                     if product:
@@ -439,12 +449,8 @@ class WhatsAppOrderingService:
         for w in words:
             if len(w) >= 3:
                 product = (
-                    self.db.query(Product)
-                    .filter(
-                        Product.tenant_id == tenant_id,
-                        Product.is_active.is_(True),
-                        Product.name.ilike(f"%{w}%"),
-                    )
+                    self._catalog_product_query(tenant_id, store_id)
+                    .filter(Product.name.ilike(f"%{w}%"))
                     .first()
                 )
                 if product:
@@ -472,13 +478,21 @@ class WhatsAppOrderingService:
 
         if tenant_id:
             query = self.db.query(WhatsAppSetting).filter(WhatsAppSetting.tenant_id == tenant_id)
-            setting = query.filter(WhatsAppSetting.store_id == store_id).first() if store_id else query.first()
             if store_id:
-                store = self.db.query(Store).filter(Store.id == store_id).first()
-            if not store:
+                setting = query.filter(WhatsAppSetting.store_id == store_id).first()
+                if not setting:
+                    setting = query.filter(WhatsAppSetting.store_id.is_(None)).first()
+                store = (
+                    self.db.query(Store)
+                    .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                    .first()
+                )
+            else:
+                setting = query.filter(WhatsAppSetting.store_id.is_(None)).first()
                 store = (
                     self.db.query(Store)
                     .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                    .order_by(Store.is_main.desc(), Store.id.asc())
                     .first()
                 )
         else:
@@ -499,7 +513,7 @@ class WhatsAppOrderingService:
         for item in extracted_items:
             raw_name = item.get("item_name", "")
             raw_qty = Decimal(str(item.get("quantity", 1.0)))
-            product = self.match_product_in_catalog(tenant_id, raw_name)
+            product = self.match_product_in_catalog(tenant_id, raw_name, store_id=effective_store_id)
 
             if product:
                 price = product.selling_price
@@ -755,7 +769,7 @@ class WhatsAppOrderingService:
         for item in parsed_items:
             raw_name = item.get("item_name", "")
             raw_qty = Decimal(str(item.get("quantity", 1.0)))
-            product = self.match_product_in_catalog(tenant_id, raw_name)
+            product = self.match_product_in_catalog(tenant_id, raw_name, store_id=store_id)
 
             if product:
                 price = product.selling_price

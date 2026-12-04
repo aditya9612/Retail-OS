@@ -6,7 +6,11 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import is_tenant_wide_authorized, require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    require_permission,
+)
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.store import (
@@ -50,13 +54,14 @@ def _ensure_store_access(
     db: Session,
     store_id: int,
 ) -> None:
-    """Allow tenant-wide admins any store, or assigned staff strictly their assigned store."""
-    if is_tenant_wide_authorized(user, db):
-        return
-    if user.store_id is None:
-        raise ForbiddenException("Access denied: user has no assigned store")
-    if user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    """Allow tenant-wide admins any store when unscoped (or matching X-Store-Id), or assigned staff strictly their assigned store."""
+    enforce_single_store_access(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to this store",
+        not_found_msg="Store not found",
+    )
 
 
 # ============================================================

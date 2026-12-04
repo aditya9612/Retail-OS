@@ -453,6 +453,7 @@ class SupplierService:
     def get_suppliers_summary(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
     ) -> dict:
         total_suppliers = (
             self.db.query(Supplier)
@@ -470,22 +471,34 @@ class SupplierService:
             .count()
         )
 
+        spend_filters = [
+            PurchaseOrder.tenant_id == tenant_id,
+            PurchaseOrder.status.in_(["received", "completed"]),
+        ]
+        pending_filters = [
+            PurchaseOrder.tenant_id == tenant_id,
+            PurchaseOrder.status.in_(["draft", "pending", "ordered"]),
+        ]
+        top_filters = [
+            Supplier.tenant_id == tenant_id,
+            PurchaseOrder.tenant_id == tenant_id,
+            PurchaseOrder.status.in_(["received", "completed"]),
+        ]
+        if store_id is not None:
+            spend_filters.append(PurchaseOrder.store_id == store_id)
+            pending_filters.append(PurchaseOrder.store_id == store_id)
+            top_filters.append(PurchaseOrder.store_id == store_id)
+
         total_spend = (
             self.db.query(func.coalesce(func.sum(PurchaseOrder.total_amount), 0))
-            .filter(
-                PurchaseOrder.tenant_id == tenant_id,
-                PurchaseOrder.status.in_(["received", "completed"]),
-            )
+            .filter(*spend_filters)
             .scalar()
             or Decimal("0.00")
         )
 
         pending_orders = (
             self.db.query(PurchaseOrder)
-            .filter(
-                PurchaseOrder.tenant_id == tenant_id,
-                PurchaseOrder.status.in_(["draft", "pending", "ordered"]),
-            )
+            .filter(*pending_filters)
             .count()
         )
 
@@ -497,10 +510,7 @@ class SupplierService:
                 func.coalesce(func.sum(PurchaseOrder.total_amount), 0).label("total_spend"),
             )
             .join(PurchaseOrder, PurchaseOrder.supplier_id == Supplier.id)
-            .filter(
-                Supplier.tenant_id == tenant_id,
-                PurchaseOrder.status.in_(["received", "completed"]),
-            )
+            .filter(*top_filters)
             .group_by(Supplier.id, Supplier.name)
             .order_by(func.sum(PurchaseOrder.total_amount).desc())
             .limit(5)
@@ -531,8 +541,16 @@ class SupplierService:
         self,
         tenant_id: int,
         supplier_id: int,
+        store_id: Optional[int] = None,
     ) -> dict:
         supplier = self.get_supplier(tenant_id, supplier_id)
+
+        po_filters = [
+            PurchaseOrder.tenant_id == tenant_id,
+            PurchaseOrder.supplier_id == supplier_id,
+        ]
+        if store_id is not None:
+            po_filters.append(PurchaseOrder.store_id == store_id)
 
         rows = (
             self.db.query(
@@ -545,10 +563,7 @@ class SupplierService:
             )
             .join(PurchaseOrderItem, PurchaseOrderItem.product_id == Product.id)
             .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.po_id)
-            .filter(
-                PurchaseOrder.tenant_id == tenant_id,
-                PurchaseOrder.supplier_id == supplier_id,
-            )
+            .filter(*po_filters)
             .group_by(Product.id, Product.name, Product.sku)
             .order_by(Product.name.asc())
             .all()
@@ -581,6 +596,7 @@ class SupplierService:
         status: Optional[str] = None,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
     ) -> SupplierPurchaseHistoryResponse:
 
         supplier = self.get_supplier(
@@ -596,6 +612,9 @@ class SupplierService:
                 PurchaseOrder.supplier_id == supplier_id,
             )
         )
+
+        if store_id is not None:
+            query = query.filter(PurchaseOrder.store_id == store_id)
 
         if status:
             query = query.filter(PurchaseOrder.status == status)

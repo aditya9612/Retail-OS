@@ -5,7 +5,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.category import (
     PLACEHOLDER_VALUES,
@@ -205,11 +205,19 @@ def get_category_products(
     ),
     search: Optional[str] = Query(None, description="Search product name or SKU"),
     is_active: Optional[bool] = Query(None, description="Filter product by active status"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter products by store ID"),
+    in_store_only: bool = Query(False, description="When true with a selected store, return only products stocked in that store"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(50, ge=1, le=100, description="Items per page"),
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("categories:read")),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view category products for another store",
+    )
     return CategoryService(db).get_category_products(
         tenant_id=user.tenant_id,
         category_id=category_id,
@@ -217,6 +225,8 @@ def get_category_products(
         is_active=is_active,
         page=page,
         page_size=page_size,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
     )
 
 

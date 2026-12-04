@@ -1024,9 +1024,34 @@ class AIService:
         ]
 
         # Suppliers Dynamic Aggregation
+        supp_filters = [Supplier.tenant_id == tenant_id]
+        if store_id is not None:
+            in_store_supp_subq = (
+                self.db.query(PurchaseOrder.supplier_id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrder.store_id == store_id,
+                    PurchaseOrder.supplier_id.isnot(None),
+                )
+                .distinct()
+                .subquery()
+            )
+            other_store_supp_subq = (
+                self.db.query(PurchaseOrder.supplier_id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrder.store_id != store_id,
+                    PurchaseOrder.supplier_id.isnot(None),
+                    ~PurchaseOrder.supplier_id.in_(self.db.query(in_store_supp_subq.c.supplier_id)),
+                )
+                .distinct()
+                .subquery()
+            )
+            supp_filters.append(~Supplier.id.in_(self.db.query(other_store_supp_subq.c.supplier_id)))
+
         suppliers_q = (
             self.db.query(Supplier.id, Supplier.name, Supplier.contact_person, Supplier.phone, Supplier.email)
-            .filter(Supplier.tenant_id == tenant_id)
+            .filter(*supp_filters)
             .all()
         )
         suppliers_list = [

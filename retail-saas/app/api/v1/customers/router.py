@@ -195,12 +195,15 @@ def create_customer(
 )
 def get_wallet(
     customer_id: int = Path(..., gt=0),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
     return CustomerService(db).get_wallet(
         user.tenant_id,
         customer_id,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -216,6 +219,7 @@ def credit_wallet(
     return CustomerService(db).credit_wallet(
         user.tenant_id,
         data,
+        user=user,
     )
 
 
@@ -231,6 +235,7 @@ def debit_wallet(
     return CustomerService(db).debit_wallet(
         user.tenant_id,
         data,
+        user=user,
     )
 
 
@@ -242,6 +247,7 @@ def wallet_transactions(
     customer_id: int = Path(..., gt=0),
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -250,6 +256,8 @@ def wallet_transactions(
         customer_id,
         page=page,
         page_size=page_size,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -318,6 +326,7 @@ def create_referral(
     return CustomerService(db).create_referral(
         user.tenant_id,
         data,
+        user=user,
     )
 
 
@@ -328,6 +337,7 @@ def create_referral(
 def get_referrals(
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter referrals by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -335,6 +345,8 @@ def get_referrals(
         user.tenant_id,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
     return {
         "success": True,
@@ -350,6 +362,7 @@ def get_referrals(
 def get_communications(
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter communications by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -357,6 +370,8 @@ def get_communications(
         user.tenant_id,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
     return {
         "success": True,
@@ -378,6 +393,7 @@ def create_note(
         user.tenant_id,
         data,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -390,6 +406,7 @@ def get_notes(
     customer_id: Optional[int] = Query(None, gt=0, deprecated=True, description="Deprecated: Use GET /customers/notes/{customer_id} instead"),
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter notes by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -398,6 +415,8 @@ def get_notes(
         customer_id,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -409,6 +428,7 @@ def get_notes_by_customer_id(
     customer_id: int = Path(..., gt=0),
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -417,6 +437,8 @@ def get_notes_by_customer_id(
         customer_id,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -620,7 +642,7 @@ def add_loyalty(
     user: User = Depends(require_permission("customers:create")),
     db: Session = Depends(get_db),
 ):
-    return CustomerService(db).add_loyalty_points(user.tenant_id, customer_id, data.points)
+    return CustomerService(db).add_loyalty_points(user.tenant_id, customer_id, data.points, user=user)
 
 
 @router.post(
@@ -635,6 +657,7 @@ def earn_loyalty(
     return CustomerService(db).earn_loyalty_points(
         user.tenant_id,
         data,
+        user=user,
     )
 
 
@@ -650,6 +673,7 @@ def redeem_loyalty(
     return CustomerService(db).redeem_loyalty_points(
         user.tenant_id,
         data,
+        user=user,
     )
 
 
@@ -659,12 +683,15 @@ def redeem_loyalty(
 )
 def get_loyalty(
     customer_id: int = Path(..., gt=0),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
     return CustomerService(db).get_loyalty(
         user.tenant_id,
         customer_id,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -676,6 +703,7 @@ def get_loyalty_history(
     customer_id: int = Path(..., gt=0),
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -684,6 +712,8 @@ def get_loyalty_history(
         customer_id,
         page=page,
         page_size=page_size,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -704,6 +734,7 @@ def update_loyalty(
         customer_id,
         new_points=data.points,
         reason=data.reason,
+        user=user,
     )
     return LoyaltyResponse.model_validate(record)
 
@@ -722,6 +753,7 @@ def delete_loyalty(
     res = CustomerService(db).delete_loyalty_points(
         user.tenant_id,
         customer_id,
+        user=user,
     )
     return LoyaltyDeleteResponse(
         success=True,
@@ -743,7 +775,8 @@ def update_customer_status(
     return CustomerService(db).update_customer_status(
         user.tenant_id,
         customer_id,
-        data.status
+        data.status,
+        user=user,
     )
 
 
@@ -761,6 +794,7 @@ def update_credit_limit(
         user.tenant_id,
         customer_id,
         data.credit_limit,
+        user=user,
     )
 
 
@@ -797,11 +831,11 @@ def record_customer_payment(
     user: User = Depends(require_permission("customers:create")),
     db: Session = Depends(get_db),
 ):
-    CustomerService(db).get_customer(user.tenant_id, customer_id, user=user)
     return CustomerService(db).record_customer_payment(
         user.tenant_id,
         customer_id,
         data,
+        user=user,
     )
 
 
@@ -882,6 +916,7 @@ def send_sms(
     return CustomerService(db).send_communication(
         user.tenant_id,
         data,
+        user=user,
     )
 
 
@@ -893,6 +928,7 @@ def send_sms(
 def get_sms_notifications(
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter SMS notifications by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -901,6 +937,8 @@ def get_sms_notifications(
         "SMS",
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
     return {
         "success": True,
@@ -928,6 +966,7 @@ def send_whatsapp(
     return CustomerService(db).send_communication(
         user.tenant_id,
         data,
+        user=user,
     )
 
 
@@ -939,6 +978,7 @@ def send_whatsapp(
 def get_whatsapp_notifications(
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=100),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter WhatsApp notifications by store ID"),
     user: User = Depends(require_permission("customers:read")),
     db: Session = Depends(get_db),
 ):
@@ -947,6 +987,8 @@ def get_whatsapp_notifications(
         "WHATSAPP",
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
     return {
         "success": True,
@@ -967,6 +1009,7 @@ def send_campaign(
     return CustomerService(db).send_campaign(
         user.tenant_id,
         data,
+        user=user,
     )
 
 

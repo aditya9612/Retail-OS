@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, Path, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 
 from app.schemas.common import BasicStatusCounts, ListWithCountsResponse
@@ -108,13 +108,21 @@ def search_suppliers(
     response_model=SupplierSummaryResponse,
 )
 def suppliers_summary(
+    store_id: Optional[int] = Query(None, gt=0, description="Filter PO spend and top suppliers by store ID"),
     user: User = Depends(
         require_permission("suppliers:read")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view supplier summary for another store",
+    )
     return SupplierService(db).get_suppliers_summary(
-        user.tenant_id
+        user.tenant_id,
+        store_id=effective_store_id,
     )
 
 
@@ -129,6 +137,7 @@ def get_supplier_purchase_history(
         description="Supplier ID must be greater than zero",
     ),
     status: Optional[str] = Query(None, description="Filter by purchase order status"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter purchase history by store ID"),
     page: Optional[int] = Query(None, ge=1, description="Page number"),
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Items per page"),
     user: User = Depends(
@@ -136,12 +145,19 @@ def get_supplier_purchase_history(
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view supplier purchase history for another store",
+    )
     return SupplierService(db).get_purchase_history(
         user.tenant_id,
         supplier_id,
         status=status,
         page=page,
         page_size=page_size,
+        store_id=effective_store_id,
     )
 
 
@@ -155,14 +171,22 @@ def get_supplier_products(
         gt=0,
         description="Supplier ID must be greater than zero",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter supplied products by store ID"),
     user: User = Depends(
         require_permission("suppliers:read")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view supplier products for another store",
+    )
     return SupplierService(db).get_supplier_products(
         user.tenant_id,
         supplier_id,
+        store_id=effective_store_id,
     )
 
 

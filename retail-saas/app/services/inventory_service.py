@@ -1230,8 +1230,20 @@ class InventoryService:
         tenant_id: int,
         product_id: int,
         store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
         product = self._get_product(tenant_id, product_id)
+        if store_id is not None:
+            from app.services.product_service import ProductService
+
+            ProductService(self.db)._enforce_store_product_access(
+                tenant_id,
+                product_id,
+                store_id=store_id,
+                user=user,
+                cross_store_msg="Access denied: cannot view other stores' availability",
+                not_found_msg=f"Inventory record for product with ID {product_id} not found",
+            )
 
         store_query = self.db.query(Store).filter(
             Store.tenant_id == tenant_id,

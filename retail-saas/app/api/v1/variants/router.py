@@ -37,6 +37,8 @@ def list_variants(
     size: Optional[str] = Query(None, description="Filter by size (e.g. S, M, L, XL)"),
     color: Optional[str] = Query(None, description="Filter by color (e.g. Red, Blue, Black)"),
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter variants by store ID"),
+    in_store_only: bool = Query(False, description="When true with a selected store, return only variants of products stocked in that store"),
     page: int = Query(1, gt=0, description="Page number"),
     page_size: int = Query(20, gt=0, le=100, description="Items per page"),
     user: User = Depends(require_permission("products:read")),
@@ -51,6 +53,9 @@ def list_variants(
         is_active=is_active,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        in_store_only=in_store_only,
+        user=user,
     )
 
 
@@ -70,6 +75,7 @@ def create_variant(
         tenant_id=user.tenant_id,
         product_id=data.product_id,
         data=data,
+        user=user,
     )
 
 
@@ -88,6 +94,7 @@ def generate_variant_matrix(
     return ProductVariantService(db).generate_variant_matrix(
         tenant_id=user.tenant_id,
         data=data,
+        user=user,
     )
 
 
@@ -103,6 +110,7 @@ def generate_missing_variant_barcodes(
 ):
     return ProductVariantService(db).generate_missing_barcodes(
         tenant_id=user.tenant_id,
+        user=user,
     )
 
 
@@ -119,6 +127,7 @@ def get_variant_by_barcode(
     return ProductVariantService(db).get_variant_by_barcode(
         tenant_id=user.tenant_id,
         barcode=barcode,
+        user=user,
     )
 
 
@@ -135,6 +144,7 @@ def get_variant_by_sku(
     return ProductVariantService(db).get_variant_by_sku(
         tenant_id=user.tenant_id,
         sku=sku,
+        user=user,
     )
 
 
@@ -156,6 +166,7 @@ def get_variant(
     return ProductVariantService(db).get_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
+        user=user,
     )
 
 
@@ -179,6 +190,7 @@ def update_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         data=data,
+        user=user,
     )
 
 
@@ -204,6 +216,7 @@ def patch_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         data=data,
+        user=user,
     )
 
 
@@ -225,6 +238,7 @@ def delete_variant(
     return ProductVariantService(db).delete_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
+        user=user,
     )
 
 
@@ -243,6 +257,7 @@ def activate_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         is_active=True,
+        user=user,
     )
 
 
@@ -261,6 +276,7 @@ def deactivate_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         is_active=False,
+        user=user,
     )
 
 
@@ -280,6 +296,7 @@ def generate_barcode_for_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         overwrite=overwrite,
+        user=user,
     )
     return {
         "success": True,
@@ -311,6 +328,7 @@ def create_product_variant(
         tenant_id=user.tenant_id,
         product_id=product_id,
         data=data,
+        user=user,
     )
 
 
@@ -337,6 +355,7 @@ def list_product_variants(
         page=page,
         page_size=page_size,
         include_inactive=include_inactive,
+        user=user,
     )
 
 
@@ -363,6 +382,7 @@ def get_product_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         product_id=product_id,
+        user=user,
     )
 
 @router.put(
@@ -390,6 +410,8 @@ def update_product_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         data=data,
+        product_id=product_id,
+        user=user,
     )
 
 
@@ -420,5 +442,7 @@ def patch_product_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
         data=data,
+        product_id=product_id,
+        user=user,
     )
 

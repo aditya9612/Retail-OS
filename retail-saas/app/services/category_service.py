@@ -312,6 +312,8 @@ class CategoryService:
         is_active: Optional[bool] = None,
         page: int = 1,
         page_size: int = 50,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> dict:
         category = self.repository.get_by_id(tenant_id=tenant_id, category_id=category_id)
         if not category:
@@ -324,6 +326,8 @@ class CategoryService:
             is_active=is_active,
             page=page,
             page_size=page_size,
+            store_id=store_id,
+            in_store_only=in_store_only,
         )
 
         return {
@@ -428,4 +432,4 @@ class CategoryService:
                 bytes_output,
                 "text/csv",
                 f"categories_export_{timestamp_str}.csv",
-            )
+            )

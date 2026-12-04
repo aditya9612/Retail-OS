@@ -420,6 +420,37 @@ class ReviewService:
             items=[ReviewResponse.model_validate(r) for r in items],
         )
 
+    def _resolve_product_review_store(
+        self,
+        tenant_id: int,
+        product_id: int,
+        store_id: Optional[int],
+        current_user: Optional[User],
+        cross_store_msg: str,
+    ) -> Optional[int]:
+        effective_store_id = store_id
+        if current_user is not None and (
+            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
+        ):
+            effective_store_id = resolve_effective_store_id(
+                self.db,
+                current_user,
+                store_id,
+                cross_store_msg=cross_store_msg,
+            )
+        if effective_store_id is not None:
+            from app.services.product_service import ProductService
+
+            ProductService(self.db)._enforce_store_product_access(
+                tenant_id,
+                product_id,
+                store_id=effective_store_id,
+                user=current_user,
+                cross_store_msg=cross_store_msg,
+                not_found_msg="Product not found",
+            )
+        return effective_store_id
+
     def get_by_product(
         self,
         product_id: int,
@@ -440,11 +471,18 @@ class ReviewService:
             product_id,
             tenant_id,
         )
+        effective_store_id = self._resolve_product_review_store(
+            tenant_id,
+            product_id,
+            store_id,
+            current_user,
+            "Access denied: cannot view product reviews for another store",
+        )
 
         return self.list_reviews(
             tenant_id=tenant_id,
             product_id=product_id,
-            store_id=store_id,
+            store_id=effective_store_id,
             rating=rating,
             page=page,
             page_size=page_size,
@@ -470,6 +508,14 @@ class ReviewService:
             store_id,
             tenant_id,
         )
+        if current_user is not None:
+            enforce_single_store_access(
+                self.db,
+                current_user,
+                store_id,
+                cross_store_msg="Access denied: cannot view reviews for another store",
+                not_found_msg="Store not found",
+            )
 
         return self.list_reviews(
             tenant_id=tenant_id,
@@ -498,16 +544,13 @@ class ReviewService:
 
         if target_type_clean == "product":
             self._get_product(target_id, tenant_id)
-            effective_store_id = store_id
-            if current_user is not None and (
-                current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
-            ):
-                effective_store_id = resolve_effective_store_id(
-                    self.db,
-                    current_user,
-                    store_id,
-                    cross_store_msg="Access denied: cannot view review summary for another store",
-                )
+            effective_store_id = self._resolve_product_review_store(
+                tenant_id,
+                target_id,
+                store_id,
+                current_user,
+                "Access denied: cannot view review summary for another store",
+            )
             res = self.repo.get_summary(
                 tenant_id=tenant_id,
                 product_id=target_id,
@@ -515,14 +558,13 @@ class ReviewService:
             )
         elif target_type_clean == "store":
             self._get_store(target_id, tenant_id)
-            if current_user is not None and (
-                current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
-            ):
-                resolve_effective_store_id(
+            if current_user is not None:
+                enforce_single_store_access(
                     self.db,
                     current_user,
                     target_id,
                     cross_store_msg="Access denied: cannot view review summary for another store",
+                    not_found_msg="Store not found",
                 )
             res = self.repo.get_summary(
                 tenant_id=tenant_id,

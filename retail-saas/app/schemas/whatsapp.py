@@ -75,6 +75,7 @@ class WhatsAppSendInvoiceRequest(BaseModel):
 class WhatsAppSendCustomRequest(BaseModel):
     phone: str = Field(..., min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$", description="Recipient phone number (e.g. 9876543210 or +919876543210)")
     message: str = Field(..., min_length=1, max_length=2000, description="Text message content")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID")
 
 
 class WhatsAppTestRequest(BaseModel):

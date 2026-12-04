@@ -136,6 +136,7 @@ def list_role_users(
         store_id=store_id,
         is_active=is_active,
         current_user_store_id=current_user.store_id,
+        current_user=current_user,
     )
 
 

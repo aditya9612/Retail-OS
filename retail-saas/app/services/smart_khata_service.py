@@ -29,13 +29,12 @@ class SmartKhataService:
     def get_setting_and_store(self) -> Tuple[WhatsAppSetting, Optional[Store]]:
         """Loads WhatsAppSetting and Store context."""
         query = self.db.query(WhatsAppSetting).filter(WhatsAppSetting.tenant_id == self.tenant_id)
-        if self.store_id:
+        setting = None
+        if self.store_id is not None:
             setting = query.filter(WhatsAppSetting.store_id == self.store_id).first()
-        else:
-            setting = query.filter(WhatsAppSetting.store_id.is_(None)).first()
-
         if not setting:
-            setting = query.first()
+            # Only fall back to tenant-wide default (store_id IS NULL), never another branch's config
+            setting = query.filter(WhatsAppSetting.store_id.is_(None)).first()
 
         if not setting:
             setting = WhatsAppSetting(
@@ -50,9 +49,13 @@ class SmartKhataService:
             self.db.refresh(setting)
 
         store = None
-        if self.store_id:
-            store = self.db.query(Store).filter(Store.id == self.store_id).first()
-        if not store:
+        if self.store_id is not None:
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == self.store_id, Store.tenant_id == self.tenant_id)
+                .first()
+            )
+        else:
             store = (
                 self.db.query(Store)
                 .filter(Store.tenant_id == self.tenant_id, Store.is_active.is_(True))
@@ -406,15 +409,13 @@ class SmartKhataService:
                 pass
 
         # Update latest KhataFollowup or create one
-        followup = (
-            self.db.query(KhataFollowup)
-            .filter(
-                KhataFollowup.tenant_id == self.tenant_id,
-                KhataFollowup.customer_id == customer.id,
-            )
-            .order_by(KhataFollowup.id.desc())
-            .first()
+        followup_q = self.db.query(KhataFollowup).filter(
+            KhataFollowup.tenant_id == self.tenant_id,
+            KhataFollowup.customer_id == customer.id,
         )
+        if self.store_id is not None:
+            followup_q = followup_q.filter(KhataFollowup.store_id == self.store_id)
+        followup = followup_q.order_by(KhataFollowup.id.desc()).first()
 
         status_map = {
             "promise_to_pay": "promised",

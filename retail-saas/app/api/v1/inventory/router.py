@@ -344,6 +344,7 @@ def get_product_multi_store_stock(
         tenant_id=user.tenant_id,
         product_id=product_id,
         store_id=effective_store_id,
+        user=user,
     )
 
 

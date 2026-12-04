@@ -105,6 +105,8 @@ class ProductRepository:
         tenant_id: int,
         query: str,
         include_inactive: bool = True,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ):
         q = query.strip()
         conditions = [
@@ -135,6 +137,11 @@ class ProductRepository:
             )
         )
 
+        if store_id is not None:
+            query_obj = query_obj.filter(
+                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only)
+            )
+
         if not include_inactive:
             from datetime import date
             today = date.today()
@@ -155,9 +162,17 @@ class ProductRepository:
         skip: int = 0,
         limit: int = 20,
         include_inactive: bool = True,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> List[Product]:
         return (
-            self._build_search_query(tenant_id, query, include_inactive=include_inactive)
+            self._build_search_query(
+                tenant_id,
+                query,
+                include_inactive=include_inactive,
+                store_id=store_id,
+                in_store_only=in_store_only,
+            )
             .offset(skip)
             .limit(limit)
             .all()
@@ -170,11 +185,19 @@ class ProductRepository:
         skip: int = 0,
         limit: int = 20,
         include_inactive: bool = True,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> Tuple[List[Product], int, dict[str, int]]:
-        q_obj = self._build_search_query(tenant_id, query, include_inactive=include_inactive)
+        q_obj = self._build_search_query(
+            tenant_id,
+            query,
+            include_inactive=include_inactive,
+            store_id=store_id,
+            in_store_only=in_store_only,
+        )
         total = q_obj.count()
         items = q_obj.offset(skip).limit(limit).all()
-        counts = self.get_product_counts(tenant_id)
+        counts = self.get_product_counts(tenant_id, store_id=store_id, in_store_only=in_store_only)
         return items, total, counts
 
     def _store_product_scope_filter(
@@ -838,6 +861,8 @@ class ProductRepository:
         is_active: Optional[bool] = None,
         skip: int = 0,
         limit: int = 20,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> List[ProductVariant]:
         from sqlalchemy import func, or_
 
@@ -846,6 +871,13 @@ class ProductRepository:
             .options(joinedload(ProductVariant.product))
             .filter(ProductVariant.tenant_id == tenant_id)
         )
+
+        if store_id is not None:
+            scoped_product_ids = self.db.query(Product.id).filter(
+                Product.tenant_id == tenant_id,
+                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only),
+            )
+            query = query.filter(ProductVariant.product_id.in_(scoped_product_ids))
 
         if product_id is not None:
             query = query.filter(ProductVariant.product_id == product_id)
@@ -879,10 +911,19 @@ class ProductRepository:
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
     ) -> int:
         from sqlalchemy import func, or_
 
         query = self.db.query(ProductVariant).filter(ProductVariant.tenant_id == tenant_id)
+
+        if store_id is not None:
+            scoped_product_ids = self.db.query(Product.id).filter(
+                Product.tenant_id == tenant_id,
+                self._store_product_scope_filter(tenant_id, store_id, in_store_only=in_store_only),
+            )
+            query = query.filter(ProductVariant.product_id.in_(scoped_product_ids))
 
         if product_id is not None:
             query = query.filter(ProductVariant.product_id == product_id)
