@@ -125,18 +125,40 @@ def low_stock(
     return InventoryService(db).get_low_stock(user.tenant_id, effective_store_id)
 
 
+def _resolve_required_inventory_write_store_id(
+    db: Session,
+    user: User,
+    requested_store_id: Optional[int],
+    *,
+    cross_store_msg: str,
+) -> int:
+    if (
+        requested_store_id is None
+        and get_request_store_id_ctx() is None
+        and is_tenant_wide_authorized(user, db)
+        and getattr(user, "store_id", None) is None
+    ):
+        raise HTTPException(status_code=422, detail="store_id is required")
+    return resolve_authorized_store_id(
+        db,
+        user,
+        requested_store_id,
+        allow_tenant_default=False,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg=cross_store_msg,
+    )
+
+
 @router.post("/stock-in", response_model=StockInResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def stock_in(
     data: StockInRequest,
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
-    data.store_id = resolve_authorized_store_id(
+    data.store_id = _resolve_required_inventory_write_store_id(
         db,
         user,
         data.store_id,
-        allow_tenant_default=False,
-        missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot perform stock-in for another store",
     )
     return InventoryService(db).stock_in(user.tenant_id, data)
@@ -148,12 +170,10 @@ def stock_out(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
-    data.store_id = resolve_authorized_store_id(
+    data.store_id = _resolve_required_inventory_write_store_id(
         db,
         user,
         data.store_id,
-        allow_tenant_default=False,
-        missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot perform stock-out for another store",
     )
     return InventoryService(db).stock_out(user.tenant_id, data)
@@ -174,14 +194,31 @@ def transfer_stock(
             missing_store_msg="Access denied: user has no assigned store",
             cross_store_msg="Access denied: cannot transfer stock out from another store",
         )
-    elif get_request_store_id_ctx() is not None:
-        enforce_single_store_access(
+    else:
+        resolve_authorized_store_id(
             db,
             user,
             data.from_store_id,
-            alt_record_store_id=data.to_store_id,
-            cross_store_msg="Access denied: transfer does not involve the selected store",
+            allow_tenant_default=False,
+            require_active=True,
+            not_found_msg=f"Source store with ID {data.from_store_id} not found",
         )
+        resolve_authorized_store_id(
+            db,
+            user,
+            data.to_store_id,
+            allow_tenant_default=False,
+            require_active=True,
+            not_found_msg=f"Destination store with ID {data.to_store_id} not found",
+        )
+        if get_request_store_id_ctx() is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                data.from_store_id,
+                alt_record_store_id=data.to_store_id,
+                cross_store_msg="Access denied: transfer does not involve the selected store",
+            )
     return InventoryService(db).transfer_stock(user.tenant_id, data)
 
 
@@ -191,12 +228,10 @@ def bulk_adjust_inventory(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
-    data.store_id = resolve_authorized_store_id(
+    data.store_id = _resolve_required_inventory_write_store_id(
         db,
         user,
         data.store_id,
-        allow_tenant_default=False,
-        missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot adjust inventory for another store",
     )
     return InventoryService(db).bulk_adjust_inventory(
@@ -296,12 +331,10 @@ def adjust_inventory(
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
-    data.store_id = resolve_authorized_store_id(
+    data.store_id = _resolve_required_inventory_write_store_id(
         db,
         user,
         data.store_id,
-        allow_tenant_default=False,
-        missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot adjust inventory for another store",
     )
     return InventoryService(db).adjust_inventory(

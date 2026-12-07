@@ -129,16 +129,21 @@ class CategoryRepository:
             parent_id=parent_id,
         ).count()
 
-    def get_counts(self, tenant_id: int, *, subcategories_only: bool = False) -> dict[str, int]:
+    def get_counts(
+        self,
+        tenant_id: int,
+        *,
+        parent_id: Optional[int] = None,
+    ) -> dict[str, int]:
         from app.utils.pagination import count_boolean_flag
 
-        if subcategories_only:
+        if parent_id is not None:
             return count_boolean_flag(
                 self.db,
                 Category,
                 tenant_id,
                 Category.is_active,
-                extra_filters=[Category.parent_id.isnot(None)],
+                extra_filters=[Category.parent_id == parent_id],
             )
 
         row = (

@@ -221,10 +221,23 @@ class CategoryUpdate(BaseModel):
             raise ValueError("Category name cannot be null")
         return validate_category_name(value)
 
+    @field_validator("is_active")
+    @classmethod
+    def validate_is_active(cls, value: Optional[bool]) -> Optional[bool]:
+        if value is None:
+            raise ValueError("is_active cannot be null")
+        return value
+
     @field_validator("description")
     @classmethod
     def validate_desc(cls, value: Optional[str]) -> Optional[str]:
         return validate_category_description(value)
+
+    @model_validator(mode="after")
+    def validate_non_empty_payload(self) -> "CategoryUpdate":
+        if not self.model_fields_set:
+            raise ValueError("At least one field must be provided for update")
+        return self
 
 
 class CategoryResponse(BaseModel):
@@ -287,6 +300,57 @@ class CategoryListCounts(BasicStatusCounts):
 
 
 class CategoryListResponse(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "success": True,
+                "message": "Categories retrieved successfully",
+                "total": 2,
+                "page": 1,
+                "page_size": 20,
+                "total_pages": 1,
+                "counts": {
+                    "total": 2,
+                    "active": 2,
+                    "inactive": 0,
+                    "categories_count": 1,
+                    "subcategories_count": 1,
+                },
+                "categories": [
+                    {
+                        "id": 1,
+                        "tenant_id": 1,
+                        "parent_id": None,
+                        "parent_name": None,
+                        "name": "Grocery & Gourmet",
+                        "is_active": True,
+                        "description": "Everyday kirana essentials",
+                        "product_count": 0,
+                        "subcategory_count": 1,
+                        "created_at": "2026-12-04T10:00:00Z",
+                        "updated_at": "2026-12-04T10:00:00Z",
+                    }
+                ],
+                "subcategories": [
+                    {
+                        "id": 2,
+                        "tenant_id": 1,
+                        "parent_id": 1,
+                        "parent_name": "Grocery & Gourmet",
+                        "name": "Staples & Grains",
+                        "is_active": True,
+                        "description": "Rice, wheat flour, and pulses",
+                        "product_count": 12,
+                        "subcategory_count": 0,
+                        "created_at": "2026-12-04T10:00:00Z",
+                        "updated_at": "2026-12-04T10:00:00Z",
+                    }
+                ],
+                "data": [],
+            }
+        }
+    )
+
     success: bool = True
     message: str
     total: Optional[int] = None
@@ -373,72 +437,7 @@ class CategoryTreeResponse(BaseModel):
     data: list[CategoryTreeNode] = Field(default_factory=list)
 
 
-class SubcategoryCreate(BaseModel):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "name": "Cold Pressed Oils",
-                "parent_id": 1,
-                "is_active": True,
-                "description": "Natural cold-pressed mustard and groundnut oils",
-            }
-        }
-    )
-
-    name: str = Field(..., min_length=2, max_length=255, description="Subcategory name (2 to 255 characters)")
-    parent_id: int = Field(..., gt=0, description="Parent category ID (required)")
-    is_active: bool = True
-    description: Optional[str] = Field(default=None, min_length=3, max_length=500)
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return validate_category_name(value)
-
-    @field_validator("description")
-    @classmethod
-    def validate_desc(cls, value: Optional[str]) -> Optional[str]:
-        return validate_category_description(value)
-
-
-class SubcategoryUpdate(BaseModel):
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "name": "Wood Pressed Oils",
-                "parent_id": 1,
-                "is_active": True,
-                "description": "Updated subcategory description",
-            }
-        }
-    )
-
-    name: Optional[str] = Field(default=None, min_length=2, max_length=255)
-    parent_id: Optional[int] = Field(default=None, gt=0, description="Parent category ID (must be > 0)")
-    is_active: Optional[bool] = None
-    description: Optional[str] = Field(default=None, min_length=3, max_length=500)
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            raise ValueError("Subcategory name cannot be null")
-        return validate_category_name(value)
-
-    @field_validator("parent_id")
-    @classmethod
-    def validate_parent_id(cls, value: Optional[int]) -> Optional[int]:
-        if value is None:
-            raise ValueError("Subcategory parent_id cannot be null")
-        return value
-
-    @field_validator("description")
-    @classmethod
-    def validate_desc(cls, value: Optional[str]) -> Optional[str]:
-        return validate_category_description(value)
-
-
-class SubcategoryListResponse(BaseModel):
+class CategorySubcategoryListResponse(BaseModel):
     success: bool = True
     message: str = "Subcategories retrieved successfully"
     total: Optional[int] = None
@@ -449,14 +448,60 @@ class SubcategoryListResponse(BaseModel):
     data: list[CategoryDetailResponse] = Field(default_factory=list)
 
 
-class CategorySubcategoryListResponse(BaseModel):
+class CategoryTopItem(BaseModel):
+    id: int
+    name: str
+    parent_id: Optional[int] = None
+    parent_name: Optional[str] = None
+    is_active: bool = True
+    product_count: int = 0
+    subcategory_count: int = 0
+
+
+class CategorySummaryData(BaseModel):
+    total: int = 0
+    active: int = 0
+    inactive: int = 0
+    categories_count: int = 0
+    subcategories_count: int = 0
+    empty_categories_count: int = 0
+    categorized_products_count: int = 0
+    top_categories: list[CategoryTopItem] = Field(default_factory=list)
+
+
+class CategorySummaryResponse(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "success": True,
+                "message": "Category summary retrieved successfully",
+                "data": {
+                    "total": 59,
+                    "active": 59,
+                    "inactive": 0,
+                    "categories_count": 11,
+                    "subcategories_count": 48,
+                    "empty_categories_count": 40,
+                    "categorized_products_count": 120,
+                    "top_categories": [
+                        {
+                            "id": 2,
+                            "name": "Staples & Grains",
+                            "parent_id": 1,
+                            "parent_name": "Grocery & Gourmet",
+                            "is_active": True,
+                            "product_count": 45,
+                            "subcategory_count": 0,
+                        }
+                    ],
+                },
+            }
+        }
+    )
+
     success: bool = True
-    message: str = "Subcategories retrieved successfully"
-    total: Optional[int] = None
-    page: Optional[int] = None
-    page_size: Optional[int] = None
-    total_pages: Optional[int] = None
-    data: list[CategoryDetailResponse] = Field(default_factory=list)
+    message: str = "Category summary retrieved successfully"
+    data: CategorySummaryData
 
 
 class CategoryProductItem(BaseModel):
@@ -529,6 +574,16 @@ class CategoryDeleteData(BaseModel):
 
 
 class CategoryDeleteResponse(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "success": True,
+                "message": "Category deleted successfully",
+                "data": {"id": 12},
+            }
+        }
+    )
+
     success: bool = True
     message: str = "Category deleted successfully"
     data: CategoryDeleteData
@@ -613,6 +668,50 @@ class CategorySeedData(BaseModel):
 
 
 class CategorySeedResponse(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "success": True,
+                "message": "Seeded 10 categories (0 skipped)",
+                "data": {
+                    "templates_applied": ["grocery"],
+                    "seeded_count": 10,
+                    "skipped_count": 0,
+                    "total_categories": 10,
+                    "categories": [
+                        {
+                            "id": 1,
+                            "tenant_id": 1,
+                            "parent_id": None,
+                            "name": "Grocery & Gourmet",
+                            "is_active": True,
+                            "description": "Everyday kirana essentials",
+                            "product_count": 0,
+                            "total_product_count": 0,
+                            "children": [
+                                {
+                                    "id": 2,
+                                    "tenant_id": 1,
+                                    "parent_id": 1,
+                                    "name": "Staples & Grains",
+                                    "is_active": True,
+                                    "description": "Rice, wheat flour, and pulses",
+                                    "product_count": 0,
+                                    "total_product_count": 0,
+                                    "children": [],
+                                    "created_at": "2026-12-04T10:00:00Z",
+                                    "updated_at": "2026-12-04T10:00:00Z",
+                                }
+                            ],
+                            "created_at": "2026-12-04T10:00:00Z",
+                            "updated_at": "2026-12-04T10:00:00Z",
+                        }
+                    ],
+                },
+            }
+        }
+    )
+
     success: bool = True
     message: str
     data: CategorySeedData
@@ -753,6 +852,50 @@ class CategoryBulkImportData(BaseModel):
 
 
 class CategoryBulkImportResponse(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "success": True,
+                "message": "Processed 2 categories: 2 created, 0 updated, 0 skipped",
+                "data": {
+                    "created_count": 2,
+                    "updated_count": 0,
+                    "skipped_count": 0,
+                    "total_processed": 2,
+                    "categories": [
+                        {
+                            "id": 1,
+                            "tenant_id": 1,
+                            "parent_id": None,
+                            "name": "Organic Beverages",
+                            "is_active": True,
+                            "description": "Natural teas, coffees, and juices",
+                            "product_count": 0,
+                            "total_product_count": 0,
+                            "children": [
+                                {
+                                    "id": 2,
+                                    "tenant_id": 1,
+                                    "parent_id": 1,
+                                    "name": "Herbal Teas",
+                                    "is_active": True,
+                                    "description": "Green tea and herbal infusions",
+                                    "product_count": 0,
+                                    "total_product_count": 0,
+                                    "children": [],
+                                    "created_at": "2026-12-04T10:00:00Z",
+                                    "updated_at": "2026-12-04T10:00:00Z",
+                                }
+                            ],
+                            "created_at": "2026-12-04T10:00:00Z",
+                            "updated_at": "2026-12-04T10:00:00Z",
+                        }
+                    ],
+                },
+            }
+        }
+    )
+
     success: bool = True
     message: str
     data: CategoryBulkImportData

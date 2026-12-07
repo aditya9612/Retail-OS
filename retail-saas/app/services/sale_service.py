@@ -14,6 +14,7 @@ from app.core.security import (
     resolve_authorized_store_id,
     resolve_effective_store_id,
 )
+from app.core.tenant import get_request_store_id_ctx
 from app.models.sale import Sale, SaleItem
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
@@ -34,6 +35,31 @@ class SaleService:
         if not data.items:
             raise ValueError("Sale must contain at least one item")
 
+        effective_store_id = data.store_id
+        if current_user and getattr(current_user, "tenant_id", None) is not None:
+            if effective_store_id is None and get_request_store_id_ctx() is None and (
+                is_tenant_wide_authorized(current_user, db) and getattr(current_user, "store_id", None) is None
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="store_id is required",
+                )
+            effective_store_id = resolve_authorized_store_id(
+                db,
+                current_user,
+                effective_store_id,
+                allow_tenant_default=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create sales for another store",
+                not_found_msg=f"Store with id {effective_store_id} not found" if effective_store_id is not None else None,
+            )
+        elif effective_store_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="store_id is required",
+            )
+        data.store_id = effective_store_id
+
         store_exists = (
             db.query(Store)
             .filter(Store.id == data.store_id)
@@ -47,17 +73,6 @@ class SaleService:
             if store_exists.tenant_id != current_user.tenant_id:
                 raise ValueError("Store does not belong to the user's tenant")
             tenant_id = current_user.tenant_id
-
-            # Store scoping for assigned cashier/staff or selected X-Store-Id
-            data.store_id = resolve_authorized_store_id(
-                db,
-                current_user,
-                data.store_id,
-                allow_tenant_default=False,
-                missing_store_msg="Access denied: user has no assigned store",
-                cross_store_msg="Access denied: cannot create sales for another store",
-                not_found_msg=f"Store with id {data.store_id} not found",
-            )
         else:
             if not store_exists.tenant_id:
                 raise ValueError(f"Store with id {data.store_id} is not associated with any tenant")
@@ -353,6 +368,7 @@ class SaleService:
                     existing = (
                         db.query(Sale)
                         .filter(
+                            Sale.tenant_id == tenant_id,
                             Sale.sale_number == new_sale_num,
                             Sale.id != sale.id,
                         )
@@ -487,6 +503,76 @@ class SaleService:
                 sale.subtotal = subtotal
                 sale.tax_amount = tax_amount
                 sale.total_amount = subtotal + tax_amount
+
+            if target_store_id != sale.store_id and getattr(data, "items", None) is None:
+                # Reallocate stock for existing sale items when moving store without changing items
+                for existing_item in sale.items:
+                    old_inventory = (
+                        db.query(Inventory)
+                        .filter(
+                            Inventory.store_id == sale.store_id,
+                            Inventory.product_id == existing_item.product_id,
+                            Inventory.tenant_id == tenant_id,
+                        )
+                        .with_for_update()
+                        .first()
+                    )
+                    if old_inventory:
+                        prev_old = old_inventory.quantity
+                        old_inventory.quantity += existing_item.quantity
+                        db.add(
+                            StockMovement(
+                                tenant_id=tenant_id,
+                                store_id=sale.store_id,
+                                product_id=existing_item.product_id,
+                                batch_id=old_inventory.batch_id,
+                                movement_type=StockMovementType.ADJUSTMENT.value,
+                                quantity=Decimal(str(existing_item.quantity)),
+                                previous_stock=prev_old,
+                                new_stock=old_inventory.quantity,
+                                reference_id=sale.id,
+                                reference_type="SALE_STORE_MOVE_RESTORE",
+                                notes=f"Sale moved to store {target_store_id}: {sale.sale_number}",
+                                created_by=getattr(user, "id", None),
+                            )
+                        )
+                    new_inventory = (
+                        db.query(Inventory)
+                        .filter(
+                            Inventory.store_id == target_store_id,
+                            Inventory.product_id == existing_item.product_id,
+                            Inventory.tenant_id == tenant_id,
+                        )
+                        .with_for_update()
+                        .first()
+                    )
+                    if not new_inventory:
+                        raise ValueError(
+                            f"No inventory found in store {target_store_id} for product {existing_item.product_id}"
+                        )
+                    if new_inventory.quantity < existing_item.quantity:
+                        raise ValueError(
+                            f"Insufficient stock in store {target_store_id} for product {existing_item.product_id}. "
+                            f"Available: {new_inventory.quantity}, Required: {existing_item.quantity}"
+                        )
+                    prev_new = new_inventory.quantity
+                    new_inventory.quantity -= existing_item.quantity
+                    db.add(
+                        StockMovement(
+                            tenant_id=tenant_id,
+                            store_id=target_store_id,
+                            product_id=existing_item.product_id,
+                            batch_id=new_inventory.batch_id,
+                            movement_type=StockMovementType.STOCK_OUT.value,
+                            quantity=Decimal(str(existing_item.quantity)),
+                            previous_stock=prev_new,
+                            new_stock=new_inventory.quantity,
+                            reference_id=sale.id,
+                            reference_type="SALE_STORE_MOVE_DEDUCT",
+                            notes=f"Sale moved from store {sale.store_id}: {sale.sale_number}",
+                            created_by=getattr(user, "id", None),
+                        )
+                    )
 
             if target_store_id != sale.store_id:
                 sale.store_id = target_store_id

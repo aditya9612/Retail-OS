@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, require_operational_write, require_permission
+from app.core.security import get_current_user, is_tenant_wide_authorized, require_operational_write, require_permission
+from app.core.exceptions import ForbiddenException
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.order import PaymentResponse
@@ -156,12 +157,18 @@ def generate_payment_qr(
     )
 
 
+def _require_tenant_wide_payment_admin(service: PaymentService, user: User) -> None:
+    if not is_tenant_wide_authorized(user, service.db):
+        raise ForbiddenException("Only Store Owner or Tenant Admin can manage tenant-wide payment configuration")
+
+
 @router.post("/webhook")
 def process_webhook(
     data: PaymentWebhookRequest,
+    user: User = Depends(require_permission("payments:create")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.webhook_handler(data)
+    return service.webhook_handler(data, user=user)
 
 
 @router.post("/webhooks", response_model=PaymentWebhookLogResponse, status_code=status.HTTP_201_CREATED)
@@ -170,12 +177,13 @@ def create_webhook_log(
     user: User = Depends(require_permission("payments:create")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.create_webhook_log(data)
+    return service.create_webhook_log(data, user=user)
 
 
 @router.get("/webhooks", response_model=list[PaymentWebhookLogResponse])
 def list_webhook_logs(
     user: User = Depends(require_permission("payments:read")),
+    store_id: int | None = Query(default=None, gt=0),
     status: str | None = Query(default=None),
     event_type: str | None = Query(default=None),
     transaction_id: str | None = Query(default=None),
@@ -184,17 +192,19 @@ def list_webhook_logs(
     service: PaymentService = Depends(get_payment_service),
 ):
     return service.list_webhook_logs(
+        store_id=store_id,
         status=status,
         event_type=event_type,
         transaction_id=transaction_id,
         page=page,
         page_size=page_size,
+        user=user,
     )
 
 
 @router.get("/webhooks/{log_id}", response_model=PaymentWebhookLogResponse)
 def get_webhook_log(log_id: int, user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    result = service.get_webhook_log(log_id)
+    result = service.get_webhook_log(log_id, user=user)
     if result is None:
         raise HTTPException(status_code=404, detail="Webhook log not found")
     return result
@@ -207,33 +217,57 @@ def get_webhook_log(log_id: int, user: User = Depends(require_permission("paymen
 )
 def create_payment_gateway(
     data: PaymentGatewayCreate,
+    store_id: int | None = Query(default=None, gt=0),
     user: User = Depends(require_permission("payments:create")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.create_gateway(data)
+    _require_tenant_wide_payment_admin(service, user)
+    return service.create_gateway(data, user=user, store_id=store_id)
 
 
 @router.get("/payment-gateways", response_model=list[PaymentGatewayResponse])
-def list_payment_gateways(user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    return service.list_gateways()
+def list_payment_gateways(
+    store_id: int | None = Query(default=None, gt=0),
+    user: User = Depends(require_permission("payments:read")),
+    service: PaymentService = Depends(get_payment_service),
+):
+    return service.list_gateways(store_id=store_id, user=user)
 
 
 @router.get("/payment-gateways/{gateway_id}", response_model=PaymentGatewayResponse)
-def get_payment_gateway(gateway_id: int, user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    result = service.get_gateway(gateway_id)
+def get_payment_gateway(
+    gateway_id: int,
+    store_id: int | None = Query(default=None, gt=0),
+    user: User = Depends(require_permission("payments:read")),
+    service: PaymentService = Depends(get_payment_service),
+):
+    result = service.get_gateway(gateway_id, store_id=store_id, user=user)
     if result is None:
         raise HTTPException(status_code=404, detail="Payment gateway not found")
     return result
 
 
 @router.put("/payment-gateways/{gateway_id}", response_model=PaymentGatewayResponse)
-def update_payment_gateway(gateway_id: int, data: PaymentGatewayUpdate, user: User = Depends(require_permission("payments:update")), service: PaymentService = Depends(get_payment_service)):
-    return service.update_gateway(gateway_id, data)
+def update_payment_gateway(
+    gateway_id: int,
+    data: PaymentGatewayUpdate,
+    store_id: int | None = Query(default=None, gt=0),
+    user: User = Depends(require_permission("payments:update")),
+    service: PaymentService = Depends(get_payment_service),
+):
+    _require_tenant_wide_payment_admin(service, user)
+    return service.update_gateway(gateway_id, data, user=user, store_id=store_id)
 
 
 @router.delete("/payment-gateways/{gateway_id}", response_model=PaymentGatewayResponse)
-def delete_payment_gateway(gateway_id: int, user: User = Depends(require_permission("payments:delete")), service: PaymentService = Depends(get_payment_service)):
-    return service.delete_gateway(gateway_id)
+def delete_payment_gateway(
+    gateway_id: int,
+    store_id: int | None = Query(default=None, gt=0),
+    user: User = Depends(require_permission("payments:delete")),
+    service: PaymentService = Depends(get_payment_service),
+):
+    _require_tenant_wide_payment_admin(service, user)
+    return service.delete_gateway(gateway_id, user=user, store_id=store_id)
 
 
 @router.post(
@@ -250,8 +284,13 @@ def create_payment_split(
 
 
 @router.get("/payment-splits", response_model=list[PaymentSplitResponse])
-def list_payment_splits(transaction_id: int | None = Query(default=None, gt=0), user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    return service.list_payment_splits(transaction_id=transaction_id, user=user)
+def list_payment_splits(
+    transaction_id: int | None = Query(default=None, gt=0),
+    store_id: int | None = Query(default=None, gt=0),
+    user: User = Depends(require_permission("payments:read")),
+    service: PaymentService = Depends(get_payment_service),
+):
+    return service.list_payment_splits(transaction_id=transaction_id, store_id=store_id, user=user)
 
 
 @router.get("/payment-splits/{split_id}", response_model=PaymentSplitResponse)
@@ -269,10 +308,12 @@ def get_payment_split(split_id: int, user: User = Depends(require_permission("pa
 )
 def create_settlement(
     data: SettlementCreate,
+    store_id: int | None = Query(default=None, gt=0),
     user: User = Depends(require_permission("payments:create")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.create_settlement(data)
+    _require_tenant_wide_payment_admin(service, user)
+    return service.create_settlement(data, user=user, store_id=store_id)
 
 
 @router.get(
@@ -282,6 +323,7 @@ def create_settlement(
 def list_settlements(
     user: User = Depends(require_permission("payments:read")),
     gateway_id: int | None = Query(default=None, gt=0),
+    store_id: int | None = Query(default=None, gt=0),
     status: str | None = Query(default=None),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
@@ -296,12 +338,19 @@ def list_settlements(
         date_to=date_to,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
 
 
 @router.get("/settlements/{settlement_id}", response_model=SettlementResponse)
-def get_settlement(settlement_id: int, user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    result = service.get_settlement(settlement_id)
+def get_settlement(
+    settlement_id: int,
+    store_id: int | None = Query(default=None, gt=0),
+    user: User = Depends(require_permission("payments:read")),
+    service: PaymentService = Depends(get_payment_service),
+):
+    result = service.get_settlement(settlement_id, store_id=store_id, user=user)
     if result is None:
         raise HTTPException(status_code=404, detail="Settlement not found")
     return result

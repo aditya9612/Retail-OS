@@ -300,6 +300,7 @@ class DashboardRepository:
 
         query = self.db.query(Order).filter(
             Order.tenant_id == tenant_id,
+            func.lower(Order.status).notin_(self.EXCLUDED_ORDER_STATUSES),
         )
 
         if store_id is not None:
@@ -314,18 +315,31 @@ class DashboardRepository:
             .all()
         )
 
+        store_ids = {row.store_id for row in rows if getattr(row, "store_id", None) is not None}
+        store_name_map = {}
+        if store_ids:
+            store_rows = (
+                self.db.query(Store.id, Store.name)
+                .filter(Store.tenant_id == tenant_id, Store.id.in_(store_ids))
+                .all()
+            )
+            store_name_map = {r[0]: r[1] for r in store_rows}
+
         return {
+            "store_id": store_id,
             "transactions": [
                 {
                     "order_id": row.id,
                     "order_number": row.order_number or f"ORD-{row.id}",
+                    "store_id": row.store_id,
+                    "store_name": store_name_map.get(row.store_id),
                     "amount": float(row.total_amount or 0),
                     "order_status": str(row.status or "unknown"),
                     "payment_status": str(row.payment_status or "pending"),
                     "created_at": row.created_at,
                 }
                 for row in rows
-            ]
+            ],
         }
 
     def get_dashboard(
@@ -669,6 +683,7 @@ class DashboardRepository:
                 )
 
         return {
+            "store_id": store_id,
             "period": period,
             "overview": overview,
         }
@@ -698,6 +713,7 @@ class DashboardRepository:
         )
 
         return {
+            "store_id": store_id,
             "period": period,
             "revenue": round(revenue, 2),
             "cost": round(cost, 2),
@@ -759,6 +775,7 @@ class DashboardRepository:
         )
 
         return {
+            "store_id": store_id,
             "top_products": [
                 {
                     "product_name": row.product_name,

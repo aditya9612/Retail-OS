@@ -63,10 +63,11 @@ class AIService:
         thirty_days_ago = datetime.utcnow() - timedelta(days=30)
         product_ids = [i[0] for i in items]
 
-        # Calculate sales velocity over last 30 days
+        # Calculate sales velocity over last 30 days scoped per (product_id, store_id)
         velocity_q = (
             self.db.query(
                 OrderItem.product_id,
+                Order.store_id,
                 func.coalesce(func.sum(OrderItem.quantity), 0).label("qty_sold"),
             )
             .join(Order, Order.id == OrderItem.order_id)
@@ -80,12 +81,16 @@ class AIService:
         if store_id is not None:
             velocity_q = velocity_q.filter(Order.store_id == store_id)
 
-        velocity_map = {r[0]: float(r[1]) for r in velocity_q.group_by(OrderItem.product_id).all()}
+        velocity_map = {
+            (r[0], r[1]): float(r[2])
+            for r in velocity_q.group_by(OrderItem.product_id, Order.store_id).all()
+        }
 
-        # Check in-transit / pending purchase orders
+        # Check in-transit / pending purchase orders scoped per (product_id, store_id)
         po_q = (
             self.db.query(
                 PurchaseOrderItem.product_id,
+                PurchaseOrder.store_id,
                 func.coalesce(func.sum(PurchaseOrderItem.quantity), 0).label("pending_qty"),
             )
             .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.po_id)
@@ -98,7 +103,10 @@ class AIService:
         if store_id is not None:
             po_q = po_q.filter(PurchaseOrder.store_id == store_id)
 
-        pending_po_map = {r[0]: int(r[1]) for r in po_q.group_by(PurchaseOrderItem.product_id).all()}
+        pending_po_map = {
+            (r[0], r[1]): int(r[2])
+            for r in po_q.group_by(PurchaseOrderItem.product_id, PurchaseOrder.store_id).all()
+        }
 
         results = []
         for i in items:
@@ -111,13 +119,13 @@ class AIService:
             p_name = i[6]
             sku = i[7]
 
-            sold_30 = velocity_map.get(p_id, 0.0)
+            sold_30 = velocity_map.get((p_id, st_id), 0.0)
             daily_run_rate = round(sold_30 / 30.0, 2)
             estimated_runout = (
                 round(float(curr_stock) / daily_run_rate, 1) if daily_run_rate > 0 and curr_stock > 0 else (0.0 if curr_stock <= 0 else None)
             )
 
-            pending_qty = pending_po_map.get(p_id, 0)
+            pending_qty = pending_po_map.get((p_id, st_id), 0)
             target_stock = max_level if max_level > min_level else (min_level * 2 if min_level > 0 else 20)
             net_needed = max(target_stock - curr_stock - pending_qty, 0)
             recommended_order = max(net_needed, 10 if curr_stock <= 0 else 5) if net_needed > 0 else 0
@@ -320,22 +328,23 @@ class AIService:
             raise NotFoundException(f"Customer {customer_id} not found")
 
         if store_id is not None:
-            has_any_order = (
-                self.db.query(Order.id)
-                .filter(Order.tenant_id == tenant_id, Order.customer_id == customer_id)
-                .first()
-            )
-            has_store_order = (
-                self.db.query(Order.id)
-                .filter(
-                    Order.tenant_id == tenant_id,
-                    Order.customer_id == customer_id,
-                    Order.store_id == store_id,
+            if customer.store_id != store_id:
+                has_any_order = (
+                    self.db.query(Order.id)
+                    .filter(Order.tenant_id == tenant_id, Order.customer_id == customer_id)
+                    .first()
                 )
-                .first()
-            )
-            if has_any_order and not has_store_order:
-                raise NotFoundException(f"Customer {customer_id} not found")
+                has_store_order = (
+                    self.db.query(Order.id)
+                    .filter(
+                        Order.tenant_id == tenant_id,
+                        Order.customer_id == customer_id,
+                        Order.store_id == store_id,
+                    )
+                    .first()
+                )
+                if (has_any_order and not has_store_order) or (customer.store_id is not None and not has_store_order):
+                    raise NotFoundException(f"Customer {customer_id} not found")
 
         order_filters = [
             Order.tenant_id == tenant_id,
@@ -655,6 +664,7 @@ class AIService:
         sales_q = (
             self.db.query(
                 OrderItem.product_id,
+                Order.store_id,
                 func.coalesce(func.sum(OrderItem.quantity), 0).label("qty_sold"),
                 func.max(Order.created_at).label("last_sold_at"),
             )
@@ -668,7 +678,10 @@ class AIService:
         if store_id is not None:
             sales_q = sales_q.filter(Order.store_id == store_id)
 
-        sales_map = {r[0]: (int(r[1]), r[2]) for r in sales_q.group_by(OrderItem.product_id).all()}
+        sales_map = {
+            (r[0], r[1]): (int(r[2]), r[3])
+            for r in sales_q.group_by(OrderItem.product_id, Order.store_id).all()
+        }
 
         slow_items = []
         now = datetime.utcnow()
@@ -682,7 +695,7 @@ class AIService:
             selling = float(i[6] or 0)
             unit_val = cost if cost > 0 else (selling * 0.7 if selling > 0 else 0)
 
-            sold_info = sales_map.get(p_id, (0, None))
+            sold_info = sales_map.get((p_id, st_id), (0, None))
             qty_sold = sold_info[0]
             last_sold = sold_info[1]
 
@@ -833,7 +846,14 @@ class AIService:
                 .distinct()
                 .subquery()
             )
-            store_cust_filters = ~Customer.id.in_(self.db.query(other_store_subq.c.customer_id))
+            store_cust_filters = (
+                ~Customer.id.in_(self.db.query(other_store_subq.c.customer_id))
+                & (
+                    Customer.store_id.is_(None)
+                    | (Customer.store_id == store_id)
+                    | Customer.id.in_(self.db.query(in_store_subq.c.customer_id))
+                )
+            )
 
         credit_filters = [
             Customer.tenant_id == tenant_id,
@@ -1047,7 +1067,14 @@ class AIService:
                 .distinct()
                 .subquery()
             )
-            supp_filters.append(~Supplier.id.in_(self.db.query(other_store_supp_subq.c.supplier_id)))
+            supp_filters.append(
+                ~Supplier.id.in_(self.db.query(other_store_supp_subq.c.supplier_id))
+                & (
+                    Supplier.store_id.is_(None)
+                    | (Supplier.store_id == store_id)
+                    | Supplier.id.in_(self.db.query(in_store_supp_subq.c.supplier_id))
+                )
+            )
 
         suppliers_q = (
             self.db.query(Supplier.id, Supplier.name, Supplier.contact_person, Supplier.phone, Supplier.email)
@@ -1530,7 +1557,7 @@ class AIService:
         if any(w in q_clean for w in ["कर्मचारी", "स्टाफ", "staff", "employee", "कामगार", "सेल्समन", "कॅशियर"]):
             staff_info = ctx.get("staff_details", {})
             members = staff_info.get("staff_members", [])
-            lines = [f"{idx}. **{m['name']}** ({m.get('role') or 'Staff'}) — शाखा: {m.get('assigned_store_name') or 'सर्व'}" for idx, m in enumerate(members[:10], 1)]
+            lines = [f"{idx}. **{m['name']}** ({m.get('role') or 'Staff'}) — शाखा: {m.get('assigned_store') or m.get('assigned_store_name') or 'सर्व'}" for idx, m in enumerate(members[:10], 1)]
             m_text = "\n".join(lines) if lines else "कोणताही कर्मचारी नोंदणीकृत नाही."
             tot_st = staff_info.get("total_staff_count", len(members))
             answer = f"👥 **कर्मचारी / स्टाफ यादी (Total Staff: {tot_st})**\n\n{m_text}"

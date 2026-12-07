@@ -584,8 +584,10 @@ class ProductRepository:
         days: int = 30,
     ) -> List[Product]:
         from datetime import date, timedelta
+        from sqlalchemy.orm import aliased
         from app.models.product_batch import ProductBatch
 
+        inv_any = aliased(Inventory)
         today = date.today()
         cutoff_date = today + timedelta(days=days)
 
@@ -606,6 +608,10 @@ class ProductRepository:
                 Product.expiry_date.isnot(None),
                 Product.expiry_date >= today,
                 Product.expiry_date <= cutoff_date,
+                or_(
+                    Inventory.id.isnot(None),
+                    ~exists().where(inv_any.tenant_id == tenant_id, inv_any.product_id == Product.id),
+                ),
             )
             .all()
         )

@@ -7,8 +7,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.exceptions import AppException
-from app.core.security import require_permission, resolve_effective_store_id
+from app.core.exceptions import AppException, ForbiddenException
+from app.core.security import is_tenant_wide_authorized, require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.delivery import (
     CODCollectRequest,
@@ -322,12 +322,18 @@ class ActiveStatusFilter(str, Enum):
         return None
 
 
+def _require_tenant_wide_delivery_admin(db: Session, user: User) -> None:
+    if not is_tenant_wide_authorized(user, db):
+        raise ForbiddenException("Only Store Owner or Tenant Admin can manage tenant-wide delivery configuration")
+
+
 @router.get("/methods", response_model=DeliveryMethodListResponse)
 def list_delivery_methods(
     is_active: ActiveStatusFilter = Query(
         default=ActiveStatusFilter.ALL,
         description="Filter by active status ('all' for both, 'true' for active only, 'false' for inactive only)",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter delivery methods by store ID"),
     user: User = Depends(
         require_permission("delivery:read")
     ),
@@ -343,6 +349,8 @@ def list_delivery_methods(
         methods = DeliveryService(db).list_methods(
             tenant_id=user.tenant_id,
             is_active=active_bool,
+            store_id=store_id,
+            user=user,
         )
         if not methods:
             return DeliveryMethodListResponse(
@@ -371,15 +379,19 @@ def list_delivery_methods(
 )
 def create_delivery_method(
     data: DeliveryMethodCreate,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to assign this delivery method to"),
     user: User = Depends(
         require_permission("delivery:create")
     ),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         method = DeliveryService(db).create_method(
             tenant_id=user.tenant_id,
             data=data,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryMethodResponse(
             success=True,
@@ -405,6 +417,7 @@ def get_delivery_method(
         gt=0,
         description="Delivery method ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("delivery:read")
     ),
@@ -414,6 +427,8 @@ def get_delivery_method(
         method = DeliveryService(db).get_method(
             tenant_id=user.tenant_id,
             method_id=method_id,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryMethodResponse(
             success=True,
@@ -440,16 +455,20 @@ def update_delivery_method(
         gt=0,
         description="Delivery method ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("delivery:update")
     ),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         method = DeliveryService(db).update_method(
             tenant_id=user.tenant_id,
             method_id=method_id,
             data=data,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryMethodResponse(
             success=True,
@@ -473,15 +492,19 @@ def delete_delivery_method(
         gt=0,
         description="Delivery method ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("delivery:delete")
     ),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         DeliveryService(db).delete_method(
             tenant_id=user.tenant_id,
             method_id=method_id,
+            store_id=store_id,
+            user=user,
         )
         return DeliveryMessageResponse(
             success=True,
@@ -500,6 +523,7 @@ def list_delivery_zones(
         default=ActiveStatusFilter.ALL,
         description="Filter by active status ('all' for both, 'true' for active only, 'false' for inactive only)",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter delivery zones by store ID"),
     user: User = Depends(
         require_permission("delivery:read")
     ),
@@ -515,6 +539,8 @@ def list_delivery_zones(
         zones = DeliveryService(db).list_zones(
             tenant_id=user.tenant_id,
             is_active=active_bool,
+            store_id=store_id,
+            user=user,
         )
         if not zones:
             return DeliveryZoneListResponse(
@@ -543,15 +569,19 @@ def list_delivery_zones(
 )
 def create_delivery_zone(
     data: DeliveryZoneCreate,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to assign this delivery zone to"),
     user: User = Depends(
         require_permission("delivery:create")
     ),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         zone = DeliveryService(db).create_zone(
             tenant_id=user.tenant_id,
             data=data,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryZoneResponse(
             success=True,
@@ -577,6 +607,7 @@ def get_delivery_zone(
         gt=0,
         description="Delivery zone ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("delivery:read")
     ),
@@ -586,6 +617,8 @@ def get_delivery_zone(
         zone = DeliveryService(db).get_zone(
             tenant_id=user.tenant_id,
             zone_id=zone_id,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryZoneResponse(
             success=True,
@@ -610,16 +643,20 @@ def update_delivery_zone(
         gt=0,
         description="Delivery zone ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("delivery:update")
     ),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         zone = DeliveryService(db).update_zone(
             tenant_id=user.tenant_id,
             zone_id=zone_id,
             data=data,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryZoneResponse(
             success=True,
@@ -643,15 +680,19 @@ def delete_delivery_zone(
         gt=0,
         description="Delivery zone ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("delivery:delete")
     ),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         DeliveryService(db).delete_zone(
             tenant_id=user.tenant_id,
             zone_id=zone_id,
+            store_id=store_id,
+            user=user,
         )
         return DeliveryMessageResponse(
             success=True,
@@ -681,6 +722,7 @@ def _parse_strict_bool(val: Optional[str]) -> Optional[bool]:
 @router.get("/partners", response_model=DeliveryPartnerListResponse)
 def list_delivery_partners(
     is_active: Optional[str] = Query(None, description="Filter by active status (true/false)"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter delivery partners by store ID"),
     user: User = Depends(require_permission("delivery:read")),
     db: Session = Depends(get_db),
 ):
@@ -689,6 +731,8 @@ def list_delivery_partners(
         partners = DeliveryService(db).list_partners(
             tenant_id=user.tenant_id,
             is_active=active_filter,
+            store_id=store_id,
+            user=user,
         )
         if not partners:
             return DeliveryPartnerListResponse(
@@ -719,13 +763,17 @@ def list_delivery_partners(
 )
 def create_delivery_partner(
     data: DeliveryPartnerCreate,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to assign this delivery partner to"),
     user: User = Depends(require_permission("delivery:create")),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         partner = DeliveryService(db).create_partner(
             tenant_id=user.tenant_id,
             data=data,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryPartnerResponse(
             success=True,
@@ -751,6 +799,7 @@ def get_delivery_partner(
         gt=0,
         description="Delivery partner ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("delivery:read")),
     db: Session = Depends(get_db),
 ):
@@ -758,6 +807,8 @@ def get_delivery_partner(
         partner = DeliveryService(db).get_partner(
             tenant_id=user.tenant_id,
             partner_id=partner_id,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryPartnerResponse(
             success=True,
@@ -782,14 +833,18 @@ def update_delivery_partner(
         gt=0,
         description="Delivery partner ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("delivery:update")),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         partner = DeliveryService(db).update_partner(
             tenant_id=user.tenant_id,
             partner_id=partner_id,
             data=data,
+            store_id=store_id,
+            user=user,
         )
         return SingleDeliveryPartnerResponse(
             success=True,
@@ -813,13 +868,17 @@ def delete_delivery_partner(
         gt=0,
         description="Delivery partner ID must be a positive integer",
     ),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("delivery:delete")),
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         DeliveryService(db).delete_partner(
             tenant_id=user.tenant_id,
             partner_id=partner_id,
+            store_id=store_id,
+            user=user,
         )
         return DeliveryMessageResponse(
             success=True,
@@ -842,6 +901,7 @@ async def upload_serviceability(
     db: Session = Depends(get_db),
 ):
     try:
+        _require_tenant_wide_delivery_admin(db, user)
         if not file or not file.filename:
             raise AppException("File must be provided", status_code=422)
         contents = await file.read()

@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.security import enforce_single_store_access, resolve_effective_store_id
+from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.order import Order
 from app.models.store import Store
 from app.models.payment import (
@@ -654,7 +654,7 @@ class PaymentService:
 
         return result
 
-    def list_payment_splits(self, transaction_id=None, user=None):
+    def list_payment_splits(self, transaction_id=None, store_id=None, user=None):
         if transaction_id is not None:
             payment = (
                 self.db.query(Payment)
@@ -685,10 +685,12 @@ class PaymentService:
             resolve_effective_store_id(
                 self.db,
                 user,
+                store_id,
                 cross_store_msg="Access denied: cannot view payment splits for another store",
+                not_found_msg="Store not found",
             )
             if user is not None
-            else None
+            else store_id
         )
         if effective_store_id is not None:
             return (
@@ -735,7 +737,24 @@ class PaymentService:
     def create_settlement(
         self,
         data: SettlementCreate,
+        user=None,
+        store_id: int | None = None,
     ):
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = (
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create settlement for another store",
+            )
+            if user is not None
+            else requested_store_id
+        )
+
         gateway = get_gateway(
             self.db,
             self.tenant_id,
@@ -747,6 +766,13 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment gateway not found",
             )
+        if effective_store_id is not None and gateway.store_id is not None and gateway.store_id != effective_store_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Payment gateway not found",
+            )
+        if effective_store_id is None and gateway.store_id is not None:
+            effective_store_id = gateway.store_id
 
         existing = (
             self.db.query(Settlement)
@@ -771,6 +797,7 @@ class PaymentService:
 
         settlement = Settlement(
             tenant_id=self.tenant_id,
+            store_id=effective_store_id,
             gateway_id=data.gateway_id,
             settlement_date=data.settlement_date,
             total_amount=data.total_amount,
@@ -806,13 +833,27 @@ class PaymentService:
         date_to: date | None = None,
         page: int = 1,
         page_size: int = 50,
+        store_id: int | None = None,
+        user=None,
     ):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view settlements for another store",
+            )
+            if user is not None
+            else store_id
+        )
         query = (
             self.db.query(Settlement)
             .filter(
                 Settlement.tenant_id == self.tenant_id,
             )
         )
+        if effective_store_id is not None:
+            query = query.filter(Settlement.store_id == effective_store_id)
         if gateway_id is not None:
             query = query.filter(Settlement.gateway_id == gateway_id)
         if status is not None:
@@ -834,7 +875,17 @@ class PaymentService:
             .all()
         )
 
-    def get_settlement(self, settlement_id):
+    def get_settlement(self, settlement_id, store_id: int | None = None, user=None):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view settlement for another store",
+            )
+            if user is not None
+            else store_id
+        )
         result = (
             self.db.query(Settlement)
             .filter(
@@ -850,11 +901,28 @@ class PaymentService:
                 detail="Settlement not found",
             )
 
+        if effective_store_id is not None and result.store_id is not None and result.store_id != effective_store_id:
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    result.store_id,
+                    active_store_id=store_id,
+                    cross_store_msg="Access denied: settlement belongs to another store",
+                    not_found_msg="Settlement not found",
+                )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Settlement not found",
+                )
+
         return result
 
     def create_webhook_log(
         self,
         data: PaymentWebhookLogCreate,
+        user=None,
     ):
         payment = get_payment_by_transaction_id(
             self.db,
@@ -867,6 +935,7 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment transaction not found",
             )
+        self._enforce_payment_store(user, payment, not_found_msg="Payment transaction not found")
 
         existing = (
             self.db.query(PaymentWebhookLog)
@@ -922,18 +991,45 @@ class PaymentService:
 
     def list_webhook_logs(
         self,
+        store_id: int | None = None,
         status: str | None = None,
         event_type: str | None = None,
         transaction_id: str | None = None,
         page: int = 1,
         page_size: int = 50,
+        user=None,
     ):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view webhooks of another store",
+                not_found_msg="Store not found",
+            )
+            if user is not None
+            else store_id
+        )
         query = (
             self.db.query(PaymentWebhookLog)
             .filter(
                 PaymentWebhookLog.tenant_id == self.tenant_id,
             )
         )
+        if effective_store_id is not None:
+            query = (
+                query.join(
+                    Payment,
+                    (Payment.tenant_id == self.tenant_id)
+                    & (Payment.transaction_id == PaymentWebhookLog.transaction_id),
+                )
+                .join(
+                    Order,
+                    (Order.id == Payment.order_id)
+                    & (Order.tenant_id == self.tenant_id),
+                )
+                .filter(Order.store_id == effective_store_id)
+            )
         if status is not None:
             query = query.filter(PaymentWebhookLog.status == status)
         if event_type is not None:
@@ -953,7 +1049,7 @@ class PaymentService:
             .all()
         )
 
-    def get_webhook_log(self, log_id):
+    def get_webhook_log(self, log_id, user=None):
         result = (
             self.db.query(PaymentWebhookLog)
             .filter(
@@ -968,12 +1064,20 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Webhook log not found",
             )
+        if user is not None:
+            payment = get_payment_by_transaction_id(
+                self.db,
+                self.tenant_id,
+                result.transaction_id,
+            )
+            self._enforce_payment_store(user, payment, not_found_msg="Webhook log not found")
 
         return result
 
     def webhook_handler(
         self,
         data: PaymentWebhookRequest,
+        user=None,
     ):
         payment = get_payment_by_transaction_id(
             self.db,
@@ -986,6 +1090,7 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment transaction not found",
             )
+        self._enforce_payment_store(user, payment, not_found_msg="Payment transaction not found")
 
         existing = (
             self.db.query(PaymentWebhookLog)
@@ -1046,7 +1151,24 @@ class PaymentService:
     def create_gateway(
         self,
         data: PaymentGatewayCreate,
+        user=None,
+        store_id: int | None = None,
     ):
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = (
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create payment gateway for another store",
+            )
+            if user is not None
+            else requested_store_id
+        )
+
         existing_name = (
             self.db.query(PaymentGateway)
             .filter(
@@ -1082,6 +1204,7 @@ class PaymentService:
                 self.db,
                 self.tenant_id,
                 data,
+                store_id=effective_store_id,
             )
         except IntegrityError:
             self.db.rollback()
@@ -1090,13 +1213,34 @@ class PaymentService:
                 detail="Payment gateway could not be created",
             )
 
-    def list_gateways(self):
+    def list_gateways(self, store_id: int | None = None, user=None):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payment gateways for another store",
+            )
+            if user is not None
+            else store_id
+        )
         return list_gateways(
             self.db,
             self.tenant_id,
+            store_id=effective_store_id,
         )
 
-    def get_gateway(self, gateway_id):
+    def get_gateway(self, gateway_id, store_id: int | None = None, user=None):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payment gateway for another store",
+            )
+            if user is not None
+            else store_id
+        )
         result = get_gateway(
             self.db,
             self.tenant_id,
@@ -1109,23 +1253,41 @@ class PaymentService:
                 detail="Payment gateway not found",
             )
 
+        if effective_store_id is not None and result.store_id is not None and result.store_id != effective_store_id:
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    result.store_id,
+                    active_store_id=store_id,
+                    cross_store_msg="Access denied: payment gateway belongs to another store",
+                    not_found_msg="Payment gateway not found",
+                )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment gateway not found",
+                )
+
         return result
 
     def update_gateway(
         self,
         gateway_id,
         data: PaymentGatewayUpdate,
+        user=None,
+        store_id: int | None = None,
     ):
-        gateway = get_gateway(
-            self.db,
-            self.tenant_id,
-            gateway_id,
-        )
+        gateway = self.get_gateway(gateway_id, store_id=store_id, user=user)
 
-        if gateway is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Payment gateway not found",
+        if getattr(data, "store_id", None) is not None and user is not None:
+            data.store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id,
+                allow_tenant_default=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot move payment gateway to another store",
             )
 
         if data.gateway_name is not None:
@@ -1184,13 +1346,8 @@ class PaymentService:
 
         return result
 
-    def delete_gateway(self, gateway_id):
-        gateway = get_gateway(
-            self.db,
-            self.tenant_id,
-            gateway_id,
-        )
-
+    def delete_gateway(self, gateway_id, user=None, store_id: int | None = None):
+        gateway = self.get_gateway(gateway_id, store_id=store_id, user=user)
         if gateway is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

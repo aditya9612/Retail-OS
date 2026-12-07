@@ -12,12 +12,22 @@ from app.utils.pagination import paginate_query
 
 
 def _store_customer_ids_subquery(db: Session, tenant_id: int, store_id: int):
-    return (
+    order_subq = (
         db.query(Order.customer_id)
         .filter(
             Order.tenant_id == tenant_id,
             Order.store_id == store_id,
             Order.customer_id.isnot(None),
+        )
+    )
+    return (
+        db.query(Customer.id)
+        .filter(
+            Customer.tenant_id == tenant_id,
+            or_(
+                Customer.store_id == store_id,
+                Customer.id.in_(order_subq),
+            ),
         )
     )
 

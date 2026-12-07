@@ -66,12 +66,16 @@ class DeliveryRepository:
         if date_to is not None:
             query = query.filter(Delivery.created_at <= date_to)
 
-        if store_id is not None:
-            query = query.join(Delivery.order).filter(Order.store_id == store_id)
+        needs_order_join = store_id is not None or bool(search and search.strip())
+        if needs_order_join:
+            if store_id is not None:
+                query = query.join(Delivery.order).filter(Order.store_id == store_id)
+            else:
+                query = query.outerjoin(Delivery.order)
 
         if search and search.strip():
             term = f"%{search.strip().lower()}%"
-            query = query.outerjoin(Delivery.order).filter(
+            query = query.filter(
                 (func.lower(Delivery.tracking_number).like(term))
                 | (func.lower(Delivery.delivery_person).like(term))
                 | (func.lower(Order.order_number).like(term))
@@ -302,10 +306,13 @@ class DeliveryRepository:
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
     ) -> list[DeliveryMethod]:
         query = self.db.query(DeliveryMethod).filter(
             DeliveryMethod.tenant_id == tenant_id,
         )
+        if store_id is not None:
+            query = query.filter(DeliveryMethod.store_id == store_id)
         if is_active is not None:
             query = query.filter(DeliveryMethod.is_active == is_active)
         return query.order_by(DeliveryMethod.created_at.desc(), DeliveryMethod.id.desc()).all()
@@ -366,10 +373,13 @@ class DeliveryRepository:
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
     ) -> list[DeliveryZone]:
         query = self.db.query(DeliveryZone).filter(
             DeliveryZone.tenant_id == tenant_id,
         )
+        if store_id is not None:
+            query = query.filter(DeliveryZone.store_id == store_id)
         if is_active is not None:
             query = query.filter(DeliveryZone.is_active == is_active)
         return query.order_by(DeliveryZone.created_at.desc(), DeliveryZone.id.desc()).all()
@@ -430,10 +440,13 @@ class DeliveryRepository:
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
     ) -> list[DeliveryPartner]:
         query = self.db.query(DeliveryPartner).filter(
             DeliveryPartner.tenant_id == tenant_id,
         )
+        if store_id is not None:
+            query = query.filter(DeliveryPartner.store_id == store_id)
         if is_active is not None:
             query = query.filter(DeliveryPartner.is_active == is_active)
         return query.order_by(DeliveryPartner.id.asc()).all()

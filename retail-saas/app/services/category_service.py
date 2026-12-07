@@ -23,8 +23,6 @@ from app.schemas.category import (
     CategoryCreate,
     CategoryTemplateType,
     CategoryUpdate,
-    SubcategoryCreate,
-    SubcategoryUpdate,
 )
 from app.services.excel_export_service import ExcelExportService
 from app.utils.pagination import compute_total_pages
@@ -191,104 +189,6 @@ class CategoryService:
         counts = self.repository.get_counts(tenant_id=tenant_id)
         return items, total, counts
 
-    def _get_subcategory_or_404(self, tenant_id: int, subcategory_id: int) -> Category:
-        category = self.repository.get_by_id(tenant_id=tenant_id, category_id=subcategory_id)
-        if not category or category.parent_id is None:
-            raise NotFoundException("Subcategory not found")
-        return category
-
-    def create_subcategory(
-        self,
-        tenant_id: int,
-        data: SubcategoryCreate,
-    ) -> Category:
-        subcategory = self.create_category(tenant_id=tenant_id, data=data)
-        return self._enrich_category_items(tenant_id=tenant_id, items=[subcategory])[0]
-
-    def list_subcategories(
-        self,
-        tenant_id: int,
-        search: Optional[str] = None,
-        is_active: Optional[bool] = None,
-        parent_id: Optional[int] = None,
-        sort_by: Optional[str] = None,
-        store_id: Optional[int] = None,
-        in_store_only: bool = False,
-        page: Optional[int] = None,
-        page_size: Optional[int] = None,
-    ) -> tuple[list[Category], int, dict[str, int]]:
-        items, total, _ = self.list_categories(
-            tenant_id=tenant_id,
-            search=search,
-            is_active=is_active,
-            root_only=False,
-            subcategories_only=True,
-            parent_id=parent_id,
-            sort_by=sort_by,
-            store_id=store_id,
-            in_store_only=in_store_only,
-            page=page,
-            page_size=page_size,
-        )
-        counts = self.repository.get_counts(tenant_id=tenant_id, subcategories_only=True)
-        return items, total, counts
-
-    def get_subcategory(
-        self,
-        tenant_id: int,
-        subcategory_id: int,
-        *,
-        store_id: Optional[int] = None,
-        in_store_only: bool = False,
-    ) -> Category:
-        subcategory = self._get_subcategory_or_404(tenant_id, subcategory_id)
-        return self._enrich_category_items(
-            tenant_id=tenant_id,
-            items=[subcategory],
-            store_id=store_id,
-            in_store_only=in_store_only,
-        )[0]
-
-    def update_subcategory(
-        self,
-        tenant_id: int,
-        subcategory_id: int,
-        data: SubcategoryUpdate,
-    ) -> Category:
-        self._get_subcategory_or_404(tenant_id, subcategory_id)
-        updated = self.update_category(tenant_id=tenant_id, category_id=subcategory_id, data=data)
-        return self._enrich_category_items(tenant_id=tenant_id, items=[updated])[0]
-
-    def set_subcategory_active(
-        self,
-        tenant_id: int,
-        subcategory_id: int,
-        is_active: bool,
-        *,
-        cascade: bool = False,
-    ) -> Category:
-        self._get_subcategory_or_404(tenant_id, subcategory_id)
-        updated = self.set_category_active(
-            tenant_id=tenant_id,
-            category_id=subcategory_id,
-            is_active=is_active,
-            cascade=cascade,
-        )
-        return self._enrich_category_items(tenant_id=tenant_id, items=[updated])[0]
-
-    def delete_subcategory(
-        self,
-        tenant_id: int,
-        subcategory_id: int,
-        reassign_to_category_id: Optional[int] = None,
-    ) -> dict:
-        self._get_subcategory_or_404(tenant_id, subcategory_id)
-        return self.delete_category(
-            tenant_id=tenant_id,
-            category_id=subcategory_id,
-            reassign_to_category_id=reassign_to_category_id,
-        )
-
     def get_category(
         self,
         tenant_id: int,
@@ -376,7 +276,7 @@ class CategoryService:
                 raise ConflictException(f"Category with name '{data.name.strip()}' already exists")
 
         try:
-            return self.repository.update(
+            updated = self.repository.update(
                 category=category,
                 name=data.name,
                 description=data.description,
@@ -385,6 +285,7 @@ class CategoryService:
                 update_parent_id=update_parent_id,
                 update_description=update_description,
             )
+            return self._enrich_category_items(tenant_id=tenant_id, items=[updated])[0]
         except IntegrityError:
             self.db.rollback()
             raise ConflictException("Category update conflict")
@@ -414,6 +315,8 @@ class CategoryService:
             )
             if not target_cat:
                 raise NotFoundException("Target reassignment category not found")
+            if not target_cat.is_active:
+                raise ConflictException("Cannot reassign products to an inactive category")
 
         # Check for child subcategories before mutating products
         child_count = (
@@ -618,7 +521,7 @@ class CategoryService:
         in_store_only: bool = False,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
-    ) -> tuple[list[Category], int]:
+    ) -> tuple[list[Category], int, dict[str, int]]:
         parent = self.repository.get_by_id(tenant_id=tenant_id, category_id=category_id)
         if not parent:
             raise NotFoundException("Category not found")
@@ -640,7 +543,48 @@ class CategoryService:
             in_store_only=in_store_only,
             fixed_parent_name=parent.name,
         )
-        return subcats, total
+        counts = self.repository.get_counts(tenant_id=tenant_id, parent_id=category_id)
+        return subcats, total, counts
+
+    def get_category_summary(
+        self,
+        tenant_id: int,
+        *,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
+    ) -> dict:
+        counts = self.repository.get_counts(tenant_id=tenant_id)
+        all_cats = self.repository.get_all(tenant_id=tenant_id, sort_by="name_asc")
+        self._enrich_category_items(
+            tenant_id=tenant_id,
+            items=all_cats,
+            store_id=store_id,
+            in_store_only=in_store_only,
+        )
+        empty_count = sum(1 for c in all_cats if c.product_count == 0)
+        categorized_products = sum(c.product_count for c in all_cats)
+        sorted_top = sorted(
+            all_cats,
+            key=lambda c: (-c.product_count, (c.name or "").lower()),
+        )[:5]
+        top_categories = [
+            {
+                "id": c.id,
+                "name": c.name,
+                "parent_id": c.parent_id,
+                "parent_name": c.parent_name,
+                "is_active": c.is_active,
+                "product_count": c.product_count,
+                "subcategory_count": c.subcategory_count,
+            }
+            for c in sorted_top
+        ]
+        return {
+            **counts,
+            "empty_categories_count": empty_count,
+            "categorized_products_count": categorized_products,
+            "top_categories": top_categories,
+        }
 
     def get_category_products(
         self,
@@ -763,9 +707,11 @@ class CategoryService:
             ids = self.repository.get_descendant_category_ids(tenant_id, category_id)
             self.repository.set_active_status_bulk(tenant_id, ids, is_active)
             self.db.refresh(category)
-            return category
+            updated = category
+        else:
+            updated = self.repository.set_active_status(category, is_active)
 
-        return self.repository.set_active_status(category, is_active)
+        return self._enrich_category_items(tenant_id=tenant_id, items=[updated])[0]
 
     def get_default_templates(
         self,

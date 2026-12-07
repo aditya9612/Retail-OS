@@ -1446,6 +1446,7 @@ class ProductUpdate(BaseModel):
 class ProductResponse(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     sku: str
     barcode: Optional[str] = None

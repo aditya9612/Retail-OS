@@ -388,12 +388,11 @@ class InventoryService:
         previous_stock = from_inventory.quantity
         from_inventory.quantity -= data.quantity
         new_stock = from_inventory.quantity
+        dest_previous_stock = to_inventory.quantity
         to_inventory.quantity += data.quantity
 
         if from_inventory.expiry_date and not to_inventory.expiry_date:
             to_inventory.expiry_date = from_inventory.expiry_date
-        if from_inventory.batch_id and not to_inventory.batch_id:
-            to_inventory.batch_id = from_inventory.batch_id
 
         ref_id, ref_str = self._generate_movement_reference(tenant_id, "TR")
 
@@ -412,9 +411,24 @@ class InventoryService:
             to_store_id=data.to_store_id,
             notes=data.notes,
         )
+        dest_movement = StockMovement(
+            tenant_id=tenant_id,
+            store_id=data.to_store_id,
+            product_id=data.product_id,
+            movement_type=StockMovementType.TRANSFER.value,
+            quantity=data.quantity,
+            previous_stock=dest_previous_stock,
+            new_stock=to_inventory.quantity,
+            reference_id=ref_id,
+            reference_type=ref_str,
+            from_store_id=data.from_store_id,
+            to_store_id=data.to_store_id,
+            notes=data.notes,
+        )
 
         try:
             self.db.add(movement)
+            self.db.add(dest_movement)
             self.db.commit()
             self.db.refresh(movement)
         except Exception:

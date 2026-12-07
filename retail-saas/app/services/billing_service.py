@@ -570,7 +570,19 @@ class BillingService:
                 pass
 
         effective_shift_id = getattr(data, "shift_id", None)
-        if not effective_shift_id and user:
+        if effective_shift_id is not None:
+            from app.models.pos_shift import POSShift
+            shift_obj = (
+                self.db.query(POSShift)
+                .filter(
+                    POSShift.id == effective_shift_id,
+                    POSShift.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if not shift_obj or (data.store_id is not None and shift_obj.store_id != data.store_id):
+                raise NotFoundException("POS shift not found for this store")
+        elif user:
             try:
                 from app.models.pos_shift import POSShift
                 active_shift = (
@@ -2543,6 +2555,7 @@ class BillingService:
 
             return {
                 "return_id": canonical_return.id,
+                "store_id": store_id,
                 "invoice_id": invoice_id,
                 "product_id": product_id,
                 "return_quantity": return_quantity,
@@ -3033,7 +3046,7 @@ class BillingService:
             query = query.filter(
                 Refund.invoice_id == invoice_id
             )
-        elif not system_context:
+        if not system_context:
             effective_store_id = resolve_effective_store_id(
                 self.db,
                 user,
@@ -3797,7 +3810,7 @@ class BillingService:
             query = query.filter(
                 CreditNote.invoice_id == invoice_id
             )
-        elif not system_context:
+        if not system_context:
             effective_store_id = resolve_effective_store_id(
                 self.db,
                 user,
@@ -4085,6 +4098,12 @@ class BillingService:
                     f"Order {order_id} does not match Invoice {invoice_id}",
                     status_code=422,
                 )
+
+        if cn_invoice and cn_invoice.store_id is not None:
+            if target_invoice is not None and target_invoice.store_id is not None and target_invoice.store_id != cn_invoice.store_id:
+                raise AppException("Cannot redeem credit note from a different store", status_code=409)
+            if target_order is not None and target_order.store_id is not None and target_order.store_id != cn_invoice.store_id:
+                raise AppException("Cannot redeem credit note against an order from a different store", status_code=409)
 
         cn_customer_id = cn.customer_id or (cn_invoice.order.customer_id if cn_invoice.order else None)
         target_customer_id = None

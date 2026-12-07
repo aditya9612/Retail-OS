@@ -1257,6 +1257,7 @@ class OrderService:
                                 .filter(
                                     ProductBatch.id == alloc.batch_id,
                                     ProductBatch.tenant_id == tenant_id,
+                                    ProductBatch.store_id == order.store_id,
                                 )
                                 .first()
                             )
@@ -1365,19 +1366,7 @@ class OrderService:
             )
 
         if current_status == OrderStatus.DRAFT.value and status == OrderStatus.CONFIRMED.value:
-            if order.coupon_code and order.discount_amount == Decimal("0.00"):
-                coupon = self._validate_coupon(
-                    tenant_id=tenant_id,
-                    coupon_code=order.coupon_code,
-                    order_amount=order.subtotal,
-                )
-                coupon_discount = self._calculate_coupon_discount(
-                    coupon,
-                    order.subtotal,
-                )
-                order.discount_amount = coupon_discount
-                self._recalculate_order(order)
-                coupon.used_count += 1
+            return self.confirm_order(tenant_id, order_id, user=user)
 
         order.status = status
 
@@ -1734,6 +1723,7 @@ class OrderService:
                         .filter(
                             POSShift.tenant_id == tenant_id,
                             POSShift.cashier_id == user_id,
+                            POSShift.store_id == data.store_id,
                             POSShift.status == "open",
                         )
                         .first()

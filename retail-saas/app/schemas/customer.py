@@ -1067,6 +1067,12 @@ class CustomerBase(BaseModel):
 
 class CustomerCreate(CustomerBase):
 
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to bind customer to a specific branch",
+    )
+
     credit_limit: Decimal = Field(
         default=Decimal("0.00"),
         ge=Decimal("0.00"),
@@ -1221,6 +1227,12 @@ class CustomerCreate(CustomerBase):
 
 
 class CustomerUpdate(BaseModel):
+
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to assign/reassign customer to a branch",
+    )
 
     name: Optional[str] = Field(
         default=None,
@@ -1551,6 +1563,7 @@ class CustomerResponse(BaseModel):
 
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     email: Optional[str] = None
     phone: str

@@ -373,6 +373,15 @@ class StorefrontService:
         page: int = 1,
         page_size: int = 50,
     ) -> StorefrontProductListResponse:
+        if store_id is not None:
+            valid_store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                .first()
+            )
+            if not valid_store:
+                raise NotFoundException(f"Store #{store_id} not found or inactive")
+
         query = self.db.query(Product).filter(
             Product.tenant_id == tenant_id,
             Product.is_active.is_(True),
@@ -478,6 +487,15 @@ class StorefrontService:
         product_id: int,
         store_id: Optional[int] = None,
     ) -> StorefrontProductDetailResponse:
+        if store_id is not None:
+            valid_store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                .first()
+            )
+            if not valid_store:
+                raise NotFoundException(f"Store #{store_id} not found or inactive")
+
         product = (
             self.db.query(Product)
             .filter(
@@ -675,15 +693,17 @@ class StorefrontService:
         if not cart.items:
             raise AppException("Your cart is empty. Please add items before checkout.")
 
-        # Find store for this tenant (specified in payload, or main store, or first active store)
+        # Find store for this tenant (reject invalid explicit store_id instead of silent main-store fallback)
         store = None
-        if getattr(payload, "store_id", None):
+        if getattr(payload, "store_id", None) is not None:
             store = (
                 self.db.query(Store)
                 .filter(Store.id == payload.store_id, Store.tenant_id == tenant_id, Store.is_active.is_(True))
                 .first()
             )
-        if not store:
+            if not store:
+                raise NotFoundException(f"Store outlet #{payload.store_id} not found or inactive")
+        else:
             store = (
                 self.db.query(Store)
                 .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
@@ -1176,7 +1196,7 @@ class StorefrontService:
 
         from app.models.customer import CustomerWallet
         wallet = self.db.query(CustomerWallet).filter(CustomerWallet.customer_id == customer.id).first()
-        wallet_balance = wallet.balance if wallet else Decimal("0.00")
+        wallet_balance = getattr(wallet, "current_balance", Decimal("0.00")) if wallet else Decimal("0.00")
 
         return StorefrontCustomerProfileResponse(
             customer_id=customer.id,

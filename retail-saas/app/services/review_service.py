@@ -234,9 +234,7 @@ class ReviewService:
         tenant_id: int,
         current_user: Optional[User] = None,
     ) -> Review:
-        if current_user is not None and (
-            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
-        ):
+        if current_user is not None:
             data.store_id = resolve_authorized_store_id(
                 self.db,
                 current_user,
@@ -341,9 +339,7 @@ class ReviewService:
                 detail="Review not found",
             )
 
-        if current_user is not None and (
-            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
-        ):
+        if current_user is not None:
             enforce_single_store_access(
                 self.db,
                 current_user,
@@ -370,9 +366,7 @@ class ReviewService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Rating must be between 1 and 5",
             )
-        if current_user is not None and (
-            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
-        ):
+        if current_user is not None:
             store_id = resolve_effective_store_id(
                 self.db,
                 current_user,
@@ -429,9 +423,7 @@ class ReviewService:
         cross_store_msg: str,
     ) -> Optional[int]:
         effective_store_id = store_id
-        if current_user is not None and (
-            current_user.store_id is not None or is_tenant_wide_authorized(current_user, self.db)
-        ):
+        if current_user is not None:
             effective_store_id = resolve_effective_store_id(
                 self.db,
                 current_user,

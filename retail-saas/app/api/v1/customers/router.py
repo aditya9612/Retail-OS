@@ -183,10 +183,16 @@ def customer_stats(
 @router.post("", response_model=CustomerResponse, status_code=201)
 def create_customer(
     data: CustomerCreate,
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID to assign this customer to"),
     user: User = Depends(require_permission("customers:create")),
     db: Session = Depends(get_db),
 ):
-    return CustomerService(db).create_customer(user.tenant_id, data)
+    return CustomerService(db).create_customer(
+        user.tenant_id,
+        data,
+        user=user,
+        store_id=store_id,
+    )
 
 
 @router.get(
@@ -597,11 +603,17 @@ def get_customer(
 def update_customer(
     customer_id: int = Path(..., gt=0),
     data: CustomerUpdate = ...,
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:update")),
     db: Session = Depends(get_db),
 ):
-    CustomerService(db).get_customer(user.tenant_id, customer_id, user=user)
-    return CustomerService(db).update_customer(user.tenant_id, customer_id, data)
+    return CustomerService(db).update_customer(
+        user.tenant_id,
+        customer_id,
+        data,
+        user=user,
+        store_id=store_id,
+    )
 
 
 @router.delete(
@@ -610,10 +622,16 @@ def update_customer(
 )
 def delete_customer(
     customer_id: int = Path(..., gt=0),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("customers:delete")),
     db: Session = Depends(get_db),
 ):
-    return CustomerService(db).delete_customer(user.tenant_id, customer_id, user=user)
+    return CustomerService(db).delete_customer(
+        user.tenant_id,
+        customer_id,
+        user=user,
+        store_id=store_id,
+    )
 
 
 @router.get(

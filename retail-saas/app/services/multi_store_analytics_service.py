@@ -60,8 +60,19 @@ class MultiStoreAnalyticsService:
         )
         tenant_store_map = {s.id: s for s in all_tenant_stores}
 
-        # Store-assigned manager / staff restriction
-        if user.store_id is not None and not is_tenant_wide_authorized(user, self.db):
+        # Store-assigned manager / staff restriction (including unassigned non-admin staff)
+        if not is_tenant_wide_authorized(user, self.db):
+            if user.store_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: user has no assigned store",
+                )
+            ctx_store_id = get_request_store_id_ctx()
+            if ctx_store_id is not None and ctx_store_id != user.store_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: store-assigned users cannot view comparison across other stores",
+                )
             if store_ids is not None:
                 if any(sid != user.store_id for sid in store_ids):
                     raise HTTPException(
@@ -86,13 +97,19 @@ class MultiStoreAnalyticsService:
         if effective_store_ids is not None:
             if not effective_store_ids:
                 return []
-            for sid in effective_store_ids:
+            deduped_ids = list(dict.fromkeys(effective_store_ids))
+            for sid in deduped_ids:
+                if sid <= 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="store_ids must contain positive integers",
+                    )
                 if sid not in tenant_store_map:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Store not found: {sid}",
                     )
-            return [tenant_store_map[sid] for sid in effective_store_ids]
+            return [tenant_store_map[sid] for sid in deduped_ids]
 
         # Default to all active stores
         return [s for s in all_tenant_stores if s.is_active is True]

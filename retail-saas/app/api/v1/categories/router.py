@@ -26,13 +26,14 @@ from app.schemas.category import (
     CategorySeedResponse,
     CategorySortBy,
     CategorySubcategoryListResponse,
+    CategorySummaryResponse,
     CategoryTemplateListResponse,
     CategoryTemplateType,
     CategoryTreeResponse,
     CategoryUpdate,
 )
 from app.services.category_service import CategoryService
-from app.utils.pagination import compute_total_pages, resolve_optional_pagination
+from app.utils.pagination import resolve_optional_pagination
 
 
 router = APIRouter(prefix="/categories", tags=["categories"])
@@ -120,6 +121,39 @@ def list_categories(
         "categories": root_categories,
         "subcategories": subcategories,
         "data": categories,
+    }
+
+
+@router.get(
+    "/summary",
+    response_model=CategorySummaryResponse,
+    summary="Get Category Summary",
+    description="Returns catalog KPIs including category/subcategory breakdown, active/inactive counts, empty categories, and top categories by product count.",
+)
+def get_category_summary(
+    store_id: Optional[int] = Query(None, gt=0, description="Scope product counts to a store ID"),
+    in_store_only: bool = Query(
+        False,
+        description="When true with a selected store, count only products stocked in that store",
+    ),
+    user: User = Depends(require_permission("categories:read")),
+    db: Session = Depends(get_db),
+):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view category summary for another store",
+    )
+    data = CategoryService(db).get_category_summary(
+        tenant_id=user.tenant_id,
+        store_id=effective_store_id,
+        in_store_only=in_store_only,
+    )
+    return {
+        "success": True,
+        "message": "Category summary retrieved successfully",
+        "data": data,
     }
 
 
@@ -439,7 +473,7 @@ def get_subcategories(
         store_id,
         cross_store_msg="Access denied: cannot view subcategories for another store",
     )
-    subcats, total = CategoryService(db).get_subcategories(
+    subcats, total, counts = CategoryService(db).get_subcategories(
         tenant_id=user.tenant_id,
         category_id=category_id,
         search=search,
@@ -450,14 +484,7 @@ def get_subcategories(
         page=page,
         page_size=page_size,
     )
-    if page is not None or page_size is not None:
-        eff_page: Optional[int] = page if page is not None else 1
-        eff_size: Optional[int] = page_size if page_size is not None else 20
-        total_pages: Optional[int] = compute_total_pages(total, eff_size)
-    else:
-        eff_page = None
-        eff_size = None
-        total_pages = None
+    eff_page, eff_size, total_pages = resolve_optional_pagination(total, page, page_size)
 
     return {
         "success": True,
@@ -470,6 +497,7 @@ def get_subcategories(
         "page": eff_page,
         "page_size": eff_size,
         "total_pages": total_pages,
+        "counts": counts,
         "data": subcats,
     }
 
@@ -536,7 +564,7 @@ def get_category_products(
 
 @router.put(
     "/{category_id}",
-    response_model=CategoryResponse,
+    response_model=CategoryDetailResponse,
     summary="Update Category",
     description="Updates a category's name, description, parent hierarchy, or active status.",
 )
@@ -559,7 +587,7 @@ def update_category(
 
 @router.patch(
     "/{category_id}/activate",
-    response_model=CategoryResponse,
+    response_model=CategoryDetailResponse,
     summary="Activate Category",
     description="Marks a category active (optionally cascading to all child subcategories when cascade=true).",
 )
@@ -586,7 +614,7 @@ def activate_category(
 
 @router.patch(
     "/{category_id}/deactivate",
-    response_model=CategoryResponse,
+    response_model=CategoryDetailResponse,
     summary="Deactivate Category",
     description="Marks a category inactive (optionally cascading to all child subcategories when cascade=true).",
 )

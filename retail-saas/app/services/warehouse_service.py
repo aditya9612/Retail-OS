@@ -584,16 +584,25 @@ class WarehouseService:
 
         from app.models.store_transfer import StoreTransfer
 
-        transfers = (
-            self.db.query(StoreTransfer)
-            .filter(
-                (StoreTransfer.source_store_id == warehouse.store_id)
-                | (StoreTransfer.destination_store_id == warehouse.store_id)
+        tenant_store_ids = [
+            row[0]
+            for row in self.db.query(Store.id).filter(Store.tenant_id == tenant_id).all()
+        ]
+        if not tenant_store_ids:
+            transfers = []
+        else:
+            transfers = (
+                self.db.query(StoreTransfer)
+                .filter(
+                    StoreTransfer.source_store_id.in_(tenant_store_ids),
+                    StoreTransfer.destination_store_id.in_(tenant_store_ids),
+                    (StoreTransfer.source_store_id == warehouse.store_id)
+                    | (StoreTransfer.destination_store_id == warehouse.store_id),
+                )
+                .order_by(StoreTransfer.created_at.desc())
+                .limit(limit)
+                .all()
             )
-            .order_by(StoreTransfer.created_at.desc())
-            .limit(limit)
-            .all()
-        )
 
         transfer_items = []
         for t in transfers:

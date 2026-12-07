@@ -4,7 +4,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -82,7 +82,7 @@ class SmartKhataService:
             Customer.status == "active",
         )
         if self.store_id is not None:
-            store_cust_subq = (
+            order_cust_subq = (
                 self.db.query(Order.customer_id)
                 .filter(
                     Order.tenant_id == self.tenant_id,
@@ -90,7 +90,12 @@ class SmartKhataService:
                     Order.customer_id.isnot(None),
                 )
             )
-            cust_query = cust_query.filter(Customer.id.in_(store_cust_subq))
+            cust_query = cust_query.filter(
+                or_(
+                    Customer.store_id == self.store_id,
+                    Customer.id.in_(order_cust_subq),
+                )
+            )
 
         customers = cust_query.order_by(Customer.outstanding_balance.desc()).all()
 
@@ -167,6 +172,13 @@ class SmartKhataService:
     def _ensure_customer_in_store_scope(self, customer_id: int) -> None:
         if self.store_id is None:
             return
+        customer = (
+            self.db.query(Customer)
+            .filter(Customer.id == customer_id, Customer.tenant_id == self.tenant_id)
+            .first()
+        )
+        if customer and customer.store_id == self.store_id:
+            return
         has_store_order = (
             self.db.query(Order.id)
             .filter(
@@ -178,6 +190,8 @@ class SmartKhataService:
             is not None
         )
         if not has_store_order:
+            if customer and customer.store_id is not None:
+                raise NotFoundException("Customer not found")
             has_other_order = (
                 self.db.query(Order.id)
                 .filter(
@@ -221,9 +235,10 @@ class SmartKhataService:
         res = wa_service.send_message(to=customer.phone, message=message)
 
         # Record in KhataFollowup
+        followup_store_id = self.store_id if self.store_id is not None else (store.id if store else None)
         followup = KhataFollowup(
             tenant_id=self.tenant_id,
-            store_id=self.store_id,
+            store_id=followup_store_id,
             customer_id=customer.id,
             outstanding_amount=customer.outstanding_balance,
             reminder_sent_at=datetime.utcnow(),

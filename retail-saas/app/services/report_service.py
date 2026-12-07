@@ -12,7 +12,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-from sqlalchemy import case, distinct, func
+from sqlalchemy import case, distinct, func, or_
 from sqlalchemy.orm import Session
 
 from app.services.excel_export_service import ExcelExportService
@@ -106,13 +106,23 @@ class ReportService:
         return user.tenant_id, resolved_store_id
 
     def _scoped_customer_ids_subquery(self, tenant_id: int, store_id: int):
-        """Returns distinct customer IDs that have placed an order in the given store."""
-        return (
+        """Returns distinct customer IDs assigned to the store OR having placed an order in the given store."""
+        order_subq = (
             self.db.query(Order.customer_id)
             .filter(
                 Order.tenant_id == tenant_id,
                 Order.store_id == store_id,
                 Order.customer_id.isnot(None),
+            )
+        )
+        return (
+            self.db.query(Customer.id.label("customer_id"))
+            .filter(
+                Customer.tenant_id == tenant_id,
+                or_(
+                    Customer.store_id == store_id,
+                    Customer.id.in_(order_subq),
+                ),
             )
             .distinct()
             .subquery()
@@ -990,19 +1000,41 @@ class ReportService:
         if not include_zero_sales:
             filters.append(func.coalesce(sold_subq.c.qty_sold, 0) > 0)
 
-        prod_q = (
-            self.db.query(
-                Product.id,
-                Product.name,
-                Product.sku,
-                func.coalesce(sold_subq.c.qty_sold, 0),
-                func.coalesce(sold_subq.c.rev, Decimal("0.00")),
-                func.coalesce(sold_subq.c.ord_cnt, 0),
+        if resolved_store_id is not None:
+            from app.models.inventory import Inventory
+            prod_q = (
+                self.db.query(
+                    Product.id,
+                    Product.name,
+                    Product.sku,
+                    func.coalesce(sold_subq.c.qty_sold, 0),
+                    func.coalesce(sold_subq.c.rev, Decimal("0.00")),
+                    func.coalesce(sold_subq.c.ord_cnt, 0),
+                )
+                .join(
+                    Inventory,
+                    (Inventory.product_id == Product.id)
+                    & (Inventory.tenant_id == tenant_id)
+                    & (Inventory.store_id == resolved_store_id),
+                )
+                .outerjoin(sold_subq, Product.id == sold_subq.c.product_id)
+                .filter(*filters)
+                .order_by(func.coalesce(sold_subq.c.qty_sold, 0).asc())
             )
-            .outerjoin(sold_subq, Product.id == sold_subq.c.product_id)
-            .filter(*filters)
-            .order_by(func.coalesce(sold_subq.c.qty_sold, 0).asc())
-        )
+        else:
+            prod_q = (
+                self.db.query(
+                    Product.id,
+                    Product.name,
+                    Product.sku,
+                    func.coalesce(sold_subq.c.qty_sold, 0),
+                    func.coalesce(sold_subq.c.rev, Decimal("0.00")),
+                    func.coalesce(sold_subq.c.ord_cnt, 0),
+                )
+                .outerjoin(sold_subq, Product.id == sold_subq.c.product_id)
+                .filter(*filters)
+                .order_by(func.coalesce(sold_subq.c.qty_sold, 0).asc())
+            )
 
         rows = prod_q.all()
         products = [
@@ -1284,6 +1316,7 @@ class ReportService:
             total_spend = Decimal(str(spend_val or "0.00"))
 
         return {
+            "store_id": resolved_store_id,
             "total_customers": total_customers,
             "active_customers": active_customers,
             "inactive_customers": inactive_customers,
@@ -1396,6 +1429,7 @@ class ReportService:
         )
 
         return {
+            "store_id": store_id,
             "total_customers": total_customers,
             "active_customers": active_customers,
             "repeat_customers": repeat_customers,
@@ -1504,6 +1538,7 @@ class ReportService:
         ]
 
         return {
+            "store_id": resolved_store_id,
             "average_lifetime_value": avg_ltv,
             "total_customers_counted": counted_customers,
             "total_spend": total_spend_sum.quantize(Decimal("0.01")),
@@ -1539,6 +1574,7 @@ class ReportService:
         total_categorized = sum(segment_counts.values())
 
         return {
+            "store_id": resolved_store_id,
             "segment_counts": segment_counts,
             "total_categorized": total_categorized,
         }
@@ -2358,7 +2394,9 @@ class ReportService:
             Invoice.created_at < end,
         )
         if resolved_store_id is not None:
-            inv_query = inv_query.filter(Invoice.store_id == resolved_store_id)
+            inv_query = inv_query.outerjoin(Order, Invoice.order_id == Order.id).filter(
+                or_(Invoice.store_id == resolved_store_id, Order.store_id == resolved_store_id)
+            )
         invoices = inv_query.all()
         total_sales = sum((i.total_amount for i in invoices), Decimal("0"))
         discount_total = sum((i.discount_amount for i in invoices), Decimal("0"))
@@ -2691,6 +2729,7 @@ class ReportService:
         aov = round((tot_rev / tot_orders), 2) if tot_orders > 0 else 0.0
 
         return {
+            "store_id": store_id,
             "total_customers": scoped_total_customers,
             "active_customers": active,
             "repeat_customers": repeat,
@@ -2809,6 +2848,7 @@ class ReportService:
         dead_items.sort(key=lambda x: x["stock_value"], reverse=True)
 
         return {
+            "store_id": store_id,
             "threshold_days": days,
             "total_dead_stock_items": len(dead_items),
             "total_tied_capital": round(total_tied_capital, 2),
@@ -2915,6 +2955,7 @@ class ReportService:
         overall_aov = round(tot_rev / tot_orders, 2) if tot_orders > 0 else 0.0
 
         return {
+            "store_id": store_id,
             "interval": interval,
             "total_revenue": round(tot_rev, 2),
             "total_orders": tot_orders,
@@ -2934,11 +2975,11 @@ class ReportService:
 
         excluded_statuses = ["draft", "cancelled", "canceled", "void", "deleted"]
 
-        customers = (
-            self.db.query(Customer)
-            .filter(Customer.tenant_id == tenant_id)
-            .all()
-        )
+        cust_q = self.db.query(Customer).filter(Customer.tenant_id == tenant_id)
+        if store_id is not None:
+            scoped_subq = self._scoped_customer_ids_subquery(tenant_id, store_id)
+            cust_q = cust_q.filter(Customer.id.in_(self.db.query(scoped_subq.c.customer_id)))
+        customers = cust_q.all()
         total_customers = len(customers)
 
         cust_order_q = (
@@ -3022,6 +3063,7 @@ class ReportService:
             })
 
         return {
+            "store_id": store_id,
             "total_customers": total_customers,
             "segments": segments_res,
         }
@@ -3123,6 +3165,7 @@ class ReportService:
             })
 
         return {
+            "store_id": store_id,
             "days_ahead": days_ahead,
             "historical_days_analyzed": num_days,
             "daily_average_revenue": round(daily_avg_rev, 2),

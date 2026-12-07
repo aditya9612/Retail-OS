@@ -61,8 +61,18 @@ class ProductService:
                 )
                 .scalar()
             )
-            product.available_stock = Decimal(str(stock_sum or Decimal("0.0000")))
+            qty_dec = Decimal(str(stock_sum or Decimal("0.0000")))
+            product.store_id = store_id
+            product.available_stock = qty_dec
+            min_alert = Decimal(str(getattr(product, "min_stock_alert", 5) or 5))
+            if qty_dec <= 0:
+                product.stock_status = "out_of_stock"
+            elif qty_dec <= min_alert:
+                product.stock_status = "low_stock"
+            else:
+                product.stock_status = "in_stock"
         else:
+            product.store_id = None
             product.available_stock = None
         return product
 
@@ -288,11 +298,10 @@ class ProductService:
             if not store:
                 raise NotFoundException(f"Store with ID {store_id} not found or inactive")
             effective_store_id = store.id
+        elif user_store_id is not None:
+            effective_store_id = user_store_id
         elif opening_stock is not None and opening_stock > 0:
-            if user_store_id is not None:
-                effective_store_id = user_store_id
-            else:
-                raise ConflictException("store_id is required when opening_stock is provided")
+            raise ConflictException("store_id is required when opening_stock is provided")
 
         product_data["sku"] = sku
         product_data["barcode"] = barcode
@@ -350,28 +359,36 @@ class ProductService:
             self.db.flush()
             product._variants = None
 
-        # Seed opening store stock (and batch record if applicable) atomically
-        if opening_stock is not None and opening_stock > 0 and effective_store_id is not None:
-            stock_in_kwargs: dict[str, Any] = {
-                "store_id": effective_store_id,
-                "product_id": product.id,
-                "quantity": opening_stock,
-                "notes": f"Opening stock on product creation ({product.sku})",
-            }
-            if product.batch_number:
-                stock_in_kwargs["batch_number"] = product.batch_number
-            elif product.track_batch:
-                stock_in_kwargs["batch_number"] = f"OPEN-{product.sku[:20]}"
-            if product.expiry_date and product.expiry_date > date.today():
-                stock_in_kwargs["expiry_date"] = product.expiry_date
-            if product.cost_price and product.cost_price >= Decimal("1.00"):
-                stock_in_kwargs["unit_cost"] = product.cost_price
+        # Seed opening store stock (and batch record if applicable) atomically,
+        # or create zero-stock store inventory row when scoped to a store.
+        if effective_store_id is not None:
+            if opening_stock is not None and opening_stock > 0:
+                stock_in_kwargs: dict[str, Any] = {
+                    "store_id": effective_store_id,
+                    "product_id": product.id,
+                    "quantity": opening_stock,
+                    "notes": f"Opening stock on product creation ({product.sku})",
+                }
+                if product.batch_number:
+                    stock_in_kwargs["batch_number"] = product.batch_number
+                elif product.track_batch:
+                    stock_in_kwargs["batch_number"] = f"OPEN-{product.sku[:20]}"
+                if product.expiry_date and product.expiry_date > date.today():
+                    stock_in_kwargs["expiry_date"] = product.expiry_date
+                if product.cost_price and product.cost_price >= Decimal("1.00"):
+                    stock_in_kwargs["unit_cost"] = product.cost_price
 
-            InventoryService(self.db).stock_in(
-                tenant_id=tenant_id,
-                data=StockInRequest(**stock_in_kwargs),
-                commit=False,
-            )
+                InventoryService(self.db).stock_in(
+                    tenant_id=tenant_id,
+                    data=StockInRequest(**stock_in_kwargs),
+                    commit=False,
+                )
+            else:
+                InventoryService(self.db)._get_or_create_inventory(
+                    tenant_id=tenant_id,
+                    store_id=effective_store_id,
+                    product_id=product.id,
+                )
 
         self.db.commit()
         self.db.expire(product)
@@ -865,7 +882,13 @@ class ProductService:
             )
 
         updated = self.repo.update(product)
-        return self.repo.get_by_id(product.id, tenant_id) or updated
+        refreshed = self.repo.get_by_id(product.id, tenant_id) or updated
+        eff_store_id = store_id
+        if eff_store_id is None and user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            eff_store_id = resolve_effective_store_id(self.db, user, None)
+        return self._enrich_product_metadata(refreshed, tenant_id, store_id=eff_store_id)
 
     def toggle_status(
         self,
@@ -897,7 +920,13 @@ class ProductService:
         product.is_active = not product.is_active
 
         updated = self.repo.update(product)
-        return self.repo.get_by_id(product.id, tenant_id) or updated
+        refreshed = self.repo.get_by_id(product.id, tenant_id) or updated
+        eff_store_id = store_id
+        if eff_store_id is None and user is not None:
+            from app.core.security import resolve_effective_store_id
+
+            eff_store_id = resolve_effective_store_id(self.db, user, None)
+        return self._enrich_product_metadata(refreshed, tenant_id, store_id=eff_store_id)
 
     def delete_product(
         self,
@@ -1149,7 +1178,12 @@ class ProductService:
                 product.barcode = candidate
                 self.db.commit()
                 self.db.refresh(product)
-                return product
+                eff_store_id = store_id
+                if eff_store_id is None and user is not None:
+                    from app.core.security import resolve_effective_store_id
+
+                    eff_store_id = resolve_effective_store_id(self.db, user, None)
+                return self._enrich_product_metadata(product, tenant_id, store_id=eff_store_id)
 
         raise ConflictException("Failed to generate a unique barcode. Please try again.")
 

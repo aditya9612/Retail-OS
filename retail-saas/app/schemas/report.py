@@ -218,6 +218,7 @@ class ProductProfitabilityResponse(BaseModel):
 # ============================================================================
 
 class CustomerOverviewResponse(BaseModel):
+    store_id: Optional[int] = None
     total_customers: int
     active_customers: int
     inactive_customers: int
@@ -246,6 +247,7 @@ class CustomerLifetimeValueItem(BaseModel):
 
 
 class CustomerLifetimeValueResponse(BaseModel):
+    store_id: Optional[int] = None
     average_lifetime_value: Decimal
     total_customers_counted: int = 0
     total_spend: Decimal = Decimal("0.00")
@@ -253,6 +255,7 @@ class CustomerLifetimeValueResponse(BaseModel):
 
 
 class CustomerSegmentsResponse(BaseModel):
+    store_id: Optional[int] = None
     segment_counts: Dict[str, int] = Field(default_factory=dict)
     total_categorized: int
 
@@ -285,6 +288,7 @@ class ProfitLossResponse(BaseModel):
 # ============================================================================
 
 class DailyBillingResponse(BaseModel):
+    store_id: Optional[int] = None
     date: str
     invoice_count: int
     total_sales: float
@@ -303,6 +307,7 @@ class PaymentMethodDetail(BaseModel):
 
 
 class PaymentSummaryResponse(BaseModel):
+    store_id: Optional[int] = None
     start_date: str
     end_date: str
     payment_breakdown: Dict[str, PaymentMethodDetail] = Field(default_factory=dict)
@@ -311,6 +316,7 @@ class PaymentSummaryResponse(BaseModel):
 
 class ReportTaskAsyncResponse(BaseModel):
     task_id: str
+    store_id: Optional[int] = None
     status: str = Field(default="queued", description="Initial status of the asynchronous task (e.g. queued, pending)")
     task_status: str = Field(default="queued", description="Explicit task status representation")
     message: Optional[str] = Field(default=None, description="Informative status message")

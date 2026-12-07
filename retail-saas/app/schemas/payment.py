@@ -267,6 +267,12 @@ class PaymentGatewayCreate(BaseModel):
         str_strip_whitespace=True,
     )
 
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to bind payment gateway to a branch",
+    )
+
     gateway_name: str = Field(
         ...,
         min_length=2,
@@ -376,6 +382,12 @@ class PaymentGatewayUpdate(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         str_strip_whitespace=True,
+    )
+
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to assign payment gateway to a branch",
     )
 
     gateway_name: Optional[str] = Field(
@@ -496,6 +508,7 @@ class PaymentGatewayResponse(BaseModel):
 
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     gateway_name: str
     merchant_id: str
     environment: str
@@ -555,6 +568,12 @@ class SettlementCreate(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         str_strip_whitespace=True,
+    )
+
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to associate this settlement with a branch",
     )
 
     gateway_id: int = Field(
@@ -622,6 +641,7 @@ class SettlementResponse(BaseModel):
 
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     gateway_id: int
     settlement_date: date
     total_amount: Decimal

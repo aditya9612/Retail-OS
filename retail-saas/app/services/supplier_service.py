@@ -1,10 +1,16 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional, Union
+from typing import Any, Optional, Union
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.product import Product
 from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.supplier import Supplier
@@ -27,7 +33,22 @@ class SupplierService:
         self,
         tenant_id: int,
         data: SupplierCreate,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Supplier:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        if user is not None:
+            effective_store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create supplier for another store",
+            )
+        else:
+            effective_store_id = requested_store_id
         # Check duplicate supplier name within tenant
         existing_name = (
             self.db.query(Supplier)
@@ -69,6 +90,7 @@ class SupplierService:
 
         supplier = Supplier(
             tenant_id=tenant_id,
+            store_id=effective_store_id,
             name=data.name,
             contact_person=data.contact_person,
             email=str(data.email) if data.email else None,
@@ -89,6 +111,41 @@ class SupplierService:
 
         return supplier
 
+    def _store_supplier_filter(self, tenant_id: int, store_id: int):
+        po_supplier_subq = (
+            self.db.query(PurchaseOrder.supplier_id)
+            .filter(
+                PurchaseOrder.tenant_id == tenant_id,
+                PurchaseOrder.store_id == store_id,
+                PurchaseOrder.supplier_id.isnot(None),
+            )
+        )
+        return or_(
+            Supplier.store_id == store_id,
+            Supplier.id.in_(po_supplier_subq),
+        )
+
+    def _apply_supplier_store_scope(
+        self,
+        query,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+    ):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view suppliers for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        if effective_store_id is not None:
+            query = query.filter(self._store_supplier_filter(tenant_id, effective_store_id))
+        return query, effective_store_id
+
     def list_suppliers(
         self,
         tenant_id: int,
@@ -96,11 +153,14 @@ class SupplierService:
         is_active: Optional[bool] = None,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Union[list[SupplierResponse], SupplierEmptyResponse]:
 
         query = self.db.query(Supplier).filter(
             Supplier.tenant_id == tenant_id
         )
+        query, _ = self._apply_supplier_store_scope(query, tenant_id, store_id=store_id, user=user)
 
         if is_active is not None:
             query = query.filter(Supplier.is_active == is_active)
@@ -142,10 +202,16 @@ class SupplierService:
         is_active: Optional[bool] = None,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> dict:
         from app.utils.pagination import count_boolean_flag, paginate_query
 
-        query = self.db.query(Supplier).filter(Supplier.tenant_id == tenant_id)
+        base_query = self.db.query(Supplier).filter(Supplier.tenant_id == tenant_id)
+        base_query, effective_store_id = self._apply_supplier_store_scope(
+            base_query, tenant_id, store_id=store_id, user=user
+        )
+        query = base_query
         if is_active is not None:
             query = query.filter(Supplier.is_active == is_active)
         if search:
@@ -164,7 +230,12 @@ class SupplierService:
         suppliers, total, eff_page, eff_size, total_pages = paginate_query(
             query, page=page, page_size=page_size
         )
-        counts = count_boolean_flag(self.db, Supplier, tenant_id, Supplier.is_active)
+        if effective_store_id is not None:
+            total_c = base_query.count()
+            active_c = base_query.filter(Supplier.is_active.is_(True)).count()
+            counts = {"total": total_c, "active": active_c, "inactive": total_c - active_c}
+        else:
+            counts = count_boolean_flag(self.db, Supplier, tenant_id, Supplier.is_active)
         return {
             "success": True,
             "message": "Suppliers retrieved successfully" if suppliers else "No suppliers found",
@@ -180,7 +251,20 @@ class SupplierService:
         self,
         tenant_id: int,
         supplier_id: int,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Supplier:
+
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view supplier for another store",
+            )
+            if user is not None
+            else store_id
+        )
 
         supplier = (
             self.db.query(Supplier)
@@ -196,6 +280,52 @@ class SupplierService:
                 "Supplier not found"
             )
 
+        if effective_store_id is not None and supplier.store_id != effective_store_id:
+            has_store_po = (
+                self.db.query(PurchaseOrder.id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrder.supplier_id == supplier_id,
+                    PurchaseOrder.store_id == effective_store_id,
+                )
+                .first()
+                is not None
+            )
+            if not has_store_po:
+                if supplier.store_id is not None:
+                    if user is not None:
+                        enforce_single_store_access(
+                            self.db,
+                            user,
+                            supplier.store_id,
+                            active_store_id=store_id,
+                            cross_store_msg="Access denied: supplier belongs to another store",
+                            not_found_msg="Supplier not found",
+                        )
+                    else:
+                        raise NotFoundException("Supplier not found")
+                other_po = (
+                    self.db.query(PurchaseOrder.store_id)
+                    .filter(
+                        PurchaseOrder.tenant_id == tenant_id,
+                        PurchaseOrder.supplier_id == supplier_id,
+                        PurchaseOrder.store_id.isnot(None),
+                    )
+                    .first()
+                )
+                if other_po is not None:
+                    if user is not None:
+                        enforce_single_store_access(
+                            self.db,
+                            user,
+                            other_po[0],
+                            active_store_id=store_id,
+                            cross_store_msg="Access denied: supplier belongs to another store",
+                            not_found_msg="Supplier not found",
+                        )
+                    else:
+                        raise NotFoundException("Supplier not found")
+
         return supplier
 
     def update_supplier(
@@ -203,16 +333,35 @@ class SupplierService:
         tenant_id: int,
         supplier_id: int,
         data: SupplierUpdate,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Supplier:
 
         supplier = self.get_supplier(
             tenant_id,
             supplier_id,
+            user=user,
+            store_id=store_id,
         )
 
         update_data = data.model_dump(
             exclude_unset=True
         )
+
+        if "store_id" in update_data:
+            new_store_id = update_data["store_id"]
+            if user is not None:
+                if new_store_id is not None:
+                    update_data["store_id"] = resolve_authorized_store_id(
+                        self.db,
+                        user,
+                        new_store_id,
+                        allow_tenant_default=False,
+                        missing_store_msg="Access denied: user has no assigned store",
+                        cross_store_msg="Access denied: cannot move supplier to another store",
+                    )
+                elif not is_tenant_wide_authorized(user, self.db):
+                    raise AppException("Access denied: cannot unassign store from supplier", status_code=403)
 
         if "name" in update_data and update_data["name"] is not None:
             existing_name = (
@@ -281,11 +430,15 @@ class SupplierService:
         tenant_id: int,
         supplier_id: int,
         is_active: bool,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Supplier:
 
         supplier = self.get_supplier(
             tenant_id,
             supplier_id,
+            user=user,
+            store_id=store_id,
         )
 
         supplier.is_active = is_active
@@ -304,8 +457,10 @@ class SupplierService:
         self,
         tenant_id: int,
         supplier_id: int,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> dict:
-        supplier = self.get_supplier(tenant_id, supplier_id)
+        supplier = self.get_supplier(tenant_id, supplier_id, user=user, store_id=store_id)
 
         # Check if supplier has associated Purchase Orders
         po_count = (
@@ -337,6 +492,8 @@ class SupplierService:
         self,
         tenant_id: int,
         search: str,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Union[list[SupplierResponse], SupplierEmptyResponse]:
 
         search = search.strip()
@@ -347,7 +504,7 @@ class SupplierService:
             )
 
         term = f"%{search}%"
-        suppliers = (
+        query = (
             self.db.query(Supplier)
             .filter(
                 Supplier.tenant_id == tenant_id,
@@ -358,9 +515,9 @@ class SupplierService:
                     Supplier.gstin.ilike(term),
                 ),
             )
-            .order_by(Supplier.name.asc())
-            .all()
         )
+        query, _ = self._apply_supplier_store_scope(query, tenant_id, store_id=store_id, user=user)
+        suppliers = query.order_by(Supplier.name.asc()).all()
 
         if not suppliers:
             return SupplierEmptyResponse(
@@ -377,6 +534,8 @@ class SupplierService:
         search: str,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> dict:
         from app.utils.pagination import count_boolean_flag, paginate_query
 
@@ -385,10 +544,13 @@ class SupplierService:
             raise AppException("Search term cannot be empty")
 
         term = f"%{search}%"
+        base_query = self.db.query(Supplier).filter(Supplier.tenant_id == tenant_id)
+        base_query, effective_store_id = self._apply_supplier_store_scope(
+            base_query, tenant_id, store_id=store_id, user=user
+        )
         query = (
-            self.db.query(Supplier)
+            base_query
             .filter(
-                Supplier.tenant_id == tenant_id,
                 or_(
                     Supplier.name.ilike(term),
                     Supplier.phone.ilike(term),
@@ -401,7 +563,12 @@ class SupplierService:
         suppliers, total, eff_page, eff_size, total_pages = paginate_query(
             query, page=page, page_size=page_size
         )
-        counts = count_boolean_flag(self.db, Supplier, tenant_id, Supplier.is_active)
+        if effective_store_id is not None:
+            total_c = base_query.count()
+            active_c = base_query.filter(Supplier.is_active.is_(True)).count()
+            counts = {"total": total_c, "active": active_c, "inactive": total_c - active_c}
+        else:
+            counts = count_boolean_flag(self.db, Supplier, tenant_id, Supplier.is_active)
         return {
             "success": True,
             "message": "Suppliers retrieved successfully" if suppliers else "No suppliers found matching the search",
@@ -416,33 +583,15 @@ class SupplierService:
     def supplier_stats(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> dict:
 
-        total_suppliers = (
-            self.db.query(Supplier)
-            .filter(
-                Supplier.tenant_id == tenant_id
-            )
-            .count()
-        )
-
-        active_suppliers = (
-            self.db.query(Supplier)
-            .filter(
-                Supplier.tenant_id == tenant_id,
-                Supplier.is_active.is_(True),
-            )
-            .count()
-        )
-
-        inactive_suppliers = (
-            self.db.query(Supplier)
-            .filter(
-                Supplier.tenant_id == tenant_id,
-                Supplier.is_active.is_(False),
-            )
-            .count()
-        )
+        base_query = self.db.query(Supplier).filter(Supplier.tenant_id == tenant_id)
+        base_query, _ = self._apply_supplier_store_scope(base_query, tenant_id, store_id=store_id, user=user)
+        total_suppliers = base_query.count()
+        active_suppliers = base_query.filter(Supplier.is_active.is_(True)).count()
+        inactive_suppliers = base_query.filter(Supplier.is_active.is_(False)).count()
 
         return {
             "total_suppliers": total_suppliers,
@@ -455,21 +604,12 @@ class SupplierService:
         tenant_id: int,
         store_id: Optional[int] = None,
     ) -> dict:
-        total_suppliers = (
-            self.db.query(Supplier)
-            .filter(Supplier.tenant_id == tenant_id)
-            .count()
-        )
-        active_suppliers = (
-            self.db.query(Supplier)
-            .filter(Supplier.tenant_id == tenant_id, Supplier.is_active.is_(True))
-            .count()
-        )
-        inactive_suppliers = (
-            self.db.query(Supplier)
-            .filter(Supplier.tenant_id == tenant_id, Supplier.is_active.is_(False))
-            .count()
-        )
+        base_query = self.db.query(Supplier).filter(Supplier.tenant_id == tenant_id)
+        if store_id is not None:
+            base_query = base_query.filter(self._store_supplier_filter(tenant_id, store_id))
+        total_suppliers = base_query.count()
+        active_suppliers = base_query.filter(Supplier.is_active.is_(True)).count()
+        inactive_suppliers = base_query.filter(Supplier.is_active.is_(False)).count()
 
         spend_filters = [
             PurchaseOrder.tenant_id == tenant_id,

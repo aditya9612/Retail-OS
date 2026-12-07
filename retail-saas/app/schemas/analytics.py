@@ -19,6 +19,7 @@ class ProductPerformanceItem(BaseModel):
 
 
 class CustomerAnalyticsResponse(BaseModel):
+    store_id: Optional[int] = None
     total_customers: int
     active_customers: int = 0
     repeat_customers: int = 0
@@ -47,6 +48,7 @@ class DeadStockItem(BaseModel):
 
 
 class DeadStockSummaryResponse(BaseModel):
+    store_id: Optional[int] = None
     threshold_days: int
     total_dead_stock_items: int
     total_tied_capital: float
@@ -67,6 +69,7 @@ class SalesTrendItem(BaseModel):
 
 
 class SalesTrendsResponse(BaseModel):
+    store_id: Optional[int] = None
     interval: str
     total_revenue: float
     total_orders: int
@@ -87,6 +90,7 @@ class CustomerSegmentItem(BaseModel):
 
 
 class CustomerSegmentsResponse(BaseModel):
+    store_id: Optional[int] = None
     total_customers: int
     segments: List[CustomerSegmentItem]
 
@@ -103,6 +107,7 @@ class ForecastDayItem(BaseModel):
 
 
 class SalesForecastResponse(BaseModel):
+    store_id: Optional[int] = None
     days_ahead: int
     historical_days_analyzed: int
     daily_average_revenue: float

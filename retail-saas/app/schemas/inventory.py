@@ -148,7 +148,7 @@ FORBIDDEN_BATCH_PLACEHOLDERS = {
 
 
 class StockInRequest(BaseModel):
-    store_id: int = Field(gt=0, description="Store ID must be positive")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Store ID must be positive (defaults to X-Store-Id header or assigned user store)")
     product_id: int = Field(gt=0, description="Product ID must be positive")
     quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
     supplier_id: Optional[StrictInt] = Field(default=None, gt=0, description="Optional Supplier ID (positive integer)")
@@ -252,7 +252,7 @@ class StockInRequest(BaseModel):
 
 
 class StockOutRequest(BaseModel):
-    store_id: int = Field(gt=0, description="Store ID must be positive")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Store ID must be positive (defaults to X-Store-Id header or assigned user store)")
     product_id: int = Field(gt=0, description="Product ID must be positive")
     quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
     notes: Optional[str] = Field(default=None, max_length=500)
@@ -355,9 +355,10 @@ class StockMovementEmptyResponse(BaseModel):
 
 
 class InventoryAdjustmentRequest(BaseModel):
-    store_id: int = Field(
+    store_id: Optional[int] = Field(
+        default=None,
         gt=0,
-        description="Store ID must be positive"
+        description="Store ID must be positive (defaults to X-Store-Id header or assigned user store)"
     )
     product_id: int = Field(
         gt=0,
@@ -517,7 +518,7 @@ class BulkAdjustmentItem(BaseModel):
 
 
 class BulkInventoryAdjustmentRequest(BaseModel):
-    store_id: int = Field(gt=0, description="Store ID must be positive")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Store ID must be positive (defaults to X-Store-Id header or assigned user store)")
     items: list[BulkAdjustmentItem] = Field(min_length=1, max_length=100, description="List of items to adjust")
     audit_reference: Optional[str] = Field(default=None, max_length=100)
 

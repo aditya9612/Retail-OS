@@ -802,7 +802,9 @@ async def create_product(
                     not_found_msg="Store not found",
                 )
             else:
-                eff_store_for_create = user.store_id
+                eff_store_for_create = resolve_effective_store_id(db, user, None)
+        else:
+            eff_store_for_create = resolve_effective_store_id(db, user, None)
 
         product = ProductService(db).create_product(
             user.tenant_id,
@@ -958,7 +960,9 @@ async def create_product(
                 not_found_msg="Store not found",
             )
         else:
-            eff_store_for_create = user.store_id
+            eff_store_for_create = resolve_effective_store_id(db, user, None)
+    else:
+        eff_store_for_create = resolve_effective_store_id(db, user, None)
 
     product = ProductService(db).create_product(
         user.tenant_id,
@@ -996,6 +1000,10 @@ def generate_missing_barcodes(
         gt=0,
         description="Optional store ID filter",
     ),
+    in_store_only: bool = Query(
+        default=False,
+        description="When store_id is set, limit to products stocked in that store only",
+    ),
     user: User = Depends(require_permission("products:create")),
     db: Session = Depends(get_db),
 ):
@@ -1008,6 +1016,7 @@ def generate_missing_barcodes(
     return ProductService(db).generate_missing_barcodes(
         user.tenant_id,
         store_id=effective_store_id,
+        in_store_only=in_store_only,
     )
 
 
@@ -1409,6 +1418,11 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
 async def update_product(
     product_id: int,
     request: Request,
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID for store-scoped response stock and access check",
+    ),
     user: User = Depends(
         require_permission("products:update")
     ),
@@ -1435,6 +1449,7 @@ async def update_product(
             user.tenant_id,
             product_id,
             update_data,
+            store_id=store_id,
             user=user,
         )
 
@@ -1553,11 +1568,12 @@ async def update_product(
         user.tenant_id,
         product_id,
         update_data,
+        store_id=store_id,
         user=user,
     )
     if uploaded_url:
         _ensure_product_image_record(db, product.id, uploaded_url)
-        effective_store_id = resolve_effective_store_id(db, user, None)
+        effective_store_id = resolve_effective_store_id(db, user, store_id)
         product = ProductService(db).get_product(
             user.tenant_id,
             product.id,
@@ -1574,6 +1590,11 @@ async def update_product(
 )
 def toggle_product_status(
     product_id: int,
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID for store-scoped response stock and access check",
+    ),
     user: User = Depends(
         require_permission("products:update")
     ),
@@ -1582,6 +1603,7 @@ def toggle_product_status(
     return ProductService(db).toggle_status(
         user.tenant_id,
         product_id,
+        store_id=store_id,
         user=user,
     )
 
