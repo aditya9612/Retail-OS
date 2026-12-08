@@ -30,6 +30,7 @@ from app.schemas.storefront import (
     StorefrontCustomerProfileUpdate,
     StorefrontFeedbackRequest,
     StorefrontNotificationListResponse,
+    StorefrontProductItem,
     StorefrontOrderCancelRequest,
     StorefrontOrderCancelResponse,
     StorefrontOrderCounts,
@@ -547,3 +548,48 @@ def get_my_notifications(
     return StorefrontService(db).get_my_notifications(
         customer.tenant_id, customer.id, page=page, page_size=page_size
     )
+
+
+# ==============================================================================
+# 12. CUSTOMER WISHLIST (Feature-Flag Controlled)
+# ==============================================================================
+
+@router.get(
+    "/wishlist",
+    response_model=List[StorefrontProductItem],
+    summary="Get Customer Wishlist",
+)
+def get_wishlist(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+):
+    return StorefrontService(db).get_wishlist(customer.tenant_id, customer.id, store_id=store_id)
+
+
+@router.post(
+    "/wishlist/{product_id}",
+    response_model=List[StorefrontProductItem],
+    summary="Add Product to Wishlist",
+)
+def add_to_wishlist(
+    product_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+):
+    return StorefrontService(db).add_to_wishlist(customer.tenant_id, customer.id, product_id, store_id=store_id)
+
+
+@router.delete(
+    "/wishlist/{product_id}",
+    response_model=List[StorefrontProductItem],
+    summary="Remove Product from Wishlist",
+)
+def remove_from_wishlist(
+    product_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+):
+    return StorefrontService(db).remove_from_wishlist(customer.tenant_id, customer.id, product_id, store_id=store_id)

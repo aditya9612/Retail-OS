@@ -1,13 +1,15 @@
 from datetime import datetime
 from decimal import Decimal
+import io
 import json
 from pathlib import Path
 import uuid
 from typing import Dict, List, Optional
+from PIL import Image, UnidentifiedImageError
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import AppException, NotFoundException
+from app.core.exceptions import AppException, ForbiddenException, NotFoundException
 from app.core.logger import logger
 from app.core.redis_client import get_redis
 from app.models.category import Category
@@ -17,11 +19,14 @@ from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.product import Product
 from app.models.store import Store
+from app.models.storefront_setting import StorefrontSetting
 from app.utils.gst_engine import calculate_line_tax, resolve_gst_rate
 from app.repositories.storefront_repo import StorefrontRepository
 from app.schemas.storefront import (
+    PublicStorefrontSettingResponse,
     StorefrontAdvancedSettingsResponse,
     StorefrontAdvancedSettingsUpdate,
+    StorefrontAssetDeleteResponse,
     StorefrontCartItemResponse,
     StorefrontCartResponse,
     StorefrontCategoryCounts,
@@ -31,8 +36,12 @@ from app.schemas.storefront import (
     StorefrontCheckoutResponse,
     StorefrontContactSocialResponse,
     StorefrontContactSocialUpdate,
+    StorefrontCustomPageCreate,
+    StorefrontCustomPageResponse,
+    StorefrontCustomPageUpdate,
     StorefrontCustomerProfileResponse,
     StorefrontCustomerProfileUpdate,
+    StorefrontDomainVerifyResponse,
     StorefrontFeedbackRequest,
     StorefrontNotificationItem,
     StorefrontNotificationListResponse,
@@ -54,9 +63,37 @@ from app.schemas.storefront import (
     StorefrontUploadResponse,
 )
 
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".svg", ".ico", ".webp"}
+ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".ico", ".webp"}
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
 UPLOAD_DIR = Path("uploads/storefront")
+
+
+def _validate_image_binary(ext: str, content: bytes) -> None:
+    """Verify magic bytes and image header integrity to prevent XSS / spoofed binaries."""
+    if not content:
+        raise AppException("Uploaded file is empty")
+    if ext == ".png" and not (
+        content.startswith(b"\x89PNG\r\n\x1a\n") and b"IHDR" in content[:32] and b"IEND" in content[-16:]
+    ):
+        raise AppException("Invalid PNG file header")
+    if ext in {".jpg", ".jpeg"} and not content.startswith(b"\xff\xd8\xff"):
+        raise AppException("Invalid JPEG file header")
+    if ext == ".webp" and not (len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"):
+        raise AppException("Invalid WEBP file header")
+    if ext == ".ico" and not (
+        content.startswith(b"\x00\x00\x01\x00") or content.startswith(b"\x89PNG\r\n\x1a\n")
+    ):
+        raise AppException("Invalid ICO file header")
+
+    try:
+        with Image.open(io.BytesIO(content)) as img:
+            _ = img.size
+            if img.format is None:
+                raise AppException("Uploaded file is corrupted or not a valid image")
+    except (UnidentifiedImageError, Exception) as exc:
+        if isinstance(exc, AppException):
+            raise
+        raise AppException("Uploaded file is corrupted or not a valid image") from exc
 
 
 class StorefrontService:
@@ -103,6 +140,28 @@ class StorefrontService:
         setting = self.repo.toggle_online_status(tenant_id, store_id, is_online)
         return StorefrontSettingResponse.model_validate(setting)
 
+    def _serialize_seo_domain(self, setting: StorefrontSetting) -> StorefrontSEODomainResponse:
+        return StorefrontSEODomainResponse(
+            default_store_url=setting.default_store_url or f"{setting.url_slug or 'retailos-shop'}.mystore.in",
+            custom_domain=setting.custom_domain,
+            url_slug=setting.url_slug,
+            subdomain=setting.subdomain,
+            meta_title=setting.meta_title,
+            meta_description=setting.meta_description,
+            keywords=setting.meta_keywords,
+            og_image_url=setting.og_image_url,
+            og_title=setting.og_title,
+            og_description=setting.og_description,
+            canonical_url=setting.canonical_url,
+            robots_meta=setting.robots_meta or "index,follow",
+            sitemap_enabled=setting.sitemap_enabled if setting.sitemap_enabled is not None else True,
+            domain_verified=bool(setting.domain_verified),
+            domain_verification_token=setting.domain_verification_token,
+            domain_verified_at=setting.domain_verified_at,
+            facebook_pixel_id=setting.facebook_pixel_id,
+            google_analytics_id=setting.google_analytics_id,
+        )
+
     # --- Tab 2: SEO & Domain ---
     def get_seo_domain(
         self,
@@ -110,15 +169,7 @@ class StorefrontService:
         store_id: Optional[int] = None,
     ) -> StorefrontSEODomainResponse:
         setting = self.repo.get_settings(tenant_id, store_id)
-        return StorefrontSEODomainResponse(
-            default_store_url=setting.default_store_url or f"{setting.url_slug or 'retailos-shop'}.mystore.in",
-            custom_domain=setting.custom_domain,
-            url_slug=setting.url_slug,
-            meta_title=setting.meta_title,
-            meta_description=setting.meta_description,
-            keywords=setting.meta_keywords,
-            google_analytics_id=setting.google_analytics_id,
-        )
+        return self._serialize_seo_domain(setting)
 
     def update_seo_domain(
         self,
@@ -126,23 +177,67 @@ class StorefrontService:
         store_id: Optional[int],
         data: StorefrontSEODomainUpdate,
     ) -> StorefrontSEODomainResponse:
-        update_data = StorefrontSettingUpdate(
-            custom_domain=data.custom_domain,
-            url_slug=data.url_slug,
-            meta_title=data.meta_title,
-            meta_description=data.meta_description,
-            meta_keywords=data.keywords,
-            google_analytics_id=data.google_analytics_id,
-        )
+        raw_updates = data.model_dump(exclude_unset=True)
+        if "keywords" in raw_updates:
+            raw_updates["meta_keywords"] = raw_updates.pop("keywords")
+        update_data = StorefrontSettingUpdate(**raw_updates)
         setting = self.repo.update_settings(tenant_id, store_id, update_data)
-        return StorefrontSEODomainResponse(
-            default_store_url=setting.default_store_url,
+        return self._serialize_seo_domain(setting)
+
+    def verify_custom_domain(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        *,
+        dns_txt_records: Optional[list[str]] = None,
+    ) -> StorefrontDomainVerifyResponse:
+        setting = self.repo._get_or_create_exact_store_settings(tenant_id, store_id)
+        if not setting.custom_domain:
+            raise AppException("Please configure custom_domain before requesting DNS verification")
+
+        if not setting.domain_verification_token:
+            setting.domain_verification_token = f"retailos-verify={uuid.uuid4().hex[:20]}"
+            self.db.commit()
+            self.db.refresh(setting)
+
+        txt_name = f"_retailos-verify.{setting.custom_domain}"
+        txt_value = setting.domain_verification_token
+
+        verified = False
+        if dns_txt_records is not None:
+            verified = any(txt_value == rec.strip() for rec in dns_txt_records)
+        else:
+            try:
+                import dns.resolver  # type: ignore
+                answers = dns.resolver.resolve(txt_name, "TXT", lifetime=2.0)
+                resolved_texts = ["".join(s.decode() if isinstance(s, bytes) else s for s in r.strings) for r in answers]
+                verified = any(txt_value == rec.strip() for rec in resolved_texts)
+            except Exception:
+                verified = False
+
+        if verified:
+            setting.domain_verified = True
+            setting.domain_verified_at = datetime.utcnow()
+            status_val = "verified"
+            msg = f"Custom domain '{setting.custom_domain}' ownership verified."
+        else:
+            setting.domain_verified = False
+            setting.domain_verified_at = None
+            status_val = "pending"
+            msg = (
+                f"Add TXT record '{txt_name}' with value '{txt_value}' at your DNS provider, "
+                "then retry verification."
+            )
+        self.db.commit()
+        self.db.refresh(setting)
+        return StorefrontDomainVerifyResponse(
+            store_id=setting.store_id,
             custom_domain=setting.custom_domain,
-            url_slug=setting.url_slug,
-            meta_title=setting.meta_title,
-            meta_description=setting.meta_description,
-            keywords=setting.meta_keywords,
-            google_analytics_id=setting.google_analytics_id,
+            verification_status=status_val,
+            txt_record_name=txt_name,
+            txt_record_value=txt_value,
+            verified_at=setting.domain_verified_at,
+            message=msg,
         )
 
     # --- Tab 3: Store Pages ---
@@ -160,15 +255,66 @@ class StorefrontService:
         store_id: Optional[int],
         data: StorefrontPagesUpdate,
     ) -> StorefrontPagesResponse:
-        update_data = StorefrontSettingUpdate(
-            about_us=data.about_us,
-            contact_us=data.contact_us,
-            privacy_policy=data.privacy_policy,
-            terms_conditions=data.terms_conditions if data.terms_conditions is not None else data.terms_and_conditions,
-            return_policy=data.return_policy if data.return_policy is not None else data.refund_policy,
-        )
+        raw_updates = data.model_dump(exclude_unset=True)
+        if "terms_and_conditions" in raw_updates and "terms_conditions" not in raw_updates:
+            raw_updates["terms_conditions"] = raw_updates.pop("terms_and_conditions")
+        else:
+            raw_updates.pop("terms_and_conditions", None)
+        if "refund_policy" in raw_updates and "return_policy" not in raw_updates:
+            raw_updates["return_policy"] = raw_updates.pop("refund_policy")
+        else:
+            raw_updates.pop("refund_policy", None)
+
+        update_data = StorefrontSettingUpdate(**raw_updates)
         setting = self.repo.update_settings(tenant_id, store_id, update_data)
         return StorefrontPagesResponse.model_validate(setting)
+
+    # --- Custom Pages CRUD ---
+    def list_custom_pages(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        *,
+        published_only: bool = False,
+    ) -> List[StorefrontCustomPageResponse]:
+        pages = self.repo.list_custom_pages(tenant_id, store_id, published_only=published_only)
+        return [StorefrontCustomPageResponse.model_validate(p) for p in pages]
+
+    def create_custom_page(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        data: StorefrontCustomPageCreate,
+    ) -> StorefrontCustomPageResponse:
+        page = self.repo.create_custom_page(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            title=data.title,
+            slug=data.slug,
+            content=data.content,
+            is_published=data.is_published,
+            display_order=data.display_order,
+        )
+        return StorefrontCustomPageResponse.model_validate(page)
+
+    def update_custom_page(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        page_id: int,
+        data: StorefrontCustomPageUpdate,
+    ) -> StorefrontCustomPageResponse:
+        updates = data.model_dump(exclude_unset=True)
+        page = self.repo.update_custom_page(tenant_id, store_id, page_id, updates)
+        return StorefrontCustomPageResponse.model_validate(page)
+
+    def delete_custom_page(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        page_id: int,
+    ) -> None:
+        self.repo.delete_custom_page(tenant_id, store_id, page_id)
 
     # --- Tab 4: Contact & Social ---
     def get_contact_social(
@@ -185,15 +331,8 @@ class StorefrontService:
         store_id: Optional[int],
         data: StorefrontContactSocialUpdate,
     ) -> StorefrontContactSocialResponse:
-        update_data = StorefrontSettingUpdate(
-            contact_email=data.contact_email,
-            contact_phone=data.contact_phone,
-            whatsapp_number=data.whatsapp_number,
-            address=data.address,
-            instagram_url=data.instagram_url,
-            facebook_url=data.facebook_url,
-            twitter_url=data.twitter_url,
-        )
+        raw_updates = data.model_dump(exclude_unset=True)
+        update_data = StorefrontSettingUpdate(**raw_updates)
         setting = self.repo.update_settings(tenant_id, store_id, update_data)
         return StorefrontContactSocialResponse.model_validate(setting)
 
@@ -212,21 +351,16 @@ class StorefrontService:
         store_id: Optional[int],
         data: StorefrontAdvancedSettingsUpdate,
     ) -> StorefrontAdvancedSettingsResponse:
-        m_mode = data.is_maintenance_mode if data.is_maintenance_mode is not None else data.maintenance_mode
-        update_data = StorefrontSettingUpdate(
-            enable_product_reviews=data.enable_product_reviews,
-            show_out_of_stock=data.show_out_of_stock,
-            guest_checkout=data.guest_checkout,
-            wishlist_enabled=data.wishlist_enabled,
-            auto_sync_inventory=data.auto_sync_inventory,
-            enable_coupons=data.enable_coupons,
-            gst_invoice_enabled=data.gst_invoice_enabled,
-            is_maintenance_mode=m_mode,
-        )
+        raw_updates = data.model_dump(exclude_unset=True)
+        if "maintenance_mode" in raw_updates and "is_maintenance_mode" not in raw_updates:
+            raw_updates["is_maintenance_mode"] = raw_updates.pop("maintenance_mode")
+        else:
+            raw_updates.pop("maintenance_mode", None)
+        update_data = StorefrontSettingUpdate(**raw_updates)
         setting = self.repo.update_settings(tenant_id, store_id, update_data)
         return StorefrontAdvancedSettingsResponse.model_validate(setting)
 
-    # --- Asset Upload ---
+    # --- Asset Upload & Delete ---
     def upload_asset(
         self,
         tenant_id: int,
@@ -243,15 +377,23 @@ class StorefrontService:
             raise AppException("Filename cannot be empty")
 
         ext = Path(filename).suffix.lower()
+        if ext == ".svg":
+            raise AppException("SVG uploads are disabled for security. Allowed formats: PNG, JPG, JPEG, WEBP, ICO")
         if ext not in ALLOWED_EXTENSIONS:
             raise AppException(f"Unsupported file format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
 
         if len(content) > MAX_FILE_SIZE:
             raise AppException("File size exceeds 5MB limit")
 
+        _validate_image_binary(ext, content)
+
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-        safe_filename = f"{clean_type}_{tenant_id}_{uuid.uuid4().hex[:8]}{ext}"
-        target_path = UPLOAD_DIR / safe_filename
+        scope_prefix = f"store_{store_id}" if store_id is not None else "tenant"
+        safe_filename = f"{clean_type}_{tenant_id}_{scope_prefix}_{uuid.uuid4().hex[:8]}{ext}"
+        target_path = (UPLOAD_DIR / safe_filename).resolve()
+        uploads_root = Path("uploads").resolve()
+        if target_path != uploads_root and uploads_root not in target_path.parents:
+            raise AppException("Invalid destination path")
 
         with open(target_path, "wb") as f:
             f.write(content)
@@ -265,17 +407,119 @@ class StorefrontService:
             message=f"{clean_type.capitalize()} uploaded and updated successfully",
         )
 
+    def delete_asset(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        asset_type: str,
+    ) -> StorefrontAssetDeleteResponse:
+        clean_type = asset_type.strip().lower()
+        if clean_type not in {"logo", "banner", "favicon", "og_image"}:
+            raise AppException("Invalid asset_type. Allowed: logo, banner, favicon, og_image")
+        self.repo.delete_asset(tenant_id, store_id, clean_type)
+        return StorefrontAssetDeleteResponse(
+            success=True,
+            asset_type=clean_type,
+            message=f"{clean_type.capitalize()} deleted successfully",
+            url=None,
+        )
+
     # --- Public Storefront Profile ---
     def get_public_storefront(
         self,
         tenant_id: Optional[int] = None,
         subdomain: Optional[str] = None,
         store_id: Optional[int] = None,
-    ) -> StorefrontSettingResponse:
-        setting = self.repo.get_public_storefront(tenant_id, subdomain, store_id)
-        if not setting:
-            raise NotFoundException("Storefront not found")
-        return StorefrontSettingResponse.model_validate(setting)
+        custom_domain: Optional[str] = None,
+    ) -> PublicStorefrontSettingResponse:
+        resolved = self.repo.get_public_storefront(
+            tenant_id=tenant_id,
+            subdomain=subdomain,
+            store_id=store_id,
+            custom_domain=custom_domain,
+        )
+        if not resolved:
+            raise NotFoundException("Online store not found or inactive")
+
+        setting, store_obj = resolved
+        if setting.is_online is False:
+            raise ForbiddenException("This online store is currently offline")
+
+        from app.services.document_settings_service import DocumentSettingsService
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=setting.tenant_id,
+            store_id=setting.store_id or (store_obj.id if store_obj else None),
+        )
+        custom_pages = self.repo.list_custom_pages(
+            setting.tenant_id,
+            setting.store_id,
+            published_only=True,
+        )
+        return PublicStorefrontSettingResponse(
+            store_id=setting.store_id or (store_obj.id if store_obj else None),
+            store_code=store_obj.code if store_obj else None,
+            is_online=bool(setting.is_online),
+            is_maintenance_mode=bool(setting.is_maintenance_mode),
+            maintenance_message=setting.maintenance_message,
+            store_name=setting.store_name,
+            tagline=setting.tagline,
+            logo_url=setting.logo_url or branding.logo_url,
+            banner_url=setting.banner_url,
+            favicon_url=setting.favicon_url,
+            primary_color=setting.primary_color,
+            accent_color=setting.accent_color,
+            theme_name=setting.theme_name,
+            default_store_url=setting.default_store_url,
+            custom_domain=setting.custom_domain,
+            url_slug=setting.url_slug,
+            subdomain=setting.subdomain,
+            meta_title=setting.meta_title,
+            meta_description=setting.meta_description,
+            keywords=setting.meta_keywords,
+            og_image_url=setting.og_image_url,
+            og_title=setting.og_title,
+            og_description=setting.og_description,
+            canonical_url=setting.canonical_url,
+            robots_meta=setting.robots_meta or "index,follow",
+            google_analytics_id=setting.google_analytics_id,
+            about_us=setting.about_us,
+            contact_us=setting.contact_us,
+            privacy_policy=setting.privacy_policy,
+            terms_conditions=setting.terms_conditions,
+            shipping_policy=setting.shipping_policy,
+            return_policy=setting.return_policy,
+            faq=setting.faq,
+            contact_email=setting.contact_email,
+            contact_phone=setting.contact_phone,
+            alternate_phone=setting.alternate_phone,
+            whatsapp_number=setting.whatsapp_number,
+            address=setting.address or (store_obj.address if store_obj else None),
+            country=setting.country,
+            state=setting.state or (store_obj.state if store_obj else None),
+            city=setting.city or (store_obj.city if store_obj else None),
+            pincode=setting.pincode or (store_obj.pincode if store_obj else None),
+            google_maps_url=setting.google_maps_url,
+            business_hours=setting.business_hours,
+            instagram_url=setting.instagram_url,
+            facebook_url=setting.facebook_url,
+            twitter_url=setting.twitter_url,
+            youtube_url=setting.youtube_url,
+            linkedin_url=setting.linkedin_url,
+            other_social_links=setting.other_social_links,
+            enable_product_reviews=bool(setting.enable_product_reviews),
+            show_out_of_stock=bool(setting.show_out_of_stock),
+            guest_checkout=bool(setting.guest_checkout),
+            wishlist_enabled=bool(setting.wishlist_enabled),
+            enable_coupons=bool(setting.enable_coupons),
+            custom_css=setting.custom_css,
+            currency=branding.currency,
+            currency_symbol=branding.currency_symbol,
+            timezone=branding.timezone,
+            upi_configured=bool(branding.upi_id),
+            upi_id=branding.upi_id,
+            upi_payee_name=branding.upi_payee_name,
+            custom_pages=[StorefrontCustomPageResponse.model_validate(p) for p in custom_pages],
+        )
 
     def _cart_key(self, tenant_id: int, customer_id: int) -> str:
         return f"storefront:cart:{tenant_id}:{customer_id}"
@@ -364,6 +608,33 @@ class StorefrontService:
             },
         }
 
+    def _resolve_active_storefront_setting(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> Optional[StorefrontSetting]:
+        if store_id is not None:
+            setting = (
+                self.db.query(StorefrontSetting)
+                .filter(
+                    StorefrontSetting.tenant_id == tenant_id,
+                    StorefrontSetting.store_id == store_id,
+                )
+                .order_by(StorefrontSetting.id.asc())
+                .first()
+            )
+            if setting:
+                return setting
+        return (
+            self.db.query(StorefrontSetting)
+            .filter(
+                StorefrontSetting.tenant_id == tenant_id,
+                StorefrontSetting.store_id.is_(None),
+            )
+            .order_by(StorefrontSetting.id.asc())
+            .first()
+        )
+
     def get_products(
         self,
         tenant_id: int,
@@ -382,6 +653,9 @@ class StorefrontService:
             if not valid_store:
                 raise NotFoundException(f"Store #{store_id} not found or inactive")
 
+        setting = self._resolve_active_storefront_setting(tenant_id, store_id)
+        hide_out_of_stock = bool(store_id and setting is not None and setting.show_out_of_stock is False)
+
         query = self.db.query(Product).filter(
             Product.tenant_id == tenant_id,
             Product.is_active.is_(True),
@@ -398,6 +672,22 @@ class StorefrontService:
                 | (Product.sku.ilike(f"%{search_clean}%"))
             )
 
+        base_query = query
+        if hide_out_of_stock:
+            inv_sub = (
+                self.db.query(
+                    Inventory.product_id.label("pid"),
+                    func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000")).label("qty"),
+                )
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                )
+                .group_by(Inventory.product_id)
+                .subquery()
+            )
+            query = query.join(inv_sub, inv_sub.c.pid == Product.id).filter(inv_sub.c.qty > 0)
+
         total = query.count()
         products = (
             query.order_by(Product.name.asc())
@@ -412,16 +702,20 @@ class StorefrontService:
             p_ids = [p.id for p in products]
             if p_ids:
                 inv_records = (
-                    self.db.query(Inventory)
+                    self.db.query(
+                        Inventory.product_id,
+                        func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000")),
+                    )
                     .filter(
                         Inventory.tenant_id == tenant_id,
                         Inventory.store_id == store_id,
                         Inventory.product_id.in_(p_ids),
                     )
+                    .group_by(Inventory.product_id)
                     .all()
                 )
-                for inv in inv_records:
-                    stock_map[inv.product_id] = inv.quantity
+                for pid, qty in inv_records:
+                    stock_map[pid] = Decimal(str(qty or 0))
 
         items = []
         for p in products:
@@ -713,6 +1007,17 @@ class StorefrontService:
         if not store:
             raise NotFoundException("Store outlet not available for checkout")
 
+        sf_setting = self._resolve_active_storefront_setting(tenant_id, store.id)
+        if sf_setting is not None:
+            if sf_setting.is_online is False:
+                raise ForbiddenException("This online store is currently offline")
+            if sf_setting.is_maintenance_mode:
+                raise ForbiddenException(
+                    sf_setting.maintenance_message or "Storefront is currently under maintenance"
+                )
+        gst_enabled = True if (sf_setting is None or sf_setting.gst_invoice_enabled) else False
+        auto_sync_inv = True if (sf_setting is None or sf_setting.auto_sync_inventory) else False
+
         # Validate stock availability in the store before placing order
         tracked_product_ids = set()
         for item in cart.items:
@@ -771,7 +1076,11 @@ class StorefrontService:
         order_tax = Decimal("0.00")
         for item in cart.items:
             prod = prod_map.get(item.product_id)
-            gst_rate = resolve_gst_rate(self.db, tenant_id, prod) if prod else Decimal("0.00")
+            gst_rate = (
+                resolve_gst_rate(self.db, tenant_id, prod)
+                if (prod and gst_enabled)
+                else Decimal("0.00")
+            )
             t_info = calculate_line_tax(
                 quantity=Decimal(item.quantity),
                 unit_price=item.unit_price,
@@ -864,8 +1173,8 @@ class StorefrontService:
         except Exception as e:
             logger.warning(f"Delivery/Tracking record creation skipped: {e}")
 
-        # Deduct inventory stock for tracked inventory items in the store
-        if tracked_product_ids:
+        # Deduct inventory stock for tracked inventory items in the store when auto_sync_inventory is enabled
+        if tracked_product_ids and auto_sync_inv:
             from app.schemas.inventory import StockOutRequest
             from app.services.inventory_service import InventoryService
             inv_service = InventoryService(self.db)
@@ -1383,3 +1692,100 @@ class StorefrontService:
             for c in comms
         ]
         return StorefrontNotificationListResponse(items=items, total=total)
+
+    # --------------------------------------------------------------------------
+    # 12. Customer Wishlist (Feature-Flag Controlled)
+    # --------------------------------------------------------------------------
+
+    def _wishlist_key(self, tenant_id: int, customer_id: int) -> str:
+        return f"storefront:wishlist:{tenant_id}:{customer_id}"
+
+    def _ensure_wishlist_enabled(self, tenant_id: int, store_id: Optional[int] = None) -> None:
+        setting = self._resolve_active_storefront_setting(tenant_id, store_id)
+        if setting is not None and setting.wishlist_enabled is False:
+            raise ForbiddenException("Wishlist is disabled for this store")
+
+    def _load_wishlist_ids(self, tenant_id: int, customer_id: int) -> List[int]:
+        key = self._wishlist_key(tenant_id, customer_id)
+        if self.redis:
+            try:
+                raw = self.redis.get(key)
+                if raw:
+                    return [int(x) for x in json.loads(raw)]
+            except Exception:
+                pass
+        return list(StorefrontService._local_cart_store.get(key, []))
+
+    def _save_wishlist_ids(self, tenant_id: int, customer_id: int, ids: List[int]) -> None:
+        key = self._wishlist_key(tenant_id, customer_id)
+        if self.redis:
+            try:
+                self.redis.setex(key, 86400 * 30, json.dumps(ids))
+            except Exception:
+                pass
+        StorefrontService._local_cart_store[key] = ids
+
+    def get_wishlist(
+        self,
+        tenant_id: int,
+        customer_id: int,
+        store_id: Optional[int] = None,
+    ) -> List[StorefrontProductItem]:
+        self._ensure_wishlist_enabled(tenant_id, store_id)
+        p_ids = self._load_wishlist_ids(tenant_id, customer_id)
+        if not p_ids:
+            return []
+        products = (
+            self.db.query(Product)
+            .filter(Product.tenant_id == tenant_id, Product.id.in_(p_ids), Product.is_active.is_(True))
+            .all()
+        )
+        return [
+            StorefrontProductItem(
+                id=p.id,
+                name=p.name,
+                sku=p.sku,
+                price=Decimal(str(getattr(p, "selling_price", getattr(p, "price", Decimal("0.00"))))),
+                mrp=Decimal(str(getattr(p, "mrp", getattr(p, "selling_price", 0)) or 0)),
+                unit=getattr(p, "unit", "pcs"),
+                category_id=p.category_id,
+                category_name=p.category.name if p.category else None,
+                in_stock=True,
+                stock_quantity=0,
+                image_url=p.image_url,
+            )
+            for p in products
+        ]
+
+    def add_to_wishlist(
+        self,
+        tenant_id: int,
+        customer_id: int,
+        product_id: int,
+        store_id: Optional[int] = None,
+    ) -> List[StorefrontProductItem]:
+        self._ensure_wishlist_enabled(tenant_id, store_id)
+        prod = (
+            self.db.query(Product)
+            .filter(Product.id == product_id, Product.tenant_id == tenant_id, Product.is_active.is_(True))
+            .first()
+        )
+        if not prod:
+            raise NotFoundException(f"Product {product_id} not found or inactive")
+        ids = self._load_wishlist_ids(tenant_id, customer_id)
+        if product_id not in ids:
+            ids.append(product_id)
+            self._save_wishlist_ids(tenant_id, customer_id, ids)
+        return self.get_wishlist(tenant_id, customer_id, store_id=store_id)
+
+    def remove_from_wishlist(
+        self,
+        tenant_id: int,
+        customer_id: int,
+        product_id: int,
+        store_id: Optional[int] = None,
+    ) -> List[StorefrontProductItem]:
+        self._ensure_wishlist_enabled(tenant_id, store_id)
+        ids = [pid for pid in self._load_wishlist_ids(tenant_id, customer_id) if pid != product_id]
+        self._save_wishlist_ids(tenant_id, customer_id, ids)
+        return self.get_wishlist(tenant_id, customer_id, store_id=store_id)

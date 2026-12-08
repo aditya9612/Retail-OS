@@ -1,6 +1,7 @@
+from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin
@@ -66,6 +67,14 @@ class StorefrontSetting(Base, TimestampMixin):
         nullable=True,
     )
     og_image_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    og_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    og_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    canonical_url: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    robots_meta: Mapped[Optional[str]] = mapped_column(String(100), default="index,follow", nullable=True)
+    sitemap_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    domain_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    domain_verification_token: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    domain_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     google_analytics_id: Mapped[Optional[str]] = mapped_column(
         String(100),
         default="G-XXXXXXXXXX",
@@ -99,6 +108,8 @@ class StorefrontSetting(Base, TimestampMixin):
         default="Returns are accepted within 7 days of delivery for damaged or incorrect items.",
         nullable=True,
     )
+    faq: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pages_publish_status: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
     # 4. Contact & Social
     contact_email: Mapped[Optional[str]] = mapped_column(
@@ -108,12 +119,13 @@ class StorefrontSetting(Base, TimestampMixin):
     )
     contact_phone: Mapped[Optional[str]] = mapped_column(
         String(50),
-        default="+91 98765 43210",
+        default="+91 9876543210",
         nullable=True,
     )
+    alternate_phone: Mapped[Optional[str]] = mapped_column(String(25), nullable=True)
     whatsapp_number: Mapped[Optional[str]] = mapped_column(
         String(50),
-        default="+91 98765 43210",
+        default="+91 9876543210",
         nullable=True,
     )
     address: Mapped[Optional[str]] = mapped_column(
@@ -121,6 +133,12 @@ class StorefrontSetting(Base, TimestampMixin):
         default="123 MG Road, Bangalore, KA 560001",
         nullable=True,
     )
+    country: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    state: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    city: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    pincode: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    google_maps_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    business_hours: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     instagram_url: Mapped[Optional[str]] = mapped_column(
         String(500),
         default="@retailos_shop",
@@ -137,6 +155,8 @@ class StorefrontSetting(Base, TimestampMixin):
         nullable=True,
     )
     youtube_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    linkedin_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    other_social_links: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
     # 5. Advanced Settings (7 exact feature switches from screenshot)
     enable_product_reviews: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -151,6 +171,11 @@ class StorefrontSetting(Base, TimestampMixin):
     custom_css: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     custom_js: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_maintenance_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    maintenance_message: Mapped[Optional[str]] = mapped_column(
+        String(500),
+        default="We are currently performing maintenance. Please check back soon!",
+        nullable=True,
+    )
 
     # Backward-compatibility aliases
     @property

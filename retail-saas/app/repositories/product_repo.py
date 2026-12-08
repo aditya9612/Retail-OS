@@ -109,6 +109,7 @@ class ProductRepository:
         include_inactive: bool = True,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        in_stock_only: bool = False,
     ):
         q = query.strip()
         conditions = [
@@ -306,6 +307,7 @@ class ProductRepository:
         sort_by: Optional[str] = None,
         search: Optional[str] = None,
         store_id: Optional[int] = None,
+        in_stock_only: bool = False,
         default_sort: str = "created_desc",
     ):
         if search and search.strip():
@@ -330,8 +332,8 @@ class ProductRepository:
             escaped_brand = escape_like(brand.strip())
             query = query.filter(Product.brand.ilike(f"%{escaped_brand}%", escape="\\"))
 
-        if stock_status:
-            ss = stock_status.strip().lower()
+        if stock_status or in_stock_only:
+            ss = stock_status.strip().lower() if stock_status else None
             if store_id is not None:
                 inv_sub = (
                     self.db.query(
@@ -344,14 +346,19 @@ class ProductRepository:
                 )
                 qty_col = func.coalesce(inv_sub.c.store_qty, 0)
                 query = query.outerjoin(inv_sub, Product.id == inv_sub.c.product_id)
-                if ss == "in_stock":
-                    query = query.filter(qty_col > Product.min_stock_alert)
+                if in_stock_only and not ss:
+                    query = query.filter(qty_col > 0)
+                elif ss == "in_stock":
+                    query = query.filter(qty_col > 0 if in_stock_only else qty_col > Product.min_stock_alert)
                 elif ss == "low_stock":
                     query = query.filter(qty_col > 0, qty_col <= Product.min_stock_alert)
                 elif ss == "out_of_stock":
                     query = query.filter(qty_col <= 0)
             else:
-                query = query.filter(Product.stock_status == ss)
+                if in_stock_only and not ss:
+                    query = query.filter(Product.stock_status.in_(["in_stock", "low_stock"]))
+                elif ss:
+                    query = query.filter(Product.stock_status == ss)
 
         if min_price is not None:
             query = query.filter(Product.selling_price >= min_price)
@@ -437,6 +444,7 @@ class ProductRepository:
         search: Optional[str] = None,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        in_stock_only: bool = False,
     ):
         query = (
             self.db.query(Product)
@@ -479,6 +487,7 @@ class ProductRepository:
             sort_by=sort_by,
             search=search,
             store_id=store_id,
+            in_stock_only=in_stock_only,
             default_sort="created_desc",
         )
 
@@ -498,6 +507,7 @@ class ProductRepository:
         search: Optional[str] = None,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        in_stock_only: bool = False,
     ) -> List[Product]:
         return (
             self._build_list_products_query(
@@ -513,6 +523,7 @@ class ProductRepository:
                 search=search,
                 store_id=store_id,
                 in_store_only=in_store_only,
+                in_stock_only=in_stock_only,
             )
             .offset(skip)
             .limit(limit)
@@ -535,6 +546,7 @@ class ProductRepository:
         search: Optional[str] = None,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        in_stock_only: bool = False,
     ) -> Tuple[List[Product], int, dict[str, int]]:
         q_obj = self._build_list_products_query(
             tenant_id=tenant_id,
@@ -549,6 +561,7 @@ class ProductRepository:
             search=search,
             store_id=store_id,
             in_store_only=in_store_only,
+            in_stock_only=in_stock_only,
         )
         total = q_obj.count()
         items = q_obj.offset(skip).limit(limit).all()

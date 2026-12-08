@@ -141,7 +141,11 @@ class ReviewService:
                     .first()
                 )
         else:
-            setting = query.first()
+            setting = (
+                query.filter(StorefrontSetting.store_id.is_(None))
+                .order_by(StorefrontSetting.id.asc())
+                .first()
+            )
 
         if setting and not setting.enable_product_reviews:
             raise HTTPException(

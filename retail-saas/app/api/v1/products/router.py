@@ -122,6 +122,10 @@ def list_products(
         default=False,
         description="When true with a selected store, return only products stocked in that store",
     ),
+    in_stock_only: bool = Query(
+        default=False,
+        description="When true, return only sellable products with positive available stock (> 0, including low-stock items) in the selected store",
+    ),
     user: User = Depends(
         require_permission("products:read")
     ),
@@ -148,6 +152,7 @@ def list_products(
         search=search,
         store_id=effective_store_id,
         in_store_only=in_store_only,
+        in_stock_only=in_stock_only,
     )
 
 

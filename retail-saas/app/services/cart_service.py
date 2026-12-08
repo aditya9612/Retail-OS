@@ -910,12 +910,38 @@ class CartService:
             if not coupon_code or not coupon_code.strip():
                 raise AppException("Coupon code is required for coupon discounts")
 
+            effective_sf_store_id = store_id or cart.get("store_id")
+            from app.models.storefront_setting import StorefrontSetting
+            sf_setting = None
+            if effective_sf_store_id is not None:
+                sf_setting = (
+                    self.db.query(StorefrontSetting)
+                    .filter(
+                        StorefrontSetting.tenant_id == tenant_id,
+                        StorefrontSetting.store_id == effective_sf_store_id,
+                    )
+                    .order_by(StorefrontSetting.id.asc())
+                    .first()
+                )
+            if sf_setting is None:
+                sf_setting = (
+                    self.db.query(StorefrontSetting)
+                    .filter(
+                        StorefrontSetting.tenant_id == tenant_id,
+                        StorefrontSetting.store_id.is_(None),
+                    )
+                    .order_by(StorefrontSetting.id.asc())
+                    .first()
+                )
+            if sf_setting is not None and sf_setting.enable_coupons is False:
+                raise AppException("Coupons are disabled for this store")
+
             coupon_result = CouponService(self.db).apply_coupon(
                 tenant_id,
                 coupon_code,
                 subtotal,
                 customer_id=cart.get("customer_id"),
-                store_id=store_id or cart.get("store_id"),
+                store_id=effective_sf_store_id,
                 user=user,
             )
             discount_amount = _money(

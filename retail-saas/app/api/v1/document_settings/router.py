@@ -13,6 +13,7 @@ from app.core.exceptions import ForbiddenException, NotFoundException
 from app.core.security import (
     get_current_user,
     is_tenant_wide_authorized,
+    require_operational_write,
     resolve_authorized_store_id,
     resolve_effective_store_id,
 )
@@ -28,10 +29,17 @@ from app.schemas.document_setting import (
     DocumentSettingUpdate,
 )
 from app.schemas.storefront import (
+    DocumentSequenceStatusResponse,
+    PublicStorefrontSettingResponse,
     StorefrontAdvancedSettingsResponse,
     StorefrontAdvancedSettingsUpdate,
+    StorefrontAssetDeleteResponse,
     StorefrontContactSocialResponse,
     StorefrontContactSocialUpdate,
+    StorefrontCustomPageCreate,
+    StorefrontCustomPageResponse,
+    StorefrontCustomPageUpdate,
+    StorefrontDomainVerifyResponse,
     StorefrontPagesResponse,
     StorefrontPagesUpdate,
     StorefrontSEODomainResponse,
@@ -41,6 +49,7 @@ from app.schemas.storefront import (
     StorefrontStatusToggleRequest,
     StorefrontUploadResponse,
 )
+from app.services.document_number_service import DocumentNumberService
 from app.services.document_settings_service import DocumentSettingsService
 from app.services.storefront_service import StorefrontService
 
@@ -50,6 +59,32 @@ ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 ALLOWED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/jpg"}
 MAX_LOGO_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
 
+UNIFIED_SF_FIELDS = (
+    "is_online", "tagline", "banner_url", "favicon_url", "theme_name",
+    "default_store_url", "custom_domain", "url_slug", "subdomain",
+    "meta_title", "meta_description", "og_image_url", "canonical_url",
+    "robots_meta", "sitemap_enabled", "google_analytics_id", "facebook_pixel_id",
+    "about_us", "contact_us", "privacy_policy", "shipping_policy", "return_policy",
+    "faq", "alternate_phone", "whatsapp_number", "google_maps_url", "business_hours",
+    "instagram_url", "facebook_url", "twitter_url", "youtube_url", "linkedin_url",
+    "enable_product_reviews", "show_out_of_stock", "guest_checkout",
+    "wishlist_enabled", "auto_sync_inventory", "enable_coupons", "gst_invoice_enabled",
+    "is_maintenance_mode", "maintenance_message",
+)
+
+
+def _sync_sf_fields_to_doc_response(res: DocumentSettingResponse, sf_setting) -> None:
+    if not sf_setting:
+        return
+    for attr in UNIFIED_SF_FIELDS:
+        val = getattr(sf_setting, attr, None)
+        if val is not None:
+            setattr(res, attr, val)
+    if getattr(sf_setting, "meta_keywords", None) is not None:
+        res.keywords = sf_setting.meta_keywords
+    if getattr(sf_setting, "accent_color", None) is not None and not res.secondary_color:
+        res.accent_color = sf_setting.accent_color
+
 
 def require_settings_read(user: User = Depends(get_current_user)) -> User:
     perms = user.role.permissions if user.role else []
@@ -58,7 +93,9 @@ def require_settings_read(user: User = Depends(get_current_user)) -> User:
     raise ForbiddenException("Missing permission: settings:read")
 
 
-def require_settings_write(user: User = Depends(get_current_user)) -> User:
+def require_settings_write(
+    user: User = Depends(require_operational_write),
+) -> User:
     perms = user.role.permissions if user.role else []
     if is_tenant_wide_authorized(user) or any(p in perms for p in ["*", "settings:write", "settings:create", "settings:update", "settings:delete"]):
         return user
@@ -157,24 +194,18 @@ def get_document_setting(
     from app.models.storefront_setting import StorefrontSetting
     sf_query = db.query(StorefrontSetting).filter(StorefrontSetting.tenant_id == tenant_id)
     if resolved_store_id is not None:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id == resolved_store_id).first()
+        sf_setting = sf_query.filter(StorefrontSetting.store_id == resolved_store_id).order_by(StorefrontSetting.id.asc()).first()
     else:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).first()
+        sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).order_by(StorefrontSetting.id.asc()).first()
 
-    if sf_setting:
-        for attr in [
-            "is_online", "tagline", "banner_url", "favicon_url", "theme_name",
-            "custom_domain", "url_slug", "meta_title", "meta_description",
-            "google_analytics_id", "about_us", "contact_us", "privacy_policy",
-            "return_policy", "whatsapp_number", "instagram_url", "facebook_url",
-            "twitter_url", "enable_product_reviews", "show_out_of_stock", "guest_checkout",
-            "wishlist_enabled", "auto_sync_inventory", "enable_coupons", "gst_invoice_enabled"
-        ]:
-            val = getattr(sf_setting, attr, None)
-            if val is not None:
-                setattr(res, attr, val)
-        if getattr(sf_setting, "meta_keywords", None) is not None:
-            res.keywords = sf_setting.meta_keywords
+    _sync_sf_fields_to_doc_response(res, sf_setting)
+    if resolved_store_id is not None:
+        store_obj = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
+        if store_obj:
+            if res.upi_id is None:
+                res.upi_id = getattr(store_obj, "upi_id", None)
+            if res.upi_payee_name is None:
+                res.upi_payee_name = getattr(store_obj, "upi_payee_name", None)
 
     scope_label = f"store {resolved_store_id}" if resolved_store_id is not None else "tenant"
     return DocumentSettingFetchResponse(
@@ -222,59 +253,44 @@ def update_document_setting(
         store_id=resolved_store_id,
     )
 
-    # Auto-sync branding and contact info to StorefrontSetting
-    from app.models.storefront_setting import StorefrontSetting
-    sf_query = db.query(StorefrontSetting).filter(StorefrontSetting.tenant_id == tenant_id)
-    if resolved_store_id is not None:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id == resolved_store_id).first()
-    else:
-        sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).first()
+    # Auto-sync branding, contact, location and storefront fields to StorefrontSetting
+    payload_dict = payload.model_dump(exclude_unset=True)
+    sf_updates: dict = {}
+    doc_to_sf = {
+        "business_name": "store_name",
+        "address": "address",
+        "country": "country",
+        "state": "state",
+        "city": "city",
+        "pincode": "pincode",
+        "phone": "contact_phone",
+        "email": "contact_email",
+        "logo_path": "logo_url",
+        "terms_and_conditions": "terms_conditions",
+        "keywords": "meta_keywords",
+        "accent_color": "accent_color",
+    }
+    for doc_k, sf_k in doc_to_sf.items():
+        if doc_k in payload_dict:
+            sf_updates[sf_k] = payload_dict[doc_k]
+    for attr in UNIFIED_SF_FIELDS:
+        if attr in payload_dict:
+            sf_updates[attr] = payload_dict[attr]
 
-    if not sf_setting:
-        sf_setting = StorefrontSetting(
-            tenant_id=tenant_id,
-            store_id=resolved_store_id,
-            store_name=payload.business_name or "RetailOS Shop",
-            address=payload.address,
-            contact_phone=payload.phone,
-            contact_email=payload.email,
-            logo_url=payload.logo_path,
-            terms_conditions=payload.terms_and_conditions,
-        )
-        db.add(sf_setting)
-    else:
-        if payload.business_name is not None:
-            sf_setting.store_name = payload.business_name
-        if payload.address is not None:
-            sf_setting.address = payload.address
-        if payload.phone is not None:
-            sf_setting.contact_phone = payload.phone
-        if payload.email is not None:
-            sf_setting.contact_email = payload.email
-        if payload.logo_path is not None:
-            sf_setting.logo_url = payload.logo_path
-        if payload.terms_and_conditions is not None:
-            sf_setting.terms_conditions = payload.terms_and_conditions
+    sf_setting = StorefrontService(db).repo._get_or_create_exact_store_settings(tenant_id, resolved_store_id)
+    if sf_updates:
+        # Filter out null for non-nullable StorefrontSetting columns
+        from app.repositories.storefront_repo import NON_NULLABLE_STOREFRONT_FIELDS
+        clean_sf_updates = {
+            k: v
+            for k, v in sf_updates.items()
+            if not (v is None and k in NON_NULLABLE_STOREFRONT_FIELDS)
+        }
+        if clean_sf_updates:
+            sf_update_schema = StorefrontSettingUpdate(**clean_sf_updates)
+            sf_setting = StorefrontService(db).repo.update_settings(tenant_id, resolved_store_id, sf_update_schema)
 
-    # Update any storefront website fields provided in payload
-    for attr in [
-        "is_online", "tagline", "banner_url", "favicon_url", "theme_name",
-        "custom_domain", "url_slug", "meta_title", "meta_description",
-        "google_analytics_id", "about_us", "contact_us", "privacy_policy",
-        "return_policy", "whatsapp_number", "instagram_url", "facebook_url",
-        "twitter_url", "enable_product_reviews", "show_out_of_stock", "guest_checkout",
-        "wishlist_enabled", "auto_sync_inventory", "enable_coupons", "gst_invoice_enabled"
-    ]:
-        val = getattr(payload, attr, None)
-        if val is not None:
-            setattr(sf_setting, attr, val)
-    if getattr(payload, "keywords", None) is not None:
-        sf_setting.meta_keywords = payload.keywords
-
-    db.commit()
-    db.refresh(sf_setting)
-
-    # Auto-sync branding to the Store model so legacy code (thermal/PDF) picks it up
+    # Auto-sync branding & UPI config to Store model when store-scoped
     if resolved_store_id is not None:
         store_obj = (
             db.query(Store)
@@ -282,34 +298,23 @@ def update_document_setting(
             .first()
         )
         if store_obj:
-            if payload.business_name is not None:
-                store_obj.name = payload.business_name
-            if payload.address is not None:
-                store_obj.address = payload.address
-            if payload.phone is not None:
-                store_obj.phone = payload.phone
-            if payload.email is not None:
-                store_obj.email = payload.email
-            if hasattr(payload, "gstin") and payload.gstin is not None:
-                store_obj.gstin = payload.gstin
-            if payload.logo_path is not None and hasattr(Store, "logo_url"):
-                store_obj.logo_url = payload.logo_path
+            if "business_name" in payload_dict and payload_dict["business_name"]:
+                store_obj.name = payload_dict["business_name"]
+            for fld in ("address", "state", "city", "pincode", "phone", "email", "upi_id", "upi_payee_name"):
+                if fld in payload_dict:
+                    setattr(store_obj, fld, payload_dict[fld])
             db.commit()
+            db.refresh(store_obj)
 
     res = DocumentSettingResponse.model_validate(res_setting)
-    for attr in [
-        "is_online", "tagline", "banner_url", "favicon_url", "theme_name",
-        "custom_domain", "url_slug", "meta_title", "meta_description",
-        "google_analytics_id", "about_us", "contact_us", "privacy_policy",
-        "return_policy", "whatsapp_number", "instagram_url", "facebook_url",
-        "twitter_url", "enable_product_reviews", "show_out_of_stock", "guest_checkout",
-        "wishlist_enabled", "auto_sync_inventory", "enable_coupons", "gst_invoice_enabled"
-    ]:
-        val = getattr(sf_setting, attr, None)
-        if val is not None:
-            setattr(res, attr, val)
-    if getattr(sf_setting, "meta_keywords", None) is not None:
-        res.keywords = sf_setting.meta_keywords
+    _sync_sf_fields_to_doc_response(res, sf_setting)
+    if resolved_store_id is not None:
+        store_obj = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
+        if store_obj:
+            if res.upi_id is None:
+                res.upi_id = getattr(store_obj, "upi_id", None)
+            if res.upi_payee_name is None:
+                res.upi_payee_name = getattr(store_obj, "upi_payee_name", None)
     return res
 
 
@@ -329,17 +334,19 @@ def create_document_setting_post(
 @router.delete("", response_model=DocumentSettingDeleteResponse, status_code=status.HTTP_200_OK, summary="Delete Document Setting")
 def delete_document_setting(
     store_id: int | None = Query(default=None, gt=0, description="Optional store ID (> 0). If omitted, resets company setting to defaults."),
+    scope: Literal["all", "document", "storefront"] = Query(default="all", description="Cleanup scope: 'all' (default: clears DocumentSetting, StorefrontSetting & disk assets), 'document', or 'storefront'."),
     user: User = Depends(require_settings_write),
     db: Session = Depends(get_db),
 ):
     """
-    Deletes the DocumentSetting record for the store (or tenant), reverting to higher-level defaults.
+    Deletes the DocumentSetting (and by default unified StorefrontSetting + disk media)
+    for the store or tenant, reverting to higher-level defaults.
     """
     tenant_id = _require_tenant_id(user)
     resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
-    DocumentSettingsService(db).delete_setting(tenant_id=tenant_id, store_id=resolved_store_id)
-    scope = f"store {resolved_store_id}" if resolved_store_id else "tenant"
-    return {"message": f"Document settings for {scope} deleted successfully. Reverted to defaults."}
+    DocumentSettingsService(db).delete_setting(tenant_id=tenant_id, store_id=resolved_store_id, scope=scope)
+    scope_label = f"store {resolved_store_id}" if resolved_store_id else "tenant"
+    return {"message": f"Document settings for {scope_label} deleted successfully. Reverted to defaults."}
 
 
 @router.get("/preview", summary="Preview Document")
@@ -361,7 +368,10 @@ def preview_document(
         store_id=resolved_store_id,
     )
     from app.services.document_renderer_service import DocumentRenderer
+    from urllib.parse import quote
     now = datetime.utcnow()
+    upi_vpa = branding.upi_id or "MERCHANT@UPI"
+    upi_payee = quote(branding.upi_payee_name or branding.business_name or "Retail Store")
     mock_data = {
         "invoice_number": f"{branding.invoice_prefix}-{now.year}-000001",
         "order_number": f"ORD-{now.year}-000001",
@@ -374,7 +384,7 @@ def preview_document(
         "igst_amount": 0.00,
         "total_amount": 1062.00,
         "total": 1062.00,
-        "qr_data": f"UPI://PAY?PA=MERCHANT@UPI&AM=1062.00&TN=PREVIEW",
+        "qr_data": f"upi://pay?pa={upi_vpa}&pn={upi_payee}&am=1062.00&cu={branding.currency or 'INR'}&tn=PREVIEW",
         "is_b2b": False,
         "cashier": user.full_name or "Cashier",
         "store_name": branding.business_name or "Sample Retail Store",
@@ -664,6 +674,22 @@ async def upload_storefront_asset(
     return res
 
 
+@router.delete("/asset", response_model=StorefrontAssetDeleteResponse, summary="Delete Specific Storefront Media Asset")
+def delete_storefront_asset(
+    asset_type: Literal["logo", "banner", "favicon", "og_image"] = Query(..., description="Asset type to delete: logo, banner, favicon, or og_image"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID (> 0)"),
+    user: User = Depends(require_settings_write),
+    db: Session = Depends(get_db),
+):
+    tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).delete_asset(
+        tenant_id=tenant_id,
+        store_id=resolved_store_id,
+        asset_type=asset_type,
+    )
+
+
 @router.get("/seo-domain", response_model=StorefrontSEODomainResponse, summary="Get SEO & Domain Settings")
 def get_seo_domain_settings(
     store_id: Optional[int] = Query(default=None, gt=0),
@@ -687,7 +713,18 @@ def update_seo_domain_settings(
     return StorefrontService(db).update_seo_domain(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
 
 
-@router.get("/pages", response_model=StorefrontPagesResponse, summary="Get Store Pages (About Us, Contact, Privacy, Terms, Returns)")
+@router.post("/seo-domain/verify", response_model=StorefrontDomainVerifyResponse, summary="Verify Custom Domain DNS TXT Ownership")
+def verify_custom_domain(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_settings_write),
+    db: Session = Depends(get_db),
+):
+    tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).verify_custom_domain(tenant_id=tenant_id, store_id=resolved_store_id)
+
+
+@router.get("/pages", response_model=StorefrontPagesResponse, summary="Get Store Pages (About Us, Contact, Privacy, Terms, Returns, Shipping, FAQ)")
 def get_store_pages(
     store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(require_settings_read),
@@ -708,6 +745,66 @@ def update_store_pages(
     tenant_id = _require_tenant_id(user)
     resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
     return StorefrontService(db).update_pages(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
+
+
+@router.get("/custom-pages", response_model=list[StorefrontCustomPageResponse], summary="List Custom Storefront Pages")
+def list_custom_pages(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_settings_read),
+    db: Session = Depends(get_db),
+):
+    tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
+    return StorefrontService(db).list_custom_pages(tenant_id=tenant_id, store_id=resolved_store_id)
+
+
+@router.post("/custom-pages", response_model=StorefrontCustomPageResponse, status_code=status.HTTP_201_CREATED, summary="Create Custom Storefront Page")
+def create_custom_page(
+    data: StorefrontCustomPageCreate,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_settings_write),
+    db: Session = Depends(get_db),
+):
+    tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).create_custom_page(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
+
+
+@router.put("/custom-pages/{page_id}", response_model=StorefrontCustomPageResponse, summary="Update Custom Storefront Page")
+def update_custom_page(
+    page_id: int = FastAPIPath(..., gt=0),
+    data: StorefrontCustomPageUpdate = ...,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_settings_write),
+    db: Session = Depends(get_db),
+):
+    tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    return StorefrontService(db).update_custom_page(tenant_id=tenant_id, store_id=resolved_store_id, page_id=page_id, data=data)
+
+
+@router.delete("/custom-pages/{page_id}", status_code=status.HTTP_200_OK, summary="Delete Custom Storefront Page")
+def delete_custom_page(
+    page_id: int = FastAPIPath(..., gt=0),
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_settings_write),
+    db: Session = Depends(get_db),
+):
+    tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    StorefrontService(db).delete_custom_page(tenant_id=tenant_id, store_id=resolved_store_id, page_id=page_id)
+    return {"message": f"Custom page #{page_id} deleted successfully"}
+
+
+@router.get("/sequences", response_model=DocumentSequenceStatusResponse, summary="Get Document Number Sequence Status")
+def get_document_sequences(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_settings_read),
+    db: Session = Depends(get_db),
+):
+    tenant_id = _require_tenant_id(user)
+    resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=False)
+    return DocumentNumberService(db).get_sequence_status(tenant_id=tenant_id, store_id=resolved_store_id)
 
 
 @router.get("/contact-social", response_model=StorefrontContactSocialResponse, summary="Get Contact & Social Media Links")
@@ -756,12 +853,17 @@ def update_advanced_settings(
     return StorefrontService(db).update_advanced_settings(tenant_id=tenant_id, store_id=resolved_store_id, data=data)
 
 
-@router.get("/public", summary="Get public storefront profile (Customer-facing, no authentication)")
+@router.get("/public", response_model=PublicStorefrontSettingResponse, summary="Get public storefront profile (Customer-facing, no authentication)")
 def get_public_storefront(
     subdomain: Optional[str] = Query(default=None),
+    custom_domain: Optional[str] = Query(default=None),
     store_id: Optional[int] = Query(default=None, gt=0),
     db: Session = Depends(get_db),
 ):
-    return StorefrontService(db).get_public_storefront(subdomain=subdomain, store_id=store_id)
+    return StorefrontService(db).get_public_storefront(
+        subdomain=subdomain,
+        custom_domain=custom_domain,
+        store_id=store_id,
+    )
 
 

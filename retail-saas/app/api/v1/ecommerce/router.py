@@ -16,6 +16,7 @@ from app.schemas.ecommerce import (
     TopSellingProductsResponse,
 )
 from app.schemas.storefront import (
+    PublicStorefrontSettingResponse,
     StorefrontAdvancedSettingsResponse,
     StorefrontAdvancedSettingsUpdate,
     StorefrontContactSocialResponse,
@@ -501,16 +502,18 @@ def update_advanced_settings(
 # Public Storefront Profile
 @router.get(
     "/storefront/public",
-    response_model=StorefrontSettingResponse,
+    response_model=PublicStorefrontSettingResponse,
     summary="Get public storefront profile (Customer-facing, no authentication)",
     include_in_schema=False,
 )
 def get_public_storefront(
     subdomain: Optional[str] = Query(default=None, description="Subdomain slug of store"),
+    custom_domain: Optional[str] = Query(default=None, description="Verified/configured custom domain"),
     store_id: Optional[int] = Query(default=None, description="Store ID"),
     db: Session = Depends(get_db),
 ):
     return StorefrontService(db).get_public_storefront(
         subdomain=subdomain,
+        custom_domain=custom_domain,
         store_id=store_id,
     )

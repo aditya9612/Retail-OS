@@ -99,6 +99,30 @@ class DocumentNumberService:
         self.db.flush()
         return row.last_number
 
+    def _next_sequence_with_start(
+        self,
+        tenant_id: int,
+        series_key: str,
+        period_key: int,
+        start_number: int = 1,
+    ) -> int:
+        seq = self._next_sequence(tenant_id, series_key, period_key)
+        if start_number > 1 and seq < start_number:
+            row = (
+                self.db.query(DocumentSequence)
+                .filter(
+                    DocumentSequence.tenant_id == tenant_id,
+                    DocumentSequence.doc_type == series_key,
+                    DocumentSequence.year == period_key,
+                )
+                .first()
+            )
+            if row:
+                row.last_number = start_number
+                self.db.flush()
+                return row.last_number
+        return seq
+
     def generate_invoice_number(
         self,
         tenant_id: int,
@@ -107,8 +131,7 @@ class DocumentNumberService:
         doc_date: Optional[datetime] = None,
     ) -> str:
         """
-        Generate invoice number in standard enterprise format:
-        INV-STR01-POS01-YYYYMMDD-000001
+        Generate invoice number scoped independently per tenant + store.
         """
         from app.services.document_settings_service import DocumentSettingsService
         branding = DocumentSettingsService(self.db).resolve_branding(
@@ -117,23 +140,28 @@ class DocumentNumberService:
         )
         prefix = (branding.invoice_prefix or "INV").strip().rstrip("-") or "INV"
         padding_length = int(getattr(branding, "padding_length", 6) or 6)
-
-        branding = DocumentSettingsService(self.db).resolve_branding(
-            tenant_id=tenant_id,
-            store_id=store_id,
-        )
-        prefix = (branding.invoice_prefix or "INV").strip().rstrip("-") or "INV"
+        start_number = int(getattr(branding, "invoice_start_number", 1) or 1)
+        reset_freq = str(getattr(branding, "sequence_reset_frequency", "yearly") or "yearly").lower()
         store_code = self._resolve_store_code(tenant_id, store_id)
         pos_code = self._resolve_pos_code(pos_id)
         dt = doc_date or datetime.utcnow()
         date_str = dt.strftime("%Y%m%d")
 
+        store_scope = f"s{store_id}" if store_id is not None else "tenant"
         if prefix.upper() != "INV":
-            period_key = dt.year
-            series_key = f"inv_{prefix.lower()}"[:64]
+            if reset_freq == "daily":
+                period_key = int(date_str)
+            elif reset_freq == "monthly":
+                period_key = int(dt.strftime("%Y%m"))
+            elif reset_freq == "never":
+                period_key = 0
+            else:
+                period_key = dt.year
+            series_key = f"inv_{store_scope}_{prefix.lower()}"[:64]
+            display_period = dt.year if period_key == 0 else period_key
             while True:
-                seq = self._next_sequence(tenant_id, series_key, period_key)
-                inv_number = f"{prefix}-{period_key}-{seq:0{padding_length}d}"
+                seq = self._next_sequence_with_start(tenant_id, series_key, period_key, start_number)
+                inv_number = f"{prefix}-{display_period}-{seq:0{padding_length}d}"
                 collision = (
                     self.db.query(Invoice)
                     .filter(
@@ -148,7 +176,7 @@ class DocumentNumberService:
             period_key = int(date_str)
             series_key = f"inv_{store_code.lower()}_{pos_code.lower()}"[:64]
             while True:
-                seq = self._next_sequence(tenant_id, series_key, period_key)
+                seq = self._next_sequence_with_start(tenant_id, series_key, period_key, start_number)
                 inv_number = f"INV-{store_code}-{pos_code}-{date_str}-{seq:0{padding_length}d}"
                 collision = (
                     self.db.query(Invoice)
@@ -160,6 +188,40 @@ class DocumentNumberService:
                 )
                 if not collision:
                     return inv_number
+
+    def get_sequence_status(self, tenant_id: int, store_id: Optional[int] = None) -> dict:
+        from app.services.document_settings_service import DocumentSettingsService
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        prefix = (branding.invoice_prefix or "INV").strip().rstrip("-") or "INV"
+        store_code = self._resolve_store_code(tenant_id, store_id)
+        q = self.db.query(DocumentSequence).filter(DocumentSequence.tenant_id == tenant_id)
+        if store_id is not None:
+            store_prefix = f"inv_s{store_id}_"
+            code_prefix = f"inv_{store_code.lower()}_"
+            q = q.filter(
+                (DocumentSequence.doc_type.startswith(store_prefix))
+                | (DocumentSequence.doc_type.startswith(code_prefix))
+            )
+        rows = q.order_by(DocumentSequence.doc_type.asc(), DocumentSequence.year.desc()).all()
+        return {
+            "store_id": store_id,
+            "invoice_prefix": prefix,
+            "bill_prefix": branding.bill_prefix or "BILL",
+            "padding_length": int(branding.padding_length or 6),
+            "invoice_start_number": int(getattr(branding, "invoice_start_number", 1) or 1),
+            "sequence_reset_frequency": getattr(branding, "sequence_reset_frequency", "yearly") or "yearly",
+            "sequences": [
+                {
+                    "series_key": r.doc_type,
+                    "period_key": r.year,
+                    "last_number": r.last_number,
+                }
+                for r in rows
+            ],
+        }
 
     def generate_credit_note_number(
         self,

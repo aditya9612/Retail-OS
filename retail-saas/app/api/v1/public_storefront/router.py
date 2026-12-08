@@ -14,6 +14,7 @@ from app.schemas.public_storefront import (
     PublicProductListResponse,
     PublicStoreProfileResponse,
 )
+from app.schemas.storefront import StorefrontCustomPageResponse
 from app.services.public_storefront_service import PublicStorefrontService
 
 
@@ -168,3 +169,16 @@ def public_store_checkout(
     service: PublicStorefrontService = Depends(get_public_service),
 ):
     return service.public_checkout(store_ref, payload, header_token=x_guest_token)
+
+
+@router.get(
+    "/{store_ref}/pages/{slug}",
+    response_model=StorefrontCustomPageResponse,
+    summary="Get Published Custom Store Page by Slug (No Auth)",
+)
+def get_public_custom_page(
+    store_ref: str,
+    slug: str,
+    service: PublicStorefrontService = Depends(get_public_service),
+):
+    return service.get_public_custom_page(store_ref, slug)

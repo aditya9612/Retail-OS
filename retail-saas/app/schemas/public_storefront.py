@@ -35,9 +35,13 @@ class PublicStoreProfileResponse(BaseModel):
     phone: Optional[str] = None
     email: Optional[str] = None
     is_online: bool = True
+    is_maintenance_mode: bool = False
+    maintenance_message: Optional[str] = None
     guest_checkout: bool = True
     show_out_of_stock: bool = True
     enable_coupons: bool = True
+    wishlist_enabled: bool = True
+    currency: str = "INR"
     upi_configured: bool = False
     upi_id: Optional[str] = None
     upi_payee_name: Optional[str] = None

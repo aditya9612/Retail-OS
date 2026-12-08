@@ -529,6 +529,7 @@ class ProductService:
         search: Optional[str] = None,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        in_stock_only: bool = False,
     ) -> list[Product]:
         if page <= 0:
             raise ConflictException(
@@ -557,6 +558,7 @@ class ProductService:
             search=search,
             store_id=store_id,
             in_store_only=in_store_only,
+            in_stock_only=in_stock_only,
         )
         return [self._enrich_product_metadata(p, tenant_id, store_id=store_id) for p in items]
 
@@ -617,6 +619,7 @@ class ProductService:
         search: Optional[str] = None,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        in_stock_only: bool = False,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
         if page <= 0:
@@ -640,6 +643,7 @@ class ProductService:
             search=search,
             store_id=store_id,
             in_store_only=in_store_only,
+            in_stock_only=in_stock_only,
         )
         items = [self._enrich_product_metadata(p, tenant_id, store_id=store_id) for p in items]
         return {

@@ -125,13 +125,15 @@ class PublicStorefrontService:
                 .first()
             )
         if store is None:
+            lower_ref = ref.lower()
             setting = (
                 self.db.query(StorefrontSetting)
                 .filter(
                     (StorefrontSetting.url_slug == ref)
                     | (StorefrontSetting.subdomain == ref)
+                    | (StorefrontSetting.custom_domain == lower_ref)
                 )
-                .order_by(StorefrontSetting.store_id.desc())
+                .order_by(StorefrontSetting.store_id.desc(), StorefrontSetting.id.asc())
                 .first()
             )
             if setting:
@@ -277,9 +279,12 @@ class PublicStorefrontService:
             phone=store.phone,
             email=store.email,
             is_online=setting.is_online if setting else True,
-            guest_checkout=setting.guest_checkout if setting else True,
+            is_maintenance_mode=bool(setting.is_maintenance_mode) if setting else False,
+            maintenance_message=setting.maintenance_message if setting else None,
+            guest_checkout=setting.guest_checkout if setting else False,
             show_out_of_stock=setting.show_out_of_stock if setting else True,
             enable_coupons=setting.enable_coupons if setting else True,
+            wishlist_enabled=setting.wishlist_enabled if setting else True,
             upi_configured=bool(upi_id),
             upi_id=upi_id,
             upi_payee_name=payee_name,
@@ -752,6 +757,10 @@ class PublicStorefrontService:
         header_token: Optional[str] = None,
     ) -> PublicCheckoutResponse:
         store, setting, slug = self.resolve_public_store(store_ref)
+        if setting is not None and setting.is_maintenance_mode:
+            raise ForbiddenException(
+                setting.maintenance_message or "Store is currently under maintenance. Checkout is temporarily paused."
+            )
         if setting is not None and setting.guest_checkout is False:
             raise ForbiddenException("Guest checkout is disabled for this store")
 
@@ -881,7 +890,8 @@ class PublicStorefrontService:
                     or 0
                 )
             )
-            gst_rate = resolve_gst_rate(self.db, store.tenant_id, prod)
+            gst_enabled = True if (setting is None or setting.gst_invoice_enabled) else False
+            gst_rate = resolve_gst_rate(self.db, store.tenant_id, prod) if gst_enabled else Decimal("0.00")
             t_info = calculate_line_tax(
                 quantity=Decimal(qty),
                 unit_price=unit_price,
@@ -898,7 +908,9 @@ class PublicStorefrontService:
 
         order_svc = OrderService(self.db)
         discount_amount = Decimal("0.00")
-        if payload.coupon_code and (not setting or setting.enable_coupons):
+        if payload.coupon_code:
+            if setting is not None and setting.enable_coupons is False:
+                raise ForbiddenException("Coupons are disabled for this store")
             coupon = order_svc._validate_coupon(
                 tenant_id=store.tenant_id,
                 coupon_code=payload.coupon_code,
@@ -1000,19 +1012,21 @@ class PublicStorefrontService:
             except Exception:
                 pass
 
-            # Deduct store inventory atomically per product
-            inv_svc = InventoryService(self.db)
-            for pid, req_qty in qty_by_prod.items():
-                inv_svc.stock_out(
-                    tenant_id=store.tenant_id,
-                    data=StockOutRequest(
-                        store_id=store.id,
-                        product_id=pid,
-                        quantity=req_qty,
-                        notes=f"Public Online Store Checkout #{order_number}",
-                    ),
-                    commit=False,
-                )
+            # Deduct store inventory atomically per product when auto_sync_inventory is enabled
+            auto_sync_inv = True if (setting is None or setting.auto_sync_inventory) else False
+            if auto_sync_inv:
+                inv_svc = InventoryService(self.db)
+                for pid, req_qty in qty_by_prod.items():
+                    inv_svc.stock_out(
+                        tenant_id=store.tenant_id,
+                        data=StockOutRequest(
+                            store_id=store.id,
+                            product_id=pid,
+                            quantity=req_qty,
+                            notes=f"Public Online Store Checkout #{order_number}",
+                        ),
+                        commit=False,
+                    )
 
             pmt = None
             if payload.payment_method == "upi":
@@ -1072,3 +1086,20 @@ class PublicStorefrontService:
         except Exception:
             self.db.rollback()
             raise
+
+    def get_public_custom_page(self, store_ref: str, slug: str):
+        store, setting, _ = self.resolve_public_store(store_ref)
+        from app.models.storefront_custom_page import StorefrontCustomPage
+        from app.schemas.storefront import StorefrontCustomPageResponse
+        clean_slug = (slug or "").strip().lower()
+        q = self.db.query(StorefrontCustomPage).filter(
+            StorefrontCustomPage.tenant_id == store.tenant_id,
+            StorefrontCustomPage.slug == clean_slug,
+            StorefrontCustomPage.is_published.is_(True),
+        )
+        page = q.filter(StorefrontCustomPage.store_id == store.id).first()
+        if not page:
+            page = q.filter(StorefrontCustomPage.store_id.is_(None)).first()
+        if not page:
+            raise NotFoundException(f"Page '{clean_slug}' not found")
+        return StorefrontCustomPageResponse.model_validate(page)

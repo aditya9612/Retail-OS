@@ -1,4 +1,5 @@
-from typing import Optional
+from typing import Literal, Optional
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import NotFoundException
@@ -6,7 +7,11 @@ from app.models.document_setting import DocumentSetting
 from app.models.store import Store
 from app.models.storefront_setting import StorefrontSetting
 from app.models.tenant import Tenant
+from app.repositories.storefront_repo import _safe_unlink_upload
 from app.schemas.document_setting import BrandingContext, DocumentSettingCreate, DocumentSettingUpdate
+
+
+NON_NULLABLE_DOC_FIELDS = {"padding_length", "invoice_start_number", "show_gstin", "show_qr", "show_signature", "show_payment_details"}
 
 
 class DocumentSettingsService:
@@ -19,7 +24,7 @@ class DocumentSettingsService:
             query = query.filter(DocumentSetting.store_id == store_id)
         else:
             query = query.filter(DocumentSetting.store_id.is_(None))
-        return query.first()
+        return query.order_by(DocumentSetting.id.asc()).first()
 
     def create_or_update_setting(
         self,
@@ -27,6 +32,7 @@ class DocumentSettingsService:
         data: DocumentSettingCreate | DocumentSettingUpdate,
         store_id: Optional[int] = None,
     ) -> DocumentSetting:
+        store = None
         if store_id is not None:
             store = (
                 self.db.query(Store)
@@ -37,7 +43,8 @@ class DocumentSettingsService:
                 raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
 
         setting = self.get_setting(tenant_id, store_id=store_id)
-        if not setting:
+        is_new = setting is None
+        if is_new:
             setting = DocumentSetting(
                 tenant_id=tenant_id,
                 store_id=store_id,
@@ -46,14 +53,36 @@ class DocumentSettingsService:
 
         payload = data.model_dump(exclude_unset=True) if hasattr(data, "model_dump") else data.dict(exclude_unset=True)
         for key, value in payload.items():
-            if hasattr(setting, key):
-                setattr(setting, key, value)
+            if not hasattr(setting, key):
+                continue
+            if value is None and key in NON_NULLABLE_DOC_FIELDS:
+                continue
+            setattr(setting, key, value)
 
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            setting = self.get_setting(tenant_id, store_id=store_id)
+            if not setting:
+                raise
+            for key, value in payload.items():
+                if not hasattr(setting, key):
+                    continue
+                if value is None and key in NON_NULLABLE_DOC_FIELDS:
+                    continue
+                setattr(setting, key, value)
+            self.db.commit()
         self.db.refresh(setting)
         return setting
 
-    def delete_setting(self, tenant_id: int, store_id: Optional[int] = None) -> bool:
+    def delete_setting(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        *,
+        scope: Literal["all", "document", "storefront"] = "all",
+    ) -> bool:
         if store_id is not None:
             store = (
                 self.db.query(Store)
@@ -62,13 +91,62 @@ class DocumentSettingsService:
             )
             if not store:
                 raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
+
         setting = self.get_setting(tenant_id, store_id=store_id)
-        if not setting:
-            scope = f"store {store_id}" if store_id else "tenant"
-            raise NotFoundException(f"Document setting for {scope} not found.")
-        self.db.delete(setting)
-        self.db.commit()
+        sf_query = self.db.query(StorefrontSetting).filter(StorefrontSetting.tenant_id == tenant_id)
+        sf_setting = (
+            sf_query.filter(StorefrontSetting.store_id == store_id if store_id is not None else StorefrontSetting.store_id.is_(None))
+            .order_by(StorefrontSetting.id.asc())
+            .first()
+        )
+
+        if scope == "document" and not setting:
+            scope_lbl = f"store {store_id}" if store_id else "tenant"
+            raise NotFoundException(f"Document setting for {scope_lbl} not found.")
+        if scope == "storefront" and not sf_setting:
+            scope_lbl = f"store {store_id}" if store_id else "tenant"
+            raise NotFoundException(f"Storefront setting for {scope_lbl} not found.")
+        if scope == "all" and not setting and not sf_setting:
+            scope_lbl = f"store {store_id}" if store_id else "tenant"
+            raise NotFoundException(f"Document setting for {scope_lbl} not found.")
+
+        if scope in {"all", "document"} and setting:
+            logo_to_unlink = setting.logo_path
+            sig_to_unlink = getattr(setting, "signature_image_url", None)
+            self.db.delete(setting)
+            self.db.commit()
+            _safe_unlink_upload(logo_to_unlink)
+            _safe_unlink_upload(sig_to_unlink)
+
+        if scope in {"all", "storefront"} and sf_setting:
+            from app.repositories.storefront_repo import StorefrontRepository
+            StorefrontRepository(self.db).delete_storefront_setting(tenant_id, store_id)
+
         return True
+
+    def _get_sf_fallback(self, tenant_id: int, store_id: Optional[int]) -> Optional[StorefrontSetting]:
+        sf_row = None
+        if store_id is not None:
+            sf_row = (
+                self.db.query(StorefrontSetting)
+                .filter(
+                    StorefrontSetting.tenant_id == tenant_id,
+                    StorefrontSetting.store_id == store_id,
+                )
+                .order_by(StorefrontSetting.id.asc())
+                .first()
+            )
+        if not sf_row:
+            sf_row = (
+                self.db.query(StorefrontSetting)
+                .filter(
+                    StorefrontSetting.tenant_id == tenant_id,
+                    StorefrontSetting.store_id.is_(None),
+                )
+                .order_by(StorefrontSetting.id.asc())
+                .first()
+            )
+        return sf_row
 
     def resolve_branding(self, tenant_id: int, store_id: Optional[int] = None) -> BrandingContext:
         """
@@ -76,11 +154,12 @@ class DocumentSettingsService:
         1. Store-level DocumentSetting overrides
         2. Tenant-level DocumentSetting overrides
         3. Store model details
-        4. Tenant model details
+        4. Tenant model & StorefrontSetting details
         5. Default values
         """
         store_setting = self.get_setting(tenant_id, store_id=store_id) if store_id else None
         tenant_setting = self.get_setting(tenant_id, store_id=None)
+        sf_fallback = self._get_sf_fallback(tenant_id, store_id)
 
         store = (
             self.db.query(Store)
@@ -92,283 +171,133 @@ class DocumentSettingsService:
         tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
         t_settings = tenant.settings if tenant and isinstance(tenant.settings, dict) else {}
 
+        def _pick_str(attr: str, default: str = "") -> str:
+            for obj in (store_setting, tenant_setting):
+                if obj is not None:
+                    val = getattr(obj, attr, None)
+                    if val is not None:
+                        return str(val)
+            return default
+
         # Resolve Business Name
-        business_name = ""
-        if store_setting and store_setting.business_name is not None:
-            business_name = store_setting.business_name
-        elif tenant_setting and tenant_setting.business_name is not None:
-            business_name = tenant_setting.business_name
-        elif store and store.name:
-            business_name = store.name
-        elif tenant and tenant.name:
-            business_name = tenant.name
-
+        business_name = _pick_str("business_name")
         if not business_name:
-            sf_bname = (
-                self.db.query(StorefrontSetting)
-                .filter(
-                    StorefrontSetting.tenant_id == tenant_id,
-                    StorefrontSetting.store_id == store_id,
-                )
-                .first()
-                if store_id
-                else None
-            )
-            if not sf_bname:
-                sf_bname = (
-                    self.db.query(StorefrontSetting)
-                    .filter(
-                        StorefrontSetting.tenant_id == tenant_id,
-                        StorefrontSetting.store_id.is_(None),
-                    )
-                    .first()
-                )
-            if sf_bname and sf_bname.store_name and sf_bname.store_name != "RetailOS Shop":
-                business_name = sf_bname.store_name
+            if store and store.name:
+                business_name = store.name
+            elif tenant and tenant.name:
+                business_name = tenant.name
+            elif sf_fallback and sf_fallback.store_name and sf_fallback.store_name != "RetailOS Shop":
+                business_name = sf_fallback.store_name
 
-        # Resolve Address
-        address = ""
-        if store_setting and store_setting.address is not None:
-            address = store_setting.address
-        elif tenant_setting and tenant_setting.address is not None:
-            address = tenant_setting.address
-        elif store and store.address:
-            addr_parts: list[str] = [str(store.address)]
-            if getattr(store, "city", None):
-                addr_parts.append(str(store.city))
-            if getattr(store, "state", None):
-                addr_parts.append(str(store.state))
-            if getattr(store, "pincode", None):
-                addr_parts.append(str(store.pincode))
-            address = ", ".join(filter(None, addr_parts))
-        elif t_settings.get("address"):
-            address = str(t_settings.get("address"))
+        # Resolve Structured Address
+        country = _pick_str("country") or (sf_fallback.country if sf_fallback and sf_fallback.country else "")
+        state = _pick_str("state") or (store.state if store and store.state else "") or (sf_fallback.state if sf_fallback and sf_fallback.state else "")
+        city = _pick_str("city") or (store.city if store and store.city else "") or (sf_fallback.city if sf_fallback and sf_fallback.city else "")
+        pincode = _pick_str("pincode") or (store.pincode if store and store.pincode else "") or (sf_fallback.pincode if sf_fallback and sf_fallback.pincode else "")
 
+        address = _pick_str("address")
         if not address:
-            sf_addr = (
-                self.db.query(StorefrontSetting)
-                .filter(
-                    StorefrontSetting.tenant_id == tenant_id,
-                    StorefrontSetting.store_id == store_id,
-                )
-                .first()
-                if store_id
-                else None
-            )
-            if not sf_addr:
-                sf_addr = (
-                    self.db.query(StorefrontSetting)
-                    .filter(
-                        StorefrontSetting.tenant_id == tenant_id,
-                        StorefrontSetting.store_id.is_(None),
-                    )
-                    .first()
-                )
-            if sf_addr and sf_addr.address:
-                address = sf_addr.address
+            if store and store.address:
+                addr_parts = [p for p in [store.address, store.city, store.state, store.pincode] if p]
+                address = ", ".join(addr_parts)
+            elif t_settings.get("address"):
+                address = str(t_settings.get("address"))
+            elif sf_fallback and sf_fallback.address:
+                address = sf_fallback.address
 
-        # Resolve Phone
-        phone = ""
-        if store_setting and store_setting.phone is not None:
-            phone = store_setting.phone
-        elif tenant_setting and tenant_setting.phone is not None:
-            phone = tenant_setting.phone
-        elif store and store.phone:
-            phone = store.phone
-        elif t_settings.get("phone"):
-            phone = str(t_settings.get("phone"))
-
+        phone = _pick_str("phone")
         if not phone:
-            sf_phone = (
-                self.db.query(StorefrontSetting)
-                .filter(
-                    StorefrontSetting.tenant_id == tenant_id,
-                    StorefrontSetting.store_id == store_id,
-                )
-                .first()
-                if store_id
-                else None
-            )
-            if not sf_phone:
-                sf_phone = (
-                    self.db.query(StorefrontSetting)
-                    .filter(
-                        StorefrontSetting.tenant_id == tenant_id,
-                        StorefrontSetting.store_id.is_(None),
-                    )
-                    .first()
-                )
-            if sf_phone:
-                phone = sf_phone.contact_phone or sf_phone.whatsapp_number or ""
+            if store and store.phone:
+                phone = store.phone
+            elif t_settings.get("phone"):
+                phone = str(t_settings.get("phone"))
+            elif sf_fallback:
+                phone = sf_fallback.contact_phone or sf_fallback.whatsapp_number or ""
 
-        # Resolve Email
-        email = ""
-        if store_setting and store_setting.email is not None:
-            email = store_setting.email
-        elif tenant_setting and tenant_setting.email is not None:
-            email = tenant_setting.email
-        elif store and store.email:
-            email = store.email
-        elif tenant and tenant.email:
-            email = tenant.email
-
+        email = _pick_str("email")
         if not email:
-            sf_email = (
-                self.db.query(StorefrontSetting)
-                .filter(
-                    StorefrontSetting.tenant_id == tenant_id,
-                    StorefrontSetting.store_id == store_id,
-                )
-                .first()
-                if store_id
-                else None
-            )
-            if not sf_email:
-                sf_email = (
-                    self.db.query(StorefrontSetting)
-                    .filter(
-                        StorefrontSetting.tenant_id == tenant_id,
-                        StorefrontSetting.store_id.is_(None),
-                    )
-                    .first()
-                )
-            if sf_email and sf_email.contact_email:
-                email = sf_email.contact_email
+            if store and store.email:
+                email = store.email
+            elif tenant and tenant.email:
+                email = tenant.email
+            elif sf_fallback and sf_fallback.contact_email:
+                email = sf_fallback.contact_email
 
-        # Resolve Website
-        website = ""
-        if store_setting and store_setting.website is not None:
-            website = store_setting.website
-        elif tenant_setting and tenant_setting.website is not None:
-            website = tenant_setting.website
-        elif t_settings.get("website"):
-            website = str(t_settings.get("website"))
+        website = _pick_str("website") or (str(t_settings.get("website")) if t_settings.get("website") else "")
+        gstin = _pick_str("gstin") or (store.gstin if store and store.gstin else "") or (tenant.gstin if tenant and tenant.gstin else "")
 
-        # Resolve GSTIN
-        gstin = ""
-        if store_setting and store_setting.gstin is not None:
-            gstin = store_setting.gstin
-        elif tenant_setting and tenant_setting.gstin is not None:
-            gstin = tenant_setting.gstin
-        elif store and store.gstin:
-            gstin = store.gstin
-        elif tenant and tenant.gstin:
-            gstin = tenant.gstin
-
-        # Resolve Footer Text
-        footer_text = ""
-        if store_setting and store_setting.footer_text is not None:
-            footer_text = store_setting.footer_text
-        elif tenant_setting and tenant_setting.footer_text is not None:
-            footer_text = tenant_setting.footer_text
-
-        # Resolve Terms & Conditions
-        terms_and_conditions = ""
-        if store_setting and store_setting.terms_and_conditions is not None:
-            terms_and_conditions = store_setting.terms_and_conditions
-        elif tenant_setting and tenant_setting.terms_and_conditions is not None:
-            terms_and_conditions = tenant_setting.terms_and_conditions
-
-        # Resolve Prefixes
-        invoice_prefix = "INV"
-        if store_setting and store_setting.invoice_prefix is not None:
-            invoice_prefix = store_setting.invoice_prefix
-        elif tenant_setting and tenant_setting.invoice_prefix is not None:
-            invoice_prefix = tenant_setting.invoice_prefix
-
-        bill_prefix = "BILL"
-        if store_setting and store_setting.bill_prefix is not None:
-            bill_prefix = store_setting.bill_prefix
-        elif tenant_setting and tenant_setting.bill_prefix is not None:
-            bill_prefix = tenant_setting.bill_prefix
-
-        # Resolve Padding Length
-        padding_length = 6
-        if store_setting and getattr(store_setting, "padding_length", None):
-            padding_length = store_setting.padding_length
-        elif tenant_setting and getattr(tenant_setting, "padding_length", None):
-            padding_length = tenant_setting.padding_length
-
-        # Resolve Brand Colors
-        primary_color = "#1E3A8A"
-        if store_setting and getattr(store_setting, "primary_color", None):
-            primary_color = store_setting.primary_color
-        elif tenant_setting and getattr(tenant_setting, "primary_color", None):
-            primary_color = tenant_setting.primary_color
-
-        secondary_color = "#059669"
-        if store_setting and getattr(store_setting, "secondary_color", None):
-            secondary_color = store_setting.secondary_color
-        elif tenant_setting and getattr(tenant_setting, "secondary_color", None):
-            secondary_color = tenant_setting.secondary_color
+        # Resolve UPI ID & Payee Name
+        upi_id = None
+        upi_payee_name = None
+        if store and getattr(store, "upi_id", None):
+            upi_id = store.upi_id.strip() or None
+            upi_payee_name = getattr(store, "upi_payee_name", None)
+        elif t_settings.get("upi_id"):
+            upi_id = str(t_settings.get("upi_id")).strip() or None
+            upi_payee_name = t_settings.get("upi_payee_name")
 
         # Resolve Display Flags
-        if store_setting is not None:
-            show_gstin = store_setting.show_gstin
-            show_qr = store_setting.show_qr
-            show_signature = store_setting.show_signature
-            show_payment_details = store_setting.show_payment_details
-        elif tenant_setting is not None:
-            show_gstin = tenant_setting.show_gstin
-            show_qr = tenant_setting.show_qr
-            show_signature = tenant_setting.show_signature
-            show_payment_details = tenant_setting.show_payment_details
-        else:
-            show_gstin = True
-            show_qr = True
-            show_signature = False
-            show_payment_details = True
+        flag_src = store_setting if store_setting is not None else tenant_setting
+        show_gstin = flag_src.show_gstin if flag_src is not None else True
+        show_qr = flag_src.show_qr if flag_src is not None else True
+        show_signature = flag_src.show_signature if flag_src is not None else False
+        show_payment_details = flag_src.show_payment_details if flag_src is not None else True
 
         # Resolve Logo
-        logo_url = None
-        if store_setting and store_setting.logo_path is not None:
-            logo_url = store_setting.logo_path
-        elif tenant_setting and tenant_setting.logo_path is not None:
-            logo_url = tenant_setting.logo_path
-        elif store and getattr(store, "logo_url", None):
+        logo_url = _pick_str("logo_path") or None
+        if not logo_url and store and getattr(store, "logo_url", None):
             logo_url = getattr(store, "logo_url")
-        elif t_settings.get("logo_url"):
+        if not logo_url and t_settings.get("logo_url"):
             logo_url = str(t_settings.get("logo_url"))
-        else:
-            sf_logo = (
-                self.db.query(StorefrontSetting)
-                .filter(
-                    StorefrontSetting.tenant_id == tenant_id,
-                    StorefrontSetting.store_id == store_id,
-                )
-                .first()
-                if store_id
-                else None
-            )
-            if not sf_logo:
-                sf_logo = (
-                    self.db.query(StorefrontSetting)
-                    .filter(
-                        StorefrontSetting.tenant_id == tenant_id,
-                        StorefrontSetting.store_id.is_(None),
-                    )
-                    .first()
-                )
-            if sf_logo and sf_logo.logo_url:
-                logo_url = sf_logo.logo_url
+        if not logo_url and sf_fallback and sf_fallback.logo_url:
+            logo_url = sf_fallback.logo_url
+
+        signature_image_url = _pick_str("signature_image_url") or None
 
         return BrandingContext(
             business_name=business_name,
             address=address,
+            country=country,
+            state=state,
+            city=city,
+            pincode=pincode,
             phone=phone,
             email=email,
             website=website,
             gstin=gstin,
-            footer_text=footer_text,
-            terms_and_conditions=terms_and_conditions,
-            invoice_prefix=invoice_prefix,
-            bill_prefix=bill_prefix,
-            padding_length=padding_length,
-            primary_color=primary_color,
-            secondary_color=secondary_color,
+            pan_number=_pick_str("pan_number"),
+            cin_number=_pick_str("cin_number"),
+            fssai_license=_pick_str("fssai_license"),
+            currency=_pick_str("currency", "INR") or "INR",
+            currency_symbol=_pick_str("currency_symbol", "₹") or "₹",
+            timezone=_pick_str("timezone", "Asia/Kolkata") or "Asia/Kolkata",
+            date_format=_pick_str("date_format", "DD/MM/YYYY") or "DD/MM/YYYY",
+            time_format=_pick_str("time_format", "12h") or "12h",
+            upi_id=upi_id,
+            upi_payee_name=upi_payee_name or business_name or None,
+            bank_account_details=_pick_str("bank_account_details"),
+            footer_text=_pick_str("footer_text"),
+            terms_and_conditions=_pick_str("terms_and_conditions"),
+            invoice_prefix=_pick_str("invoice_prefix", "INV") or "INV",
+            bill_prefix=_pick_str("bill_prefix", "BILL") or "BILL",
+            padding_length=(
+                (store_setting.padding_length if store_setting and getattr(store_setting, "padding_length", None) else None)
+                or (tenant_setting.padding_length if tenant_setting and getattr(tenant_setting, "padding_length", None) else None)
+                or 6
+            ),
+            invoice_start_number=(
+                (store_setting.invoice_start_number if store_setting and getattr(store_setting, "invoice_start_number", None) else None)
+                or (tenant_setting.invoice_start_number if tenant_setting and getattr(tenant_setting, "invoice_start_number", None) else None)
+                or 1
+            ),
+            sequence_reset_frequency=_pick_str("sequence_reset_frequency", "yearly") or "yearly",
+            document_template=_pick_str("document_template", "modern") or "modern",
+            primary_color=_pick_str("primary_color", "#1E3A8A") or "#1E3A8A",
+            secondary_color=_pick_str("secondary_color", "#059669") or "#059669",
             show_gstin=show_gstin,
             show_qr=show_qr,
             show_signature=show_signature,
             show_payment_details=show_payment_details,
             logo_url=logo_url,
+            signature_image_url=signature_image_url,
         )
