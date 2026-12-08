@@ -179,6 +179,10 @@ def _resolve_user_create_store_id(
     requested_store_id: Optional[int],
 ) -> tuple[Optional[int], Optional[int]]:
     if not is_tenant_wide_authorized(current_user, db):
+        if current_user.store_id is None:
+            raise ForbiddenException("Access denied: user has no assigned store")
+        if requested_store_id is not None and requested_store_id != current_user.store_id:
+            raise ForbiddenException("Access denied: cannot create user for another store")
         return current_user.store_id, current_user.store_id
     effective_store_id = resolve_authorized_store_id(
         db,
@@ -564,8 +568,18 @@ def assign_store(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Admin can assign users to stores")
+
+    target_user = UserService(db).get_user(current_user.tenant_id, user_id)
+    if target_user.store_id is not None:
+        enforce_single_store_access(
+            db,
+            current_user,
+            target_user.store_id,
+            cross_store_msg="Access denied to user of another store",
+            not_found_msg="User not found",
+        )
 
     authorized_store_id = resolve_authorized_store_id(
         db,

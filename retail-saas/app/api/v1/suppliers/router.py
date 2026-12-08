@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, Path, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 
 from app.schemas.common import BasicStatusCounts, ListWithCountsResponse
@@ -35,6 +35,7 @@ router = APIRouter(
 )
 def create_supplier(
     data: SupplierCreate,
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID to assign this supplier to"),
     user: User = Depends(
         require_permission("suppliers:create")
     ),
@@ -43,6 +44,8 @@ def create_supplier(
     return SupplierService(db).create_supplier(
         user.tenant_id,
         data,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -53,6 +56,7 @@ def create_supplier(
 def list_suppliers(
     search: Optional[str] = Query(None, description="Search by name, phone, contact person, or GSTIN"),
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter suppliers by store ID"),
     page: Optional[int] = Query(None, ge=1, description="Page number"),
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Items per page"),
     user: User = Depends(
@@ -66,6 +70,8 @@ def list_suppliers(
         is_active=is_active,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -80,6 +86,7 @@ def search_suppliers(
         max_length=255,
         description="Search supplier by name, phone, contact person, or GSTIN",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter suppliers by store ID"),
     page: Optional[int] = Query(None, ge=1, description="Page number"),
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Items per page"),
     user: User = Depends(
@@ -98,6 +105,8 @@ def search_suppliers(
         search_clean,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -108,13 +117,21 @@ def search_suppliers(
     response_model=SupplierSummaryResponse,
 )
 def suppliers_summary(
+    store_id: Optional[int] = Query(None, gt=0, description="Filter PO spend and top suppliers by store ID"),
     user: User = Depends(
         require_permission("suppliers:read")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view supplier summary for another store",
+    )
     return SupplierService(db).get_suppliers_summary(
-        user.tenant_id
+        user.tenant_id,
+        store_id=effective_store_id,
     )
 
 
@@ -129,6 +146,7 @@ def get_supplier_purchase_history(
         description="Supplier ID must be greater than zero",
     ),
     status: Optional[str] = Query(None, description="Filter by purchase order status"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter purchase history by store ID"),
     page: Optional[int] = Query(None, ge=1, description="Page number"),
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Items per page"),
     user: User = Depends(
@@ -136,12 +154,19 @@ def get_supplier_purchase_history(
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view supplier purchase history for another store",
+    )
     return SupplierService(db).get_purchase_history(
         user.tenant_id,
         supplier_id,
         status=status,
         page=page,
         page_size=page_size,
+        store_id=effective_store_id,
     )
 
 
@@ -155,14 +180,22 @@ def get_supplier_products(
         gt=0,
         description="Supplier ID must be greater than zero",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter supplied products by store ID"),
     user: User = Depends(
         require_permission("suppliers:read")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view supplier products for another store",
+    )
     return SupplierService(db).get_supplier_products(
         user.tenant_id,
         supplier_id,
+        store_id=effective_store_id,
     )
 
 
@@ -176,6 +209,7 @@ def get_supplier(
         gt=0,
         description="Supplier ID must be greater than zero",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("suppliers:read")
     ),
@@ -184,6 +218,8 @@ def get_supplier(
     return SupplierService(db).get_supplier(
         user.tenant_id,
         supplier_id,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -198,6 +234,7 @@ def update_supplier(
         description="Supplier ID must be greater than zero",
     ),
     data: SupplierUpdate = ...,
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("suppliers:update")
     ),
@@ -207,6 +244,8 @@ def update_supplier(
         user.tenant_id,
         supplier_id,
         data,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -221,6 +260,7 @@ def update_supplier_status(
         description="Supplier ID must be greater than zero",
     ),
     data: SupplierStatusUpdate = ...,
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("suppliers:update")
     ),
@@ -230,6 +270,8 @@ def update_supplier_status(
         user.tenant_id,
         supplier_id,
         data.is_active,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -243,6 +285,7 @@ def delete_supplier(
         gt=0,
         description="Supplier ID must be greater than zero",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(
         require_permission("suppliers:delete")
     ),
@@ -251,4 +294,6 @@ def delete_supplier(
     return SupplierService(db).delete_supplier(
         user.tenant_id,
         supplier_id,
+        user=user,
+        store_id=store_id,
     )

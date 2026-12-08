@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,7 @@ from app.core.security import (
     resolve_authorized_store_id,
     resolve_effective_store_id,
 )
+from app.core.tenant import get_request_store_id_ctx
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.order import (
@@ -87,6 +88,13 @@ def create_order(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
+    if (
+        data.store_id is None
+        and get_request_store_id_ctx() is None
+        and is_tenant_wide_authorized(user, db)
+        and getattr(user, "store_id", None) is None
+    ):
+        raise HTTPException(status_code=422, detail="store_id is required")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
@@ -106,6 +114,13 @@ def pos_checkout(
     user: User = Depends(require_permission("orders:create")),
     db: Session = Depends(get_db),
 ):
+    if (
+        data.store_id is None
+        and get_request_store_id_ctx() is None
+        and is_tenant_wide_authorized(user, db)
+        and getattr(user, "store_id", None) is None
+    ):
+        raise HTTPException(status_code=422, detail="store_id is required")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,

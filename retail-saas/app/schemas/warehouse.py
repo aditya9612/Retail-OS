@@ -336,6 +336,7 @@ class WarehouseDashboardResponse(BaseModel):
     total_warehouses: int = Field(ge=0)
     active_warehouses: int = Field(ge=0)
     inactive_warehouses: int = Field(ge=0)
+    total_products_stored: int = Field(default=0, ge=0)
     total_stock_units: Decimal = Field(default=Decimal("0.0000"))
     total_stock_value: Decimal = Field(default=Decimal("0.00"))
 

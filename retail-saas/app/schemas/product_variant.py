@@ -1,6 +1,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from enum import Enum
 import re
 from typing import Any, Dict, List, Optional
 
@@ -16,7 +17,18 @@ from pydantic import (
 PRICE_MAX = Decimal("999999.99")
 
 SKU_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9._/-]{1,99}$")
+SKU_PREFIX_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9._/-]{0,49}$")
 BARCODE_PATTERN = re.compile(r"^[0-9]{8,50}$")
+
+
+class VariantSortBy(str, Enum):
+    newest = "newest"
+    oldest = "oldest"
+    name_asc = "name_asc"
+    name_desc = "name_desc"
+    sku_asc = "sku_asc"
+    price_asc = "price_asc"
+    price_desc = "price_desc"
 
 
 class ProductVariantBase(BaseModel):
@@ -442,13 +454,28 @@ class ProductVariantResponse(BaseModel):
 class ProductVariantListResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    success: bool = True
+    message: str = "Variants retrieved successfully"
     total: int
     page: int
     page_size: int
+    total_pages: int = 0
     items: List[ProductVariantResponse]
 
 
+class VariantDeleteData(BaseModel):
+    id: int
+
+
+class VariantDeleteResponse(BaseModel):
+    success: bool = True
+    message: str = "Product variant deleted successfully"
+    data: VariantDeleteData
+
+
 class VariantMatrixGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     product_id: int = Field(gt=0, description="Parent product ID to generate variants for")
     sizes: List[str] = Field(default=[], max_length=50, description="List of sizes (e.g. ['S', 'M', 'L'])")
     colors: List[str] = Field(default=[], max_length=50, description="List of colors (e.g. ['Black', 'White', 'Blue'])")
@@ -464,23 +491,43 @@ class VariantMatrixGenerateRequest(BaseModel):
     @field_validator("sizes", "colors")
     @classmethod
     def clean_lists(cls, v: List[str]) -> List[str]:
-        if v:
-            return [item.strip() for item in v if item and item.strip()]
-        return []
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for item in v or []:
+            if item and item.strip():
+                val = item.strip()
+                key = val.lower()
+                if key not in seen:
+                    seen.add(key)
+                    cleaned.append(val)
+        return cleaned
 
     @field_validator("sku_prefix")
     @classmethod
     def clean_prefix(cls, v: Optional[str]) -> Optional[str]:
         if v is not None:
             v = v.strip().upper()
-            return v if v else None
+            if not v:
+                return None
+            if not SKU_PREFIX_PATTERN.fullmatch(v):
+                raise ValueError(
+                    "sku_prefix must start with a letter or digit and contain only letters, numbers, dot, underscore, slash, or hyphen"
+                )
+            return v
         return None
+
+    @model_validator(mode="after")
+    def validate_combinations(self) -> "VariantMatrixGenerateRequest":
+        if not self.sizes and not self.colors:
+            raise ValueError("At least one size or one color must be provided")
+        return self
 
 
 class VariantMatrixGenerateResponse(BaseModel):
     product_id: int
     product_name: str
     generated_count: int
+    skipped_count: int = 0
     variants: List[ProductVariantResponse]
 
 

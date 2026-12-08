@@ -177,6 +177,53 @@ class CartSummaryResponse(BaseModel):
     grand_total: Decimal
     same_state: bool
     coupon_code: Optional[str] = None
+    # Bill information fields for POS Current Order form
+    store_name: Optional[str] = None
+    store_address: Optional[str] = None
+    store_phone: Optional[str] = None
+    store_gstin: Optional[str] = None
+    store_state: Optional[str] = None
+    store_upi_id: Optional[str] = None
+    store_upi_payee_name: Optional[str] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    customer_email: Optional[str] = None
+    customer_gstin: Optional[str] = None
+    customer_address: Optional[str] = None
+    payment_method: str = "cash"
+    place_of_supply: Optional[str] = None
+    bill_date: Optional[str] = None
+    notes: Optional[str] = None
+    total_items: int = 0
+    total_quantity: Decimal = Decimal("0.000")
+
+
+class CartBillInfoUpdate(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0)
+    customer_id: Optional[int] = Field(default=None, gt=0)
+    customer_name: Optional[str] = Field(default=None, max_length=150)
+    customer_phone: Optional[str] = Field(default=None, max_length=20)
+    customer_email: Optional[str] = Field(default=None, max_length=255)
+    customer_gstin: Optional[str] = Field(default=None, max_length=20)
+    customer_address: Optional[str] = Field(default=None, max_length=500)
+    payment_method: Optional[str] = Field(default=None, max_length=30)
+    same_state: Optional[bool] = None
+    place_of_supply: Optional[str] = Field(default=None, max_length=100)
+    bill_date: Optional[str] = Field(default=None, max_length=20)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+    @field_validator("payment_method", mode="before")
+    @classmethod
+    def normalize_payment_method(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        if not cleaned:
+            return None
+        allowed = {"cash", "upi", "card", "credit", "wallet", "qr", "split"}
+        if cleaned not in allowed:
+            raise ValueError(f"Unsupported payment method '{cleaned}'")
+        return cleaned
 
 
 class CartCustomerSetRequest(BaseModel):

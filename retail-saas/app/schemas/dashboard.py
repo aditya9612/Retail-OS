@@ -20,6 +20,8 @@ class StoreSummaryItem(BaseModel):
 class RecentTransaction(BaseModel):
     order_id: int
     order_number: str
+    store_id: Optional[int] = None
+    store_name: Optional[str] = None
     amount: float
     order_status: Optional[str] = "unknown"
     payment_status: Optional[str] = "pending"
@@ -66,6 +68,7 @@ class MonthlySales(BaseModel):
 
 
 class DashboardOverviewResponse(BaseModel):
+    store_id: Optional[int] = None
     period: str
     overview: List[MonthlySales]
 
@@ -80,6 +83,7 @@ class MonthlyRevCost(BaseModel):
 
 
 class RevenueVsCostResponse(BaseModel):
+    store_id: Optional[int] = None
     period: str
     revenue: float
     cost: float
@@ -97,10 +101,12 @@ class TopProduct(BaseModel):
 
 
 class TopProductsResponse(BaseModel):
+    store_id: Optional[int] = None
     top_products: List[TopProduct]
 
 
 class RecentTransactionsResponse(BaseModel):
+    store_id: Optional[int] = None
     transactions: List[RecentTransaction]
 
     model_config = ConfigDict(from_attributes=True)

@@ -164,7 +164,7 @@ def get_document_setting(
     if sf_setting:
         for attr in [
             "is_online", "tagline", "banner_url", "favicon_url", "theme_name",
-            "custom_domain", "url_slug", "meta_title", "meta_description", "keywords",
+            "custom_domain", "url_slug", "meta_title", "meta_description",
             "google_analytics_id", "about_us", "contact_us", "privacy_policy",
             "return_policy", "whatsapp_number", "instagram_url", "facebook_url",
             "twitter_url", "enable_product_reviews", "show_out_of_stock", "guest_checkout",
@@ -173,6 +173,8 @@ def get_document_setting(
             val = getattr(sf_setting, attr, None)
             if val is not None:
                 setattr(res, attr, val)
+        if getattr(sf_setting, "meta_keywords", None) is not None:
+            res.keywords = sf_setting.meta_keywords
 
     scope_label = f"store {resolved_store_id}" if resolved_store_id is not None else "tenant"
     return DocumentSettingFetchResponse(
@@ -257,7 +259,7 @@ def update_document_setting(
     # Update any storefront website fields provided in payload
     for attr in [
         "is_online", "tagline", "banner_url", "favicon_url", "theme_name",
-        "custom_domain", "url_slug", "meta_title", "meta_description", "keywords",
+        "custom_domain", "url_slug", "meta_title", "meta_description",
         "google_analytics_id", "about_us", "contact_us", "privacy_policy",
         "return_policy", "whatsapp_number", "instagram_url", "facebook_url",
         "twitter_url", "enable_product_reviews", "show_out_of_stock", "guest_checkout",
@@ -266,6 +268,8 @@ def update_document_setting(
         val = getattr(payload, attr, None)
         if val is not None:
             setattr(sf_setting, attr, val)
+    if getattr(payload, "keywords", None) is not None:
+        sf_setting.meta_keywords = payload.keywords
 
     db.commit()
     db.refresh(sf_setting)
@@ -288,14 +292,14 @@ def update_document_setting(
                 store_obj.email = payload.email
             if hasattr(payload, "gstin") and payload.gstin is not None:
                 store_obj.gstin = payload.gstin
-            if payload.logo_path is not None:
+            if payload.logo_path is not None and hasattr(Store, "logo_url"):
                 store_obj.logo_url = payload.logo_path
             db.commit()
 
     res = DocumentSettingResponse.model_validate(res_setting)
     for attr in [
         "is_online", "tagline", "banner_url", "favicon_url", "theme_name",
-        "custom_domain", "url_slug", "meta_title", "meta_description", "keywords",
+        "custom_domain", "url_slug", "meta_title", "meta_description",
         "google_analytics_id", "about_us", "contact_us", "privacy_policy",
         "return_policy", "whatsapp_number", "instagram_url", "facebook_url",
         "twitter_url", "enable_product_reviews", "show_out_of_stock", "guest_checkout",
@@ -304,6 +308,8 @@ def update_document_setting(
         val = getattr(sf_setting, attr, None)
         if val is not None:
             setattr(res, attr, val)
+    if getattr(sf_setting, "meta_keywords", None) is not None:
+        res.keywords = sf_setting.meta_keywords
     return res
 
 
@@ -536,7 +542,7 @@ async def upload_document_logo(
         sf_setting.logo_url = rel_logo_url
         db.commit()
 
-    if resolved_store_id is not None:
+    if resolved_store_id is not None and hasattr(Store, "logo_url"):
         store_rec = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
         if store_rec:
             store_rec.logo_url = rel_logo_url

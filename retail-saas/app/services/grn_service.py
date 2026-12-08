@@ -263,13 +263,16 @@ class GRNService:
                         )
 
         if user is not None:
+            wh_store_id = warehouse.store_id if warehouse else None
+            po_store_id = po.store_id if po else None
+            if data.store_id is not None and wh_store_id is not None and data.store_id != wh_store_id:
+                raise ConflictException("Selected store_id does not match warehouse's assigned store")
+            if data.store_id is not None and po_store_id is not None and data.store_id != po_store_id:
+                raise ConflictException("Selected store_id does not match purchase order's store")
             candidate_store = (
                 data.store_id
                 if data.store_id is not None
-                else (
-                    (warehouse.store_id if warehouse else None)
-                    or (po.store_id if po else None)
-                )
+                else (wh_store_id or po_store_id)
             )
             effective_store = resolve_authorized_store_id(
                 self.db,
@@ -282,7 +285,7 @@ class GRNService:
                 cross_store_msg="Access denied: cannot create GRN for another store",
                 not_found_msg="Store not found",
             )
-            if data.store_id is None and candidate_store is None:
+            if data.store_id is None and effective_store is not None:
                 data.store_id = effective_store
 
         # 4. Prevent duplicate Supplier Invoice / Delivery Challan
@@ -857,9 +860,33 @@ class GRNService:
             )
             if not warehouse:
                 raise NotFoundException(f"Warehouse #{data.warehouse_id} not found")
+            if user is not None and warehouse.store_id is not None:
+                resolve_authorized_store_id(
+                    self.db,
+                    user,
+                    warehouse.store_id,
+                    allow_tenant_default=False,
+                    require_active=False,
+                    missing_store_msg="Access denied: user has no assigned store",
+                    cross_store_msg="Access denied: cannot move GRN to another store",
+                    not_found_msg="Store not found",
+                )
             grn.warehouse_id = data.warehouse_id
+            if data.store_id is None and warehouse.store_id is not None:
+                grn.store_id = warehouse.store_id
 
         if data.store_id is not None:
+            if user is not None:
+                resolve_authorized_store_id(
+                    self.db,
+                    user,
+                    data.store_id,
+                    allow_tenant_default=False,
+                    require_active=False,
+                    missing_store_msg="Access denied: user has no assigned store",
+                    cross_store_msg="Access denied: cannot move GRN to another store",
+                    not_found_msg="Store not found",
+                )
             store = (
                 self.db.query(Store)
                 .filter(Store.id == data.store_id, Store.tenant_id == tenant_id)

@@ -187,10 +187,10 @@ class SaleItemCreate(BaseModel):
 # ============================================================
 
 class SaleCreate(BaseModel):
-    store_id: StrictInt = Field(
-        ...,
+    store_id: Optional[StrictInt] = Field(
+        default=None,
         gt=0,
-        description="Store ID must be a positive integer",
+        description="Store ID must be a positive integer (defaults to X-Store-Id header or assigned user store)",
     )
 
     sale_number: Optional[StrictStr] = Field(
@@ -739,6 +739,7 @@ class SaleVoidRequest(BaseModel):
 # ============================================================
 
 class SaleSummaryResponse(BaseModel):
+    store_id: Optional[int] = None
     total_sales_count: int = 0
     total_revenue: float = 0.0
     total_subtotal: float = 0.0

@@ -648,6 +648,75 @@ class InvoicePreviewResponse(BaseModel):
     grand_total: Decimal
     all_items_in_stock: bool
     items: list[InvoicePreviewItemResponse]
+    store_name: Optional[str] = None
+    store_address: Optional[str] = None
+    store_phone: Optional[str] = None
+    store_gstin: Optional[str] = None
+    store_state: Optional[str] = None
+    store_upi_id: Optional[str] = None
+    store_upi_payee_name: Optional[str] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    customer_gstin: Optional[str] = None
+    customer_address: Optional[str] = None
+    place_of_supply: Optional[str] = None
+    bill_date: Optional[str] = None
+
+
+class PendingCartOrderRequest(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Selected POS store ID")
+    customer_id: Optional[int] = Field(default=None, gt=0)
+    same_state: bool = True
+    payment_method: str = Field(default="upi", max_length=30)
+    discount_amount: Decimal = Field(default=Decimal("0.00"), ge=0, le=Decimal("100"))
+    coupon_code: Optional[str] = Field(default=None, min_length=3, max_length=50)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+    upi_id: Optional[str] = Field(default=None, max_length=120, description="Optional VPA override; defaults to store UPI")
+    items: Optional[list[InvoiceItemCreate]] = Field(default=None, max_length=500)
+    idempotency_key: Optional[str] = Field(default=None, max_length=100)
+
+
+class PendingCartOrderResponse(BaseModel):
+    order_id: int
+    order_number: str
+    store_id: int
+    customer_id: Optional[int] = None
+    status: str
+    payment_status: str
+    payment_id: int
+    payment_method: str
+    subtotal: Decimal
+    discount_amount: Decimal
+    tax_amount: Decimal
+    total_amount: Decimal
+    upi_id: str
+    payee_name: str
+    qr_payload: str
+    qr_code_base64: str
+    qr_url: str
+
+
+class PendingOrderCompleteRequest(BaseModel):
+    payment_id: Optional[int] = Field(default=None, gt=0)
+    payment_method: str = Field(default="upi", max_length=30)
+    transaction_reference: Optional[str] = Field(default=None, max_length=100)
+    gateway_response: Optional[str] = Field(default="POS UPI payment verified", max_length=500)
+    same_state: bool = True
+    shift_id: Optional[int] = Field(default=None, gt=0)
+    amount_tendered: Optional[Decimal] = Field(default=None, ge=0)
+
+
+class PendingOrderFailRequest(BaseModel):
+    payment_id: Optional[int] = Field(default=None, gt=0)
+    reason: Optional[str] = Field(default="Payment cancelled or failed", max_length=500)
+
+
+class PendingOrderFailResponse(BaseModel):
+    success: bool = True
+    order_id: int
+    order_status: str
+    payment_status: str
+    message: str
 
 
 class ReturnItemRequest(BaseModel):

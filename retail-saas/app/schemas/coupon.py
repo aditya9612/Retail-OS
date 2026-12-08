@@ -376,7 +376,7 @@ class CouponUpdate(BaseModel):
 
     applicable_categories: Optional[list[str]] = None
     applicable_products: Optional[list[str]] = None
-    store_id: Optional[int] = None
+    store_id: Optional[int] = Field(default=None, gt=0)
     first_order_only: Optional[bool] = None
 
     start_date: Optional[date] = None
@@ -521,7 +521,7 @@ class CouponResponse(BaseModel):
     usage_limit_per_customer: Optional[int] = None
     applicable_categories: Optional[list[str]] = None
     applicable_products: Optional[list[str]] = None
-    store_id: Optional[int] = None
+    store_id: Optional[int] = Field(default=None, gt=0)
     first_order_only: bool = False
     is_deleted: bool = False
     start_date: date

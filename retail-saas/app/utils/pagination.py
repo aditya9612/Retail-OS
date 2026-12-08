@@ -3,6 +3,11 @@ from sqlalchemy import case, func
 from sqlalchemy.orm import Query, Session
 
 
+def escape_like(value: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcard characters (\\\\, %, _)."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def compute_total_pages(total: int, page_size: Optional[int]) -> int:
     """Compute 1-based total pages from total record count and page size."""
     if total <= 0:
@@ -10,6 +15,19 @@ def compute_total_pages(total: int, page_size: Optional[int]) -> int:
     if not page_size or page_size <= 0:
         return 1
     return (total + page_size - 1) // page_size
+
+
+def resolve_optional_pagination(
+    total: int,
+    page: Optional[int],
+    page_size: Optional[int],
+) -> tuple[Optional[int], Optional[int], int]:
+    """Resolve optional page/page_size metadata and total_pages consistently."""
+    if page is not None or page_size is not None:
+        eff_page = page if page is not None else 1
+        eff_size = page_size if page_size is not None else 20
+        return eff_page, eff_size, compute_total_pages(total, eff_size)
+    return None, None, (1 if total > 0 else 0)
 
 
 def paginate_query(

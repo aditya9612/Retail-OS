@@ -11,6 +11,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from app.schemas.category import CategoryTemplateType
 from app.schemas.saas_invoice import SaaSInvoiceResponse
 from app.schemas.saas_upi import UPITransactionResponse
 from app.utils.validators import validate_email_address, validate_single_pincode
@@ -789,6 +790,14 @@ class SuperAdminStoreOwnerCreate(BaseModel):
         max_length=6,
         pattern=r"^[1-9][0-9]{5}$",
         description="6-digit Indian PIN code",
+    )
+    seed_default_categories: bool = Field(
+        default=True,
+        description="Automatically create default retail categories and subcategories for the new tenant",
+    )
+    category_templates: Optional[list[CategoryTemplateType]] = Field(
+        default=None,
+        description="Optional default category templates to seed (defaults to all templates when omitted)",
     )
 
     model_config = ConfigDict(extra="ignore")

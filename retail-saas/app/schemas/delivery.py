@@ -623,6 +623,7 @@ class DeliveryStatsResponse(BaseModel):
 
 
 class DeliveryMethodCreate(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to bind delivery method to a branch")
     name: str = Field(..., description="Method name between 3 and 100 characters")
     code: str = Field(..., description="Unique method code (alphanumeric, underscores, hyphens)")
     description: Optional[str] = Field(default=None, description="Meaningful description (optional)")
@@ -674,6 +675,7 @@ class DeliveryMethodCreate(BaseModel):
 
 
 class DeliveryMethodUpdate(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to assign delivery method to a branch")
     name: Optional[str] = Field(default=None, description="Method name between 3 and 100 characters")
     code: Optional[str] = Field(default=None, description="Unique method code")
     description: Optional[str] = Field(default=None, description="Optional description up to 255 characters")
@@ -728,6 +730,7 @@ class DeliveryMethodUpdate(BaseModel):
 class DeliveryMethodResponse(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     code: str
     description: Optional[str] = None
@@ -754,6 +757,7 @@ class DeliveryMethodListResponse(BaseModel):
 
 
 class DeliveryZoneCreate(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to bind delivery zone to a branch")
     name: str = Field(..., description="Zone name between 3 and 100 characters")
     code: str = Field(..., description="Unique zone code (alphanumeric, underscores, hyphens)")
     description: Optional[str] = Field(default=None, description="Zone description (optional)")
@@ -823,6 +827,7 @@ class DeliveryZoneCreate(BaseModel):
 
 
 class DeliveryZoneUpdate(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to assign delivery zone to a branch")
     name: Optional[str] = Field(default=None, description="Zone name between 3 and 100 characters")
     code: Optional[str] = Field(default=None, description="Unique zone code")
     description: Optional[str] = Field(default=None, description="Optional description up to 255 characters")
@@ -887,6 +892,7 @@ class DeliveryZoneUpdate(BaseModel):
 class DeliveryZoneResponse(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     code: str
     description: Optional[str] = None
@@ -914,6 +920,7 @@ class DeliveryZoneListResponse(BaseModel):
 
 
 class DeliveryPartnerCreate(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to bind delivery partner to a branch")
     name: str = Field(..., description="Partner name between 2 and 100 characters")
     code: str = Field(..., description="Unique partner code (alphanumeric, underscores, hyphens)")
     description: str = Field(..., description="Meaningful description (required)")
@@ -990,6 +997,7 @@ DeliveryPartnerConnect = DeliveryPartnerCreate
 
 
 class DeliveryPartnerUpdate(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to assign delivery partner to a branch")
     name: Optional[str] = Field(default=None, description="Partner name between 2 and 100 characters")
     code: Optional[str] = Field(default=None, description="Unique partner code")
     description: Optional[str] = Field(default=None, description="Optional description up to 255 characters")
@@ -1003,6 +1011,7 @@ class DeliveryPartnerUpdate(BaseModel):
     @model_validator(mode="after")
     def check_at_least_one_field(self) -> "DeliveryPartnerUpdate":
         fields = [
+            self.store_id,
             self.name,
             self.code,
             self.description,
@@ -1066,6 +1075,7 @@ class DeliveryPartnerUpdate(BaseModel):
 class DeliveryPartnerResponse(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     code: str
     description: Optional[str] = None

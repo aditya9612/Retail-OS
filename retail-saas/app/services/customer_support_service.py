@@ -683,15 +683,22 @@ class CustomerSupportService:
         return f"support_session:{tenant_scope}:{session_id}"
 
     def _load_session(self, session_id: Optional[str]) -> Tuple[str, Dict[str, Any]]:
-        sid = (session_id or "").strip() or f"sup_{uuid.uuid4().hex[:16]}"
+        sid = (session_id or "").strip() or f"sup_{uuid.uuid4().hex}"
         key = self._session_key(sid)
+        state: Dict[str, Any] = {}
         try:
             raw = redis_client.get_redis().get(key)
             if raw:
-                return sid, json.loads(raw)
+                state = json.loads(raw)
         except Exception:
             pass
-        return sid, dict(_MEM_SESSION_STORE.get(key, {}))
+        if not state:
+            state = dict(_MEM_SESSION_STORE.get(key, {}))
+        # Prevent cross-tenant session reuse if tenant_id was bound in session state
+        bound_tid = state.get("tenant_id")
+        if bound_tid is not None and self._tenant_explicit and int(bound_tid) != int(self.tenant_id):
+            return f"sup_{uuid.uuid4().hex}", {}
+        return sid, state
 
     def _save_session(self, session_id: str, state: Dict[str, Any]) -> None:
         key = self._session_key(session_id)
@@ -1567,7 +1574,7 @@ class CustomerSupportService:
         tenant, store, store_source = self._resolve_customer_store_context(
             customer_phone=effective_phone,
             order_number=extracted_ord,
-            strict_explicit_store=False,
+            strict_explicit_store=bool(self._store_explicit),
         )
 
         # Also check if user explicitly mentioned a branch name/code/city inside THIS tenant
@@ -1602,6 +1609,7 @@ class CustomerSupportService:
             self._save_session(
                 sid,
                 {
+                    "tenant_id": self.tenant_id,
                     "customer_phone": effective_phone,
                     "order_number": extracted_ord,
                     "store_id": self.store_id,

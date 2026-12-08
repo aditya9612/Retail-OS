@@ -24,7 +24,9 @@ from app.schemas.storefront import (
     StorefrontAdvancedSettingsUpdate,
     StorefrontCartItemResponse,
     StorefrontCartResponse,
+    StorefrontCategoryCounts,
     StorefrontCategoryItem,
+    StorefrontCategoryListResponse,
     StorefrontCheckoutRequest,
     StorefrontCheckoutResponse,
     StorefrontContactSocialResponse,
@@ -309,27 +311,57 @@ class StorefrontService:
             .order_by(Category.name.asc())
             .all()
         )
+        name_by_id = {c.id: c.name for c in categories}
+        missing_parent_ids = {
+            c.parent_id
+            for c in categories
+            if c.parent_id is not None and c.parent_id not in name_by_id
+        }
+        if missing_parent_ids:
+            for pid, pname in (
+                self.db.query(Category.id, Category.name)
+                .filter(Category.tenant_id == tenant_id, Category.id.in_(missing_parent_ids))
+                .all()
+            ):
+                name_by_id[pid] = pname
+
+        sub_counts: Dict[int, int] = {}
+        for c in categories:
+            if c.parent_id is not None:
+                sub_counts[c.parent_id] = sub_counts.get(c.parent_id, 0) + 1
+
         return [
             StorefrontCategoryItem(
                 id=c.id,
                 name=c.name,
                 description=c.description,
+                parent_id=c.parent_id,
+                parent_name=name_by_id.get(c.parent_id) if c.parent_id is not None else None,
+                subcategory_count=sub_counts.get(c.id, 0),
             )
             for c in categories
         ]
 
     def get_categories_with_counts(self, tenant_id: int) -> dict:
-        categories = self.get_categories(tenant_id)
-        total = len(categories)
+        items = self.get_categories(tenant_id)
+        root_categories = [item for item in items if item.parent_id is None]
+        subcategories = [item for item in items if item.parent_id is not None]
+        total = len(items)
         return {
             "success": True,
-            "message": "Categories retrieved successfully" if categories else "No categories found",
-            "items": categories,
+            "message": "Categories retrieved successfully" if items else "No categories found",
+            "items": items,
+            "categories": root_categories,
+            "subcategories": subcategories,
             "total": total,
             "page": 1,
             "page_size": total,
             "total_pages": 1 if total > 0 else 0,
-            "counts": {"total": total},
+            "counts": {
+                "total": total,
+                "categories_count": len(root_categories),
+                "subcategories_count": len(subcategories),
+            },
         }
 
     def get_products(
@@ -341,6 +373,15 @@ class StorefrontService:
         page: int = 1,
         page_size: int = 50,
     ) -> StorefrontProductListResponse:
+        if store_id is not None:
+            valid_store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                .first()
+            )
+            if not valid_store:
+                raise NotFoundException(f"Store #{store_id} not found or inactive")
+
         query = self.db.query(Product).filter(
             Product.tenant_id == tenant_id,
             Product.is_active.is_(True),
@@ -446,6 +487,15 @@ class StorefrontService:
         product_id: int,
         store_id: Optional[int] = None,
     ) -> StorefrontProductDetailResponse:
+        if store_id is not None:
+            valid_store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                .first()
+            )
+            if not valid_store:
+                raise NotFoundException(f"Store #{store_id} not found or inactive")
+
         product = (
             self.db.query(Product)
             .filter(
@@ -643,15 +693,17 @@ class StorefrontService:
         if not cart.items:
             raise AppException("Your cart is empty. Please add items before checkout.")
 
-        # Find store for this tenant (specified in payload, or main store, or first active store)
+        # Find store for this tenant (reject invalid explicit store_id instead of silent main-store fallback)
         store = None
-        if getattr(payload, "store_id", None):
+        if getattr(payload, "store_id", None) is not None:
             store = (
                 self.db.query(Store)
                 .filter(Store.id == payload.store_id, Store.tenant_id == tenant_id, Store.is_active.is_(True))
                 .first()
             )
-        if not store:
+            if not store:
+                raise NotFoundException(f"Store outlet #{payload.store_id} not found or inactive")
+        else:
             store = (
                 self.db.query(Store)
                 .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
@@ -1144,7 +1196,7 @@ class StorefrontService:
 
         from app.models.customer import CustomerWallet
         wallet = self.db.query(CustomerWallet).filter(CustomerWallet.customer_id == customer.id).first()
-        wallet_balance = wallet.balance if wallet else Decimal("0.00")
+        wallet_balance = getattr(wallet, "current_balance", Decimal("0.00")) if wallet else Decimal("0.00")
 
         return StorefrontCustomerProfileResponse(
             customer_id=customer.id,

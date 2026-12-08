@@ -1,9 +1,13 @@
 
+from decimal import Decimal
+import re
 from typing import Any, Dict, List, Optional
 
+from fastapi import status
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import ConflictException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.security import resolve_effective_store_id
 from app.models.product_variant import ProductVariant
 from app.repositories.product_repo import ProductRepository
 from app.schemas.product_variant import (
@@ -11,7 +15,9 @@ from app.schemas.product_variant import (
     ProductVariantUpdate,
     VariantMatrixGenerateRequest,
 )
+from app.services.product_service import ProductService
 from app.utils.barcode_generator import generate_ean13_barcode
+from app.utils.pagination import compute_total_pages
 
 
 class ProductVariantService:
@@ -24,6 +30,8 @@ class ProductVariantService:
         tenant_id: int,
         product_id: int,
         data: ProductVariantCreate,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> ProductVariant:
         if product_id <= 0:
             raise NotFoundException("Invalid product ID")
@@ -32,6 +40,15 @@ class ProductVariantService:
 
         if not product:
             raise NotFoundException("Product not found")
+
+        ProductService(self.db)._enforce_store_product_access(
+            tenant_id,
+            product.id,
+            store_id=store_id,
+            user=user,
+            cross_store_msg="Access denied: cannot manage variant for another store",
+            not_found_msg="Product not found",
+        )
 
         sku = data.sku.strip().upper()
 
@@ -108,6 +125,8 @@ class ProductVariantService:
         tenant_id: int,
         variant_id: int,
         product_id: int | None = None,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> ProductVariant:
         if variant_id <= 0:
             raise NotFoundException("Invalid variant ID")
@@ -130,69 +149,58 @@ class ProductVariantService:
                 "Product variant not found for this product"
             )
 
+        ProductService(self.db)._enforce_store_product_access(
+            tenant_id,
+            variant.product_id,
+            store_id=store_id,
+            user=user,
+            cross_store_msg="Access denied: cannot view variant for another store",
+            not_found_msg="Product variant not found",
+        )
+
         return variant
 
-    def list_variants(
-        self,
-        tenant_id: int,
-        product_id: int,
-        page: int = 1,
-        page_size: int = 20,
-        include_inactive: bool = False,
-    ) -> Dict[str, Any]:
-        if product_id <= 0:
-            raise NotFoundException("Invalid product ID")
-
-        product = self.repo.get_by_id(
-            product_id,
-            tenant_id,
-        )
-
-        if not product:
-            raise NotFoundException("Product not found")
-
-        if page <= 0:
-            raise ConflictException(
-                "Page must be greater than 0"
+    @staticmethod
+    def _clean_search(search: Optional[str]) -> Optional[str]:
+        if search is None:
+            return None
+        s = search.strip()
+        if not s:
+            return None
+        if len(s) > 100:
+            raise AppException(
+                detail="Search query cannot exceed 100 characters",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
-
-        if page_size <= 0 or page_size > 100:
-            raise ConflictException(
-                "Page size must be between 1 and 100"
+        if not re.sub(r"[%_\s\\]", "", s):
+            raise AppException(
+                detail="Search query cannot consist only of wildcard characters",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
+        return s
 
-        skip = (page - 1) * page_size
-
-        items = self.repo.list_variants(
-            product_id=product_id,
-            tenant_id=tenant_id,
-            include_inactive=include_inactive,
-            skip=skip,
-            limit=page_size,
-        )
-
-        total = self.repo.count_variants(
-            product_id=product_id,
-            tenant_id=tenant_id,
-            include_inactive=include_inactive,
-        )
-
-        return {
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-            "items": items,
-        }
+    @staticmethod
+    def _clean_optional_filter(value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        s = value.strip()
+        return s or None
 
     def update_variant(
         self,
         tenant_id: int,
         variant_id: int,
         data: ProductVariantUpdate,
+        product_id: Optional[int] = None,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> ProductVariant:
         variant = self.get_variant(
             tenant_id,
             variant_id,
+            product_id=product_id,
+            user=user,
+            store_id=store_id,
         )
 
         update_data = data.model_dump(exclude_unset=True)
@@ -274,11 +282,17 @@ class ProductVariantService:
         self,
         tenant_id: int,
         variant_id: int,
-    ) -> ProductVariant:
-        variant = self.get_variant(tenant_id, variant_id)
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
+    ) -> Dict[str, int]:
+        variant = self.get_variant(tenant_id, variant_id, user=user, store_id=store_id)
+        if self.repo.has_variant_transactions(variant.id):
+            raise ConflictException(
+                "Cannot delete variant with existing order, invoice, or batch records. Deactivate it instead."
+            )
         try:
             self.repo.delete_variant(variant)
-            return variant
+            return {"id": variant_id}
         except Exception:
             self.db.rollback()
             raise
@@ -291,38 +305,79 @@ class ProductVariantService:
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
+        has_barcode: Optional[bool] = None,
+        min_price: Optional[Decimal] = None,
+        max_price: Optional[Decimal] = None,
+        sort_by: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
+        user: Optional[Any] = None,
     ) -> Dict[str, Any]:
         if page <= 0:
             raise ConflictException("Page must be greater than 0")
         if page_size <= 0 or page_size > 100:
             raise ConflictException("Page size must be between 1 and 100")
+        if min_price is not None and max_price is not None and min_price > max_price:
+            raise AppException(
+                detail="min_price cannot be greater than max_price",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+        cleaned_search = self._clean_search(search)
+        cleaned_size = self._clean_optional_filter(size)
+        cleaned_color = self._clean_optional_filter(color)
+
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view variants for another store",
+            )
+            if user is not None
+            else store_id
+        )
 
         skip = (page - 1) * page_size
         items = self.repo.list_all_variants(
             tenant_id=tenant_id,
             product_id=product_id,
-            search=search,
-            size=size,
-            color=color,
+            search=cleaned_search,
+            size=cleaned_size,
+            color=cleaned_color,
             is_active=is_active,
+            has_barcode=has_barcode,
+            min_price=min_price,
+            max_price=max_price,
+            sort_by=sort_by,
             skip=skip,
             limit=page_size,
+            store_id=effective_store_id,
+            in_store_only=in_store_only,
         )
         total = self.repo.count_all_variants(
             tenant_id=tenant_id,
             product_id=product_id,
-            search=search,
-            size=size,
-            color=color,
+            search=cleaned_search,
+            size=cleaned_size,
+            color=cleaned_color,
             is_active=is_active,
+            has_barcode=has_barcode,
+            min_price=min_price,
+            max_price=max_price,
+            store_id=effective_store_id,
+            in_store_only=in_store_only,
         )
 
         return {
+            "success": True,
+            "message": "Variants retrieved successfully" if items else "No variants found",
             "total": total,
             "page": page,
             "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
             "items": items,
         }
 
@@ -330,14 +385,26 @@ class ProductVariantService:
         self,
         tenant_id: int,
         barcode: str,
+        include_inactive: bool = True,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> ProductVariant:
         barcode = barcode.strip() if barcode else ""
         if not barcode:
             raise NotFoundException("Barcode cannot be empty")
 
         variant = self.repo.get_variant_by_barcode(barcode, tenant_id)
-        if not variant:
+        if not variant or (not include_inactive and not variant.is_active):
             raise NotFoundException(f"Product variant with barcode '{barcode}' not found")
+
+        ProductService(self.db)._enforce_store_product_access(
+            tenant_id,
+            variant.product_id,
+            store_id=store_id,
+            user=user,
+            cross_store_msg="Access denied: cannot view variant for another store",
+            not_found_msg=f"Product variant with barcode '{barcode}' not found",
+        )
 
         return variant
 
@@ -345,14 +412,26 @@ class ProductVariantService:
         self,
         tenant_id: int,
         sku: str,
+        include_inactive: bool = True,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> ProductVariant:
         sku = sku.strip().upper() if sku else ""
         if not sku:
             raise NotFoundException("SKU cannot be empty")
 
         variant = self.repo.get_variant_by_sku(sku, tenant_id)
-        if not variant:
+        if not variant or (not include_inactive and not variant.is_active):
             raise NotFoundException(f"Product variant with SKU '{sku}' not found")
+
+        ProductService(self.db)._enforce_store_product_access(
+            tenant_id,
+            variant.product_id,
+            store_id=store_id,
+            user=user,
+            cross_store_msg="Access denied: cannot view variant for another store",
+            not_found_msg=f"Product variant with SKU '{sku}' not found",
+        )
 
         return variant
 
@@ -361,8 +440,10 @@ class ProductVariantService:
         tenant_id: int,
         variant_id: int,
         is_active: bool,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> ProductVariant:
-        variant = self.get_variant(tenant_id, variant_id)
+        variant = self.get_variant(tenant_id, variant_id, user=user, store_id=store_id)
         variant.is_active = is_active
         self.db.commit()
         self.db.refresh(variant)
@@ -372,18 +453,44 @@ class ProductVariantService:
         self,
         tenant_id: int,
         data: VariantMatrixGenerateRequest,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        import re
-
         product = self.repo.get_by_id(data.product_id, tenant_id)
         if not product:
             raise NotFoundException(f"Product with ID {data.product_id} not found")
+
+        ProductService(self.db)._enforce_store_product_access(
+            tenant_id,
+            product.id,
+            store_id=store_id,
+            user=user,
+            cross_store_msg="Access denied: cannot generate variants for another store",
+            not_found_msg=f"Product with ID {data.product_id} not found",
+        )
 
         sizes = [s for s in data.sizes if s]
         colors = [c for c in data.colors if c]
 
         if not sizes and not colors:
             raise ConflictException("At least one size or one color must be provided")
+
+        existing_variants = (
+            self.db.query(ProductVariant)
+            .filter(
+                ProductVariant.tenant_id == tenant_id,
+                ProductVariant.product_id == product.id,
+                ProductVariant.is_active.is_(True),
+            )
+            .all()
+        )
+        existing_pairs = {
+            (
+                ev.size.strip().lower() if ev.size else None,
+                ev.color.strip().lower() if ev.color else None,
+            )
+            for ev in existing_variants
+        }
 
         base_prefix = data.sku_prefix or product.sku or f"PROD-{product.id}"
         base_prefix = base_prefix.strip().upper()
@@ -401,59 +508,74 @@ class ProductVariantService:
                 combos.append((None, c))
 
         generated_variants = []
+        skipped_count = 0
 
         def clean_token(val: str) -> str:
             return re.sub(r"[^A-Za-z0-9]", "", val).upper()
 
-        for s, c in combos:
-            if s and c:
-                v_name = f"{product.name} - {s} / {c}"
-                cand_sku = f"{base_prefix}-{clean_token(s)}-{clean_token(c)}"
-            elif s:
-                v_name = f"{product.name} - {s}"
-                cand_sku = f"{base_prefix}-{clean_token(s)}"
-            else:
-                v_name = f"{product.name} - {c}"
-                cand_sku = f"{base_prefix}-{clean_token(c)}"
+        try:
+            for s, c in combos:
+                pair_key = (
+                    s.strip().lower() if s else None,
+                    c.strip().lower() if c else None,
+                )
+                if pair_key in existing_pairs:
+                    skipped_count += 1
+                    continue
 
-            final_sku = cand_sku
-            counter = 1
-            while self.repo.is_sku_taken(final_sku, tenant_id):
-                final_sku = f"{cand_sku}-{counter}"
-                counter += 1
+                if s and c:
+                    v_name = f"{product.name} - {s} / {c}"
+                    cand_sku = f"{base_prefix}-{clean_token(s)}-{clean_token(c)}"
+                elif s:
+                    v_name = f"{product.name} - {s}"
+                    cand_sku = f"{base_prefix}-{clean_token(s)}"
+                else:
+                    v_name = f"{product.name} - {c}"
+                    cand_sku = f"{base_prefix}-{clean_token(c)}"
 
-            var_barcode = None
-            if getattr(data, "auto_generate_barcode", True):
-                for _ in range(15):
-                    candidate_bc = generate_ean13_barcode(tenant_id)
-                    if not self.repo.is_barcode_taken(candidate_bc, tenant_id):
-                        var_barcode = candidate_bc
-                        break
+                final_sku = cand_sku
+                counter = 1
+                while self.repo.is_sku_taken(final_sku, tenant_id):
+                    final_sku = f"{cand_sku}-{counter}"
+                    counter += 1
 
-            variant = ProductVariant(
-                tenant_id=tenant_id,
-                product_id=product.id,
-                variant_name=v_name,
-                sku=final_sku,
-                barcode=var_barcode,
-                size=s,
-                color=c,
-                attributes=data.attributes,
-                selling_price=data.selling_price,
-                cost_price=data.cost_price,
-                is_active=True,
-            )
-            self.repo.create_variant(variant)
-            generated_variants.append(variant)
+                var_barcode = None
+                if getattr(data, "auto_generate_barcode", True):
+                    for _ in range(15):
+                        candidate_bc = generate_ean13_barcode(tenant_id)
+                        if not self.repo.is_barcode_taken(candidate_bc, tenant_id):
+                            var_barcode = candidate_bc
+                            break
 
-        self.db.commit()
-        for v in generated_variants:
-            self.db.refresh(v)
+                variant = ProductVariant(
+                    tenant_id=tenant_id,
+                    product_id=product.id,
+                    variant_name=v_name,
+                    sku=final_sku,
+                    barcode=var_barcode,
+                    size=s,
+                    color=c,
+                    attributes=data.attributes,
+                    selling_price=data.selling_price,
+                    cost_price=data.cost_price,
+                    is_active=True,
+                )
+                self.repo.create_variant(variant)
+                generated_variants.append(variant)
+                existing_pairs.add(pair_key)
+
+            self.db.commit()
+            for v in generated_variants:
+                self.db.refresh(v)
+        except Exception:
+            self.db.rollback()
+            raise
 
         return {
             "product_id": product.id,
             "product_name": product.name,
             "generated_count": len(generated_variants),
+            "skipped_count": skipped_count,
             "variants": generated_variants,
         }
 
@@ -462,10 +584,10 @@ class ProductVariantService:
         tenant_id: int,
         variant_id: int,
         overwrite: bool = False,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> ProductVariant:
-        variant = self.get_variant(tenant_id, variant_id)
-        # If variant already has a barcode and overwrite is false,
-        # safely and idempotently return the existing barcode instead of raising 409
+        variant = self.get_variant(tenant_id, variant_id, user=user, store_id=store_id)
         if variant.barcode and not overwrite:
             return variant
 
@@ -482,34 +604,75 @@ class ProductVariantService:
     def generate_missing_barcodes(
         self,
         tenant_id: int,
+        product_id: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        variants_without_barcode = (
+        from app.models.product import Product
+
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot generate variant barcodes for another store",
+            )
+            if user is not None
+            else store_id
+        )
+
+        if product_id is not None:
+            product = self.repo.get_by_id(product_id, tenant_id)
+            if not product:
+                raise NotFoundException("Product not found")
+            ProductService(self.db)._enforce_store_product_access(
+                tenant_id,
+                product.id,
+                store_id=effective_store_id,
+                user=user,
+                cross_store_msg="Access denied: cannot generate variant barcodes for another store",
+                not_found_msg="Product not found",
+            )
+
+        query = (
             self.db.query(ProductVariant)
             .filter(
                 ProductVariant.tenant_id == tenant_id,
                 (ProductVariant.barcode.is_(None)) | (ProductVariant.barcode == ""),
             )
-            .all()
         )
+        if product_id is not None:
+            query = query.filter(ProductVariant.product_id == product_id)
+        if effective_store_id is not None:
+            scoped_product_ids = self.db.query(Product.id).filter(
+                Product.tenant_id == tenant_id,
+                self.repo._store_product_scope_filter(tenant_id, effective_store_id),
+            )
+            query = query.filter(ProductVariant.product_id.in_(scoped_product_ids))
+        variants_without_barcode = query.all()
 
         updated_count = 0
         updated_variants = []
-        for v in variants_without_barcode:
-            for _ in range(15):
-                candidate = generate_ean13_barcode(tenant_id)
-                if not self.repo.is_barcode_taken(candidate, tenant_id, exclude_variant_id=v.id):
-                    v.barcode = candidate
-                    updated_count += 1
-                    updated_variants.append({
-                        "id": v.id,
-                        "variant_name": v.variant_name,
-                        "sku": v.sku,
-                        "barcode": candidate,
-                    })
-                    break
+        try:
+            for v in variants_without_barcode:
+                for _ in range(15):
+                    candidate = generate_ean13_barcode(tenant_id)
+                    if not self.repo.is_barcode_taken(candidate, tenant_id, exclude_variant_id=v.id):
+                        v.barcode = candidate
+                        updated_count += 1
+                        updated_variants.append({
+                            "id": v.id,
+                            "variant_name": v.variant_name,
+                            "sku": v.sku,
+                            "barcode": candidate,
+                        })
+                        break
 
-        if updated_count > 0:
-            self.db.commit()
+            if updated_count > 0:
+                self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         return {
             "success": True,

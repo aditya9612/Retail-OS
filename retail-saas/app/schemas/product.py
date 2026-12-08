@@ -1446,6 +1446,7 @@ class ProductUpdate(BaseModel):
 class ProductResponse(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     sku: str
     barcode: Optional[str] = None
@@ -1459,6 +1460,8 @@ class ProductResponse(BaseModel):
     mrp: Decimal
     tax_rate: Decimal
     category_name: Optional[str] = None
+    parent_category_id: Optional[int] = None
+    parent_category_name: Optional[str] = None
     min_stock_alert: int = 5
     stock_status: str = "in_stock"
     unit: str = "pcs"

@@ -10,7 +10,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.services.excel_export_service import ExcelExportService
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
-from app.core.security import enforce_single_store_access, resolve_effective_store_id
+from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.delivery import Delivery
 from app.models.delivery_method import DeliveryMethod
 from app.models.delivery_zone import DeliveryZone
@@ -1136,19 +1136,84 @@ class DeliveryService:
 
         raise AppException(f"Unsupported format: '{format}'", status_code=422)
 
+    def _enforce_config_store_scope(
+        self,
+        record_store_id: Optional[int],
+        *,
+        user: Optional[Any],
+        store_id: Optional[int],
+        not_found_msg: str,
+        cross_store_msg: str,
+    ) -> None:
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg=cross_store_msg,
+            )
+            if user is not None
+            else store_id
+        )
+        if effective_store_id is not None and record_store_id is not None and record_store_id != effective_store_id:
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    record_store_id,
+                    active_store_id=store_id,
+                    cross_store_msg=cross_store_msg,
+                    not_found_msg=not_found_msg,
+                )
+            else:
+                raise NotFoundException(not_found_msg)
+
+    def _resolve_config_write_store_id(
+        self,
+        user: Optional[Any],
+        requested_store_id: Optional[int],
+        *,
+        cross_store_msg: str,
+    ) -> Optional[int]:
+        if user is not None:
+            return resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg=cross_store_msg,
+            )
+        return requested_store_id
+
     def list_methods(
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> list[DeliveryMethod]:
         if is_active is not None and not isinstance(is_active, bool):
             raise AppException("is_active filter must be a boolean or None", status_code=422)
-        return self.repo.list_methods(tenant_id, is_active=is_active)
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery methods for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        return self.repo.list_methods(tenant_id, is_active=is_active, store_id=effective_store_id)
 
     def get_method(
         self,
         tenant_id: int,
         method_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryMethod:
         if not isinstance(method_id, int) or method_id <= 0:
             raise AppException(
@@ -1160,13 +1225,28 @@ class DeliveryService:
         if not method:
             raise NotFoundException("Delivery method not found")
 
+        self._enforce_config_store_scope(
+            method.store_id,
+            user=user,
+            store_id=store_id,
+            not_found_msg="Delivery method not found",
+            cross_store_msg="Access denied: delivery method belongs to another store",
+        )
         return method
 
     def create_method(
         self,
         tenant_id: int,
         data: DeliveryMethodCreate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryMethod:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = self._resolve_config_write_store_id(
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied: cannot create delivery method for another store",
+        )
         existing = self.repo.get_method_by_code(data.code, tenant_id)
         if existing:
             raise ConflictException(
@@ -1175,6 +1255,7 @@ class DeliveryService:
 
         method = DeliveryMethod(
             tenant_id=tenant_id,
+            store_id=effective_store_id,
             name=data.name,
             code=data.code,
             description=data.description,
@@ -1189,8 +1270,17 @@ class DeliveryService:
         tenant_id: int,
         method_id: int,
         data: DeliveryMethodUpdate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryMethod:
-        method = self.get_method(tenant_id, method_id)
+        method = self.get_method(tenant_id, method_id, store_id=store_id, user=user)
+
+        if "store_id" in getattr(data, "model_fields_set", set()):
+            method.store_id = self._resolve_config_write_store_id(
+                user,
+                data.store_id,
+                cross_store_msg="Access denied: cannot assign delivery method to another store",
+            ) if data.store_id is not None else None
 
         if data.code is not None and data.code != method.code:
             existing = self.repo.get_method_by_code(data.code, tenant_id)
@@ -1221,23 +1311,39 @@ class DeliveryService:
         self,
         tenant_id: int,
         method_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> None:
-        method = self.get_method(tenant_id, method_id)
+        method = self.get_method(tenant_id, method_id, store_id=store_id, user=user)
         self.repo.delete_method(method)
 
     def list_zones(
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> list[DeliveryZone]:
         if is_active is not None and not isinstance(is_active, bool):
             raise AppException("is_active filter must be a boolean or None", status_code=422)
-        return self.repo.list_zones(tenant_id, is_active=is_active)
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery zones for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        return self.repo.list_zones(tenant_id, is_active=is_active, store_id=effective_store_id)
 
     def get_zone(
         self,
         tenant_id: int,
         zone_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryZone:
         if not isinstance(zone_id, int) or zone_id <= 0:
             raise AppException(
@@ -1249,13 +1355,28 @@ class DeliveryService:
         if not zone:
             raise NotFoundException("Delivery zone not found")
 
+        self._enforce_config_store_scope(
+            zone.store_id,
+            user=user,
+            store_id=store_id,
+            not_found_msg="Delivery zone not found",
+            cross_store_msg="Access denied: delivery zone belongs to another store",
+        )
         return zone
 
     def create_zone(
         self,
         tenant_id: int,
         data: DeliveryZoneCreate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryZone:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = self._resolve_config_write_store_id(
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied: cannot create delivery zone for another store",
+        )
         existing = self.repo.get_zone_by_code(data.code, tenant_id)
         if existing:
             raise ConflictException(
@@ -1264,6 +1385,7 @@ class DeliveryService:
 
         zone = DeliveryZone(
             tenant_id=tenant_id,
+            store_id=effective_store_id,
             name=data.name,
             code=data.code,
             description=data.description,
@@ -1279,8 +1401,17 @@ class DeliveryService:
         tenant_id: int,
         zone_id: int,
         data: DeliveryZoneUpdate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryZone:
-        zone = self.get_zone(tenant_id, zone_id)
+        zone = self.get_zone(tenant_id, zone_id, store_id=store_id, user=user)
+
+        if "store_id" in getattr(data, "model_fields_set", set()):
+            zone.store_id = self._resolve_config_write_store_id(
+                user,
+                data.store_id,
+                cross_store_msg="Access denied: cannot assign delivery zone to another store",
+            ) if data.store_id is not None else None
 
         if data.code is not None and data.code != zone.code:
             existing = self.repo.get_zone_by_code(data.code, tenant_id)
@@ -1335,21 +1466,37 @@ class DeliveryService:
         self,
         tenant_id: int,
         zone_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> None:
-        zone = self.get_zone(tenant_id, zone_id)
+        zone = self.get_zone(tenant_id, zone_id, store_id=store_id, user=user)
         self.repo.delete_zone(zone)
 
     def list_partners(
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> list[DeliveryPartner]:
-        return self.repo.list_partners(tenant_id, is_active=is_active)
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery partners for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        return self.repo.list_partners(tenant_id, is_active=is_active, store_id=effective_store_id)
 
     def get_partner(
         self,
         tenant_id: int,
         partner_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryPartner:
         if not isinstance(partner_id, int) or partner_id <= 0:
             raise AppException(
@@ -1361,13 +1508,28 @@ class DeliveryService:
         if not partner:
             raise NotFoundException("Delivery partner not found")
 
+        self._enforce_config_store_scope(
+            partner.store_id,
+            user=user,
+            store_id=store_id,
+            not_found_msg="Delivery partner not found",
+            cross_store_msg="Access denied: delivery partner belongs to another store",
+        )
         return partner
 
     def create_partner(
         self,
         tenant_id: int,
         data: DeliveryPartnerCreate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryPartner:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = self._resolve_config_write_store_id(
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied: cannot create delivery partner for another store",
+        )
         existing = self.repo.get_partner_by_code(data.code, tenant_id)
         if existing:
             raise ConflictException(
@@ -1376,6 +1538,7 @@ class DeliveryService:
 
         partner = DeliveryPartner(
             tenant_id=tenant_id,
+            store_id=effective_store_id,
             name=data.name,
             code=data.code,
             description=data.description,
@@ -1393,8 +1556,17 @@ class DeliveryService:
         tenant_id: int,
         partner_id: int,
         data: DeliveryPartnerUpdate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryPartner:
-        partner = self.get_partner(tenant_id, partner_id)
+        partner = self.get_partner(tenant_id, partner_id, store_id=store_id, user=user)
+
+        if "store_id" in getattr(data, "model_fields_set", set()):
+            partner.store_id = self._resolve_config_write_store_id(
+                user,
+                data.store_id,
+                cross_store_msg="Access denied: cannot assign delivery partner to another store",
+            ) if data.store_id is not None else None
 
         if data.code is not None and data.code != partner.code:
             existing = self.repo.get_partner_by_code(data.code, tenant_id)
@@ -1434,8 +1606,10 @@ class DeliveryService:
         self,
         tenant_id: int,
         partner_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> None:
-        partner = self.get_partner(tenant_id, partner_id)
+        partner = self.get_partner(tenant_id, partner_id, store_id=store_id, user=user)
         self.repo.delete_partner(partner)
 
     def check_serviceability(

@@ -147,7 +147,15 @@ class PurchaseOrderReturnService:
             target_wh = data.warehouse_id or getattr(purchase_order, "warehouse_id", None)
             if target_wh:
                 wh_obj = self.db.query(Warehouse).filter(Warehouse.id == target_wh, Warehouse.tenant_id == tenant_id).first()
+                if data.warehouse_id and not wh_obj:
+                    raise NotFoundException("Warehouse not found")
                 po_wh_store = wh_obj.store_id if wh_obj else None
+            if (
+                data.store_id is not None
+                and purchase_order.store_id is not None
+                and data.store_id != purchase_order.store_id
+            ):
+                raise ConflictException("Selected store_id does not match purchase order's store")
             candidate_store = data.store_id if data.store_id is not None else (purchase_order.store_id or po_wh_store)
             resolved = resolve_authorized_store_id(
                 self.db,
@@ -160,7 +168,7 @@ class PurchaseOrderReturnService:
                 cross_store_msg="Access denied: cannot create return for another store",
                 not_found_msg="Store not found",
             )
-            if data.store_id is None and candidate_store is None:
+            if data.store_id is None and resolved is not None:
                 data.store_id = resolved
 
         # 1. Allow returning from received OR partially_received purchase orders
@@ -656,9 +664,19 @@ class PurchaseOrderReturnService:
                 store_id,
                 cross_store_msg="Access denied: cannot view return stats for another store",
             )
+        from sqlalchemy import or_
+        from app.models.purchase_order import PurchaseOrder
+
         base_q = self.db.query(PurchaseOrderReturn).filter(PurchaseOrderReturn.tenant_id == tenant_id)
         if store_id is not None:
-            base_q = base_q.filter(PurchaseOrderReturn.store_id == store_id)
+            base_q = base_q.outerjoin(
+                PurchaseOrder, PurchaseOrder.id == PurchaseOrderReturn.purchase_order_id
+            ).filter(
+                or_(
+                    PurchaseOrderReturn.store_id == store_id,
+                    PurchaseOrder.store_id == store_id,
+                )
+            )
 
         total_returns = base_q.count()
         requested_count = base_q.filter(PurchaseOrderReturn.status == "requested").count()
@@ -674,7 +692,14 @@ class PurchaseOrderReturnService:
             )
         )
         if store_id is not None:
-            debit_q = debit_q.filter(PurchaseOrderReturn.store_id == store_id)
+            debit_q = debit_q.outerjoin(
+                PurchaseOrder, PurchaseOrder.id == PurchaseOrderReturn.purchase_order_id
+            ).filter(
+                or_(
+                    PurchaseOrderReturn.store_id == store_id,
+                    PurchaseOrder.store_id == store_id,
+                )
+            )
         total_debit_amount = (
             debit_q.scalar()
             or Decimal("0.00")
@@ -690,7 +715,14 @@ class PurchaseOrderReturnService:
             .filter(PurchaseOrderReturn.tenant_id == tenant_id)
         )
         if store_id is not None:
-            reasons_q = reasons_q.filter(PurchaseOrderReturn.store_id == store_id)
+            reasons_q = reasons_q.outerjoin(
+                PurchaseOrder, PurchaseOrder.id == PurchaseOrderReturn.purchase_order_id
+            ).filter(
+                or_(
+                    PurchaseOrderReturn.store_id == store_id,
+                    PurchaseOrder.store_id == store_id,
+                )
+            )
         reason_rows = (
             reasons_q
             .group_by(PurchaseOrderReturn.reason)

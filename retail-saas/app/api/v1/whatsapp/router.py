@@ -242,12 +242,21 @@ def send_invoice_via_whatsapp(
 )
 def send_message(
     data: WhatsAppSendCustomRequest,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID"),
     user: User = Depends(require_permission("whatsapp:send")),
+    db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        data.store_id if data.store_id is not None else store_id,
+        cross_store_msg="Access denied: cannot send WhatsApp message for another store",
+    )
     task = send_whatsapp_message_task.delay(
         phone=data.phone,
         message=data.message,
         tenant_id=user.tenant_id,
+        store_id=effective_store_id,
     )
     return {"message": "WhatsApp message queued", "task_id": task.id}
 

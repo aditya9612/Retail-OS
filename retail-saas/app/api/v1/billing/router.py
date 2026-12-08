@@ -22,12 +22,18 @@ from app.schemas.billing import (
     InvoiceCreate,
     InvoicePreviewRequest,
     InvoicePreviewResponse,
+    PendingCartOrderRequest,
+    PendingCartOrderResponse,
+    PendingOrderCompleteRequest,
+    PendingOrderFailRequest,
+    PendingOrderFailResponse,
     ReturnItemRequest,
     TenderChangeRequest,
     TenderChangeResponse,
 )
 from app.schemas.order import InvoiceResponse
 from app.schemas.cart import (
+    CartBillInfoUpdate,
     CartCustomerResponse,
     CartCustomerSetRequest,
     CartDiscountApply,
@@ -160,6 +166,24 @@ def _to_cart_response(
         ),
         same_state=same_state,
         coupon_code=cart.get("coupon_code"),
+        store_name=cart.get("store_name"),
+        store_address=cart.get("store_address"),
+        store_phone=cart.get("store_phone"),
+        store_gstin=cart.get("store_gstin"),
+        store_state=cart.get("store_state"),
+        store_upi_id=cart.get("store_upi_id"),
+        store_upi_payee_name=cart.get("store_upi_payee_name"),
+        customer_name=cart.get("customer_name"),
+        customer_phone=cart.get("customer_phone"),
+        customer_email=cart.get("customer_email"),
+        customer_gstin=cart.get("customer_gstin"),
+        customer_address=cart.get("customer_address"),
+        payment_method=cart.get("payment_method") or "cash",
+        place_of_supply=cart.get("place_of_supply"),
+        bill_date=cart.get("bill_date"),
+        notes=cart.get("notes"),
+        total_items=int(cart.get("total_items", len(cart.get("items", [])))),
+        total_quantity=Decimal(str(cart.get("total_quantity", "0.000"))),
     )
 
 
@@ -244,6 +268,53 @@ def _ensure_price_override_allowed(
             )
 
 
+def _resolve_cart_store(
+    db: Session,
+    user: User,
+    cart_svc: CartService,
+    requested_store_id: Optional[int] = None,
+    *,
+    allow_tenant_default: bool = False,
+    cross_store_msg: str = "Access denied: cannot access another store's cart",
+) -> Optional[int]:
+    if allow_tenant_default:
+        effective_store_id = resolve_authorized_store_id(
+            db,
+            user,
+            requested_store_id,
+            allow_tenant_default=True,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg=cross_store_msg,
+        )
+    else:
+        effective_store_id = resolve_effective_store_id(
+            db,
+            user,
+            requested_store_id,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg=cross_store_msg,
+        )
+
+    cart = cart_svc._load_cart(user.tenant_id, user.id)
+    cart_store_id = cart.get("store_id")
+    if (
+        effective_store_id is not None
+        and cart_store_id is not None
+        and int(cart_store_id) != int(effective_store_id)
+        and cart_svc._has_active_cart_state(cart)
+    ):
+        raise ConflictException(
+            f"The active cart belongs to store {cart_store_id}, not store {effective_store_id}"
+        )
+    return effective_store_id
+
+
+def _apply_empty_store_context(cart: dict, effective_store_id: Optional[int]) -> dict:
+    if effective_store_id is not None and not cart.get("store_id"):
+        cart["store_id"] = effective_store_id
+    return cart
+
+
 @router.post(
     "/cart/add-item",
     response_model=CartSummaryResponse,
@@ -258,9 +329,11 @@ def cart_add_item(
     ),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = resolve_authorized_store_id(
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
         db,
         user,
+        cart_svc,
         payload.store_id or store_id,
         allow_tenant_default=True,
         cross_store_msg="Access denied: cannot add cart items for another store",
@@ -277,7 +350,7 @@ def cart_add_item(
         variant_id=payload.variant_id,
     )
 
-    cart = CartService(db).add_item(
+    cart = cart_svc.add_item(
         user.tenant_id,
         user.id,
         effective_store_id,
@@ -305,9 +378,11 @@ def cart_scan_item(
     db: Session = Depends(get_db),
 ):
     """Rapid barcode scanner endpoint: Looks up product by barcode/SKU and adds/increments it in active cart."""
-    effective_store_id = resolve_authorized_store_id(
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
         db,
         user,
+        cart_svc,
         payload.store_id or store_id,
         allow_tenant_default=True,
         cross_store_msg="Access denied: cannot add cart items for another store",
@@ -315,7 +390,7 @@ def cart_scan_item(
 
     effective_same_state = payload.same_state if payload.same_state is not None else (same_state if same_state is not None else True)
 
-    cart = CartService(db).scan_barcode(
+    cart = cart_svc.scan_barcode(
         tenant_id=user.tenant_id,
         user_id=user.id,
         store_id=effective_store_id,
@@ -336,19 +411,29 @@ def cart_scan_item(
 )
 def cart_update_item(
     payload: CartItemUpdate,
+    store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(
         require_permission("billing:update")
     ),
     db: Session = Depends(get_db),
 ):
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot modify another store's cart",
+    )
+
     if payload.quantity is not None and payload.quantity == Decimal("0"):
-        cart = CartService(db).remove_item(
+        cart = cart_svc.remove_item(
             user.tenant_id,
             user.id,
             payload.product_id,
             variant_id=payload.variant_id,
         )
-        return _to_cart_response(cart)
+        return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
     _ensure_price_override_allowed(
         user,
@@ -359,7 +444,7 @@ def cart_update_item(
         variant_id=payload.variant_id,
     )
 
-    cart = CartService(db).update_item(
+    cart = cart_svc.update_item(
         user.tenant_id,
         user.id,
         payload.product_id,
@@ -369,7 +454,7 @@ def cart_update_item(
         variant_id=payload.variant_id,
     )
 
-    return _to_cart_response(cart)
+    return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
 @router.delete(
@@ -380,19 +465,28 @@ def cart_update_item(
 def cart_remove_item(
     product_id: int = Query(..., gt=0),
     variant_id: Optional[int] = Query(default=None, gt=0),
+    store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(
         require_permission("billing:delete")
     ),
     db: Session = Depends(get_db),
 ):
-    cart = CartService(db).remove_item(
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot modify another store's cart",
+    )
+    cart = cart_svc.remove_item(
         user.tenant_id,
         user.id,
         product_id,
         variant_id=variant_id,
     )
 
-    return _to_cart_response(cart)
+    return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
 @router.delete(
@@ -401,14 +495,22 @@ def cart_remove_item(
     dependencies=[Depends(require_operational_write)],
 )
 def cart_clear(
+    store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(require_permission("billing:delete")),
     db: Session = Depends(get_db),
 ):
     """Empties/discards the current active cart completely."""
     cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot clear another store's cart",
+    )
     cart_svc.clear_cart(user.tenant_id, user.id)
     empty_cart = cart_svc.get_cart(user.tenant_id, user.id)
-    return _to_cart_response(empty_cart)
+    return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
 
 
 @router.get(
@@ -426,28 +528,53 @@ def get_cart(
     ),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = resolve_effective_store_id(
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
         db,
         user,
+        cart_svc,
         store_id,
-        missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot view another store's cart",
     )
 
-    cart = CartService(db).get_cart(
+    cart = cart_svc.get_cart(
         user.tenant_id,
         user.id,
+        store_id=effective_store_id,
     )
+    return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
-    cart_store_id = cart.get("store_id")
-    if effective_store_id is not None and cart_store_id and cart_store_id != effective_store_id:
-        raise ConflictException(
-            f"The active cart belongs to store {cart_store_id}, not store {effective_store_id}"
-        )
-    if effective_store_id is not None and not cart_store_id:
-        cart["store_id"] = effective_store_id
 
-    return _to_cart_response(cart)
+@router.put(
+    "/cart/bill-info",
+    response_model=CartSummaryResponse,
+    dependencies=[Depends(require_operational_write)],
+)
+def update_cart_bill_info(
+    payload: CartBillInfoUpdate,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Updates POS Current Order bill information fields (customer info, payment method, GST place of supply, notes)."""
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        payload.store_id or store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot update bill info for another store",
+    )
+    bill_data = payload.model_dump(exclude_unset=True)
+    bill_data.pop("store_id", None)
+    cart = cart_svc.update_bill_info(
+        user.tenant_id,
+        user.id,
+        effective_store_id,
+        bill_data,
+    )
+    return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
 @router.post(
@@ -457,11 +584,22 @@ def get_cart(
 )
 def cart_set_customer(
     payload: CartCustomerSetRequest,
+    store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(require_permission("billing:create")),
     db: Session = Depends(get_db),
 ):
     """Associates a customer to the active cart by ID or phone number."""
     from app.models.customer import Customer
+    from app.services.customer_service import CustomerService
+
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot modify another store's cart",
+    )
 
     customer_obj = None
     if payload.customer_id:
@@ -490,7 +628,14 @@ def cart_set_customer(
     else:
         raise AppException("Either customer_id or phone must be provided")
 
-    cart_svc = CartService(db)
+    if effective_store_id is not None:
+        customer_obj = CustomerService(db).get_customer(
+            user.tenant_id,
+            customer_obj.id,
+            user=user,
+            store_id=effective_store_id,
+        )
+
     cart = cart_svc.set_customer(user.tenant_id, user.id, customer_obj.id)
 
     return CartCustomerResponse(
@@ -500,7 +645,7 @@ def cart_set_customer(
         email=customer_obj.email,
         loyalty_points=getattr(customer_obj, "loyalty_points", Decimal("0.00")),
         credit_balance=getattr(customer_obj, "wallet_balance", getattr(customer_obj, "credit_limit", Decimal("0.00"))),
-        cart=_to_cart_response(cart),
+        cart=_to_cart_response(_apply_empty_store_context(cart, effective_store_id)),
     )
 
 
@@ -510,13 +655,21 @@ def cart_set_customer(
     dependencies=[Depends(require_operational_write)],
 )
 def cart_remove_customer(
+    store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(require_permission("billing:delete")),
     db: Session = Depends(get_db),
 ):
     """Detaches/removes the customer from the active cart."""
     cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot modify another store's cart",
+    )
     cart = cart_svc.clear_customer(user.tenant_id, user.id)
-    return _to_cart_response(cart)
+    return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
 @router.get(
@@ -530,11 +683,19 @@ def cart_validate_stock(
 ):
     """Validates real-time inventory availability for all items in the active cart before checkout."""
     cart_svc = CartService(db)
+    scoped_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        allow_tenant_default=False,
+        cross_store_msg="Access denied: cannot validate stock for another store",
+    )
     cart_store_id = cart_svc.get_cart(user.tenant_id, user.id).get("store_id")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
-        store_id or cart_store_id,
+        scoped_store_id or cart_store_id,
         allow_tenant_default=True,
         require_active=False,
         cross_store_msg="Access denied: cannot validate stock for another store",
@@ -553,20 +714,31 @@ def cart_validate_stock(
 )
 def cart_apply_discount(
     payload: CartDiscountApply,
+    store_id: Optional[int] = Query(default=None, gt=0),
     user: User = Depends(
         require_permission("billing:create")
     ),
     db: Session = Depends(get_db),
 ):
-    cart = CartService(db).apply_discount(
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot apply discount to another store's cart",
+    )
+    cart = cart_svc.apply_discount(
         user.tenant_id,
         user.id,
         payload.discount_type,
         payload.value,
         payload.coupon_code,
+        store_id=effective_store_id,
+        user=user,
     )
 
-    return _to_cart_response(cart)
+    return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
 @router.post(
@@ -599,11 +771,20 @@ def billing_checkout(
     db: Session = Depends(get_db),
 ):
     """Direct POS Checkout: Finalizes sale directly from active cart or provided line items, creating an invoice and linking payments."""
-    cart_store_id = CartService(db).get_cart(user.tenant_id, user.id).get("store_id")
+    cart_svc = CartService(db)
+    scoped_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        payload.store_id,
+        allow_tenant_default=False,
+        cross_store_msg="Access denied: cannot create invoice for another store",
+    )
+    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id).get("store_id")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
-        payload.store_id or cart_store_id,
+        scoped_store_id or cart_store_id,
         allow_tenant_default=True,
         cross_store_msg="Access denied: cannot create invoice for another store",
     )
@@ -612,6 +793,81 @@ def billing_checkout(
     return BillingService(db).create_invoice_from_cart(
         user.tenant_id,
         user.id,
+        payload,
+        user=user,
+    )
+
+
+@router.post(
+    "/cart/pending-order",
+    response_model=PendingCartOrderResponse,
+    status_code=201,
+    dependencies=[Depends(require_operational_write)],
+    summary="Create Pending POS Order & Store UPI QR Before Payment",
+)
+def billing_create_pending_order(
+    payload: PendingCartOrderRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Creates a pending POS order + pending payment from the active cart/items and returns store-specific UPI QR."""
+    cart_svc = CartService(db)
+    scoped_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        payload.store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot create pending order for another store",
+    )
+    payload.store_id = scoped_store_id
+    return BillingService(db).create_pending_order_from_cart(
+        user.tenant_id,
+        user.id,
+        payload,
+        user=user,
+    )
+
+
+@router.post(
+    "/pending-orders/{order_id}/complete",
+    response_model=InvoiceResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Verify Payment & Complete Pending Order Into Invoice",
+)
+def billing_complete_pending_order(
+    order_id: int,
+    payload: PendingOrderCompleteRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Verifies UPI/card/cash payment for a pending order, deducts store stock atomically, and issues the final invoice."""
+    return BillingService(db).complete_pending_order(
+        user.tenant_id,
+        user.id,
+        order_id,
+        payload,
+        user=user,
+    )
+
+
+@router.post(
+    "/pending-orders/{order_id}/fail",
+    response_model=PendingOrderFailResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Mark Pending Payment Failed / Cancel Pending Order",
+)
+def billing_fail_pending_order(
+    order_id: int,
+    payload: PendingOrderFailRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Cancels an unpaid pending order and marks pending payment(s) as failed without deducting stock or creating a sale."""
+    return BillingService(db).fail_pending_order(
+        user.tenant_id,
+        user.id,
+        order_id,
         payload,
         user=user,
     )

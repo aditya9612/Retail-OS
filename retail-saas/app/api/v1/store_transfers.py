@@ -367,8 +367,7 @@ def dispatch_transfer(
             db,
             current_user,
             transfer.source_store_id,
-            alt_record_store_id=transfer.destination_store_id,
-            cross_store_msg="Access denied: cannot dispatch store transfer for other stores",
+            cross_store_msg="Access denied: only the source store can dispatch this transfer",
             not_found_msg="Store transfer not found",
         )
         return StoreTransferService.dispatch_transfer(
@@ -411,9 +410,8 @@ def receive_transfer(
         enforce_single_store_access(
             db,
             current_user,
-            transfer.source_store_id,
-            alt_record_store_id=transfer.destination_store_id,
-            cross_store_msg="Access denied: cannot receive store transfer for other stores",
+            transfer.destination_store_id,
+            cross_store_msg="Access denied: only the destination store can receive this transfer",
             not_found_msg="Store transfer not found",
         )
         return StoreTransferService.receive_transfer(
@@ -459,9 +457,8 @@ def receive_transfer_with_discrepancy(
         enforce_single_store_access(
             db,
             current_user,
-            transfer.source_store_id,
-            alt_record_store_id=transfer.destination_store_id,
-            cross_store_msg="Access denied: cannot receive store transfer for other stores",
+            transfer.destination_store_id,
+            cross_store_msg="Access denied: only the destination store can receive this transfer",
             not_found_msg="Store transfer not found",
         )
         return StoreTransferService.receive_with_discrepancy(

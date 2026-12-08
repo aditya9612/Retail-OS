@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
 from importlib import import_module
-from typing import Optional, Union
+from typing import Any, Optional, Union
 import uuid
 
 from sqlalchemy import case, extract, func, or_
@@ -13,7 +13,12 @@ from app.core.exceptions import (
     ConflictException,
     NotFoundException,
 )
-from app.core.security import enforce_single_store_access, resolve_effective_store_id
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.core.config import get_settings
 from app.models.customer import (
     Customer,
@@ -132,7 +137,23 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Customer:
+
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        if user is not None:
+            effective_store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create customer for another store",
+            )
+        else:
+            effective_store_id = requested_store_id
 
         if data.email:
             email_val = str(data.email).strip().lower()
@@ -172,6 +193,7 @@ class CustomerService:
 
         customer_data = data.model_dump()
         customer_data.pop("outstanding_balance", None)
+        customer_data["store_id"] = effective_store_id
         if customer_data.get("email"):
             customer_data["email"] = str(customer_data["email"]).strip().lower()
 
@@ -267,7 +289,7 @@ class CustomerService:
             if not existing_user:
                 customer_user = User(
                     tenant_id=tenant_id,
-                    store_id=None,
+                    store_id=customer.store_id,
                     role_id=customer_role.id,
                     email=user_email,
                     phone=user_phone,
@@ -292,12 +314,22 @@ class CustomerService:
         return customer
 
     def _store_customer_subquery(self, tenant_id: int, store_id: int):
-        return (
+        order_subq = (
             self.db.query(Order.customer_id)
             .filter(
                 Order.tenant_id == tenant_id,
                 Order.store_id == store_id,
                 Order.customer_id.isnot(None),
+            )
+        )
+        return (
+            self.db.query(Customer.id)
+            .filter(
+                Customer.tenant_id == tenant_id,
+                or_(
+                    Customer.store_id == store_id,
+                    Customer.id.in_(order_subq),
+                ),
             )
         )
 
@@ -336,6 +368,8 @@ class CustomerService:
             raise NotFoundException("Customer not found")
 
         if effective_store_id is not None:
+            if customer.store_id == effective_store_id:
+                return customer
             has_store_orders = (
                 self.db.query(Order.id)
                 .filter(
@@ -347,6 +381,15 @@ class CustomerService:
                 is not None
             )
             if not has_store_orders:
+                if customer.store_id is not None:
+                    enforce_single_store_access(
+                        self.db,
+                        user,
+                        customer.store_id,
+                        active_store_id=store_id,
+                        cross_store_msg="Access denied: customer belongs to another store",
+                        not_found_msg="Customer not found",
+                    )
                 other_order = (
                     self.db.query(Order.store_id)
                     .filter(
@@ -361,6 +404,7 @@ class CustomerService:
                         self.db,
                         user,
                         other_order[0],
+                        active_store_id=store_id,
                         cross_store_msg="Access denied: customer belongs to another store",
                         not_found_msg="Customer not found",
                     )
@@ -384,10 +428,27 @@ class CustomerService:
         tenant_id: int,
         customer_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Customer:
 
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         dump_data = data.model_dump(exclude_unset=True)
+
+        if "store_id" in dump_data:
+            new_store_id = dump_data["store_id"]
+            if user is not None:
+                if new_store_id is not None:
+                    dump_data["store_id"] = resolve_authorized_store_id(
+                        self.db,
+                        user,
+                        new_store_id,
+                        allow_tenant_default=False,
+                        missing_store_msg="Access denied: user has no assigned store",
+                        cross_store_msg="Access denied: cannot move customer to another store",
+                    )
+                elif not is_tenant_wide_authorized(user, self.db):
+                    raise AppException("Access denied: cannot unassign store from customer", status_code=403)
 
         if "email" in dump_data and dump_data["email"]:
             email_val = str(dump_data["email"]).strip().lower()
@@ -464,8 +525,10 @@ class CustomerService:
         tenant_id: int,
         customer_id: int,
         status: str,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         if status.lower() == "inactive" and customer.outstanding_balance and customer.outstanding_balance > Decimal("0.00"):
             raise AppException("Cannot deactivate customer with outstanding dues")
         customer.status = status
@@ -478,8 +541,10 @@ class CustomerService:
         tenant_id: int,
         customer_id: int,
         points: int,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         current_points = customer.loyalty_points or 0
         new_balance = current_points + points
         customer.loyalty_points = new_balance
@@ -665,8 +730,10 @@ class CustomerService:
         tenant_id: int,
         customer_id: int,
         for_update: bool = False,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
 
         query = (
             self.db.query(CustomerWallet)
@@ -703,8 +770,10 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        wallet = self.get_wallet(tenant_id, data.customer_id, for_update=True)
+        wallet = self.get_wallet(tenant_id, data.customer_id, for_update=True, user=user, store_id=store_id)
 
         existing_tx = (
             self.db.query(WalletTransaction)
@@ -756,8 +825,10 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        wallet = self.get_wallet(tenant_id, data.customer_id, for_update=True)
+        wallet = self.get_wallet(tenant_id, data.customer_id, for_update=True, user=user, store_id=store_id)
 
         existing_tx = (
             self.db.query(WalletTransaction)
@@ -816,8 +887,10 @@ class CustomerService:
         customer_id: int,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        wallet = self.get_wallet(tenant_id, customer_id)
+        wallet = self.get_wallet(tenant_id, customer_id, user=user, store_id=store_id)
         query = (
             self.db.query(WalletTransaction)
             .filter(WalletTransaction.wallet_id == wallet.id)
@@ -841,8 +914,10 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        customer = self.get_customer(tenant_id, data.customer_id)
+        customer = self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
 
         if data.invoice_id is not None:
             invoice = (
@@ -856,6 +931,16 @@ class CustomerService:
             )
             if not invoice:
                 raise NotFoundException("Invoice not found")
+
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    invoice.store_id,
+                    active_store_id=store_id,
+                    cross_store_msg="Access denied: invoice belongs to another store",
+                    not_found_msg="Invoice not found",
+                )
 
             if invoice.order and invoice.order.customer_id is not None and invoice.order.customer_id != data.customer_id:
                 raise AppException("Invoice belongs to a different customer", status_code=422)
@@ -887,8 +972,10 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        customer = self.get_customer(tenant_id, data.customer_id)
+        customer = self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
         current_points = customer.loyalty_points or 0
 
         if current_points < data.points:
@@ -919,8 +1006,10 @@ class CustomerService:
         self,
         tenant_id: int,
         customer_id: int,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        self.get_customer(tenant_id, customer_id)
+        self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         loyalty = (
             self.db.query(LoyaltyPoint)
             .filter(LoyaltyPoint.customer_id == customer_id)
@@ -938,8 +1027,10 @@ class CustomerService:
         customer_id: int,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        self.get_customer(tenant_id, customer_id)
+        self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         query = (
             self.db.query(LoyaltyPoint)
             .filter(LoyaltyPoint.customer_id == customer_id)
@@ -1133,8 +1224,10 @@ class CustomerService:
         customer_id: int,
         new_points: int,
         reason: str,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> LoyaltyPoint:
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         old_balance = customer.loyalty_points or 0
         diff = new_points - old_balance
 
@@ -1160,8 +1253,10 @@ class CustomerService:
         self,
         tenant_id: int,
         customer_id: int,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> dict:
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         old_balance = customer.loyalty_points or 0
 
         customer.loyalty_points = 0
@@ -1206,8 +1301,10 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        customer = self.get_customer(tenant_id, data.customer_id)
+        customer = self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
         comm_type = data.communication_type.strip().upper()
         self._validate_communication_target(customer, comm_type)
 
@@ -1251,13 +1348,22 @@ class CustomerService:
         tenant_id: int,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ):
+        effective_store_id = self._resolve_store_scope(user=user, store_id=store_id)
         query = (
             self.db.query(CustomerCommunication)
             .join(Customer, Customer.id == CustomerCommunication.customer_id)
             .filter(Customer.tenant_id == tenant_id)
-            .order_by(CustomerCommunication.sent_at.desc())
         )
+        if effective_store_id is not None:
+            query = query.filter(
+                CustomerCommunication.customer_id.in_(
+                    self._store_customer_subquery(tenant_id, effective_store_id)
+                )
+            )
+        query = query.order_by(CustomerCommunication.sent_at.desc())
         if page is not None and page_size is not None:
             query = query.offset((page - 1) * page_size).limit(page_size)
         elif page_size is not None:
@@ -1270,7 +1376,10 @@ class CustomerService:
         communication_type: str,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ):
+        effective_store_id = self._resolve_store_scope(user=user, store_id=store_id)
         query = (
             self.db.query(CustomerCommunication)
             .join(Customer, Customer.id == CustomerCommunication.customer_id)
@@ -1278,8 +1387,14 @@ class CustomerService:
                 Customer.tenant_id == tenant_id,
                 CustomerCommunication.communication_type == communication_type.strip().upper(),
             )
-            .order_by(CustomerCommunication.sent_at.desc())
         )
+        if effective_store_id is not None:
+            query = query.filter(
+                CustomerCommunication.customer_id.in_(
+                    self._store_customer_subquery(tenant_id, effective_store_id)
+                )
+            )
+        query = query.order_by(CustomerCommunication.sent_at.desc())
         if page is not None and page_size is not None:
             query = query.offset((page - 1) * page_size).limit(page_size)
         elif page_size is not None:
@@ -1290,14 +1405,16 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
-        self.get_customer(tenant_id, data.customer_id)
+        self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
 
         if data.referred_customer_id is not None:
             if data.referred_customer_id == data.customer_id:
                 raise AppException("Customer cannot refer themselves", status_code=422)
 
-            self.get_customer(tenant_id, data.referred_customer_id)
+            self.get_customer(tenant_id, data.referred_customer_id, user=user, store_id=store_id)
             existing = (
                 self.db.query(CustomerReferral)
                 .filter(
@@ -1401,13 +1518,19 @@ class CustomerService:
         tenant_id: int,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ):
+        effective_store_id = self._resolve_store_scope(user=user, store_id=store_id)
         query = (
             self.db.query(CustomerReferral)
             .join(Customer, Customer.id == CustomerReferral.customer_id)
             .filter(Customer.tenant_id == tenant_id)
-            .order_by(CustomerReferral.created_at.desc())
         )
+        if effective_store_id is not None:
+            store_cust_subq = self._store_customer_subquery(tenant_id, effective_store_id)
+            query = query.filter(CustomerReferral.customer_id.in_(store_cust_subq))
+        query = query.order_by(CustomerReferral.created_at.desc())
         if page is not None and page_size is not None:
             query = query.offset((page - 1) * page_size).limit(page_size)
         elif page_size is not None:
@@ -1419,11 +1542,13 @@ class CustomerService:
         tenant_id: int,
         data,
         user_id: int | None = None,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
         if data.customer_id is None:
             raise AppException("Customer ID is required", status_code=422)
 
-        self.get_customer(tenant_id, data.customer_id)
+        self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
 
         note = CustomerNote(
             customer_id=data.customer_id,
@@ -1447,9 +1572,12 @@ class CustomerService:
         customer_id: int | None = None,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
     ):
+        effective_store_id = self._resolve_store_scope(user=user, store_id=store_id)
         if customer_id is not None:
-            self.get_customer(tenant_id, customer_id)
+            self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
 
         query = (
             self.db.query(CustomerNote)
@@ -1459,6 +1587,12 @@ class CustomerService:
 
         if customer_id is not None:
             query = query.filter(CustomerNote.customer_id == customer_id)
+        elif effective_store_id is not None:
+            query = query.filter(
+                CustomerNote.customer_id.in_(
+                    self._store_customer_subquery(tenant_id, effective_store_id)
+                )
+            )
 
         query = query.order_by(CustomerNote.created_at.desc())
         if page is not None and page_size is not None:
@@ -1481,6 +1615,8 @@ class CustomerService:
         self,
         tenant_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ):
         if not data.customer_ids:
             raise AppException("customer_ids cannot be empty")
@@ -1493,7 +1629,7 @@ class CustomerService:
         failed_count = 0
 
         for customer_id in data.customer_ids:
-            customer = self.get_customer(tenant_id, customer_id)
+            customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
             if comm_type == "SMS" and getattr(customer, "sms_opt_in", True) is False:
                 failed_count += 1
                 continue
@@ -2073,8 +2209,10 @@ class CustomerService:
         tenant_id: int,
         customer_id: int,
         credit_limit: Decimal,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Customer:
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         customer.credit_limit = credit_limit
         self.db.commit()
         self.db.refresh(customer)
@@ -2085,8 +2223,10 @@ class CustomerService:
         tenant_id: int,
         customer_id: int,
         data,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> CustomerLedgerEntry:
-        customer = self.get_customer(tenant_id, customer_id)
+        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
         current_balance = Decimal(str(customer.outstanding_balance or Decimal("0.00")))
         payment_amount = Decimal(str(data.amount))
         new_balance = current_balance - payment_amount

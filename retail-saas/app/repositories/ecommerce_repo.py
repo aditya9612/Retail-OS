@@ -222,15 +222,33 @@ class EcommerceRepository:
             .scalar() or 0
         )
 
-        # 3. Active Products in product catalog
-        active_products_count = (
-            self.db.query(func.count(Product.id))
-            .filter(
-                Product.tenant_id == tenant_id,
-                Product.is_active == True,
+        # 3. Active Products in product catalog (store-scoped via Inventory when store_id is set)
+        if store_id is not None:
+            from app.models.inventory import Inventory
+
+            active_products_count = (
+                self.db.query(func.count(func.distinct(Product.id)))
+                .join(
+                    Inventory,
+                    (Inventory.product_id == Product.id)
+                    & (Inventory.tenant_id == tenant_id)
+                    & (Inventory.store_id == store_id),
+                )
+                .filter(
+                    Product.tenant_id == tenant_id,
+                    Product.is_active == True,
+                )
+                .scalar() or 0
             )
-            .scalar() or 0
-        )
+        else:
+            active_products_count = (
+                self.db.query(func.count(Product.id))
+                .filter(
+                    Product.tenant_id == tenant_id,
+                    Product.is_active == True,
+                )
+                .scalar() or 0
+            )
 
         # 4. Conversion Rate (Visitors / Total Orders)
         conv_rate = 0.0

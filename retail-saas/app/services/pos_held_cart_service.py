@@ -51,13 +51,21 @@ class POSHeldCartService:
         if not items:
             raise AppException("Cart is empty. Cannot hold an empty cart.")
 
+        cart_store_id = cart.get("store_id")
+        requested_store_id = getattr(data, "store_id", None)
+        if requested_store_id is not None and cart_store_id is not None and requested_store_id != cart_store_id:
+            raise AppException(
+                "Requested store_id does not match active cart store",
+                status_code=409,
+            )
+
         # Resolve target store: assigned store for staff, or request/cart/main store for tenant-wide admins
         store_id = resolve_authorized_store_id(
             self.db,
             user,
-            getattr(data, "store_id", None) or cart.get("store_id"),
+            requested_store_id or cart_store_id,
             allow_tenant_default=True,
-            require_active=False,
+            require_active=True,
             missing_store_msg="User must be assigned to a store to hold a cart",
             cross_store_msg="Access denied: You are not authorized for this store",
             not_found_msg="Store not found in tenant",

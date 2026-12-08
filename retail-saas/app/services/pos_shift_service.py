@@ -673,9 +673,11 @@ class POSShiftService:
         # Check payments linked directly to this shift, or fallback to Order.user_id matching shift.cashier_id
         shift_payments = (
             self.db.query(Payment)
+            .join(Order, Payment.order_id == Order.id)
             .filter(
                 Payment.tenant_id == shift.tenant_id,
                 Payment.shift_id == shift.id,
+                Order.store_id == shift.store_id,
                 Payment.status.in_(["completed", "success"]),
             )
             .all()
@@ -756,6 +758,7 @@ class POSShiftService:
                 .filter(
                     Refund.tenant_id == shift.tenant_id,
                     Order.store_id == shift.store_id,
+                    Order.user_id == shift.cashier_id,
                     func.lower(Refund.refund_method) == "cash",
                     Refund.status.in_(["approved", "completed"]),
                     Refund.created_at >= shift.opened_at,

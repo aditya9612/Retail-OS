@@ -24,6 +24,11 @@ def _calculate_denominations_total(denominations: Dict[str, int]) -> Decimal:
 class POSShiftOpenRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Store ID to open shift in (falls back to X-Store-Id header or assigned/main store if omitted)",
+    )
     opening_cash_float: Decimal = Field(
         default=Decimal("0.00"),
         ge=0,

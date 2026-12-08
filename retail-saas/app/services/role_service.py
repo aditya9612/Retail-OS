@@ -1,9 +1,10 @@
-from typing import Optional
+from typing import Any, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.exceptions import ConflictException, ForbiddenException, NotFoundException
+from app.core.security import is_tenant_wide_authorized, resolve_effective_store_id
 from app.models.role import Role
 from app.models.user import User
 from app.repositories.role_repo import RoleRepository
@@ -190,6 +191,7 @@ class RoleService:
         store_id: Optional[str | int] = None,
         is_active: Optional[bool] = None,
         current_user_store_id: Optional[int] = None,
+        current_user: Optional[Any] = None,
     ) -> RoleUsersResponse:
         if tenant_id is None:
             raise ConflictException("Tenant ID is required")
@@ -209,23 +211,79 @@ class RoleService:
             )
         )
 
-        effective_store_filter: Optional[str] = None
-        if current_user_store_id is not None:
-            if store_id is not None and str(store_id).strip() != str(current_user_store_id):
-                raise ForbiddenException("Access denied to users of another store")
-            effective_store_filter = str(current_user_store_id)
-        elif store_id is not None:
-            effective_store_filter = str(store_id).strip()
-
-        if effective_store_filter is not None:
-            clean_store = effective_store_filter.lower()
-            if clean_store in ("null", "none", "unassigned", "0"):
-                query = query.filter(User.store_id.is_(None))
-            elif clean_store.isdigit():
-                query = query.filter(User.store_id == int(clean_store))
+        if current_user is not None:
+            tenant_wide = is_tenant_wide_authorized(current_user, self.db)
+            if store_id is None:
+                effective_store_id = resolve_effective_store_id(
+                    self.db,
+                    current_user,
+                    None,
+                    cross_store_msg="Access denied to users of another store",
+                )
+                if effective_store_id is not None:
+                    query = query.filter(User.store_id == effective_store_id)
             else:
-                from app.models.store import Store
-                query = query.join(User.store).filter(func.lower(Store.name) == clean_store)
+                clean_store = str(store_id).strip().lower()
+                if clean_store in ("null", "none", "unassigned", "0"):
+                    if not tenant_wide:
+                        raise ForbiddenException("Access denied to users of another store")
+                    query = query.filter(User.store_id.is_(None))
+                elif clean_store.isdigit():
+                    effective_store_id = resolve_effective_store_id(
+                        self.db,
+                        current_user,
+                        int(clean_store),
+                        cross_store_msg="Access denied to users of another store",
+                    )
+                    if effective_store_id is not None:
+                        query = query.filter(User.store_id == effective_store_id)
+                else:
+                    from app.models.store import Store
+
+                    matched_store = (
+                        self.db.query(Store)
+                        .filter(
+                            Store.tenant_id == tenant_id,
+                            func.lower(Store.name) == clean_store,
+                        )
+                        .first()
+                    )
+                    if matched_store is not None:
+                        effective_store_id = resolve_effective_store_id(
+                            self.db,
+                            current_user,
+                            matched_store.id,
+                            cross_store_msg="Access denied to users of another store",
+                        )
+                        if effective_store_id is not None:
+                            query = query.filter(User.store_id == effective_store_id)
+                    else:
+                        if not tenant_wide:
+                            resolve_effective_store_id(
+                                self.db,
+                                current_user,
+                                None,
+                                cross_store_msg="Access denied to users of another store",
+                            )
+                        query = query.filter(User.id == -1)
+        else:
+            effective_store_filter: Optional[str] = None
+            if current_user_store_id is not None:
+                if store_id is not None and str(store_id).strip() != str(current_user_store_id):
+                    raise ForbiddenException("Access denied to users of another store")
+                effective_store_filter = str(current_user_store_id)
+            elif store_id is not None:
+                effective_store_filter = str(store_id).strip()
+
+            if effective_store_filter is not None:
+                clean_store = effective_store_filter.lower()
+                if clean_store in ("null", "none", "unassigned", "0"):
+                    query = query.filter(User.store_id.is_(None))
+                elif clean_store.isdigit():
+                    query = query.filter(User.store_id == int(clean_store))
+                else:
+                    from app.models.store import Store
+                    query = query.join(User.store).filter(func.lower(Store.name) == clean_store)
 
         if is_active is not None:
             query = query.filter(User.is_active == is_active)

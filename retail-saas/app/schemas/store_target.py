@@ -94,10 +94,10 @@ def validate_target_type_common(value: Optional[str]) -> str:
 
 
 class StoreTargetCreate(BaseModel):
-    store_id: int = Field(
-        ...,
+    store_id: Optional[int] = Field(
+        default=None,
         gt=0,
-        description="The ID of the store to which this target applies",
+        description="The ID of the store to which this target applies (falls back to X-Store-Id header if omitted)",
         examples=[1],
     )
 

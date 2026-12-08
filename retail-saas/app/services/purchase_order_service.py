@@ -107,13 +107,17 @@ class PurchaseOrderService:
     ) -> PurchaseOrder:
         if user is not None:
             resolved_wh_store = None
-            if data.store_id is None and data.warehouse_id is not None:
+            if data.warehouse_id is not None:
                 wh = (
                     self.db.query(Warehouse)
                     .filter(Warehouse.id == data.warehouse_id, Warehouse.tenant_id == tenant_id)
                     .first()
                 )
-                resolved_wh_store = wh.store_id if wh else None
+                if not wh:
+                    raise NotFoundException("Warehouse not found")
+                resolved_wh_store = wh.store_id
+                if data.store_id is not None and resolved_wh_store is not None and data.store_id != resolved_wh_store:
+                    raise ConflictException("Selected store_id does not match warehouse's assigned store")
             effective_store = resolve_authorized_store_id(
                 self.db,
                 user,
@@ -125,7 +129,7 @@ class PurchaseOrderService:
                 cross_store_msg="Access denied: cannot create purchase order for another store",
                 not_found_msg="Store not found",
             )
-            if data.store_id is None and resolved_wh_store is None:
+            if data.store_id is None and effective_store is not None:
                 data.store_id = effective_store
         supplier = (
             self.db.query(Supplier)
@@ -593,7 +597,20 @@ class PurchaseOrderService:
                 raise NotFoundException("Warehouse not found")
             if not warehouse.is_active:
                 raise ConflictException(f"Warehouse '{warehouse.name}' is inactive or disabled")
+            if user is not None and warehouse.store_id is not None:
+                resolve_authorized_store_id(
+                    self.db,
+                    user,
+                    warehouse.store_id,
+                    allow_tenant_default=False,
+                    require_active=True,
+                    missing_store_msg="Access denied: user has no assigned store",
+                    cross_store_msg="Access denied: cannot move purchase order to another store",
+                    not_found_msg="Store not found",
+                )
             purchase_order.warehouse_id = data.warehouse_id
+            if data.store_id is None and warehouse.store_id is not None:
+                purchase_order.store_id = warehouse.store_id
 
         if data.notes is not None:
             purchase_order.notes = data.notes

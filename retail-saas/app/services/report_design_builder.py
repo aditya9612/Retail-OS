@@ -80,8 +80,10 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]] = None,
         raw_rows: Optional[List[List[Any]]] = None,
     ) -> ReportPresentationData:
+        from app.core.tenant import get_request_store_id_ctx
+
         tenant_id = getattr(user, "tenant_id", None) or 1
-        resolved_store_id = data.store_id or getattr(user, "store_id", None)
+        resolved_store_id = data.store_id or get_request_store_id_ctx() or getattr(user, "store_id", None)
 
         # 1. Resolve Store Name
         store_info = "All Stores"

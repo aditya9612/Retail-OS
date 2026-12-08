@@ -6,7 +6,11 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import is_tenant_wide_authorized, require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    require_permission,
+)
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.store import (
@@ -16,6 +20,7 @@ from app.schemas.store import (
     StoreInventorySummaryResponse,
     StoreResponse,
     StoreSetMainResponse,
+    StoreShareLinkResponse,
     StoreStaffListResponse,
     StoreStatusResponse,
     StoreSummaryResponse,
@@ -50,13 +55,14 @@ def _ensure_store_access(
     db: Session,
     store_id: int,
 ) -> None:
-    """Allow tenant-wide admins any store, or assigned staff strictly their assigned store."""
-    if is_tenant_wide_authorized(user, db):
-        return
-    if user.store_id is None:
-        raise ForbiddenException("Access denied: user has no assigned store")
-    if user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    """Allow tenant-wide admins any store when unscoped (or matching X-Store-Id), or assigned staff strictly their assigned store."""
+    enforce_single_store_access(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to this store",
+        not_found_msg="Store not found",
+    )
 
 
 # ============================================================
@@ -450,6 +456,28 @@ def get_store_inventory_summary(
     _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_inventory_summary(
+        user.tenant_id,
+        store_id,
+    )
+
+
+@router.get(
+    "/{store_id}/share-link",
+    response_model=StoreShareLinkResponse,
+    summary="Get Public Store Catalogue Share Link",
+    description="Returns the store's shareable public storefront catalogue slug, public API paths, and UPI readiness.",
+)
+def get_store_share_link(
+    store_id: Annotated[
+        int,
+        Path(gt=0, le=999999),
+    ],
+    user: User = Depends(require_permission("stores:read")),
+    service: StoreService = Depends(get_store_service),
+):
+    _ensure_store_access(user, service.db, store_id)
+    from app.services.public_storefront_service import PublicStorefrontService
+    return PublicStorefrontService(service.db).get_store_share_link(
         user.tenant_id,
         store_id,
     )

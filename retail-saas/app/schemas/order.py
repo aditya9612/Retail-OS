@@ -297,10 +297,10 @@ class OrderCreate(BaseModel):
         str_strip_whitespace=True,
     )
 
-    store_id: int = Field(
-        ...,
+    store_id: Optional[int] = Field(
+        default=None,
         gt=0,
-        description="Store ID must be a positive integer",
+        description="Store ID must be a positive integer (defaults to X-Store-Id header or assigned user store)",
     )
 
     customer_id: Optional[int] = Field(
@@ -1138,10 +1138,10 @@ class POSCheckoutRequest(BaseModel):
         str_strip_whitespace=True,
     )
 
-    store_id: int = Field(
-        ...,
+    store_id: Optional[int] = Field(
+        default=None,
         gt=0,
-        description="Store ID where POS transaction is occurring",
+        description="Store ID where POS transaction is occurring (defaults to X-Store-Id header or assigned user store)",
     )
 
     customer_id: Optional[int] = Field(

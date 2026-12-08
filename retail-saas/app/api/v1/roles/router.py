@@ -136,6 +136,7 @@ def list_role_users(
         store_id=store_id,
         is_active=is_active,
         current_user_store_id=current_user.store_id,
+        current_user=current_user,
     )
 
 
@@ -151,7 +152,7 @@ def create_role(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can create new roles")
 
     return RoleService(db).create_role(tenant_id=current_user.tenant_id, data=data)
@@ -169,7 +170,7 @@ def reassign_role_users(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can reassign roles in bulk")
 
     return RoleService(db).reassign_users(
@@ -190,7 +191,7 @@ def reset_role_to_default(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can reset roles")
 
     return RoleService(db).reset_default_role(
@@ -216,7 +217,7 @@ def update_role(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can update roles")
 
     return RoleService(db).update_role(
@@ -238,7 +239,7 @@ def add_role_permissions(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can modify role permissions")
 
     return RoleService(db).add_permissions(
@@ -260,7 +261,7 @@ def remove_role_permissions(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can modify role permissions")
 
     return RoleService(db).remove_permissions(
@@ -281,7 +282,7 @@ def delete_role(
     current_user: User = Depends(require_permission("users:delete")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None and not is_tenant_wide_authorized(current_user, db):
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can delete roles")
 
     return RoleService(db).delete_role(

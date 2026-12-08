@@ -130,6 +130,12 @@ class PaymentGateway(Base, TimestampMixin):
         index=True,
     )
 
+    store_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stores.id"),
+        nullable=True,
+        index=True,
+    )
+
     name: Mapped[str] = mapped_column(
         String(50),
         nullable=False,
@@ -338,6 +344,12 @@ class Settlement(Base, TimestampMixin):
     tenant_id: Mapped[int] = mapped_column(
         ForeignKey("tenants.id"),
         nullable=False,
+        index=True,
+    )
+
+    store_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stores.id"),
+        nullable=True,
         index=True,
     )
 

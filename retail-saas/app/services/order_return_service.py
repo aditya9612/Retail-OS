@@ -813,6 +813,51 @@ class OrderReturnService:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Exchange product ID {ex_item.product_id} not found",
                 )
+            if not getattr(product, "is_active", True):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Exchange product '{product.name}' is inactive",
+                )
+
+            inv = (
+                db.query(Inventory)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == original_order.store_id,
+                    Inventory.product_id == product.id,
+                )
+                .with_for_update()
+                .first()
+            )
+            req_qty = Decimal(str(ex_item.quantity))
+            if not inv:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"No inventory found in store for exchange product '{product.name}'",
+                )
+            if inv.quantity < req_qty:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Insufficient stock for exchange product '{product.name}'. Available: {inv.quantity}, Required: {req_qty}",
+                )
+            prev_qty = inv.quantity
+            inv.quantity -= req_qty
+            db.add(
+                StockMovement(
+                    tenant_id=tenant_id,
+                    store_id=original_order.store_id,
+                    product_id=product.id,
+                    batch_id=inv.batch_id,
+                    movement_type="stock_out",
+                    quantity=req_qty,
+                    previous_stock=prev_qty,
+                    new_stock=inv.quantity,
+                    reference_id=order_return.id,
+                    reference_type="EXCHANGE_ORDER",
+                    notes=f"Exchange order stock deduction for return {order_return.return_number}",
+                    created_by=user_id,
+                )
+            )
 
             unit_price = ex_item.unit_price if ex_item.unit_price is not None else product.selling_price
             item_total = Decimal(str(unit_price)) * Decimal(str(ex_item.quantity))

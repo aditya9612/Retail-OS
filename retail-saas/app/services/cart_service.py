@@ -5,7 +5,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import AppException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.core.redis_client import get_redis
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
@@ -31,6 +31,15 @@ def _empty_cart() -> dict:
         "same_state": True,
         "discount_amount": "0.00",
         "coupon_code": None,
+        "payment_method": "cash",
+        "place_of_supply": None,
+        "bill_date": None,
+        "notes": None,
+        "customer_name": None,
+        "customer_phone": None,
+        "customer_email": None,
+        "customer_gstin": None,
+        "customer_address": None,
         "items": [],
     }
 
@@ -114,6 +123,31 @@ class CartService:
 
         if not saved:
             self._memory_set(key, payload)
+
+    def _has_active_cart_state(self, cart: dict) -> bool:
+        return bool(
+            cart.get("items")
+            or cart.get("customer_id")
+            or Decimal(str(cart.get("discount_amount", "0.00"))) > ZERO
+            or cart.get("coupon_code")
+        )
+
+    def _enforce_store_product_access(
+        self,
+        tenant_id: int,
+        product_id: int,
+        store_id: int | None,
+    ) -> None:
+        if store_id is None:
+            return
+        from app.services.product_service import ProductService
+
+        ProductService(self.db)._enforce_store_product_access(
+            tenant_id,
+            product_id,
+            store_id=store_id,
+            not_found_msg=f"Product {product_id} not found",
+        )
 
     def _get_product(
         self,
@@ -376,20 +410,136 @@ class CartService:
                 "Grand total cannot be negative"
             )
 
-        return {
-            "store_id": cart.get("store_id"),
-            "customer_id": cart.get("customer_id"),
-            "items": items,
-            "subtotal": str(totals["subtotal"]),
-            "discount_amount": str(invoice_discount),
-            "gst_amount": str(totals["gst_amount"]),
-            "cgst_amount": str(totals["cgst_amount"]),
-            "sgst_amount": str(totals["sgst_amount"]),
-            "igst_amount": str(totals["igst_amount"]),
-            "grand_total": str(grand_total),
-            "same_state": same_state,
-            "coupon_code": cart.get("coupon_code"),
+        return self._enrich_bill_info(
+            cart.get("_tenant_id"),
+            cart,
+            {
+                "store_id": cart.get("store_id"),
+                "customer_id": cart.get("customer_id"),
+                "items": items,
+                "subtotal": str(totals["subtotal"]),
+                "discount_amount": str(invoice_discount),
+                "gst_amount": str(totals["gst_amount"]),
+                "cgst_amount": str(totals["cgst_amount"]),
+                "sgst_amount": str(totals["sgst_amount"]),
+                "igst_amount": str(totals["igst_amount"]),
+                "grand_total": str(grand_total),
+                "same_state": same_state,
+                "coupon_code": cart.get("coupon_code"),
+            },
+        )
+
+    def _enrich_bill_info(
+        self,
+        tenant_id: int | None,
+        cart: dict,
+        summary: dict,
+        *,
+        fallback_store_id: int | None = None,
+    ) -> dict:
+        store_id = summary.get("store_id") or cart.get("store_id") or fallback_store_id or 0
+        summary["store_id"] = int(store_id) if store_id else 0
+
+        store_info = {}
+        if tenant_id and summary["store_id"]:
+            from app.models.store import Store
+            from app.models.whatsapp import WhatsAppSetting
+
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == summary["store_id"], Store.tenant_id == tenant_id)
+                .first()
+            )
+            if store:
+                effective_upi = (getattr(store, "upi_id", None) or "").strip() or None
+                effective_payee = (getattr(store, "upi_payee_name", None) or "").strip() or store.name
+                if not effective_upi:
+                    wa_cfg = (
+                        self.db.query(WhatsAppSetting)
+                        .filter(
+                            WhatsAppSetting.tenant_id == tenant_id,
+                            WhatsAppSetting.store_id == store.id,
+                        )
+                        .first()
+                    )
+                    if wa_cfg and getattr(wa_cfg, "upi_vpa", None):
+                        effective_upi = wa_cfg.upi_vpa.strip() or None
+                        if wa_cfg.upi_payee_name and not getattr(store, "upi_payee_name", None):
+                            effective_payee = wa_cfg.upi_payee_name.strip() or effective_payee
+
+                addr_parts = [p for p in [store.address, store.city, store.state, store.pincode] if p]
+                from app.models.document_setting import DocumentSetting
+                from app.models.tenant import Tenant
+
+                doc_setting = (
+                    self.db.query(DocumentSetting)
+                    .filter(
+                        DocumentSetting.tenant_id == tenant_id,
+                        DocumentSetting.store_id == store.id,
+                    )
+                    .first()
+                )
+                if not doc_setting:
+                    doc_setting = (
+                        self.db.query(DocumentSetting)
+                        .filter(
+                            DocumentSetting.tenant_id == tenant_id,
+                            DocumentSetting.store_id.is_(None),
+                        )
+                        .first()
+                    )
+                tenant_row = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+                effective_gstin = (
+                    getattr(store, "gstin", None)
+                    or (doc_setting.gstin if doc_setting else None)
+                    or (tenant_row.gstin if tenant_row else None)
+                )
+                store_info = {
+                    "store_name": store.name,
+                    "store_address": ", ".join(addr_parts) if addr_parts else None,
+                    "store_phone": store.phone,
+                    "store_gstin": effective_gstin,
+                    "store_state": store.state,
+                    "store_upi_id": effective_upi,
+                    "store_upi_payee_name": effective_payee,
+                }
+
+        cust_info = {
+            "customer_name": cart.get("customer_name"),
+            "customer_phone": cart.get("customer_phone"),
+            "customer_email": cart.get("customer_email"),
+            "customer_gstin": cart.get("customer_gstin"),
+            "customer_address": cart.get("customer_address"),
         }
+        cust_id = summary.get("customer_id") or cart.get("customer_id")
+        if tenant_id and cust_id:
+            from app.models.customer import Customer
+
+            cust = (
+                self.db.query(Customer)
+                .filter(Customer.id == cust_id, Customer.tenant_id == tenant_id)
+                .first()
+            )
+            if cust:
+                cust_info = {
+                    "customer_name": cust.name,
+                    "customer_phone": cust.phone,
+                    "customer_email": cust.email,
+                    "customer_gstin": getattr(cust, "gstin", None),
+                    "customer_address": cust.address,
+                }
+
+        items_list = summary.get("items") or []
+        total_qty = sum((Decimal(str(i.get("quantity", "0"))) for i in items_list), ZERO)
+        summary.update(store_info)
+        summary.update(cust_info)
+        summary["payment_method"] = cart.get("payment_method") or "cash"
+        summary["place_of_supply"] = cart.get("place_of_supply") or store_info.get("store_state")
+        summary["bill_date"] = cart.get("bill_date") or date.today().isoformat()
+        summary["notes"] = cart.get("notes")
+        summary["total_items"] = len(items_list)
+        summary["total_quantity"] = str(total_qty)
+        return summary
 
     def add_item(
         self,
@@ -420,6 +570,7 @@ class CartService:
             tenant_id,
             product_id,
         )
+        self._enforce_store_product_access(tenant_id, product_id, store_id)
         variant = self._get_variant(tenant_id, product_id, variant_id)
         default_price = (
             variant.selling_price
@@ -439,6 +590,20 @@ class CartService:
             discount,
         )
 
+        cart = self._load_cart(
+            tenant_id,
+            user_id,
+        )
+        existing_store_id = cart.get("store_id")
+        if (
+            existing_store_id is not None
+            and int(existing_store_id) != int(store_id)
+            and self._has_active_cart_state(cart)
+        ):
+            raise ConflictException(
+                f"The active cart belongs to store {existing_store_id}, not store {store_id}"
+            )
+
         if quantity is not None and Decimal(str(quantity)) == Decimal("0"):
             return self.remove_item(
                 tenant_id,
@@ -446,11 +611,6 @@ class CartService:
                 product_id,
                 variant_id=variant_id,
             )
-
-        cart = self._load_cart(
-            tenant_id,
-            user_id,
-        )
 
         cart["_tenant_id"] = tenant_id
         cart["store_id"] = store_id
@@ -688,6 +848,8 @@ class CartService:
         if not cart["items"]:
             cart["discount_amount"] = "0.00"
             cart["coupon_code"] = None
+            if not cart.get("customer_id"):
+                cart["store_id"] = None
 
         self._build_summary(cart)
 
@@ -709,6 +871,8 @@ class CartService:
         discount_type: str,
         value: Decimal,
         coupon_code: str | None = None,
+        store_id: int | None = None,
+        user=None,
     ) -> dict:
         discount_type = discount_type.strip().lower()
         value = Decimal(str(value))
@@ -750,6 +914,9 @@ class CartService:
                 tenant_id,
                 coupon_code,
                 subtotal,
+                customer_id=cart.get("customer_id"),
+                store_id=store_id or cart.get("store_id"),
+                user=user,
             )
             discount_amount = _money(
                 Decimal(str(coupon_result["discount_amount"]))
@@ -857,6 +1024,7 @@ class CartService:
         self,
         tenant_id: int,
         user_id: int,
+        store_id: int | None = None,
     ) -> dict:
         cart = self._load_cart(
             tenant_id,
@@ -866,31 +1034,83 @@ class CartService:
         cart["_tenant_id"] = tenant_id
 
         if not cart["items"]:
-            return {
-                "store_id": cart.get("store_id") or 0,
-                "customer_id": cart.get("customer_id"),
-                "items": [],
-                "subtotal": "0.00",
-                "discount_amount": str(
-                    cart.get(
-                        "discount_amount",
-                        "0.00",
-                    )
-                ),
-                "gst_amount": "0.00",
-                "cgst_amount": "0.00",
-                "sgst_amount": "0.00",
-                "igst_amount": "0.00",
-                "grand_total": "0.00",
-                "same_state": bool(
-                    cart.get("same_state", True)
-                ),
-                "coupon_code": cart.get(
-                    "coupon_code"
-                ),
-            }
+            return self._enrich_bill_info(
+                tenant_id,
+                cart,
+                {
+                    "store_id": cart.get("store_id") or store_id or 0,
+                    "customer_id": cart.get("customer_id"),
+                    "items": [],
+                    "subtotal": "0.00",
+                    "discount_amount": str(
+                        cart.get(
+                            "discount_amount",
+                            "0.00",
+                        )
+                    ),
+                    "gst_amount": "0.00",
+                    "cgst_amount": "0.00",
+                    "sgst_amount": "0.00",
+                    "igst_amount": "0.00",
+                    "grand_total": "0.00",
+                    "same_state": bool(
+                        cart.get("same_state", True)
+                    ),
+                    "coupon_code": cart.get(
+                        "coupon_code"
+                    ),
+                },
+                fallback_store_id=store_id,
+            )
 
         return self._build_summary(cart)
+
+    def update_bill_info(
+        self,
+        tenant_id: int,
+        user_id: int,
+        store_id: int | None,
+        bill_data: dict,
+    ) -> dict:
+        cart = self._load_cart(tenant_id, user_id)
+        cart["_tenant_id"] = tenant_id
+        if store_id is not None and not cart.get("store_id"):
+            cart["store_id"] = store_id
+
+        for key in (
+            "customer_id",
+            "customer_name",
+            "customer_phone",
+            "customer_email",
+            "customer_gstin",
+            "customer_address",
+            "payment_method",
+            "same_state",
+            "place_of_supply",
+            "bill_date",
+            "notes",
+        ):
+            if key in bill_data:
+                cart[key] = bill_data[key]
+
+        if "customer_id" in bill_data and bill_data["customer_id"] is not None:
+            from app.models.customer import Customer
+
+            cust = (
+                self.db.query(Customer)
+                .filter(
+                    Customer.id == bill_data["customer_id"],
+                    Customer.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if not cust:
+                raise NotFoundException("Customer not found")
+            if store_id is not None and getattr(cust, "store_id", None) not in (None, store_id):
+                raise NotFoundException("Customer not found for this store")
+
+        self._save_cart(tenant_id, user_id, cart)
+        return self.get_cart(tenant_id, user_id, store_id=store_id)
 
     def clear_cart(
         self,
@@ -1033,23 +1253,21 @@ class CartService:
         is_all_valid = True
         insufficient_count = 0
 
-        from app.models.inventory import Inventory
-        from sqlalchemy import func
+        from app.services.inventory_service import InventoryService
+
+        inv_svc = InventoryService(self.db)
 
         for item in cart.get("items", []):
             prod_id = int(item["product_id"])
+            variant_id = item.get("variant_id")
             qty_needed = Decimal(str(item["quantity"]))
 
-            stock_qty = (
-                self.db.query(func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000")))
-                .filter(
-                    Inventory.tenant_id == tenant_id,
-                    Inventory.store_id == effective_store_id,
-                    Inventory.product_id == prod_id,
-                )
-                .scalar()
+            available = inv_svc.get_sellable_stock(
+                tenant_id=tenant_id,
+                store_id=effective_store_id,
+                product_id=prod_id,
+                variant_id=variant_id,
             )
-            available = Decimal(str(stock_qty or 0))
 
             is_sufficient = available >= qty_needed
             if not is_sufficient:
@@ -1082,5 +1300,11 @@ class CartService:
         cart = self._load_cart(tenant_id, user_id)
         cart["_tenant_id"] = tenant_id
         cart["customer_id"] = None
+        if (
+            not cart.get("items")
+            and Decimal(str(cart.get("discount_amount", "0.00"))) == ZERO
+            and not cart.get("coupon_code")
+        ):
+            cart["store_id"] = None
         self._save_cart(tenant_id, user_id, cart)
         return self.get_cart(tenant_id, user_id)
