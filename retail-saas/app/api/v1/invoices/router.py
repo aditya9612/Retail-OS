@@ -27,6 +27,8 @@ from app.schemas.billing import (
 from app.schemas.order import InvoiceResponse
 from app.services.billing_service import BillingService
 from app.tasks.invoice_tasks import generate_invoice_pdf_task
+from app.models.invoice import Invoice
+from app.utils.public_links import verify_public_invoice_token
 
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
@@ -254,6 +256,35 @@ def invoice_pdf(
         pdf_content=pdf_bytes,
         filename_base=f"{filename_prefix}{invoice.invoice_number}",
         mode=mode,
+    )
+
+
+@router.get(
+    "/{invoice_id}/public-pdf",
+    summary="Signed Public Invoice PDF",
+    include_in_schema=False,
+)
+def public_invoice_pdf(
+    invoice_id: int,
+    token: str = Query(..., min_length=20),
+    document_type: Literal["invoice", "bill"] = Query(default="invoice"),
+    db: Session = Depends(get_db),
+):
+    invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
+    if not invoice:
+        raise NotFoundException("Invoice not found")
+    if not verify_public_invoice_token(token, invoice.id, invoice.tenant_id):
+        raise HTTPException(status_code=403, detail="Invalid or expired invoice link")
+
+    pdf_bytes = BillingService(db).generate_pdf(
+        invoice.tenant_id,
+        invoice.id,
+        document_type=document_type,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename={invoice.invoice_number}.pdf"},
     )
 
 

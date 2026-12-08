@@ -111,6 +111,33 @@ alembic revision --autogenerate -m "description"
 alembic upgrade head
 ```
 
+## WhatsApp Setup
+
+Configure these values in `.env` or through the `/api/v1/whatsapp/settings` API:
+
+- `WHATSAPP_API_TOKEN`: Meta system-user access token
+- `WHATSAPP_PHONE_NUMBER_ID`: Meta WhatsApp phone number ID
+- `WHATSAPP_BUSINESS_ACCOUNT_ID`: optional WABA ID
+- `WHATSAPP_WEBHOOK_VERIFY_TOKEN`: token used during Meta webhook verification
+- `WHATSAPP_APP_SECRET`: Meta app secret used to validate webhook signatures
+- `APP_BASE_URL`: public HTTPS API URL used for signed invoice and ledger links
+- `GEMINI_API_KEY`: required for Gemini text/vision AI features
+- `SAAS_UPI_VPA` and `SAAS_UPI_PAYEE_NAME`: fallback payment details
+
+In Meta Business Manager:
+
+1. Configure the webhook callback URL as `https://<public-api-host>/api/v1/whatsapp/webhook`.
+2. Subscribe to `messages` and `message_status`.
+3. Create and approve the invoice and order-confirmation templates configured in WhatsApp settings.
+4. Use a permanent/system-user access token and keep it server-side.
+5. Start Redis, the Celery worker, and Celery beat when using Docker Compose.
+
+Run this readiness check before production testing:
+
+```bash
+python scripts/check_whatsapp_setup.py
+```
+
 ## Tests
 
 ```bash

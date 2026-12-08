@@ -6,9 +6,12 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.exceptions import NotFoundException
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
+from app.models.customer import Customer
+from app.utils.public_links import verify_public_document_token
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.customer import (
     CustomerCounts,
@@ -860,6 +863,32 @@ def send_customer_ledger_pdf(
         channel=channel,
         user=user,
         store_id=store_id,
+    )
+
+
+@router.get(
+    "/{customer_id}/public-ledger-pdf",
+    include_in_schema=False,
+)
+def public_customer_ledger_pdf(
+    customer_id: int = Path(..., gt=0),
+    token: str = Query(..., min_length=20),
+    db: Session = Depends(get_db),
+):
+    customer = db.query(Customer).filter(Customer.id == customer_id).first()
+    if not customer:
+        raise NotFoundException("Customer not found")
+    if not verify_public_document_token(token, "customer-ledger", customer.id, customer.tenant_id):
+        raise HTTPException(status_code=403, detail="Invalid or expired ledger link")
+
+    pdf_stream = CustomerService(db).export_ledger_pdf(
+        customer.tenant_id,
+        customer.id,
+    )
+    return StreamingResponse(
+        pdf_stream,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename=customer_{customer.id}_ledger.pdf"},
     )
 
 

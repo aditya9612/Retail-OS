@@ -1,5 +1,8 @@
 import json
 import re
+import base64
+import hashlib
+import hmac
 from typing import Optional, List, Dict, Any
 import httpx
 from sqlalchemy.orm import Session
@@ -11,6 +14,7 @@ from app.models.invoice import Invoice
 from app.models.order import Order
 from app.models.customer import Customer
 from app.models.store import Store
+from app.utils.public_links import create_public_invoice_token
 
 settings = get_settings()
 
@@ -50,6 +54,7 @@ class WhatsAppService:
         self.phone_id = settings.WHATSAPP_PHONE_NUMBER_ID or ""
         self.waba_id = settings.WHATSAPP_BUSINESS_ACCOUNT_ID or ""
         self.webhook_verify_token = settings.WHATSAPP_WEBHOOK_VERIFY_TOKEN or "retail_os_webhook_verify_token"
+        self.app_secret = settings.WHATSAPP_APP_SECRET or ""
         self.is_enabled = True
         self.auto_send_invoice = True
         self.auto_send_order_confirm = True
@@ -258,6 +263,19 @@ class WhatsAppService:
             },
         }
 
+    def verify_webhook_signature(self, raw_body: bytes, signature_header: Optional[str]) -> bool:
+        if not self.app_secret:
+            return settings.APP_ENV != "production"
+        if not signature_header or not signature_header.startswith("sha256="):
+            return False
+        supplied = signature_header.removeprefix("sha256=")
+        expected = hmac.new(
+            self.app_secret.encode("utf-8"),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        return hmac.compare_digest(supplied, expected)
+
     # -------------------------------------------------------------
     # High-Level Business Messaging
     # -------------------------------------------------------------
@@ -302,7 +320,8 @@ class WhatsAppService:
         if invoice.pdf_url and invoice.pdf_url.startswith("http"):
             pdf_link = invoice.pdf_url
         else:
-            pdf_link = f"{base_url}/api/v1/invoices/{invoice.id}/pdf"
+            token = create_public_invoice_token(invoice.id, invoice.tenant_id)
+            pdf_link = f"{base_url}/api/v1/invoices/{invoice.id}/public-pdf?token={token}"
 
         filename = f"Invoice_{invoice.invoice_number}.pdf"
         amount_str = f"Rs.{float(invoice.total_amount):,.2f}"
@@ -523,13 +542,38 @@ class WhatsAppService:
                         if msg_type == "text":
                             msg_body = msg.get("text", {}).get("body", "")
 
-                        if from_phone and msg_body:
+                        image_base64 = None
+                        if msg_type == "image":
+                            image_id = msg.get("image", {}).get("id")
+                            image_mime = msg.get("image", {}).get("mime_type", "image/jpeg")
+                            if image_id:
+                                try:
+                                    media_headers = {"Authorization": f"Bearer {self.token}"}
+                                    with httpx.Client(timeout=20.0) as client:
+                                        media_res = client.get(
+                                            f"{self.api_url}/{image_id}",
+                                            headers=media_headers,
+                                        )
+                                        media_res.raise_for_status()
+                                        media_url = media_res.json().get("url")
+                                        if media_url:
+                                            download_res = client.get(media_url, headers=media_headers)
+                                            download_res.raise_for_status()
+                                            image_base64 = base64.b64encode(download_res.content).decode("ascii")
+                                            msg_body = "[image]"
+                                            image_mime = download_res.headers.get("content-type", image_mime)
+                                except Exception as exc:
+                                    logger.error("Could not download WhatsApp inbound media %s: %s", image_id, exc)
+
+                        if from_phone and (msg_body or image_base64):
                             from app.services.whatsapp_ordering_service import WhatsAppOrderingService
                             ordering_svc = WhatsAppOrderingService(self.db)
                             sender_name = sender_name_map.get(from_phone)
                             res = ordering_svc.process_inbound_message(
                                 from_phone=from_phone,
                                 message_body=msg_body,
+                                image_base64=image_base64,
+                                image_mime_type=image_mime if msg_type == "image" else "image/jpeg",
                                 sender_name=sender_name,
                                 phone_number_id=phone_number_id,
                             )
