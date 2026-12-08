@@ -47,6 +47,11 @@ from app.schemas.billing import (
     InvoicePreviewResponse,
     InvoiceThermalMode,
     InvoiceThermalResponse,
+    PendingCartOrderRequest,
+    PendingCartOrderResponse,
+    PendingOrderCompleteRequest,
+    PendingOrderFailRequest,
+    PendingOrderFailResponse,
     RefundThermalMode,
     RefundReceiptPdfMode,
     RefundThermalResponse,
@@ -66,6 +71,7 @@ settings = get_settings()
 
 _refund_mutex = threading.Lock()
 _return_mutex = threading.Lock()
+_PENDING_ORDER_IDEMPOTENCY: dict[str, int] = {}
 
 
 class BillingService:
@@ -402,9 +408,10 @@ class BillingService:
         self._resolve_authorized_store(tenant_id, user_id, data.store_id, user=user)
 
         order_svc = OrderService(self.db)
-        order_svc._get_store(tenant_id, data.store_id)
+        store_obj = order_svc._get_store(tenant_id, data.store_id)
+        cust_obj = None
         if data.customer_id is not None:
-            order_svc._get_customer(tenant_id, data.customer_id)
+            cust_obj = order_svc._get_customer(tenant_id, data.customer_id)
 
         preview_items: list[InvoicePreviewItemResponse] = []
         line_taxes: list[dict] = []
@@ -463,16 +470,12 @@ class BillingService:
             except ValueError as exc:
                 raise AppException(str(exc)) from exc
 
-            stock_sum = (
-                self.db.query(func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000")))
-                .filter(
-                    Inventory.tenant_id == tenant_id,
-                    Inventory.store_id == data.store_id,
-                    Inventory.product_id == prod.id,
-                )
-                .scalar()
+            avail_stock = InventoryService(self.db).get_sellable_stock(
+                tenant_id=tenant_id,
+                store_id=data.store_id,
+                product_id=prod.id,
+                variant_id=item.variant_id,
             )
-            avail_stock = Decimal(str(stock_sum or Decimal("0.0000")))
             sufficient = avail_stock >= Decimal(str(item.quantity))
             if not sufficient:
                 all_in_stock = False
@@ -522,6 +525,47 @@ class BillingService:
 
         grand_total = max(Decimal("0.00"), (totals["grand_total"] - order_discount).quantize(Decimal("0.01")))
 
+        addr_parts = [p for p in [store_obj.address, store_obj.city, store_obj.state, store_obj.pincode] if p]
+        store_upi_id = (getattr(store_obj, "upi_id", None) or "").strip() or None
+        store_payee = (getattr(store_obj, "upi_payee_name", None) or "").strip() or store_obj.name
+        if not store_upi_id:
+            from app.models.whatsapp import WhatsAppSetting
+            wa_cfg = (
+                self.db.query(WhatsAppSetting)
+                .filter(
+                    WhatsAppSetting.tenant_id == tenant_id,
+                    WhatsAppSetting.store_id == store_obj.id,
+                )
+                .first()
+            )
+            if wa_cfg and getattr(wa_cfg, "upi_vpa", None):
+                store_upi_id = wa_cfg.upi_vpa.strip() or None
+
+        from app.models.document_setting import DocumentSetting
+        doc_setting = (
+            self.db.query(DocumentSetting)
+            .filter(
+                DocumentSetting.tenant_id == tenant_id,
+                DocumentSetting.store_id == store_obj.id,
+            )
+            .first()
+        )
+        if not doc_setting:
+            doc_setting = (
+                self.db.query(DocumentSetting)
+                .filter(
+                    DocumentSetting.tenant_id == tenant_id,
+                    DocumentSetting.store_id.is_(None),
+                )
+                .first()
+            )
+        tenant_row = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        effective_store_gstin = (
+            getattr(store_obj, "gstin", None)
+            or (doc_setting.gstin if doc_setting else None)
+            or (tenant_row.gstin if tenant_row else None)
+        )
+
         return InvoicePreviewResponse(
             store_id=data.store_id,
             customer_id=data.customer_id,
@@ -536,6 +580,19 @@ class BillingService:
             grand_total=grand_total,
             all_items_in_stock=all_in_stock,
             items=preview_items,
+            store_name=store_obj.name,
+            store_address=", ".join(addr_parts) if addr_parts else None,
+            store_phone=store_obj.phone,
+            store_gstin=effective_store_gstin,
+            store_state=store_obj.state,
+            store_upi_id=store_upi_id,
+            store_upi_payee_name=store_payee,
+            customer_name=cust_obj.name if cust_obj else None,
+            customer_phone=cust_obj.phone if cust_obj else None,
+            customer_gstin=getattr(cust_obj, "gstin", None) if cust_obj else None,
+            customer_address=cust_obj.address if cust_obj else None,
+            place_of_supply=store_obj.state,
+            bill_date=date.today().isoformat(),
         )
 
     def create_invoice_from_cart(
@@ -852,6 +909,414 @@ class BillingService:
         except Exception:
             self.db.rollback()
             raise
+
+    def create_pending_order_from_cart(
+        self,
+        tenant_id: int,
+        user_id: int,
+        data: PendingCartOrderRequest,
+        user: Optional[User] = None,
+    ) -> PendingCartOrderResponse:
+        """Create an idempotent pending POS Order + Payment and return a store-specific UPI QR before final payment verification."""
+        user = self._resolve_authorized_store(tenant_id, user_id, data.store_id, user=user)
+        order_svc = OrderService(self.db)
+        cart_svc = CartService(self.db)
+
+        idempotency_key = (data.idempotency_key or "").strip() or None
+        idem_cache_key = f"idempotency:pending_order:{tenant_id}:{idempotency_key}" if idempotency_key else None
+        redis_client = None
+        cached_ord_id = None
+        if idem_cache_key:
+            try:
+                from app.core.redis_client import get_redis
+                redis_client = get_redis()
+                if redis_client:
+                    cached_ord_id = redis_client.get(idem_cache_key)
+                    if isinstance(cached_ord_id, bytes):
+                        cached_ord_id = cached_ord_id.decode("utf-8")
+            except Exception:
+                pass
+            if not cached_ord_id:
+                cached_ord_id = _PENDING_ORDER_IDEMPOTENCY.get(idem_cache_key)
+            if cached_ord_id:
+                existing_ord = (
+                    self.db.query(Order)
+                    .filter(Order.id == int(cached_ord_id), Order.tenant_id == tenant_id)
+                    .first()
+                )
+                if existing_ord and existing_ord.status not in (OrderStatus.CANCELLED.value,):
+                    from app.services.payment_service import PaymentService
+                    existing_pmt = (
+                        self.db.query(Payment)
+                        .filter(Payment.order_id == existing_ord.id, Payment.tenant_id == tenant_id)
+                        .order_by(Payment.id.desc())
+                        .first()
+                    )
+                    qr_info = PaymentService(self.db, tenant_id).generate_qr_payload(
+                        existing_ord.id,
+                        upi_id=data.upi_id,
+                        user=user,
+                    )
+                    return PendingCartOrderResponse(
+                        order_id=existing_ord.id,
+                        order_number=existing_ord.order_number,
+                        store_id=existing_ord.store_id,
+                        customer_id=existing_ord.customer_id,
+                        status=existing_ord.status,
+                        payment_status=existing_ord.payment_status,
+                        payment_id=existing_pmt.id if existing_pmt else 0,
+                        payment_method=existing_ord.payment_method or data.payment_method,
+                        subtotal=existing_ord.subtotal,
+                        discount_amount=existing_ord.discount_amount,
+                        tax_amount=existing_ord.tax_amount,
+                        total_amount=existing_ord.total_amount,
+                        upi_id=qr_info["upi_id"],
+                        payee_name=qr_info.get("payee_name") or "Retail Store",
+                        qr_payload=qr_info["qr_payload"],
+                        qr_code_base64=qr_info["qr_code_base64"],
+                        qr_url=f"/api/v1/payments/qr/{existing_ord.id}?mode=preview",
+                    )
+
+        if data.items:
+            items = []
+            for item in data.items:
+                prod = (
+                    self.db.query(Product)
+                    .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                    .first()
+                )
+                if not prod:
+                    raise NotFoundException(f"Product ID {item.product_id} not found")
+                if hasattr(prod, "is_active") and not prod.is_active:
+                    raise AppException(f"Product {prod.id} is inactive")
+                unit_price = item.unit_price
+                if unit_price is None:
+                    unit_price = getattr(prod, "selling_price", None) or getattr(prod, "price", Decimal("0.00"))
+                items.append(
+                    OrderItemCreate(
+                        product_id=item.product_id,
+                        variant_id=getattr(item, "variant_id", None),
+                        quantity=item.quantity,
+                        unit_price=unit_price,
+                        discount=item.discount or Decimal("0.00"),
+                    )
+                )
+            order_payload = OrderCreate(
+                store_id=data.store_id,
+                customer_id=data.customer_id,
+                order_type="pos",
+                discount_amount=data.discount_amount or Decimal("0.00"),
+                coupon_code=data.coupon_code,
+                same_state=data.same_state,
+                items=items,
+            )
+            notes_prefix = data.notes or "POS pending order"
+        else:
+            cart = cart_svc.get_cart(tenant_id, user_id)
+            if not cart.get("items"):
+                raise AppException("Cart is empty. Add items to cart or provide items in request.")
+            if cart.get("store_id") != data.store_id:
+                raise AppException("Cart store does not match request")
+
+            stock_check = cart_svc.validate_stock(tenant_id, user_id, store_id=data.store_id)
+            if not stock_check.get("is_valid"):
+                bad = [i for i in stock_check.get("items", []) if not i.get("is_sufficient")]
+                first_bad = bad[0] if bad else {}
+                raise AppException(
+                    f"Insufficient stock for product '{first_bad.get('product_name', 'Item')}' in selected store"
+                )
+
+            items = [
+                OrderItemCreate(
+                    product_id=item["product_id"],
+                    variant_id=item.get("variant_id"),
+                    quantity=int(Decimal(item["quantity"])),
+                    unit_price=Decimal(item["unit_price"]),
+                    discount=Decimal(item.get("discount", "0")),
+                )
+                for item in cart["items"]
+            ]
+            order_payload = OrderCreate(
+                store_id=data.store_id,
+                customer_id=data.customer_id or cart.get("customer_id"),
+                order_type="pos",
+                discount_amount=Decimal(cart.get("discount_amount", "0")),
+                coupon_code=cart.get("coupon_code"),
+                same_state=data.same_state if data.same_state is not None else bool(cart.get("same_state", True)),
+                items=items,
+            )
+            notes_prefix = data.notes or cart.get("notes") or "POS cart pending payment"
+
+        inv_svc = InventoryService(self.db)
+        for oi in order_payload.items:
+            avail = inv_svc.get_sellable_stock(
+                tenant_id=tenant_id,
+                store_id=data.store_id,
+                product_id=oi.product_id,
+                variant_id=getattr(oi, "variant_id", None),
+            )
+            if avail < Decimal(str(oi.quantity)):
+                raise AppException(f"Insufficient stock for product ID {oi.product_id} in store #{data.store_id}")
+
+        try:
+            order = order_svc.create_order(
+                tenant_id,
+                user_id,
+                order_payload,
+                commit=False,
+            )
+            order.status = OrderStatus.PENDING.value
+            order.payment_method = (data.payment_method or "upi").lower()
+            order.payment_status = "pending"
+            order.notes = notes_prefix
+
+            payment = Payment(
+                tenant_id=tenant_id,
+                order_id=order.id,
+                customer_id=order.customer_id,
+                payment_method=order.payment_method,
+                amount=order.total_amount,
+                status=PaymentStatus.PENDING.value,
+                transaction_id=None,
+            )
+            self.db.add(payment)
+            self.db.commit()
+            self.db.refresh(order)
+            self.db.refresh(payment)
+
+            from app.services.payment_service import PaymentService
+            qr_info = PaymentService(self.db, tenant_id).generate_qr_payload(
+                order.id,
+                upi_id=data.upi_id,
+                user=user,
+            )
+
+            if idem_cache_key:
+                _PENDING_ORDER_IDEMPOTENCY[idem_cache_key] = order.id
+                if redis_client:
+                    try:
+                        redis_client.setex(idem_cache_key, 3600, str(order.id))
+                    except Exception:
+                        pass
+
+            return PendingCartOrderResponse(
+                order_id=order.id,
+                order_number=order.order_number,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                status=order.status,
+                payment_status=order.payment_status,
+                payment_id=payment.id,
+                payment_method=order.payment_method,
+                subtotal=order.subtotal,
+                discount_amount=order.discount_amount,
+                tax_amount=order.tax_amount,
+                total_amount=order.total_amount,
+                upi_id=qr_info["upi_id"],
+                payee_name=qr_info.get("payee_name") or "Retail Store",
+                qr_payload=qr_info["qr_payload"],
+                qr_code_base64=qr_info["qr_code_base64"],
+                qr_url=f"/api/v1/payments/qr/{order.id}?mode=preview",
+            )
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def complete_pending_order(
+        self,
+        tenant_id: int,
+        user_id: int,
+        order_id: int,
+        data: PendingOrderCompleteRequest,
+        user: Optional[User] = None,
+    ) -> Invoice:
+        """Verify payment on a pending POS order, confirm order & deduct stock, generate invoice cleanly without duplicate sales."""
+        order = (
+            self.db.query(Order)
+            .filter(Order.id == order_id, Order.tenant_id == tenant_id)
+            .first()
+        )
+        if not order:
+            raise NotFoundException("Order not found")
+
+        self._resolve_authorized_store(tenant_id, user_id, order.store_id, user=user)
+
+        if order.status == OrderStatus.CANCELLED.value:
+            raise AppException("Cancelled order cannot be completed. Create a new pending order.")
+
+        existing_invoice = (
+            self.db.query(Invoice)
+            .options(
+                selectinload(Invoice.items).joinedload(InvoiceItem.product),
+                selectinload(Invoice.items).joinedload(InvoiceItem.variant_rel),
+                selectinload(Invoice.payments),
+            )
+            .filter(Invoice.order_id == order.id, Invoice.tenant_id == tenant_id)
+            .first()
+        )
+        if existing_invoice and order.payment_status == "paid":
+            return existing_invoice
+
+        tx_ref = (data.transaction_reference or "").strip() or None
+        if tx_ref:
+            dup = (
+                self.db.query(Payment)
+                .filter(
+                    Payment.tenant_id == tenant_id,
+                    Payment.transaction_id == tx_ref,
+                    Payment.order_id != order.id,
+                    Payment.status.in_(["completed", "success"]),
+                )
+                .first()
+            )
+            if dup:
+                raise AppException("Transaction reference is already linked to another completed payment")
+
+        try:
+            order_svc = OrderService(self.db)
+            payment_query = self.db.query(Payment).filter(
+                Payment.tenant_id == tenant_id,
+                Payment.order_id == order.id,
+            )
+            if data.payment_id:
+                payment_rec = payment_query.filter(Payment.id == data.payment_id).first()
+                if not payment_rec:
+                    raise NotFoundException("Pending payment not found for this order")
+            else:
+                payment_rec = payment_query.order_by(Payment.id.desc()).first()
+
+            if payment_rec is None:
+                payment_rec = Payment(
+                    tenant_id=tenant_id,
+                    order_id=order.id,
+                    customer_id=order.customer_id,
+                    payment_method=(data.payment_method or order.payment_method or "upi").lower(),
+                    amount=order.total_amount,
+                    status=PaymentStatus.PENDING.value,
+                )
+                self.db.add(payment_rec)
+                self.db.flush()
+
+            payment_rec.payment_method = (data.payment_method or payment_rec.payment_method or "upi").lower()
+            payment_rec.status = PaymentStatus.COMPLETED.value
+            payment_rec.paid_at = payment_rec.paid_at or datetime.utcnow()
+            payment_rec.gateway_response = data.gateway_response or "POS payment verified"
+            if data.shift_id is not None:
+                payment_rec.shift_id = data.shift_id
+            if data.amount_tendered is not None:
+                payment_rec.amount_tendered = data.amount_tendered
+            if tx_ref:
+                payment_rec.transaction_id = tx_ref
+            elif not payment_rec.transaction_id and payment_rec.payment_method != "cash":
+                payment_rec.transaction_id = f"POS-UPI-{order.id}-{int(datetime.utcnow().timestamp())}"
+
+            order.payment_status = "paid"
+            order.payment_method = payment_rec.payment_method
+
+            if order.status == OrderStatus.PENDING.value:
+                order.status = OrderStatus.DRAFT.value
+
+            if order.status not in (OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value):
+                order = order_svc.confirm_order(tenant_id, order.id, commit=False)
+
+            invoice = self.create_invoice(
+                tenant_id,
+                order.id,
+                same_state=data.same_state,
+                commit=False,
+            )
+            invoice.status = "paid"
+            payment_rec.invoice_id = invoice.id
+            self.db.flush()
+
+            AuditService(self.db).log(
+                tenant_id,
+                user_id,
+                "pending_order_completed",
+                "invoice",
+                invoice.id,
+                {
+                    "order_id": order.id,
+                    "invoice_number": invoice.invoice_number,
+                    "payment_id": payment_rec.id,
+                    "payment_method": payment_rec.payment_method,
+                    "transaction_id": payment_rec.transaction_id,
+                },
+            )
+
+            cart_svc = CartService(self.db)
+            current_cart = cart_svc._load_cart(tenant_id, user_id)
+            if current_cart.get("store_id") in (None, order.store_id) and current_cart.get("items"):
+                cart_svc.clear_cart(tenant_id, user_id)
+
+            self.db.commit()
+            return (
+                self.db.query(Invoice)
+                .options(
+                    selectinload(Invoice.items).joinedload(InvoiceItem.product),
+                    selectinload(Invoice.items).joinedload(InvoiceItem.variant_rel),
+                    selectinload(Invoice.payments),
+                )
+                .filter(Invoice.id == invoice.id)
+                .first()
+                or invoice
+            )
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def fail_pending_order(
+        self,
+        tenant_id: int,
+        user_id: int,
+        order_id: int,
+        data: PendingOrderFailRequest,
+        user: Optional[User] = None,
+    ) -> PendingOrderFailResponse:
+        """Mark pending order payment as failed/cancelled without deducting stock or creating duplicate sales."""
+        order = (
+            self.db.query(Order)
+            .filter(Order.id == order_id, Order.tenant_id == tenant_id)
+            .first()
+        )
+        if not order:
+            raise NotFoundException("Order not found")
+
+        self._resolve_authorized_store(tenant_id, user_id, order.store_id, user=user)
+
+        existing_invoice = (
+            self.db.query(Invoice)
+            .filter(Invoice.order_id == order.id, Invoice.tenant_id == tenant_id)
+            .first()
+        )
+        if existing_invoice or order.payment_status == "paid":
+            raise AppException("Order has already been paid/invoiced and cannot be marked failed")
+
+        payments = (
+            self.db.query(Payment)
+            .filter(Payment.tenant_id == tenant_id, Payment.order_id == order.id)
+            .all()
+        )
+        for pmt in payments:
+            if data.payment_id and pmt.id != data.payment_id:
+                continue
+            if pmt.status == PaymentStatus.PENDING.value:
+                pmt.status = PaymentStatus.FAILED.value
+                pmt.gateway_response = data.reason or "Payment failed"
+
+        order.status = OrderStatus.CANCELLED.value
+        order.payment_status = "failed"
+        reason_text = (data.reason or "Payment cancelled or failed").strip()
+        order.notes = f"{order.notes} | Failed: {reason_text}".strip(" |")
+
+        self.db.commit()
+        return PendingOrderFailResponse(
+            success=True,
+            order_id=order.id,
+            order_status=order.status,
+            payment_status=order.payment_status,
+            message="Pending order cancelled and payment marked as failed",
+        )
 
     def get_invoice(
         self,

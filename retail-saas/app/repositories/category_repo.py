@@ -21,13 +21,21 @@ class CategoryRepository:
         description: str | None = None,
         parent_id: int | None = None,
         is_active: bool = True,
+        store_id: int | None = None,
+        slug: str | None = None,
+        display_order: int = 0,
+        image_url: str | None = None,
     ) -> Category:
 
         category = Category(
             tenant_id=tenant_id,
+            store_id=store_id,
             name=name,
+            slug=slug,
             description=description,
             parent_id=parent_id,
+            display_order=display_order,
+            image_url=image_url,
             is_active=is_active,
         )
 
@@ -45,8 +53,17 @@ class CategoryRepository:
         root_only: bool = False,
         subcategories_only: bool = False,
         parent_id: Optional[int] = None,
+        store_id: Optional[int] = None,
     ):
         query = self.db.query(Category).filter(Category.tenant_id == tenant_id)
+
+        if store_id is not None:
+            query = query.filter(
+                or_(
+                    Category.store_id.is_(None),
+                    Category.store_id == store_id,
+                )
+            )
 
         if search and search.strip():
             escaped = escape_like(search.strip())
@@ -80,6 +97,8 @@ class CategoryRepository:
             return query.order_by(func.lower(Category.name).asc(), Category.id.asc())
         if eff == "name_desc":
             return query.order_by(func.lower(Category.name).desc(), Category.id.desc())
+        if eff == "display_order":
+            return query.order_by(func.coalesce(Category.display_order, 0).asc(), func.lower(Category.name).asc(), Category.id.asc())
         return query.order_by(Category.id.desc())
 
     def get_all(
@@ -93,6 +112,7 @@ class CategoryRepository:
         sort_by: Optional[str] = None,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
     ) -> list[Category]:
         query = self._build_filter_query(
             tenant_id=tenant_id,
@@ -101,6 +121,7 @@ class CategoryRepository:
             root_only=root_only,
             subcategories_only=subcategories_only,
             parent_id=parent_id,
+            store_id=store_id,
         )
         query = self._apply_sort(query, sort_by=sort_by, default="newest")
 
@@ -119,6 +140,7 @@ class CategoryRepository:
         root_only: bool = False,
         subcategories_only: bool = False,
         parent_id: Optional[int] = None,
+        store_id: Optional[int] = None,
     ) -> int:
         return self._build_filter_query(
             tenant_id=tenant_id,
@@ -127,6 +149,7 @@ class CategoryRepository:
             root_only=root_only,
             subcategories_only=subcategories_only,
             parent_id=parent_id,
+            store_id=store_id,
         ).count()
 
     def get_counts(
@@ -134,27 +157,41 @@ class CategoryRepository:
         tenant_id: int,
         *,
         parent_id: Optional[int] = None,
+        search: Optional[str] = None,
+        root_only: bool = False,
+        subcategories_only: bool = False,
+        store_id: Optional[int] = None,
     ) -> dict[str, int]:
         from app.utils.pagination import count_boolean_flag
 
         if parent_id is not None:
+            extra = [Category.parent_id == parent_id]
+            if store_id is not None:
+                extra.append(or_(Category.store_id.is_(None), Category.store_id == store_id))
             return count_boolean_flag(
                 self.db,
                 Category,
                 tenant_id,
                 Category.is_active,
-                extra_filters=[Category.parent_id == parent_id],
+                extra_filters=extra,
             )
 
+        base_q = self._build_filter_query(
+            tenant_id=tenant_id,
+            search=search,
+            root_only=root_only,
+            subcategories_only=subcategories_only,
+            store_id=store_id,
+        )
+        sub_base = base_q.subquery()
         row = (
             self.db.query(
-                func.count(Category.id).label("total"),
-                func.count(case((Category.is_active.is_(True), 1))).label("active"),
-                func.count(case((Category.is_active.is_(False), 1))).label("inactive"),
-                func.count(case((Category.parent_id.is_(None), 1))).label("categories_count"),
-                func.count(case((Category.parent_id.isnot(None), 1))).label("subcategories_count"),
+                func.count(sub_base.c.id).label("total"),
+                func.count(case((sub_base.c.is_active.is_(True), 1))).label("active"),
+                func.count(case((sub_base.c.is_active.is_(False), 1))).label("inactive"),
+                func.count(case((sub_base.c.parent_id.is_(None), 1))).label("categories_count"),
+                func.count(case((sub_base.c.parent_id.isnot(None), 1))).label("subcategories_count"),
             )
-            .filter(Category.tenant_id == tenant_id)
             .one()
         )
         return {
@@ -185,16 +222,21 @@ class CategoryRepository:
             query = query.filter(scope_filter)
         return {cat_id: int(cnt) for cat_id, cnt in query.group_by(Product.category_id).all()}
 
-    def get_subcategory_counts_by_parent(self, tenant_id: int) -> dict[int, int]:
-        rows = (
+    def get_subcategory_counts_by_parent(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> dict[int, int]:
+        query = (
             self.db.query(Category.parent_id, func.count(Category.id))
             .filter(
                 Category.tenant_id == tenant_id,
                 Category.parent_id.isnot(None),
             )
-            .group_by(Category.parent_id)
-            .all()
         )
+        if store_id is not None:
+            query = query.filter(or_(Category.store_id.is_(None), Category.store_id == store_id))
+        rows = query.group_by(Category.parent_id).all()
         return {parent_id: int(cnt) for parent_id, cnt in rows}
 
     def get_descendant_category_ids(self, tenant_id: int, root_id: int) -> list[int]:
@@ -229,7 +271,57 @@ class CategoryRepository:
                 func.lower(Category.name) == func.lower(name.strip()),
             )
             .first()
-        )    
+        )
+
+    def get_by_sibling_name(
+        self,
+        tenant_id: int,
+        name: str,
+        *,
+        parent_id: int | None = None,
+        store_id: int | None = None,
+        exclude_id: int | None = None,
+    ) -> Category | None:
+        if not name:
+            return None
+        query = self.db.query(Category).filter(
+            Category.tenant_id == tenant_id,
+            func.lower(Category.name) == func.lower(name.strip()),
+        )
+        if parent_id is None:
+            query = query.filter(Category.parent_id.is_(None))
+        else:
+            query = query.filter(Category.parent_id == parent_id)
+        if store_id is not None:
+            query = query.filter(or_(Category.store_id.is_(None), Category.store_id == store_id))
+        else:
+            query = query.filter(Category.store_id.is_(None))
+        if exclude_id is not None:
+            query = query.filter(Category.id != exclude_id)
+        return query.first()
+
+    def get_by_slug(
+        self,
+        tenant_id: int,
+        slug: str,
+        *,
+        store_id: int | None = None,
+        exclude_id: int | None = None,
+    ) -> Category | None:
+        if not slug:
+            return None
+        query = self.db.query(Category).filter(
+            Category.tenant_id == tenant_id,
+            Category.slug.isnot(None),
+            func.lower(Category.slug) == slug.strip().lower(),
+        )
+        if store_id is not None:
+            query = query.filter(or_(Category.store_id.is_(None), Category.store_id == store_id))
+        else:
+            query = query.filter(Category.store_id.is_(None))
+        if exclude_id is not None:
+            query = query.filter(Category.id != exclude_id)
+        return query.first()
 
     def update(
         self,
@@ -238,8 +330,15 @@ class CategoryRepository:
         description: str | None = None,
         parent_id: int | None = None,
         is_active: bool | None = None,
+        store_id: int | None = None,
+        slug: str | None = None,
+        display_order: int | None = None,
+        image_url: str | None = None,
         update_parent_id: bool = False,
         update_description: bool = False,
+        update_store_id: bool = False,
+        update_slug: bool = False,
+        update_image_url: bool = False,
     ) -> Category:
 
         if name is not None:
@@ -254,6 +353,24 @@ class CategoryRepository:
             category.parent_id = parent_id
         elif parent_id is not None:
             category.parent_id = parent_id
+
+        if update_store_id:
+            category.store_id = store_id
+        elif store_id is not None:
+            category.store_id = store_id
+
+        if update_slug:
+            category.slug = slug
+        elif slug is not None:
+            category.slug = slug
+
+        if display_order is not None:
+            category.display_order = display_order
+
+        if update_image_url:
+            category.image_url = image_url
+        elif image_url is not None:
+            category.image_url = image_url
 
         if is_active is not None:
             category.is_active = is_active
@@ -276,6 +393,7 @@ class CategoryRepository:
         sort_by: Optional[str] = None,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        store_id: Optional[int] = None,
     ) -> tuple[list[Category], int]:
         query = self._build_filter_query(
             tenant_id=tenant_id,
@@ -283,6 +401,7 @@ class CategoryRepository:
             is_active=is_active,
             root_only=False,
             parent_id=category_id,
+            store_id=store_id,
         )
         total = query.count()
         query = self._apply_sort(query, sort_by=sort_by, default="name_asc")

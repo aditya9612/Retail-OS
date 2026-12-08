@@ -1094,6 +1094,12 @@ class OrderService:
                     variant_id = getattr(item, "variant_id", None)
 
                     if self._is_batch_managed(product, order.store_id, variant_id=variant_id):
+                        if variant_id is None:
+                            self.inventory_service.reconcile_unbatched_inventory_for_sale(
+                                tenant_id=tenant_id,
+                                store_id=order.store_id,
+                                product_id=item.product_id,
+                            )
                         # Batch allocation path:
                         alloc_result = self.batch_allocation_service.allocate(
                             tenant_id=tenant_id,

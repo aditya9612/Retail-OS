@@ -85,6 +85,24 @@ NON_CITY_LOCATION_NAMES.update(
 )
 
 
+STORE_UPI_PATTERN = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{1,100}@[A-Za-z0-9][A-Za-z0-9.-]{1,100}$"
+)
+
+
+def validate_store_upi_id(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError("UPI ID must be a text value.")
+    value = value.strip()
+    if not value or value.lower() == "string":
+        return None
+    if not STORE_UPI_PATTERN.fullmatch(value):
+        raise ValueError("Invalid UPI ID format (expected format like store@upi)")
+    return value
+
+
 def validate_reference_number(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -130,6 +148,21 @@ class StoreCreate(BaseModel):
     gstin: Optional[str] = Field(default=None, min_length=15, max_length=15, pattern=r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$")
     is_warehouse: Optional[bool] = None
     reference_number: Optional[str] = Field(default=None, max_length=100)
+    upi_id: Optional[str] = Field(default=None, max_length=120, description="Store UPI VPA ID (e.g. store@okaxis)")
+    upi_payee_name: Optional[str] = Field(default=None, max_length=150, description="Payee display name for store UPI QR")
+
+    @field_validator("upi_id", mode="before")
+    @classmethod
+    def validate_upi_id_create(cls, value):
+        return validate_store_upi_id(value)
+
+    @field_validator("upi_payee_name", mode="before")
+    @classmethod
+    def validate_upi_payee_name_create(cls, value):
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
     @field_validator("reference_number", mode="before")
     @classmethod
@@ -305,6 +338,21 @@ class StoreUpdate(BaseModel):
     is_active: Optional[bool] = None
     is_warehouse: Optional[bool] = None
     reference_number: Optional[str] = Field(default=None, max_length=100)
+    upi_id: Optional[str] = Field(default=None, max_length=120, description="Store UPI VPA ID (e.g. store@okaxis)")
+    upi_payee_name: Optional[str] = Field(default=None, max_length=150, description="Payee display name for store UPI QR")
+
+    @field_validator("upi_id", mode="before")
+    @classmethod
+    def validate_upi_id_update(cls, value):
+        return validate_store_upi_id(value)
+
+    @field_validator("upi_payee_name", mode="before")
+    @classmethod
+    def validate_upi_payee_name_update(cls, value):
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
     @field_validator("reference_number", mode="before")
     @classmethod
@@ -473,6 +521,8 @@ class StoreResponse(BaseModel):
     is_active: bool = Field(True, description="Active status of the store", examples=[True])
     is_warehouse: bool = Field(False, description="Whether this is a warehouse location", examples=[False])
     reference_number: str | None = Field(None, description="Store reference number", examples=["REF-STR-01"])
+    upi_id: str | None = Field(None, description="Store UPI VPA ID", examples=["mainstore@okicici"])
+    upi_payee_name: str | None = Field(None, description="Store UPI Payee Display Name", examples=["Main Retail Store"])
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -581,3 +631,17 @@ class StoreInventorySummaryResponse(BaseModel):
     in_stock_skus: int = Field(default=0, examples=[139])
     low_stock_skus: int = Field(default=0, examples=[8])
     out_of_stock_skus: int = Field(default=0, examples=[3])
+
+
+class StoreShareLinkResponse(BaseModel):
+    store_id: int
+    store_name: str
+    store_code: str | None = None
+    store_slug: str
+    catalogue_path: str
+    api_catalogue_path: str
+    api_products_path: str
+    is_online: bool = True
+    guest_checkout: bool = True
+    upi_id: str | None = None
+    upi_configured: bool = False

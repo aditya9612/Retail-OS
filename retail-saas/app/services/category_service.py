@@ -3,7 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 from io import BytesIO, StringIO
 import re
-from typing import Optional
+from typing import Any, Optional
 from fastapi import status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -12,7 +12,13 @@ from app.constants.default_categories import (
     DEFAULT_CATEGORY_TEMPLATES,
     DEFAULT_CATEGORY_TEMPLATE_ORDER,
 )
-from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.category import Category
 from app.models.product import Product
 from app.repositories.category_repo import CategoryRepository
@@ -23,6 +29,8 @@ from app.schemas.category import (
     CategoryCreate,
     CategoryTemplateType,
     CategoryUpdate,
+    SubcategoryCreate,
+    SubcategoryUpdate,
 )
 from app.services.excel_export_service import ExcelExportService
 from app.utils.pagination import compute_total_pages
@@ -34,11 +42,123 @@ class CategoryService:
         self.db = db
         self.repository = CategoryRepository(db)
 
+    @staticmethod
+    def _slugify(name: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+        return slug[:240] if slug else "category"
+
+    def _resolve_unique_slug(
+        self,
+        tenant_id: int,
+        name: str,
+        *,
+        explicit_slug: Optional[str] = None,
+        store_id: Optional[int] = None,
+        exclude_id: Optional[int] = None,
+    ) -> str:
+        if explicit_slug is not None:
+            existing = self.repository.get_by_slug(
+                tenant_id=tenant_id,
+                slug=explicit_slug,
+                store_id=store_id,
+                exclude_id=exclude_id,
+            )
+            if existing:
+                raise ConflictException(f"Category with slug '{explicit_slug}' already exists")
+            return explicit_slug
+
+        base = self._slugify(name)
+        candidate = base
+        suffix = 2
+        while self.repository.get_by_slug(
+            tenant_id=tenant_id,
+            slug=candidate,
+            store_id=store_id,
+            exclude_id=exclude_id,
+        ):
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        return candidate
+
+    def _enforce_category_read_access(
+        self,
+        category: Category,
+        *,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
+    ) -> Optional[int]:
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view category for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        if effective_store_id is not None and category.store_id is not None and category.store_id != effective_store_id:
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    category.store_id,
+                    active_store_id=store_id,
+                    cross_store_msg="Access denied: category belongs to another store",
+                    not_found_msg="Category not found",
+                )
+            else:
+                raise NotFoundException("Category not found")
+        return effective_store_id
+
+    def _enforce_category_write_access(
+        self,
+        category: Category,
+        *,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
+    ) -> None:
+        if user is None:
+            if store_id is not None and category.store_id is not None and category.store_id != store_id:
+                raise NotFoundException("Category not found")
+            return
+
+        if category.store_id is None:
+            if not is_tenant_wide_authorized(user, self.db):
+                raise ForbiddenException("Only Store Owner or Tenant Admin can modify tenant-wide categories")
+            return
+
+        enforce_single_store_access(
+            self.db,
+            user,
+            category.store_id,
+            active_store_id=store_id,
+            cross_store_msg="Access denied: category belongs to another store",
+            not_found_msg="Category not found",
+        )
+
     def create_category(
         self,
         tenant_id: int,
         data: CategoryCreate,
+        *,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Category:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        if user is not None:
+            effective_store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create category for another store",
+            )
+        else:
+            effective_store_id = requested_store_id
+
         if data.parent_id is not None:
             parent = self.repository.get_by_id(
                 tenant_id=tenant_id,
@@ -46,10 +166,28 @@ class CategoryService:
             )
             if not parent:
                 raise NotFoundException("Parent category not found")
+            self._enforce_category_read_access(parent, user=user, store_id=effective_store_id)
+            if parent.store_id is not None:
+                if effective_store_id is None:
+                    effective_store_id = parent.store_id
+                elif effective_store_id != parent.store_id:
+                    raise ConflictException("Subcategory store_id must match parent category store_id")
 
-        # Check duplicate category name within the same tenant
-        if self.repository.get_by_name(tenant_id=tenant_id, name=data.name):
+        # Sibling-level uniqueness: same name allowed under different parent categories or stores
+        if self.repository.get_by_sibling_name(
+            tenant_id=tenant_id,
+            name=data.name,
+            parent_id=data.parent_id,
+            store_id=effective_store_id,
+        ):
             raise ConflictException(f"Category with name '{data.name.strip()}' already exists")
+
+        resolved_slug = self._resolve_unique_slug(
+            tenant_id=tenant_id,
+            name=data.name,
+            explicit_slug=getattr(data, "slug", None),
+            store_id=effective_store_id,
+        )
 
         try:
             return self.repository.create(
@@ -58,10 +196,53 @@ class CategoryService:
                 description=data.description,
                 parent_id=data.parent_id,
                 is_active=getattr(data, "is_active", True),
+                store_id=effective_store_id,
+                slug=resolved_slug,
+                display_order=getattr(data, "display_order", 0) or 0,
+                image_url=getattr(data, "image_url", None),
             )
         except IntegrityError:
             self.db.rollback()
             raise ConflictException("Category could not be created due to database conflict")
+
+    def create_subcategory(
+        self,
+        tenant_id: int,
+        parent_category_id: int,
+        data: SubcategoryCreate,
+        *,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
+    ) -> Category:
+        parent = self.repository.get_by_id(
+            tenant_id=tenant_id,
+            category_id=parent_category_id,
+        )
+        if not parent:
+            raise NotFoundException("Parent category not found")
+
+        payload = CategoryCreate(
+            name=data.name,
+            description=data.description,
+            is_active=data.is_active,
+            parent_id=parent_category_id,
+            store_id=getattr(data, "store_id", None),
+            slug=getattr(data, "slug", None),
+            display_order=getattr(data, "display_order", 0),
+            image_url=getattr(data, "image_url", None),
+        )
+        created = self.create_category(
+            tenant_id=tenant_id,
+            data=payload,
+            user=user,
+            store_id=store_id,
+        )
+        return self._enrich_category_items(
+            tenant_id=tenant_id,
+            items=[created],
+            store_id=created.store_id,
+            fixed_parent_name=parent.name,
+        )[0]
 
     @staticmethod
     def _clean_search(search: Optional[str]) -> Optional[str]:
@@ -99,7 +280,10 @@ class CategoryService:
             store_id=store_id,
             in_store_only=in_store_only,
         )
-        sub_counts = self.repository.get_subcategory_counts_by_parent(tenant_id=tenant_id)
+        sub_counts = self.repository.get_subcategory_counts_by_parent(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
 
         parent_map: dict[int, str] = {}
         if fixed_parent_name is None:
@@ -124,6 +308,8 @@ class CategoryService:
                 cat.parent_name = None
             cat.product_count = prod_counts.get(cat.id, 0)
             cat.subcategory_count = sub_counts.get(cat.id, 0)
+            if getattr(cat, "display_order", None) is None:
+                cat.display_order = 0
 
         return items
 
@@ -171,6 +357,7 @@ class CategoryService:
             sort_by=sort_by,
             page=page,
             page_size=page_size,
+            store_id=store_id,
         )
         self._enrich_category_items(
             tenant_id=tenant_id,
@@ -185,8 +372,16 @@ class CategoryService:
             root_only=root_only,
             subcategories_only=subcategories_only,
             parent_id=parent_id,
+            store_id=store_id,
         )
-        counts = self.repository.get_counts(tenant_id=tenant_id)
+        counts = self.repository.get_counts(
+            tenant_id=tenant_id,
+            search=cleaned_search,
+            root_only=root_only,
+            subcategories_only=subcategories_only,
+            parent_id=parent_id,
+            store_id=store_id,
+        )
         return items, total, counts
 
     def get_category(
@@ -196,6 +391,7 @@ class CategoryService:
         *,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        user: Optional[Any] = None,
     ) -> Category:
         category = self.repository.get_by_id(
             tenant_id=tenant_id,
@@ -204,11 +400,48 @@ class CategoryService:
         if not category:
             raise NotFoundException("Category not found")
 
+        effective_store_id = self._enforce_category_read_access(
+            category,
+            user=user,
+            store_id=store_id,
+        )
+
         return self._enrich_category_items(
             tenant_id=tenant_id,
             items=[category],
-            store_id=store_id,
+            store_id=effective_store_id,
             in_store_only=in_store_only,
+        )[0]
+
+    def get_subcategory(
+        self,
+        tenant_id: int,
+        parent_category_id: int,
+        subcategory_id: int,
+        *,
+        store_id: Optional[int] = None,
+        in_store_only: bool = False,
+        user: Optional[Any] = None,
+    ) -> Category:
+        parent = self.repository.get_by_id(tenant_id=tenant_id, category_id=parent_category_id)
+        if not parent:
+            raise NotFoundException("Parent category not found")
+
+        sub = self.repository.get_by_id(tenant_id=tenant_id, category_id=subcategory_id)
+        if not sub or sub.parent_id != parent_category_id:
+            raise NotFoundException("Subcategory not found")
+
+        effective_store_id = self._enforce_category_read_access(
+            sub,
+            user=user,
+            store_id=store_id,
+        )
+        return self._enrich_category_items(
+            tenant_id=tenant_id,
+            items=[sub],
+            store_id=effective_store_id,
+            in_store_only=in_store_only,
+            fixed_parent_name=parent.name,
         )[0]
 
     def get_category_details(
@@ -218,12 +451,14 @@ class CategoryService:
         *,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        user: Optional[Any] = None,
     ) -> Category:
         return self.get_category(
             tenant_id,
             category_id,
             store_id=store_id,
             in_store_only=in_store_only,
+            user=user,
         )
 
     def update_category(
@@ -231,6 +466,10 @@ class CategoryService:
         tenant_id: int,
         category_id: int,
         data: CategoryUpdate,
+        *,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
+        cascade: bool = False,
     ) -> Category:
         category = self.repository.get_by_id(
             tenant_id=tenant_id,
@@ -239,8 +478,35 @@ class CategoryService:
         if not category:
             raise NotFoundException("Category not found")
 
+        self._enforce_category_write_access(category, user=user, store_id=store_id)
+
         update_parent_id = "parent_id" in data.model_fields_set
         update_description = "description" in data.model_fields_set
+        update_store_id = "store_id" in data.model_fields_set
+        update_slug = "slug" in data.model_fields_set
+        update_image_url = "image_url" in data.model_fields_set
+
+        target_store_id = category.store_id
+        if update_store_id:
+            new_store_id = data.store_id
+            if user is not None:
+                if new_store_id is not None:
+                    target_store_id = resolve_authorized_store_id(
+                        self.db,
+                        user,
+                        new_store_id,
+                        allow_tenant_default=False,
+                        missing_store_msg="Access denied: user has no assigned store",
+                        cross_store_msg="Access denied: cannot assign category to another store",
+                    )
+                elif not is_tenant_wide_authorized(user, self.db):
+                    raise ForbiddenException("Only Store Owner or Tenant Admin can make a category tenant-wide")
+                else:
+                    target_store_id = None
+            else:
+                target_store_id = new_store_id
+
+        target_parent_id = data.parent_id if update_parent_id else category.parent_id
 
         if update_parent_id and data.parent_id is not None:
             if data.parent_id == category_id:
@@ -254,6 +520,13 @@ class CategoryService:
             )
             if not parent:
                 raise NotFoundException("Parent category not found")
+            self._enforce_category_read_access(parent, user=user, store_id=target_store_id)
+            if parent.store_id is not None and target_store_id != parent.store_id:
+                if not update_store_id and target_store_id is None:
+                    target_store_id = parent.store_id
+                    update_store_id = True
+                elif target_store_id != parent.store_id:
+                    raise ConflictException("Subcategory store_id must match parent category store_id")
 
             # Circular reference check: ensure parent is not a descendant of category_id
             curr = parent
@@ -270,10 +543,30 @@ class CategoryService:
                     category_id=curr.parent_id,
                 )
 
-        if data.name is not None:
-            existing = self.repository.get_by_name(tenant_id=tenant_id, name=data.name)
-            if existing and existing.id != category_id:
-                raise ConflictException(f"Category with name '{data.name.strip()}' already exists")
+        if data.name is not None or update_parent_id or update_store_id:
+            check_name = data.name if data.name is not None else category.name
+            existing = self.repository.get_by_sibling_name(
+                tenant_id=tenant_id,
+                name=check_name,
+                parent_id=target_parent_id,
+                store_id=target_store_id,
+                exclude_id=category_id,
+            )
+            if existing:
+                raise ConflictException(f"Category with name '{check_name.strip()}' already exists")
+
+        resolved_slug = None
+        if update_slug:
+            if data.slug is not None:
+                resolved_slug = self._resolve_unique_slug(
+                    tenant_id=tenant_id,
+                    name=data.name or category.name,
+                    explicit_slug=data.slug,
+                    store_id=target_store_id,
+                    exclude_id=category_id,
+                )
+            else:
+                resolved_slug = None
 
         try:
             updated = self.repository.update(
@@ -282,19 +575,62 @@ class CategoryService:
                 description=data.description,
                 parent_id=data.parent_id,
                 is_active=getattr(data, "is_active", None),
+                store_id=target_store_id,
+                slug=resolved_slug,
+                display_order=getattr(data, "display_order", None),
+                image_url=getattr(data, "image_url", None),
                 update_parent_id=update_parent_id,
                 update_description=update_description,
+                update_store_id=update_store_id,
+                update_slug=update_slug,
+                update_image_url=update_image_url,
             )
-            return self._enrich_category_items(tenant_id=tenant_id, items=[updated])[0]
+            if cascade and "is_active" in data.model_fields_set and data.is_active is not None:
+                ids = self.repository.get_descendant_category_ids(tenant_id, category_id)
+                self.repository.set_active_status_bulk(tenant_id, ids, data.is_active)
+                self.db.refresh(updated)
+            return self._enrich_category_items(tenant_id=tenant_id, items=[updated], store_id=store_id)[0]
         except IntegrityError:
             self.db.rollback()
             raise ConflictException("Category update conflict")
+
+    def update_subcategory(
+        self,
+        tenant_id: int,
+        parent_category_id: int,
+        subcategory_id: int,
+        data: SubcategoryUpdate,
+        *,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
+        cascade: bool = False,
+    ) -> Category:
+        parent = self.repository.get_by_id(tenant_id=tenant_id, category_id=parent_category_id)
+        if not parent:
+            raise NotFoundException("Parent category not found")
+        sub = self.repository.get_by_id(tenant_id=tenant_id, category_id=subcategory_id)
+        if not sub or sub.parent_id != parent_category_id:
+            raise NotFoundException("Subcategory not found")
+
+        return self.update_category(
+            tenant_id=tenant_id,
+            category_id=subcategory_id,
+            data=data,
+            user=user,
+            store_id=store_id,
+            cascade=cascade,
+        )
 
     def delete_category(
         self,
         tenant_id: int,
         category_id: int,
         reassign_to_category_id: Optional[int] = None,
+        *,
+        reassign_subcategories_to_id: Optional[int] = None,
+        cascade_subcategories: bool = False,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> dict:
         category = self.repository.get_by_id(
             tenant_id=tenant_id,
@@ -303,8 +639,22 @@ class CategoryService:
         if not category:
             raise NotFoundException("Category not found")
 
+        self._enforce_category_write_access(category, user=user, store_id=store_id)
+
+        if cascade_subcategories and reassign_subcategories_to_id is not None:
+            raise AppException(
+                detail="Cannot combine cascade_subcategories=true with reassign_subcategories_to_id",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+        subtree_ids = (
+            self.repository.get_descendant_category_ids(tenant_id, category_id)
+            if cascade_subcategories
+            else [category_id]
+        )
+
         if reassign_to_category_id is not None:
-            if reassign_to_category_id == category_id:
+            if reassign_to_category_id == category_id or reassign_to_category_id in subtree_ids:
                 raise AppException(
                     detail="Cannot reassign products to the category being deleted",
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -328,16 +678,37 @@ class CategoryService:
             .count()
         )
         if child_count > 0:
-            raise ConflictException(
-                f"Cannot delete category: {child_count} subcategory(ies) are associated with it"
-            )
+            if reassign_subcategories_to_id is not None:
+                if reassign_subcategories_to_id == category_id:
+                    raise AppException(
+                        detail="Cannot reassign subcategories to the category being deleted",
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    )
+                sub_target = self.repository.get_by_id(
+                    tenant_id=tenant_id,
+                    category_id=reassign_subcategories_to_id,
+                )
+                if not sub_target:
+                    raise NotFoundException("Target subcategory parent not found")
+                if not sub_target.is_active:
+                    raise ConflictException("Cannot move subcategories to an inactive parent category")
+                descendants = set(self.repository.get_descendant_category_ids(tenant_id, category_id))
+                if reassign_subcategories_to_id in descendants:
+                    raise AppException(
+                        detail="Cannot move subcategories to a descendant category (circular reference)",
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    )
+            elif not cascade_subcategories:
+                raise ConflictException(
+                    f"Cannot delete category: {child_count} subcategory(ies) are associated with it"
+                )
 
         # Check or reassign associated products cleanly
         product_count = (
             self.db.query(Product)
             .filter(
                 Product.tenant_id == tenant_id,
-                Product.category_id == category_id,
+                Product.category_id.in_(subtree_ids),
             )
             .count()
         )
@@ -347,7 +718,7 @@ class CategoryService:
                     self.db.query(Product)
                     .filter(
                         Product.tenant_id == tenant_id,
-                        Product.category_id == category_id,
+                        Product.category_id.in_(subtree_ids),
                     )
                     .update(
                         {"category_id": reassign_to_category_id},
@@ -359,8 +730,30 @@ class CategoryService:
                     f"Cannot delete category: {product_count} product(s) are associated with it"
                 )
 
+        if child_count > 0 and reassign_subcategories_to_id is not None:
+            (
+                self.db.query(Category)
+                .filter(
+                    Category.tenant_id == tenant_id,
+                    Category.parent_id == category_id,
+                )
+                .update(
+                    {"parent_id": reassign_subcategories_to_id},
+                    synchronize_session=False,
+                )
+            )
+            self.db.flush()
+
         try:
-            self.repository.delete(category)
+            if cascade_subcategories and len(subtree_ids) > 1:
+                for del_id in reversed(subtree_ids):
+                    obj = self.repository.get_by_id(tenant_id=tenant_id, category_id=del_id)
+                    if obj is not None:
+                        self.db.delete(obj)
+                        self.db.flush()
+                self.db.commit()
+            else:
+                self.repository.delete(category)
             return {"id": category_id}
         except IntegrityError:
             self.db.rollback()
@@ -372,6 +765,35 @@ class CategoryService:
             raise ConflictException(
                 f"Cannot delete category: {str(exc)}"
             )
+
+    def delete_subcategory(
+        self,
+        tenant_id: int,
+        parent_category_id: int,
+        subcategory_id: int,
+        reassign_to_category_id: Optional[int] = None,
+        *,
+        reassign_subcategories_to_id: Optional[int] = None,
+        cascade_subcategories: bool = False,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
+    ) -> dict:
+        parent = self.repository.get_by_id(tenant_id=tenant_id, category_id=parent_category_id)
+        if not parent:
+            raise NotFoundException("Parent category not found")
+        sub = self.repository.get_by_id(tenant_id=tenant_id, category_id=subcategory_id)
+        if not sub or sub.parent_id != parent_category_id:
+            raise NotFoundException("Subcategory not found")
+
+        return self.delete_category(
+            tenant_id=tenant_id,
+            category_id=subcategory_id,
+            reassign_to_category_id=reassign_to_category_id,
+            reassign_subcategories_to_id=reassign_subcategories_to_id,
+            cascade_subcategories=cascade_subcategories,
+            user=user,
+            store_id=store_id,
+        )
 
     @classmethod
     def _filter_tree_nodes(
@@ -466,7 +888,11 @@ class CategoryService:
         in_store_only: bool = False,
     ) -> list[dict]:
         cleaned_search = self._clean_search(search)
-        categories = self.repository.get_all(tenant_id=tenant_id, sort_by=sort_by)
+        categories = self.repository.get_all(
+            tenant_id=tenant_id,
+            sort_by=sort_by,
+            store_id=store_id,
+        )
         if not categories:
             return []
 
@@ -482,10 +908,14 @@ class CategoryService:
             nodes[cat.id] = {
                 "id": cat.id,
                 "tenant_id": cat.tenant_id,
+                "store_id": cat.store_id,
                 "parent_id": cat.parent_id,
                 "name": cat.name,
+                "slug": cat.slug,
                 "is_active": cat.is_active,
                 "description": cat.description,
+                "display_order": cat.display_order or 0,
+                "image_url": cat.image_url,
                 "product_count": direct_count,
                 "total_product_count": direct_count,
                 "children": [],
@@ -521,10 +951,17 @@ class CategoryService:
         in_store_only: bool = False,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
+        user: Optional[Any] = None,
     ) -> tuple[list[Category], int, dict[str, int]]:
         parent = self.repository.get_by_id(tenant_id=tenant_id, category_id=category_id)
         if not parent:
             raise NotFoundException("Category not found")
+
+        effective_store_id = self._enforce_category_read_access(
+            parent,
+            user=user,
+            store_id=store_id,
+        )
 
         cleaned_search = self._clean_search(search)
         subcats, total = self.repository.get_subcategories(
@@ -535,15 +972,20 @@ class CategoryService:
             sort_by=sort_by,
             page=page,
             page_size=page_size,
+            store_id=effective_store_id,
         )
         self._enrich_category_items(
             tenant_id=tenant_id,
             items=subcats,
-            store_id=store_id,
+            store_id=effective_store_id,
             in_store_only=in_store_only,
             fixed_parent_name=parent.name,
         )
-        counts = self.repository.get_counts(tenant_id=tenant_id, parent_id=category_id)
+        counts = self.repository.get_counts(
+            tenant_id=tenant_id,
+            parent_id=category_id,
+            store_id=effective_store_id,
+        )
         return subcats, total, counts
 
     def get_category_summary(
@@ -553,8 +995,12 @@ class CategoryService:
         store_id: Optional[int] = None,
         in_store_only: bool = False,
     ) -> dict:
-        counts = self.repository.get_counts(tenant_id=tenant_id)
-        all_cats = self.repository.get_all(tenant_id=tenant_id, sort_by="name_asc")
+        counts = self.repository.get_counts(tenant_id=tenant_id, store_id=store_id)
+        all_cats = self.repository.get_all(
+            tenant_id=tenant_id,
+            sort_by="name_asc",
+            store_id=store_id,
+        )
         self._enrich_category_items(
             tenant_id=tenant_id,
             items=all_cats,
@@ -570,10 +1016,14 @@ class CategoryService:
         top_categories = [
             {
                 "id": c.id,
+                "store_id": c.store_id,
                 "name": c.name,
+                "slug": c.slug,
                 "parent_id": c.parent_id,
                 "parent_name": c.parent_name,
                 "is_active": c.is_active,
+                "display_order": c.display_order or 0,
+                "image_url": c.image_url,
                 "product_count": c.product_count,
                 "subcategory_count": c.subcategory_count,
             }
@@ -602,6 +1052,7 @@ class CategoryService:
         page_size: int = 50,
         store_id: Optional[int] = None,
         in_store_only: bool = False,
+        user: Optional[Any] = None,
     ) -> dict:
         if min_price is not None and max_price is not None and min_price > max_price:
             raise AppException(
@@ -612,6 +1063,8 @@ class CategoryService:
         category = self.repository.get_by_id(tenant_id=tenant_id, category_id=category_id)
         if not category:
             raise NotFoundException("Category not found")
+
+        self._enforce_category_read_access(category, user=user, store_id=store_id)
 
         cleaned_search = self._clean_search(search)
         cleaned_brand = self._clean_search(brand)
@@ -698,10 +1151,14 @@ class CategoryService:
         is_active: bool,
         *,
         cascade: bool = False,
+        user: Optional[Any] = None,
+        store_id: Optional[int] = None,
     ) -> Category:
         category = self.repository.get_by_id(tenant_id=tenant_id, category_id=category_id)
         if not category:
             raise NotFoundException("Category not found")
+
+        self._enforce_category_write_access(category, user=user, store_id=store_id)
 
         if cascade:
             ids = self.repository.get_descendant_category_ids(tenant_id, category_id)
@@ -711,7 +1168,7 @@ class CategoryService:
         else:
             updated = self.repository.set_active_status(category, is_active)
 
-        return self._enrich_category_items(tenant_id=tenant_id, items=[updated])[0]
+        return self._enrich_category_items(tenant_id=tenant_id, items=[updated], store_id=store_id)[0]
 
     def get_default_templates(
         self,
@@ -904,12 +1361,18 @@ class CategoryService:
                 {
                     "name": item.name.strip(),
                     "description": item.description,
+                    "slug": getattr(item, "slug", None),
+                    "display_order": getattr(item, "display_order", 0) or 0,
+                    "image_url": getattr(item, "image_url", None),
                     "is_active": item.is_active,
                     "parent_id": parent_id,
                     "parent_name": parent_name,
                     "update_description": (
                         item.description is not None or "description" in item.model_fields_set
                     ),
+                    "update_slug": "slug" in item.model_fields_set,
+                    "update_display_order": "display_order" in item.model_fields_set,
+                    "update_image_url": "image_url" in item.model_fields_set,
                     "update_parent": update_parent,
                     "update_is_active": "is_active" in item.model_fields_set,
                 }
@@ -951,6 +1414,12 @@ class CategoryService:
                     if update_existing:
                         if spec["update_description"]:
                             existing.description = spec["description"]
+                        if spec.get("update_slug"):
+                            existing.slug = spec["slug"]
+                        if spec.get("update_display_order"):
+                            existing.display_order = spec["display_order"]
+                        if spec.get("update_image_url"):
+                            existing.image_url = spec["image_url"]
                         if spec["update_is_active"]:
                             existing.is_active = spec["is_active"]
                         staged.append((existing, spec, False))
@@ -965,7 +1434,15 @@ class CategoryService:
                     cat = Category(
                         tenant_id=tenant_id,
                         name=spec["name"].strip(),
+                        slug=self._resolve_unique_slug(
+                            tenant_id=tenant_id,
+                            name=spec["name"],
+                            explicit_slug=spec.get("slug"),
+                            store_id=None,
+                        ),
                         description=spec["description"],
+                        display_order=spec.get("display_order", 0) or 0,
+                        image_url=spec.get("image_url"),
                         is_active=spec["is_active"],
                         parent_id=None,
                     )
@@ -1063,6 +1540,7 @@ class CategoryService:
             subcategories_only=subcategories_only,
             parent_id=parent_id,
             sort_by=sort_by,
+            store_id=store_id,
         )
 
         all_tenant_cats = self.db.query(Category.id, Category.name).filter(Category.tenant_id == tenant_id).all()

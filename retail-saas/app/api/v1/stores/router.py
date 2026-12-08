@@ -20,6 +20,7 @@ from app.schemas.store import (
     StoreInventorySummaryResponse,
     StoreResponse,
     StoreSetMainResponse,
+    StoreShareLinkResponse,
     StoreStaffListResponse,
     StoreStatusResponse,
     StoreSummaryResponse,
@@ -455,6 +456,28 @@ def get_store_inventory_summary(
     _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_inventory_summary(
+        user.tenant_id,
+        store_id,
+    )
+
+
+@router.get(
+    "/{store_id}/share-link",
+    response_model=StoreShareLinkResponse,
+    summary="Get Public Store Catalogue Share Link",
+    description="Returns the store's shareable public storefront catalogue slug, public API paths, and UPI readiness.",
+)
+def get_store_share_link(
+    store_id: Annotated[
+        int,
+        Path(gt=0, le=999999),
+    ],
+    user: User = Depends(require_permission("stores:read")),
+    service: StoreService = Depends(get_store_service),
+):
+    _ensure_store_access(user, service.db, store_id)
+    from app.services.public_storefront_service import PublicStorefrontService
+    return PublicStorefrontService(service.db).get_store_share_link(
         user.tenant_id,
         store_id,
     )

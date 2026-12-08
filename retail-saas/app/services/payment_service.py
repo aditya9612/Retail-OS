@@ -364,6 +364,115 @@ class PaymentService:
             user=user,
         )
 
+    def resolve_store_upi_config(
+        self,
+        store_id: int | None,
+        explicit_upi_id: str | None = None,
+    ) -> tuple[str, str, Store | None]:
+        """Resolve store-level UPI VPA and payee name with WhatsAppSetting and SaaS fallback."""
+        store = None
+        if store_id:
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == self.tenant_id)
+                .first()
+            )
+
+        payee_name = "Retail Store"
+        effective_upi = (explicit_upi_id or "").strip()
+
+        if store:
+            if getattr(store, "upi_payee_name", None) and store.upi_payee_name.strip():
+                payee_name = store.upi_payee_name.strip()
+            elif store.name:
+                payee_name = store.name
+
+            if not effective_upi and getattr(store, "upi_id", None):
+                effective_upi = store.upi_id.strip()
+
+        if not effective_upi and store_id:
+            from app.models.whatsapp import WhatsAppSetting
+            wa_cfg = (
+                self.db.query(WhatsAppSetting)
+                .filter(
+                    WhatsAppSetting.tenant_id == self.tenant_id,
+                    WhatsAppSetting.store_id == store_id,
+                )
+                .first()
+            )
+            if wa_cfg:
+                if getattr(wa_cfg, "upi_vpa", None) and wa_cfg.upi_vpa.strip():
+                    effective_upi = wa_cfg.upi_vpa.strip()
+                if (
+                    payee_name == (store.name if store else "Retail Store")
+                    and getattr(wa_cfg, "upi_payee_name", None)
+                    and wa_cfg.upi_payee_name.strip()
+                ):
+                    payee_name = wa_cfg.upi_payee_name.strip()
+
+        if not effective_upi:
+            effective_upi = getattr(settings, "SAAS_UPI_VPA", "merchant@upi") or "merchant@upi"
+
+        if not re.fullmatch(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{1,100}@[A-Za-z0-9][A-Za-z0-9.-]{1,100}$",
+            effective_upi,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid UPI ID",
+            )
+
+        return effective_upi, payee_name, store
+
+    def generate_store_qr_preview(
+        self,
+        store_id: int,
+        amount: Decimal,
+        upi_id: str | None = None,
+        note: str | None = None,
+    ) -> dict:
+        """Generate dynamic store-wise UPI QR preview from Store UPI config and payable amount."""
+        store = (
+            self.db.query(Store)
+            .filter(Store.id == store_id, Store.tenant_id == self.tenant_id, Store.is_active.is_(True))
+            .first()
+        )
+        if not store:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Store not found or inactive",
+            )
+
+        qr_amount = Decimal(str(amount)).quantize(Decimal("0.01"))
+        if qr_amount < Decimal("1.00"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="QR payment amount must be at least 1.00",
+            )
+
+        effective_upi, payee_name, _ = self.resolve_store_upi_config(store_id, upi_id)
+        txn_note = (note or "").strip() or f"POS Bill {store.code or store.name}"
+
+        params = {
+            "pa": effective_upi,
+            "pn": payee_name,
+            "am": f"{qr_amount:.2f}",
+            "cu": "INR",
+            "tn": txn_note,
+        }
+        upi_payload = "upi://pay?" + urlencode(params)
+        qr_bytes = self.generate_qr_image_bytes(upi_payload)
+
+        return {
+            "store_id": store.id,
+            "store_name": store.name,
+            "upi_id": effective_upi,
+            "payee_name": payee_name,
+            "amount": float(qr_amount),
+            "qr_payload": upi_payload,
+            "qr_code_base64": base64.b64encode(qr_bytes).decode("utf-8"),
+        }
+
     def generate_qr_payload(
         self,
         order_id,
@@ -387,19 +496,11 @@ class PaymentService:
             )
         self._enforce_order_store(user, order, not_found_msg="Order not found")
 
-        # 1. Determine effective UPI ID
-        effective_upi = (upi_id or "").strip()
-        if not effective_upi:
-            effective_upi = getattr(settings, "SAAS_UPI_VPA", "merchant@upi") or "merchant@upi"
-
-        if not re.fullmatch(
-            r"^[A-Za-z0-9][A-Za-z0-9._-]{1,100}@[A-Za-z0-9][A-Za-z0-9.-]{1,100}$",
-            effective_upi,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid UPI ID",
-            )
+        # 1. Determine effective UPI ID (explicit -> Store.upi_id -> store WhatsAppSetting -> SAAS_UPI_VPA)
+        effective_upi, store_name, _ = self.resolve_store_upi_config(
+            getattr(order, "store_id", None),
+            upi_id,
+        )
 
         # 2. Auto-detect payment from Create Payment (POST /payments) if amount not explicitly specified
         matched_payment = None
@@ -445,17 +546,7 @@ class PaymentService:
         if matched_payment and matched_payment.transaction_id:
             txn_note = f"{matched_payment.transaction_id}"
 
-        # 4. Store name for payee
-        store_name = "Retail Store"
-        if getattr(order, "store_id", None):
-            store = (
-                self.db.query(Store)
-                .filter(Store.id == order.store_id)
-                .first()
-            )
-            if store and store.name:
-                store_name = store.name
-
+        # 4. Build UPI params with resolved store payee name (Store.upi_payee_name / Store.name)
         params = {
             "pa": effective_upi,
             "pn": store_name,
@@ -469,6 +560,8 @@ class PaymentService:
 
         res = {
             "order_id": order_id,
+            "store_id": getattr(order, "store_id", None),
+            "payee_name": store_name,
             "upi_id": effective_upi,
             "amount": qr_amount,
             "qr_payload": upi_payload,
@@ -562,8 +655,23 @@ class PaymentService:
                     )
                     .first()
                 )
-                if order and order.status in ("pending", "pending_payment"):
-                    order.status = "confirmed"
+                if order:
+                    order.payment_status = "paid"
+                    if order.status in ("pending", "pending_payment"):
+                        order.status = "confirmed"
+            self.db.commit()
+            self.db.refresh(result)
+        elif result.status in ("failed", "cancelled") and result.order_id:
+            order = (
+                self.db.query(Order)
+                .filter(
+                    Order.id == result.order_id,
+                    Order.tenant_id == self.tenant_id,
+                )
+                .first()
+            )
+            if order and order.payment_status != "paid":
+                order.payment_status = result.status
             self.db.commit()
             self.db.refresh(result)
 

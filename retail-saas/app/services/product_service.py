@@ -52,16 +52,13 @@ class ProductService:
             product.effective_gst_rate = Decimal(str(getattr(product, "tax_rate", Decimal("0.00")) or Decimal("0.00")))
 
         if store_id is not None:
-            stock_sum = (
-                self.db.query(func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000")))
-                .filter(
-                    Inventory.tenant_id == tenant_id,
-                    Inventory.store_id == store_id,
-                    Inventory.product_id == product.id,
-                )
-                .scalar()
+            from app.services.inventory_service import InventoryService
+
+            qty_dec = InventoryService(self.db).get_sellable_stock(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product.id,
             )
-            qty_dec = Decimal(str(stock_sum or Decimal("0.0000")))
             product.store_id = store_id
             product.available_stock = qty_dec
             min_alert = Decimal(str(getattr(product, "min_stock_alert", 5) or 5))

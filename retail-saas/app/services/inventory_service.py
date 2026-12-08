@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import case, distinct, func, text
+from sqlalchemy import case, distinct, func, or_, text
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.exceptions import AppException, NotFoundException
@@ -10,6 +10,7 @@ from app.models.category import Category
 from app.models.document_sequence import DocumentSequence
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
 from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.store import Store
 from app.models.store_transfer import StoreTransfer
@@ -143,6 +144,182 @@ class InventoryService:
 
         return inventory
 
+    def get_sellable_stock(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+        variant_id: Optional[int] = None,
+    ) -> Decimal:
+        """
+        Return the exact sellable stock quantity for (tenant_id, store_id, product_id[, variant_id])
+        that both POS / Inventory displays and Order / Invoice confirmation permit.
+        Combines active non-expired ProductBatch rows with any non-expired unbatched Inventory rows.
+        """
+        product = (
+            self.db.query(Product)
+            .filter(Product.id == product_id, Product.tenant_id == tenant_id)
+            .first()
+        )
+        if not product or (hasattr(product, "is_active") and not product.is_active):
+            return Decimal("0.0000")
+
+        today = date.today()
+        if getattr(product, "expiry_date", None) and product.expiry_date < today:
+            return Decimal("0.0000")
+
+        # 1. Active non-expired batch stock matching strict variant isolation
+        batch_query = self.db.query(
+            func.coalesce(func.sum(ProductBatch.remaining_quantity), Decimal("0.0000"))
+        ).filter(
+            ProductBatch.tenant_id == tenant_id,
+            ProductBatch.store_id == store_id,
+            ProductBatch.product_id == product_id,
+            ProductBatch.is_active.is_(True),
+            ProductBatch.remaining_quantity > 0,
+            or_(ProductBatch.expiry_date.is_(None), ProductBatch.expiry_date >= today),
+        )
+        if variant_id is not None:
+            batch_query = batch_query.filter(ProductBatch.variant_id == variant_id)
+        else:
+            batch_query = batch_query.filter(ProductBatch.variant_id.is_(None))
+
+        batch_avail = Decimal(str(batch_query.scalar() or Decimal("0.0000")))
+
+        # Variant-specific requests must not borrow unbatched product-level Inventory
+        if variant_id is not None:
+            return batch_avail
+
+        # 2. Unbatched non-expired Inventory rows (batch_id IS NULL)
+        unbatched_avail = Decimal(
+            str(
+                self.db.query(
+                    func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000"))
+                )
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.product_id == product_id,
+                    Inventory.batch_id.is_(None),
+                    Inventory.quantity > 0,
+                    or_(Inventory.expiry_date.is_(None), Inventory.expiry_date >= today),
+                )
+                .scalar()
+                or Decimal("0.0000")
+            )
+        )
+
+        # 3. For batched Inventory rows that lack a valid batch link or non-batch products:
+        total = batch_avail + unbatched_avail
+        if not getattr(product, "track_batch", False) and batch_avail == Decimal("0.0000"):
+            raw_sum = Decimal(
+                str(
+                    self.db.query(
+                        func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000"))
+                    )
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == store_id,
+                        Inventory.product_id == product_id,
+                        Inventory.quantity > 0,
+                    )
+                    .scalar()
+                    or Decimal("0.0000")
+                )
+            )
+            return max(total, raw_sum)
+
+        return total
+
+    def reconcile_unbatched_inventory_for_sale(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+    ) -> list[ProductBatch]:
+        """
+        Materialize any non-expired unbatched Inventory rows (batch_id IS NULL, quantity > 0)
+        into active ProductBatch records so batch allocation on Order/Invoice confirmation
+        honors all valid stock visible in GET /inventory without drift.
+        """
+        product = (
+            self.db.query(Product)
+            .filter(Product.id == product_id, Product.tenant_id == tenant_id)
+            .first()
+        )
+        if not product:
+            return []
+
+        today = date.today()
+        unbatched_rows = (
+            self.db.query(Inventory)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.store_id == store_id,
+                Inventory.product_id == product_id,
+                Inventory.batch_id.is_(None),
+                Inventory.quantity > 0,
+                or_(Inventory.expiry_date.is_(None), Inventory.expiry_date >= today),
+            )
+            .order_by(Inventory.id.asc())
+            .all()
+        )
+        if not unbatched_rows:
+            return []
+
+        created_batches: list[ProductBatch] = []
+        sku_token = (getattr(product, "sku", None) or f"PRD{product.id}")[:20]
+
+        for inv in unbatched_rows:
+            qty = Decimal(str(inv.quantity or Decimal("0.0000")))
+            if qty <= Decimal("0.0000"):
+                continue
+
+            base_bn = (getattr(product, "batch_number", None) or "").strip() or f"AUTO-{sku_token}-S{store_id}"
+            candidate_bn = base_bn
+            existing_bn = (
+                self.db.query(ProductBatch)
+                .filter(
+                    ProductBatch.tenant_id == tenant_id,
+                    ProductBatch.store_id == store_id,
+                    ProductBatch.product_id == product_id,
+                    ProductBatch.batch_number == candidate_bn,
+                )
+                .first()
+            )
+            eff_expiry = inv.expiry_date or getattr(product, "expiry_date", None)
+            if existing_bn and (existing_bn.variant_id is not None or not existing_bn.is_active):
+                candidate_bn = f"AUTO-{sku_token}-I{inv.id}"
+                existing_bn = None
+
+            if existing_bn:
+                existing_bn.quantity += qty
+                existing_bn.remaining_quantity += qty
+                if eff_expiry and not existing_bn.expiry_date:
+                    existing_bn.expiry_date = eff_expiry
+                batch = existing_bn
+            else:
+                batch = ProductBatch(
+                    tenant_id=tenant_id,
+                    store_id=store_id,
+                    product_id=product_id,
+                    variant_id=None,
+                    batch_number=candidate_bn,
+                    expiry_date=eff_expiry,
+                    unit_cost=getattr(product, "cost_price", None) or Decimal("0.00"),
+                    quantity=qty,
+                    remaining_quantity=qty,
+                    is_active=True,
+                )
+                self.db.add(batch)
+                self.db.flush()
+
+            inv.batch_id = batch.id
+            created_batches.append(batch)
+
+        self.db.flush()
+        return created_batches
+
     def stock_in(
         self,
         tenant_id: int,
@@ -201,7 +378,6 @@ class InventoryService:
             effective_batch_number = getattr(product, "batch_number", None) or f"BATCH-{sku_token}"
 
         if effective_batch_number:
-            from app.models.product_batch import ProductBatch
             batch = (
                 self.db.query(ProductBatch)
                 .filter(
@@ -233,8 +409,46 @@ class InventoryService:
                     batch.expiry_date = data.expiry_date
                 self.db.flush()
 
-            inventory.batch_id = batch.id
-            inventory.batch_number = effective_batch_number
+            # Keep batch-mirrored Inventory separate from any existing unbatched Inventory with stock
+            batch_inv = (
+                self.db.query(Inventory)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == data.store_id,
+                    Inventory.product_id == data.product_id,
+                    Inventory.batch_id == batch.id,
+                )
+                .first()
+            )
+            if batch_inv:
+                if batch_inv.id != inventory.id:
+                    inventory.quantity = previous_stock
+                    inventory = batch_inv
+                    previous_stock = inventory.quantity
+                    inventory.quantity += data.quantity
+                    new_stock = inventory.quantity
+            elif inventory.batch_id is None and previous_stock == Decimal("0.0000"):
+                inventory.batch_id = batch.id
+                inventory.batch_number = effective_batch_number
+            else:
+                # Undo mutation on unrelated inventory row and maintain dedicated batch mirror row
+                inventory.quantity = previous_stock
+                previous_stock = batch.remaining_quantity - data.quantity
+                new_stock = batch.remaining_quantity
+                inventory = Inventory(
+                    tenant_id=tenant_id,
+                    store_id=data.store_id,
+                    product_id=data.product_id,
+                    batch_id=batch.id,
+                    supplier_id=supplier.id if supplier else None,
+                    quantity=batch.remaining_quantity,
+                    min_stock_level=getattr(product, "min_stock_alert", None) or 5,
+                    reorder_point=getattr(product, "min_stock_alert", None) or 5,
+                    max_stock_level=max((getattr(product, "min_stock_alert", None) or 5) * 20, 100),
+                    expiry_date=data.expiry_date or batch.expiry_date,
+                )
+                self.db.add(inventory)
+                self.db.flush()
 
         if data.expiry_date:
             inventory.expiry_date = data.expiry_date
@@ -288,29 +502,47 @@ class InventoryService:
         if data.quantity <= 0:
             raise AppException("quantity must be greater than 0")
 
-        inventory = (
+        inv_rows = (
             self.db.query(Inventory)
             .filter(
                 Inventory.tenant_id == tenant_id,
                 Inventory.store_id == data.store_id,
                 Inventory.product_id == data.product_id,
             )
-            .first()
+            .order_by(Inventory.id.asc())
+            .all()
         )
 
-        if not inventory:
+        if not inv_rows:
             raise NotFoundException(
                 f"Inventory record for product with ID {data.product_id} in store with ID {data.store_id} not found"
             )
 
-        if inventory.quantity < data.quantity:
+        total_available = sum((Decimal(str(r.quantity or 0)) for r in inv_rows), Decimal("0.0000"))
+        if total_available < Decimal(str(data.quantity)):
             raise AppException(
-                f"Insufficient stock. Available: {inventory.quantity}, requested: {data.quantity}"
+                f"Insufficient stock. Available: {total_available}, requested: {data.quantity}"
             )
 
-        previous_stock = inventory.quantity
-        inventory.quantity -= data.quantity
-        new_stock = inventory.quantity
+        previous_stock = total_available
+        remaining_to_deduct = Decimal(str(data.quantity))
+        primary_batch_id = None
+        for inv_row in inv_rows:
+            if remaining_to_deduct <= Decimal("0.0000"):
+                break
+            row_qty = Decimal(str(inv_row.quantity or 0))
+            if row_qty <= Decimal("0.0000"):
+                continue
+            take = min(row_qty, remaining_to_deduct)
+            inv_row.quantity = row_qty - take
+            remaining_to_deduct -= take
+            if inv_row.batch_id:
+                primary_batch_id = primary_batch_id or inv_row.batch_id
+                batch_obj = self.db.query(ProductBatch).filter(ProductBatch.id == inv_row.batch_id).first()
+                if batch_obj:
+                    batch_obj.remaining_quantity = max(Decimal("0.0000"), Decimal(str(batch_obj.remaining_quantity or 0)) - take)
+
+        new_stock = total_available - Decimal(str(data.quantity))
 
         ref_id, ref_str = self._generate_movement_reference(tenant_id, "OUT")
 
@@ -318,6 +550,7 @@ class InventoryService:
             tenant_id=tenant_id,
             store_id=data.store_id,
             product_id=data.product_id,
+            batch_id=primary_batch_id,
             movement_type=StockMovementType.STOCK_OUT.value,
             quantity=data.quantity,
             previous_stock=previous_stock,
@@ -388,11 +621,55 @@ class InventoryService:
         previous_stock = from_inventory.quantity
         from_inventory.quantity -= data.quantity
         new_stock = from_inventory.quantity
+
+        if from_inventory.batch_id:
+            src_batch = self.db.query(ProductBatch).filter(ProductBatch.id == from_inventory.batch_id).first()
+            if src_batch:
+                src_batch.remaining_quantity = max(Decimal("0.0000"), src_batch.remaining_quantity - data.quantity)
+
         dest_previous_stock = to_inventory.quantity
         to_inventory.quantity += data.quantity
 
         if from_inventory.expiry_date and not to_inventory.expiry_date:
             to_inventory.expiry_date = from_inventory.expiry_date
+
+        prod_obj = self._get_product(tenant_id, data.product_id)
+        if getattr(prod_obj, "track_batch", False) or from_inventory.batch_id:
+            sku_token = (getattr(prod_obj, "sku", None) or f"PRD{prod_obj.id}")[:20]
+            dest_bn = (
+                from_inventory.batch.batch_number
+                if getattr(from_inventory, "batch", None)
+                else f"TRF-{sku_token}-S{data.to_store_id}"
+            )
+            dest_batch = (
+                self.db.query(ProductBatch)
+                .filter(
+                    ProductBatch.tenant_id == tenant_id,
+                    ProductBatch.store_id == data.to_store_id,
+                    ProductBatch.product_id == data.product_id,
+                    ProductBatch.batch_number == dest_bn,
+                )
+                .first()
+            )
+            if not dest_batch:
+                dest_batch = ProductBatch(
+                    tenant_id=tenant_id,
+                    store_id=data.to_store_id,
+                    product_id=data.product_id,
+                    batch_number=dest_bn,
+                    expiry_date=to_inventory.expiry_date or getattr(prod_obj, "expiry_date", None),
+                    unit_cost=getattr(prod_obj, "cost_price", None) or Decimal("0.00"),
+                    quantity=data.quantity,
+                    remaining_quantity=data.quantity,
+                    is_active=True,
+                )
+                self.db.add(dest_batch)
+                self.db.flush()
+            else:
+                dest_batch.quantity += data.quantity
+                dest_batch.remaining_quantity += data.quantity
+            if to_inventory.batch_id is None:
+                to_inventory.batch_id = dest_batch.id
 
         ref_id, ref_str = self._generate_movement_reference(tenant_id, "TR")
 
@@ -898,6 +1175,182 @@ class InventoryService:
 
         return inventory
 
+    def get_sellable_stock(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+        variant_id: Optional[int] = None,
+    ) -> Decimal:
+        """
+        Return the exact sellable stock quantity for (tenant_id, store_id, product_id[, variant_id])
+        that both POS / Inventory displays and Order / Invoice confirmation permit.
+        Combines active non-expired ProductBatch rows with any non-expired unbatched Inventory rows.
+        """
+        product = (
+            self.db.query(Product)
+            .filter(Product.id == product_id, Product.tenant_id == tenant_id)
+            .first()
+        )
+        if not product or (hasattr(product, "is_active") and not product.is_active):
+            return Decimal("0.0000")
+
+        today = date.today()
+        if getattr(product, "expiry_date", None) and product.expiry_date < today:
+            return Decimal("0.0000")
+
+        # 1. Active non-expired batch stock matching strict variant isolation
+        batch_query = self.db.query(
+            func.coalesce(func.sum(ProductBatch.remaining_quantity), Decimal("0.0000"))
+        ).filter(
+            ProductBatch.tenant_id == tenant_id,
+            ProductBatch.store_id == store_id,
+            ProductBatch.product_id == product_id,
+            ProductBatch.is_active.is_(True),
+            ProductBatch.remaining_quantity > 0,
+            or_(ProductBatch.expiry_date.is_(None), ProductBatch.expiry_date >= today),
+        )
+        if variant_id is not None:
+            batch_query = batch_query.filter(ProductBatch.variant_id == variant_id)
+        else:
+            batch_query = batch_query.filter(ProductBatch.variant_id.is_(None))
+
+        batch_avail = Decimal(str(batch_query.scalar() or Decimal("0.0000")))
+
+        # Variant-specific requests must not borrow unbatched product-level Inventory
+        if variant_id is not None:
+            return batch_avail
+
+        # 2. Unbatched non-expired Inventory rows (batch_id IS NULL)
+        unbatched_avail = Decimal(
+            str(
+                self.db.query(
+                    func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000"))
+                )
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.product_id == product_id,
+                    Inventory.batch_id.is_(None),
+                    Inventory.quantity > 0,
+                    or_(Inventory.expiry_date.is_(None), Inventory.expiry_date >= today),
+                )
+                .scalar()
+                or Decimal("0.0000")
+            )
+        )
+
+        # 3. For batched Inventory rows that lack a valid batch link or non-batch products:
+        total = batch_avail + unbatched_avail
+        if not getattr(product, "track_batch", False) and batch_avail == Decimal("0.0000"):
+            raw_sum = Decimal(
+                str(
+                    self.db.query(
+                        func.coalesce(func.sum(Inventory.quantity), Decimal("0.0000"))
+                    )
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == store_id,
+                        Inventory.product_id == product_id,
+                        Inventory.quantity > 0,
+                    )
+                    .scalar()
+                    or Decimal("0.0000")
+                )
+            )
+            return max(total, raw_sum)
+
+        return total
+
+    def reconcile_unbatched_inventory_for_sale(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+    ) -> list[ProductBatch]:
+        """
+        Materialize any non-expired unbatched Inventory rows (batch_id IS NULL, quantity > 0)
+        into active ProductBatch records so batch allocation on Order/Invoice confirmation
+        honors all valid stock visible in GET /inventory without drift.
+        """
+        product = (
+            self.db.query(Product)
+            .filter(Product.id == product_id, Product.tenant_id == tenant_id)
+            .first()
+        )
+        if not product:
+            return []
+
+        today = date.today()
+        unbatched_rows = (
+            self.db.query(Inventory)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.store_id == store_id,
+                Inventory.product_id == product_id,
+                Inventory.batch_id.is_(None),
+                Inventory.quantity > 0,
+                or_(Inventory.expiry_date.is_(None), Inventory.expiry_date >= today),
+            )
+            .order_by(Inventory.id.asc())
+            .all()
+        )
+        if not unbatched_rows:
+            return []
+
+        created_batches: list[ProductBatch] = []
+        sku_token = (getattr(product, "sku", None) or f"PRD{product.id}")[:20]
+
+        for inv in unbatched_rows:
+            qty = Decimal(str(inv.quantity or Decimal("0.0000")))
+            if qty <= Decimal("0.0000"):
+                continue
+
+            base_bn = (getattr(product, "batch_number", None) or "").strip() or f"AUTO-{sku_token}-S{store_id}"
+            candidate_bn = base_bn
+            existing_bn = (
+                self.db.query(ProductBatch)
+                .filter(
+                    ProductBatch.tenant_id == tenant_id,
+                    ProductBatch.store_id == store_id,
+                    ProductBatch.product_id == product_id,
+                    ProductBatch.batch_number == candidate_bn,
+                )
+                .first()
+            )
+            eff_expiry = inv.expiry_date or getattr(product, "expiry_date", None)
+            if existing_bn and (existing_bn.variant_id is not None or not existing_bn.is_active):
+                candidate_bn = f"AUTO-{sku_token}-I{inv.id}"
+                existing_bn = None
+
+            if existing_bn:
+                existing_bn.quantity += qty
+                existing_bn.remaining_quantity += qty
+                if eff_expiry and not existing_bn.expiry_date:
+                    existing_bn.expiry_date = eff_expiry
+                batch = existing_bn
+            else:
+                batch = ProductBatch(
+                    tenant_id=tenant_id,
+                    store_id=store_id,
+                    product_id=product_id,
+                    variant_id=None,
+                    batch_number=candidate_bn,
+                    expiry_date=eff_expiry,
+                    unit_cost=getattr(product, "cost_price", None) or Decimal("0.00"),
+                    quantity=qty,
+                    remaining_quantity=qty,
+                    is_active=True,
+                )
+                self.db.add(batch)
+                self.db.flush()
+
+            inv.batch_id = batch.id
+            created_batches.append(batch)
+
+        self.db.flush()
+        return created_batches
+
     def inventory_valuation(
         self,
         tenant_id: int,
@@ -1029,9 +1482,46 @@ class InventoryService:
 
         previous_stock = inventory.quantity
 
+        prod_obj = self._get_product(tenant_id, data.product_id)
         if data.adjustment_type == "increase":
             inventory.quantity += data.quantity
             new_stock = inventory.quantity
+            if inventory.batch_id:
+                b = self.db.query(ProductBatch).filter(ProductBatch.id == inventory.batch_id).first()
+                if b:
+                    b.quantity += data.quantity
+                    b.remaining_quantity += data.quantity
+            elif getattr(prod_obj, "track_batch", False):
+                sku_token = (getattr(prod_obj, "sku", None) or f"PRD{prod_obj.id}")[:20]
+                adj_bn = f"ADJ-{sku_token}-S{data.store_id}"
+                b = (
+                    self.db.query(ProductBatch)
+                    .filter(
+                        ProductBatch.tenant_id == tenant_id,
+                        ProductBatch.store_id == data.store_id,
+                        ProductBatch.product_id == data.product_id,
+                        ProductBatch.batch_number == adj_bn,
+                    )
+                    .first()
+                )
+                if not b:
+                    b = ProductBatch(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product_id=data.product_id,
+                        batch_number=adj_bn,
+                        expiry_date=inventory.expiry_date or getattr(prod_obj, "expiry_date", None),
+                        unit_cost=getattr(prod_obj, "cost_price", None) or Decimal("0.00"),
+                        quantity=inventory.quantity,
+                        remaining_quantity=inventory.quantity,
+                        is_active=True,
+                    )
+                    self.db.add(b)
+                    self.db.flush()
+                else:
+                    b.quantity += data.quantity
+                    b.remaining_quantity += data.quantity
+                inventory.batch_id = b.id
         elif data.adjustment_type == "decrease":
             if inventory.quantity < data.quantity:
                 raise AppException(
@@ -1039,6 +1529,10 @@ class InventoryService:
                 )
             inventory.quantity -= data.quantity
             new_stock = inventory.quantity
+            if inventory.batch_id:
+                b = self.db.query(ProductBatch).filter(ProductBatch.id == inventory.batch_id).first()
+                if b:
+                    b.remaining_quantity = max(Decimal("0.0000"), b.remaining_quantity - data.quantity)
         else:
             raise AppException("Adjustment type must be increase or decrease")
 

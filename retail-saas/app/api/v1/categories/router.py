@@ -10,8 +10,6 @@ from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.category import (
     PLACEHOLDER_VALUES,
-    CategoryBulkImportRequest,
-    CategoryBulkImportResponse,
     CategoryCreate,
     CategoryDeleteResponse,
     CategoryDetailResponse,
@@ -31,6 +29,8 @@ from app.schemas.category import (
     CategoryTemplateType,
     CategoryTreeResponse,
     CategoryUpdate,
+    SubcategoryCreate,
+    SubcategoryUpdate,
 )
 from app.services.category_service import CategoryService
 from app.utils.pagination import resolve_optional_pagination
@@ -48,12 +48,15 @@ router = APIRouter(prefix="/categories", tags=["categories"])
 )
 def create_category(
     data: CategoryCreate,
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID (defaults to X-Store-Id or tenant-wide when omitted)"),
     user: User = Depends(require_permission("categories:create")),
     db: Session = Depends(get_db),
 ):
     return CategoryService(db).create_category(
         tenant_id=user.tenant_id,
         data=data,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -374,71 +377,6 @@ def seed_default_categories(
     }
 
 
-@router.post(
-    "/bulk-import",
-    response_model=CategoryBulkImportResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Bulk Create or Update Categories",
-    description=(
-        "Create or update multiple categories and subcategories in one atomic request. "
-        "Supports nested 'subcategories' arrays as well as flat rows linked via 'parent_id' or 'parent_name'."
-    ),
-)
-def bulk_import_categories(
-    payload: CategoryBulkImportRequest,
-    user: User = Depends(require_permission("categories:create")),
-    db: Session = Depends(get_db),
-):
-    data = CategoryService(db).bulk_import_categories(
-        tenant_id=user.tenant_id,
-        data=payload,
-    )
-    return {
-        "success": True,
-        "message": (
-            f"Processed {data['total_processed']} categories: "
-            f"{data['created_count']} created, "
-            f"{data['updated_count']} updated, "
-            f"{data['skipped_count']} skipped"
-        ),
-        "data": data,
-    }
-
-
-@router.get(
-    "/{category_id}",
-    response_model=CategoryDetailResponse,
-    summary="Get Category Details",
-    description="Retrieves a single category with parent name, subcategory count, and store-scoped product count.",
-)
-def get_category(
-    category_id: int = Path(
-        ...,
-        gt=0,
-        description="Category ID must be greater than 0",
-    ),
-    store_id: Optional[int] = Query(None, gt=0, description="Scope product_count to a store ID"),
-    in_store_only: bool = Query(
-        False,
-        description="When true with a selected store, count only products stocked in that store",
-    ),
-    db: Session = Depends(get_db),
-    user: User = Depends(require_permission("categories:read")),
-):
-    effective_store_id = resolve_effective_store_id(
-        db,
-        user,
-        store_id,
-        cross_store_msg="Access denied: cannot view category details for another store",
-    )
-    return CategoryService(db).get_category(
-        tenant_id=user.tenant_id,
-        category_id=category_id,
-        store_id=effective_store_id,
-        in_store_only=in_store_only,
-    )
-
-
 @router.get(
     "/{category_id}/subcategories",
     response_model=CategorySubcategoryListResponse,
@@ -455,7 +393,7 @@ def get_subcategories(
     is_active: Optional[bool] = Query(None, description="Filter subcategories by active status"),
     sort_by: Optional[CategorySortBy] = Query(
         None,
-        description="Sort subcategories: name_asc (default), name_desc, newest, oldest",
+        description="Sort subcategories: name_asc (default), name_desc, newest, oldest, display_order",
     ),
     store_id: Optional[int] = Query(None, gt=0, description="Scope product_count to a store ID"),
     in_store_only: bool = Query(
@@ -483,6 +421,7 @@ def get_subcategories(
         in_store_only=in_store_only,
         page=page,
         page_size=page_size,
+        user=user,
     )
     eff_page, eff_size, total_pages = resolve_optional_pagination(total, page, page_size)
 
@@ -499,6 +438,99 @@ def get_subcategories(
         "total_pages": total_pages,
         "counts": counts,
         "data": subcats,
+    }
+
+
+@router.post(
+    "/{category_id}/subcategories",
+    response_model=CategoryDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create Subcategory",
+    description="Creates a new subcategory directly under the specified parent category.",
+)
+def create_subcategory(
+    data: SubcategoryCreate,
+    category_id: int = Path(..., gt=0, description="Parent category ID must be greater than 0"),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID"),
+    user: User = Depends(require_permission("categories:create")),
+    db: Session = Depends(get_db),
+):
+    return CategoryService(db).create_subcategory(
+        tenant_id=user.tenant_id,
+        parent_category_id=category_id,
+        data=data,
+        user=user,
+        store_id=store_id,
+    )
+
+
+@router.patch(
+    "/{category_id}/subcategories/{subcategory_id}",
+    response_model=CategoryDetailResponse,
+    summary="Partially Update Subcategory",
+    description="Partially updates a subcategory belonging to the specified parent category.",
+)
+def patch_subcategory(
+    data: SubcategoryUpdate,
+    category_id: int = Path(..., gt=0, description="Parent category ID must be greater than 0"),
+    subcategory_id: int = Path(..., gt=0, description="Subcategory ID must be greater than 0"),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
+    cascade: bool = Query(False, description="When true with is_active, also updates nested descendants"),
+    user: User = Depends(require_permission("categories:update")),
+    db: Session = Depends(get_db),
+):
+    return CategoryService(db).update_subcategory(
+        tenant_id=user.tenant_id,
+        parent_category_id=category_id,
+        subcategory_id=subcategory_id,
+        data=data,
+        user=user,
+        store_id=store_id,
+        cascade=cascade,
+    )
+
+
+@router.delete(
+    "/{category_id}/subcategories/{subcategory_id}",
+    response_model=CategoryDeleteResponse,
+    summary="Delete Subcategory",
+    description="Deletes a subcategory under the specified parent category, optionally reassigning products or child subcategories.",
+)
+def delete_subcategory(
+    category_id: int = Path(..., gt=0, description="Parent category ID must be greater than 0"),
+    subcategory_id: int = Path(..., gt=0, description="Subcategory ID must be greater than 0"),
+    reassign_to_category_id: Optional[int] = Query(
+        None,
+        gt=0,
+        description="Optional target category ID to move existing products before deleting",
+    ),
+    reassign_subcategories_to_id: Optional[int] = Query(
+        None,
+        gt=0,
+        description="Optional target category ID to move nested subcategories before deleting",
+    ),
+    cascade_subcategories: bool = Query(
+        False,
+        description="When true, deletes nested child subcategories along with this subcategory",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
+    user: User = Depends(require_permission("categories:delete")),
+    db: Session = Depends(get_db),
+):
+    result = CategoryService(db).delete_subcategory(
+        tenant_id=user.tenant_id,
+        parent_category_id=category_id,
+        subcategory_id=subcategory_id,
+        reassign_to_category_id=reassign_to_category_id,
+        reassign_subcategories_to_id=reassign_subcategories_to_id,
+        cascade_subcategories=cascade_subcategories,
+        user=user,
+        store_id=store_id,
+    )
+    return {
+        "success": True,
+        "message": "Subcategory deleted successfully",
+        "data": result,
     }
 
 
@@ -559,6 +591,7 @@ def get_category_products(
         page_size=page_size,
         store_id=effective_store_id,
         in_store_only=in_store_only,
+        user=user,
     )
 
 
@@ -566,7 +599,7 @@ def get_category_products(
     "/{category_id}",
     response_model=CategoryDetailResponse,
     summary="Update Category",
-    description="Updates a category's name, description, parent hierarchy, or active status.",
+    description="Updates a category's name, description, slug, display_order, image_url, store_id, parent hierarchy, or active status.",
 )
 def update_category(
     data: CategoryUpdate,
@@ -575,6 +608,11 @@ def update_category(
         gt=0,
         description="Category ID must be greater than 0",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
+    cascade: bool = Query(
+        False,
+        description="When true with is_active, also updates all descendant subcategories",
+    ),
     user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
 ):
@@ -582,6 +620,9 @@ def update_category(
         tenant_id=user.tenant_id,
         category_id=category_id,
         data=data,
+        user=user,
+        store_id=store_id,
+        cascade=cascade,
     )
 
 
@@ -601,6 +642,7 @@ def activate_category(
         False,
         description="When true, also activates all descendant subcategories",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
 ):
@@ -609,6 +651,8 @@ def activate_category(
         category_id=category_id,
         is_active=True,
         cascade=cascade,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -628,6 +672,7 @@ def deactivate_category(
         False,
         description="When true, also deactivates all descendant subcategories",
     ),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("categories:update")),
     db: Session = Depends(get_db),
 ):
@@ -636,6 +681,8 @@ def deactivate_category(
         category_id=category_id,
         is_active=False,
         cascade=cascade,
+        user=user,
+        store_id=store_id,
     )
 
 
@@ -643,7 +690,7 @@ def deactivate_category(
     "/{category_id}",
     response_model=CategoryDeleteResponse,
     summary="Delete Category",
-    description="Deletes a category when unused, or moves its products to reassign_to_category_id before deleting.",
+    description="Deletes a category when unused, or moves its products/subcategories or cascades deletion.",
 )
 def delete_category(
     category_id: int = Path(
@@ -656,6 +703,16 @@ def delete_category(
         gt=0,
         description="Optional target category ID to move existing products before deleting",
     ),
+    reassign_subcategories_to_id: Optional[int] = Query(
+        None,
+        gt=0,
+        description="Optional target category ID to move direct child subcategories before deleting",
+    ),
+    cascade_subcategories: bool = Query(
+        False,
+        description="When true, deletes nested child subcategories along with this category",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store scope ID"),
     user: User = Depends(require_permission("categories:delete")),
     db: Session = Depends(get_db),
 ):
@@ -663,6 +720,10 @@ def delete_category(
         tenant_id=user.tenant_id,
         category_id=category_id,
         reassign_to_category_id=reassign_to_category_id,
+        reassign_subcategories_to_id=reassign_subcategories_to_id,
+        cascade_subcategories=cascade_subcategories,
+        user=user,
+        store_id=store_id,
     )
     return {
         "success": True,

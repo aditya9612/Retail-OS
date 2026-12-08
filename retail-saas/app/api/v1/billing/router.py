@@ -22,12 +22,18 @@ from app.schemas.billing import (
     InvoiceCreate,
     InvoicePreviewRequest,
     InvoicePreviewResponse,
+    PendingCartOrderRequest,
+    PendingCartOrderResponse,
+    PendingOrderCompleteRequest,
+    PendingOrderFailRequest,
+    PendingOrderFailResponse,
     ReturnItemRequest,
     TenderChangeRequest,
     TenderChangeResponse,
 )
 from app.schemas.order import InvoiceResponse
 from app.schemas.cart import (
+    CartBillInfoUpdate,
     CartCustomerResponse,
     CartCustomerSetRequest,
     CartDiscountApply,
@@ -160,6 +166,24 @@ def _to_cart_response(
         ),
         same_state=same_state,
         coupon_code=cart.get("coupon_code"),
+        store_name=cart.get("store_name"),
+        store_address=cart.get("store_address"),
+        store_phone=cart.get("store_phone"),
+        store_gstin=cart.get("store_gstin"),
+        store_state=cart.get("store_state"),
+        store_upi_id=cart.get("store_upi_id"),
+        store_upi_payee_name=cart.get("store_upi_payee_name"),
+        customer_name=cart.get("customer_name"),
+        customer_phone=cart.get("customer_phone"),
+        customer_email=cart.get("customer_email"),
+        customer_gstin=cart.get("customer_gstin"),
+        customer_address=cart.get("customer_address"),
+        payment_method=cart.get("payment_method") or "cash",
+        place_of_supply=cart.get("place_of_supply"),
+        bill_date=cart.get("bill_date"),
+        notes=cart.get("notes"),
+        total_items=int(cart.get("total_items", len(cart.get("items", [])))),
+        total_quantity=Decimal(str(cart.get("total_quantity", "0.000"))),
     )
 
 
@@ -516,6 +540,39 @@ def get_cart(
     cart = cart_svc.get_cart(
         user.tenant_id,
         user.id,
+        store_id=effective_store_id,
+    )
+    return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
+
+
+@router.put(
+    "/cart/bill-info",
+    response_model=CartSummaryResponse,
+    dependencies=[Depends(require_operational_write)],
+)
+def update_cart_bill_info(
+    payload: CartBillInfoUpdate,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Updates POS Current Order bill information fields (customer info, payment method, GST place of supply, notes)."""
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        payload.store_id or store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot update bill info for another store",
+    )
+    bill_data = payload.model_dump(exclude_unset=True)
+    bill_data.pop("store_id", None)
+    cart = cart_svc.update_bill_info(
+        user.tenant_id,
+        user.id,
+        effective_store_id,
+        bill_data,
     )
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
@@ -736,6 +793,81 @@ def billing_checkout(
     return BillingService(db).create_invoice_from_cart(
         user.tenant_id,
         user.id,
+        payload,
+        user=user,
+    )
+
+
+@router.post(
+    "/cart/pending-order",
+    response_model=PendingCartOrderResponse,
+    status_code=201,
+    dependencies=[Depends(require_operational_write)],
+    summary="Create Pending POS Order & Store UPI QR Before Payment",
+)
+def billing_create_pending_order(
+    payload: PendingCartOrderRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Creates a pending POS order + pending payment from the active cart/items and returns store-specific UPI QR."""
+    cart_svc = CartService(db)
+    scoped_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        payload.store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot create pending order for another store",
+    )
+    payload.store_id = scoped_store_id
+    return BillingService(db).create_pending_order_from_cart(
+        user.tenant_id,
+        user.id,
+        payload,
+        user=user,
+    )
+
+
+@router.post(
+    "/pending-orders/{order_id}/complete",
+    response_model=InvoiceResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Verify Payment & Complete Pending Order Into Invoice",
+)
+def billing_complete_pending_order(
+    order_id: int,
+    payload: PendingOrderCompleteRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Verifies UPI/card/cash payment for a pending order, deducts store stock atomically, and issues the final invoice."""
+    return BillingService(db).complete_pending_order(
+        user.tenant_id,
+        user.id,
+        order_id,
+        payload,
+        user=user,
+    )
+
+
+@router.post(
+    "/pending-orders/{order_id}/fail",
+    response_model=PendingOrderFailResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Mark Pending Payment Failed / Cancel Pending Order",
+)
+def billing_fail_pending_order(
+    order_id: int,
+    payload: PendingOrderFailRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    """Cancels an unpaid pending order and marks pending payment(s) as failed without deducting stock or creating a sale."""
+    return BillingService(db).fail_pending_order(
+        user.tenant_id,
+        user.id,
+        order_id,
         payload,
         user=user,
     )

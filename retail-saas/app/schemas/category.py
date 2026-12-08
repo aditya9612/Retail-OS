@@ -23,6 +23,7 @@ class CategorySortBy(str, Enum):
     oldest = "oldest"
     name_asc = "name_asc"
     name_desc = "name_desc"
+    display_order = "display_order"
 
 
 class CategoryProductStockStatus(str, Enum):
@@ -161,6 +162,43 @@ def validate_category_description(v: Optional[str]) -> Optional[str]:
     return v
 
 
+def validate_category_slug(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Category slug must be a string")
+    cleaned = re.sub(r"[\s_]+", "-", v.strip().lower())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    if not cleaned:
+        raise ValueError("Category slug cannot be empty or whitespace")
+    if len(cleaned) < 2 or len(cleaned) > 255:
+        raise ValueError("Category slug must be between 2 and 255 characters")
+    if cleaned in PLACEHOLDER_VALUES:
+        raise ValueError(f"Category slug cannot be placeholder '{v}'")
+    if not re.fullmatch(r"^[a-z0-9]+(?:-[a-z0-9]+)*$", cleaned):
+        raise ValueError("Category slug may contain only lowercase letters, numbers, and hyphens")
+    return cleaned
+
+
+def validate_category_image_url(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Image URL must be a string")
+    cleaned = v.strip()
+    if not cleaned:
+        raise ValueError("Image URL cannot be empty or whitespace")
+    if len(cleaned) > 500:
+        raise ValueError("Image URL cannot exceed 500 characters")
+    if re.search(r"<\s*script|javascript\s*:|on\w+\s*=", cleaned, re.IGNORECASE):
+        raise ValueError("Image URL contains invalid script content")
+    if cleaned.lower() in PLACEHOLDER_VALUES:
+        raise ValueError(f"Image URL cannot be placeholder '{v}'")
+    if not (cleaned.startswith(("http://", "https://", "/"))):
+        raise ValueError("Image URL must start with http://, https://, or /")
+    return cleaned
+
+
 class CategoryCreate(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
@@ -169,6 +207,8 @@ class CategoryCreate(BaseModel):
                 "is_active": True,
                 "description": "Organic grains, pulses, and natural pantry items",
                 "parent_id": None,
+                "slug": "organic-foods",
+                "display_order": 0,
             }
         }
     )
@@ -181,6 +221,14 @@ class CategoryCreate(BaseModel):
         gt=0,
         description="Parent category ID must be greater than 0",
     )
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID (omit or use X-Store-Id=all for tenant-wide categories)",
+    )
+    slug: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    display_order: int = Field(default=0, ge=0, le=100000, description="Display sort order (0 = default)")
+    image_url: Optional[str] = Field(default=None, max_length=500)
 
     @field_validator("name")
     @classmethod
@@ -192,6 +240,62 @@ class CategoryCreate(BaseModel):
     def validate_desc(cls, value: Optional[str]) -> Optional[str]:
         return validate_category_description(value)
 
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_slug(value)
+
+    @field_validator("image_url")
+    @classmethod
+    def validate_image_url(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_image_url(value)
+
+
+class SubcategoryCreate(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "name": "Herbal Teas",
+                "is_active": True,
+                "description": "Green tea, chamomile, and natural herbal infusions",
+                "slug": "herbal-teas",
+                "display_order": 1,
+            }
+        }
+    )
+
+    name: str = Field(..., min_length=2, max_length=255, description="Subcategory name (2 to 255 characters)")
+    is_active: bool = True
+    description: Optional[str] = Field(default=None, min_length=3, max_length=500)
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID (inherits parent store or X-Store-Id when omitted)",
+    )
+    slug: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    display_order: int = Field(default=0, ge=0, le=100000, description="Display sort order (0 = default)")
+    image_url: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return validate_category_name(value)
+
+    @field_validator("description")
+    @classmethod
+    def validate_desc(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_description(value)
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_slug(value)
+
+    @field_validator("image_url")
+    @classmethod
+    def validate_image_url(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_image_url(value)
+
 
 class CategoryUpdate(BaseModel):
     model_config = ConfigDict(
@@ -201,6 +305,7 @@ class CategoryUpdate(BaseModel):
                 "is_active": True,
                 "description": "Updated category description",
                 "parent_id": None,
+                "display_order": 1,
             }
         }
     )
@@ -213,6 +318,14 @@ class CategoryUpdate(BaseModel):
         gt=0,
         description="Parent category ID must be greater than 0",
     )
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to assign/reassign category",
+    )
+    slug: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    display_order: Optional[int] = Field(default=None, ge=0, le=100000)
+    image_url: Optional[str] = Field(default=None, max_length=500)
 
     @field_validator("name")
     @classmethod
@@ -228,10 +341,27 @@ class CategoryUpdate(BaseModel):
             raise ValueError("is_active cannot be null")
         return value
 
+    @field_validator("display_order")
+    @classmethod
+    def validate_display_order(cls, value: Optional[int]) -> Optional[int]:
+        if value is None:
+            raise ValueError("display_order cannot be null")
+        return value
+
     @field_validator("description")
     @classmethod
     def validate_desc(cls, value: Optional[str]) -> Optional[str]:
         return validate_category_description(value)
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_slug(value)
+
+    @field_validator("image_url")
+    @classmethod
+    def validate_image_url(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_image_url(value)
 
     @model_validator(mode="after")
     def validate_non_empty_payload(self) -> "CategoryUpdate":
@@ -240,15 +370,27 @@ class CategoryUpdate(BaseModel):
         return self
 
 
+SubcategoryUpdate = CategoryUpdate
+
+
 class CategoryResponse(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     parent_id: int | None = None
     name: str
+    slug: str | None = None
     is_active: bool = True
     description: str | None = None
+    display_order: int = 0
+    image_url: str | None = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+    @field_validator("display_order", mode="before")
+    @classmethod
+    def coerce_display_order(cls, value: Optional[int]) -> int:
+        return 0 if value is None else value
 
     model_config = ConfigDict(
         from_attributes=True,
@@ -271,6 +413,11 @@ class CategoryDetailResponse(CategoryResponse):
     parent_name: str | None = None
     product_count: int = 0
     subcategory_count: int = 0
+
+    @field_validator("display_order", mode="before")
+    @classmethod
+    def coerce_display_order(cls, value: Optional[int]) -> int:
+        return 0 if value is None else value
 
     model_config = ConfigDict(
         from_attributes=True,
@@ -366,10 +513,14 @@ class CategoryListResponse(BaseModel):
 class CategoryTreeNode(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     parent_id: Optional[int] = None
     name: str
+    slug: Optional[str] = None
     is_active: bool = True
     description: Optional[str] = None
+    display_order: int = 0
+    image_url: Optional[str] = None
     product_count: int = 0
     total_product_count: int = 0
     children: list["CategoryTreeNode"] = Field(
@@ -394,6 +545,11 @@ class CategoryTreeNode(BaseModel):
     )
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+    @field_validator("display_order", mode="before")
+    @classmethod
+    def coerce_display_order(cls, value: Optional[int]) -> int:
+        return 0 if value is None else value
 
     model_config = ConfigDict(
         from_attributes=True,
@@ -450,12 +606,21 @@ class CategorySubcategoryListResponse(BaseModel):
 
 class CategoryTopItem(BaseModel):
     id: int
+    store_id: Optional[int] = None
     name: str
+    slug: Optional[str] = None
     parent_id: Optional[int] = None
     parent_name: Optional[str] = None
     is_active: bool = True
+    display_order: int = 0
+    image_url: Optional[str] = None
     product_count: int = 0
     subcategory_count: int = 0
+
+    @field_validator("display_order", mode="before")
+    @classmethod
+    def coerce_display_order(cls, value: Optional[int]) -> int:
+        return 0 if value is None else value
 
 
 class CategorySummaryData(BaseModel):
@@ -720,6 +885,9 @@ class CategorySeedResponse(BaseModel):
 class CategoryBulkImportItem(BaseModel):
     name: str = Field(..., min_length=2, max_length=255, description="Category name (2 to 255 characters)")
     description: Optional[str] = Field(default=None, min_length=3, max_length=500)
+    slug: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    display_order: int = Field(default=0, ge=0, le=100000)
+    image_url: Optional[str] = Field(default=None, max_length=500)
     parent_id: Optional[int] = Field(
         default=None,
         gt=0,
@@ -762,6 +930,16 @@ class CategoryBulkImportItem(BaseModel):
     @classmethod
     def validate_description(cls, value: Optional[str]) -> Optional[str]:
         return validate_category_description(value)
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_slug(value)
+
+    @field_validator("image_url")
+    @classmethod
+    def validate_image_url(cls, value: Optional[str]) -> Optional[str]:
+        return validate_category_image_url(value)
 
     @model_validator(mode="after")
     def validate_hierarchy(self) -> "CategoryBulkImportItem":

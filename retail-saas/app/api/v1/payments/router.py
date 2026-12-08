@@ -1,10 +1,18 @@
 from datetime import date
-from typing import Literal
+from decimal import Decimal
+from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, is_tenant_wide_authorized, require_operational_write, require_permission
+from app.core.security import (
+    get_current_user,
+    is_tenant_wide_authorized,
+    require_operational_write,
+    require_permission,
+    resolve_authorized_store_id,
+)
+from app.services.cart_service import CartService
 from app.core.exceptions import ForbiddenException
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
@@ -82,6 +90,84 @@ def payment_history(
         method=payment_method,
         store_id=store_id,
         user=user,
+    )
+
+
+@router.get(
+    "/qr/preview",
+    summary="Generate Store-wise Dynamic UPI QR from Cart or Payable Amount",
+    description=(
+        "Generates a dynamic UPI QR code using the selected store's UPI ID without requiring an existing order_id. "
+        "If amount is omitted, automatically reads the payable grand_total from the current POS billing cart."
+    ),
+)
+def generate_store_payment_qr_preview(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Selected POS store ID (falls back to X-Store-Id or default store)"),
+    amount: Optional[Decimal] = Query(default=None, gt=0, description="Payable amount (defaults to active billing cart grand_total)"),
+    upi_id: str | None = Query(default=None, description="Optional Payee VPA override (defaults to Store UPI ID)"),
+    note: str | None = Query(default=None, description="Optional UPI transaction note"),
+    mode: Literal["preview", "download", "json"] = Query(default="preview"),
+    user: User = Depends(require_permission("payments:read")),
+    db: Session = Depends(get_db),
+    service: PaymentService = Depends(get_payment_service),
+):
+    cart_svc = CartService(db)
+    cart = cart_svc.get_cart(user.tenant_id, user.id)
+    cart_store_id = cart.get("store_id") or None
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        store_id or cart_store_id,
+        allow_tenant_default=True,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg="Access denied: cannot generate QR for another store",
+    )
+
+    effective_amount = amount
+    if effective_amount is None:
+        if cart.get("items"):
+            if cart_store_id and effective_store_id and int(cart_store_id) != int(effective_store_id):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Active cart belongs to store {cart_store_id}, not store {effective_store_id}",
+                )
+            effective_amount = Decimal(str(cart.get("grand_total", "0.00")))
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide amount or add items to the billing cart to generate UPI QR",
+            )
+
+    data = service.generate_store_qr_preview(
+        store_id=effective_store_id,
+        amount=effective_amount,
+        upi_id=upi_id,
+        note=note,
+    )
+
+    if mode == "json":
+        return data
+
+    import base64
+    qr_bytes = base64.b64decode(data["qr_code_base64"])
+
+    if mode == "download":
+        return Response(
+            content=qr_bytes,
+            media_type="image/png",
+            headers={
+                "Content-Disposition": f'attachment; filename="store_{effective_store_id}_upi_qr.png"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    return Response(
+        content=qr_bytes,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'inline; filename="store_{effective_store_id}_upi_qr.png"',
+            "Cache-Control": "no-store",
+        },
     )
 
 

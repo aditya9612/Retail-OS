@@ -9,6 +9,7 @@ from sqlalchemy import func
 
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
 from app.models.store import Store
 from app.models.store_transfer import StoreTransfer
 from app.models.store_transfer_item import StoreTransferItem
@@ -303,6 +304,10 @@ class StoreTransferService:
                 prev_stock = src_inv.quantity
                 src_inv.quantity -= qty_dec
                 new_stock = src_inv.quantity
+                if src_inv.batch_id:
+                    src_batch = db.query(ProductBatch).filter(ProductBatch.id == src_inv.batch_id).first()
+                    if src_batch:
+                        src_batch.remaining_quantity = max(Decimal("0.0000"), src_batch.remaining_quantity - qty_dec)
 
             movement = StockMovement(
                 tenant_id=tenant_id,
@@ -373,6 +378,40 @@ class StoreTransferService:
                     quantity=new_stock,
                 )
                 db.add(dst_inv)
+                db.flush()
+
+            prod_obj = db.query(Product).filter(Product.id == item.product_id, Product.tenant_id == tenant_id).first()
+            if prod_obj and getattr(prod_obj, "track_batch", False) and dst_inv.batch_id is None:
+                sku_token = (getattr(prod_obj, "sku", None) or f"PRD{prod_obj.id}")[:20]
+                trf_bn = f"TRF-{transfer.id}-{sku_token}"
+                dest_batch = (
+                    db.query(ProductBatch)
+                    .filter(
+                        ProductBatch.tenant_id == tenant_id,
+                        ProductBatch.store_id == transfer.destination_store_id,
+                        ProductBatch.product_id == item.product_id,
+                        ProductBatch.batch_number == trf_bn,
+                    )
+                    .first()
+                )
+                if not dest_batch:
+                    dest_batch = ProductBatch(
+                        tenant_id=tenant_id,
+                        store_id=transfer.destination_store_id,
+                        product_id=item.product_id,
+                        batch_number=trf_bn,
+                        expiry_date=dst_inv.expiry_date or getattr(prod_obj, "expiry_date", None),
+                        unit_cost=getattr(prod_obj, "cost_price", None) or Decimal("0.00"),
+                        quantity=qty_dec,
+                        remaining_quantity=qty_dec,
+                        is_active=True,
+                    )
+                    db.add(dest_batch)
+                    db.flush()
+                else:
+                    dest_batch.quantity += qty_dec
+                    dest_batch.remaining_quantity += qty_dec
+                dst_inv.batch_id = dest_batch.id
 
             movement = StockMovement(
                 tenant_id=tenant_id,
