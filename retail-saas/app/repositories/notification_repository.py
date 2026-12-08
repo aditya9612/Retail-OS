@@ -318,23 +318,36 @@ class NotificationRepository:
         tenant_id: Optional[int],
         now: datetime,
     ) -> int:
+        active_notification_exists = (
+            self.db.query(Notification.id)
+            .filter(
+                Notification.id == NotificationRecipient.notification_id,
+                Notification.is_deleted.is_(False),
+            )
+            .exists()
+        )
         query = self.db.query(NotificationRecipient).filter(
             NotificationRecipient.recipient_type == actor_type,
             NotificationRecipient.recipient_id == actor_id,
             NotificationRecipient.is_deleted.is_(False),
+            NotificationRecipient.is_archived.is_(False),
             NotificationRecipient.is_read.is_(False),
+            active_notification_exists,
         )
         if tenant_id is None:
             query = query.filter(NotificationRecipient.tenant_id.is_(None))
         else:
             query = query.filter(NotificationRecipient.tenant_id == tenant_id)
-        return query.update(
-            {
-                NotificationRecipient.is_read: True,
-                NotificationRecipient.read_at: now,
-                NotificationRecipient.updated_at: now,
-            },
-            synchronize_session="fetch",
+        return int(
+            query.update(
+                {
+                    NotificationRecipient.is_read: True,
+                    NotificationRecipient.read_at: now,
+                    NotificationRecipient.updated_at: now,
+                },
+                synchronize_session="fetch",
+            )
+            or 0
         )
 
     # ------------------------------------------------------------------
@@ -471,7 +484,8 @@ class NotificationRepository:
 
         return paginate_query(
             query.order_by(
-                NotificationTemplate.tenant_id.desc().nullslast(),
+                case((NotificationTemplate.tenant_id.is_(None), 1), else_=0).asc(),
+                NotificationTemplate.tenant_id.desc(),
                 NotificationTemplate.event_code.asc(),
                 NotificationTemplate.id.desc(),
             ),

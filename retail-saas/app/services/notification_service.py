@@ -95,6 +95,35 @@ class NotificationService:
             raise AppException("date_from cannot be greater than date_to", status_code=422)
 
     @staticmethod
+    def _validate_scope_recipients(
+        scope: NotificationScope,
+        recipients_in: list[NotificationRecipientInput],
+    ) -> None:
+        if scope == NotificationScope.USER:
+            if not recipients_in:
+                raise AppException("recipients must include at least one user when scope is 'user'", status_code=422)
+            if any(r.recipient_type != NotificationRecipientType.USER for r in recipients_in):
+                raise AppException("All recipients must have recipient_type 'user' when scope is 'user'", status_code=422)
+        elif scope == NotificationScope.CUSTOMER:
+            if not recipients_in:
+                raise AppException(
+                    "recipients must include at least one customer when scope is 'customer'",
+                    status_code=422,
+                )
+            if any(r.recipient_type != NotificationRecipientType.CUSTOMER for r in recipients_in):
+                raise AppException(
+                    "All recipients must have recipient_type 'customer' when scope is 'customer'",
+                    status_code=422,
+                )
+
+    @staticmethod
+    def _ensure_non_null_patch_fields(data: object, field_names: tuple[str, ...]) -> None:
+        fields = getattr(data, "model_fields_set", set())
+        for field_name in field_names:
+            if field_name in fields and getattr(data, field_name) is None:
+                raise AppException(f"{field_name} cannot be null", status_code=422)
+
+    @staticmethod
     def _to_notification_response(
         notification: Notification,
         recipient_count: int = 0,
@@ -369,6 +398,8 @@ class NotificationService:
                     cross_store_msg="Access denied: cannot create notification for another store",
                 )
 
+        self._validate_scope_recipients(data.scope, data.recipients)
+
         recipient_rows = self._resolve_and_validate_recipients(
             actor=actor,
             effective_tenant_id=effective_tenant_id,
@@ -522,6 +553,10 @@ class NotificationService:
             )
 
         fields = data.model_fields_set
+        self._ensure_non_null_patch_fields(
+            data,
+            ("category", "priority", "title", "message", "status"),
+        )
         eff_scheduled = data.scheduled_at if "scheduled_at" in fields else notification.scheduled_at
         eff_expires = data.expires_at if "expires_at" in fields else notification.expires_at
         eff_status = data.status.value if ("status" in fields and data.status is not None) else notification.status
@@ -823,6 +858,17 @@ class NotificationService:
             )
 
         fields = data.model_fields_set
+        self._ensure_non_null_patch_fields(
+            data,
+            (
+                "in_app_enabled",
+                "email_enabled",
+                "sms_enabled",
+                "whatsapp_enabled",
+                "push_enabled",
+                "digest_mode",
+            ),
+        )
         eff_start = data.quiet_hours_start if "quiet_hours_start" in fields else pref.quiet_hours_start
         eff_end = data.quiet_hours_end if "quiet_hours_end" in fields else pref.quiet_hours_end
         try:

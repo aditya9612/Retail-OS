@@ -312,6 +312,16 @@ class NotificationCreate(BaseModel):
             and self.expires_at <= self.scheduled_at
         ):
             raise ValueError("expires_at must be later than scheduled_at")
+        if self.scope == NotificationScope.USER:
+            if not self.recipients:
+                raise ValueError("recipients must include at least one user when scope is 'user'")
+            if any(r.recipient_type != NotificationRecipientType.USER for r in self.recipients):
+                raise ValueError("All recipients must have recipient_type 'user' when scope is 'user'")
+        elif self.scope == NotificationScope.CUSTOMER:
+            if not self.recipients:
+                raise ValueError("recipients must include at least one customer when scope is 'customer'")
+            if any(r.recipient_type != NotificationRecipientType.CUSTOMER for r in self.recipients):
+                raise ValueError("All recipients must have recipient_type 'customer' when scope is 'customer'")
         return self
 
 
@@ -358,6 +368,9 @@ class NotificationUpdate(BaseModel):
     def validate_partial_fields(self) -> "NotificationUpdate":
         if not self.model_fields_set:
             raise ValueError("At least one updatable field must be provided")
+        for field_name in ("category", "priority", "title", "message", "status"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null")
         if (self.entity_type is None) != (self.entity_id is None):
             if "entity_type" in self.model_fields_set or "entity_id" in self.model_fields_set:
                 raise ValueError("entity_type and entity_id must be provided together")
@@ -564,6 +577,16 @@ class NotificationPreferenceUpdate(BaseModel):
     def validate_patch(self) -> "NotificationPreferenceUpdate":
         if not self.model_fields_set:
             raise ValueError("At least one preference field must be provided")
+        for field_name in (
+            "in_app_enabled",
+            "email_enabled",
+            "sms_enabled",
+            "whatsapp_enabled",
+            "push_enabled",
+            "digest_mode",
+        ):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null")
         return self
 
 
