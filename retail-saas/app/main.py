@@ -50,6 +50,7 @@ from app.api.v1.pos.router import router as pos_router
 from app.api.v1.variants.router import router as variants_router
 from app.api.v1.customer_support.router import router as customer_support_router
 from app.api.v1.storefront.router import router as storefront_router
+from app.api.v1.notifications.router import router as notifications_router
 
 from app.core.config import get_settings
 from app.core.database import init_db, SessionLocal
@@ -281,6 +282,14 @@ openapi_tags = [
     {
         "name": "SaaS Usage",
         "description": "Tenant plan quotas, resource usage limits, and metering.",
+    },
+    {
+        "name": "Notifications",
+        "description": "Unified notifications management, user/customer/SuperAdmin inbox, preferences, and delivery logs.",
+    },
+    {
+        "name": "Notification Templates",
+        "description": "Multi-locale notification message templates for tenant and platform defaults.",
     },
 ]
 
@@ -544,6 +553,9 @@ app.include_router(variants_router, prefix=API_PREFIX)
 # Customer Support & Returns AI Chatbot APIs
 app.include_router(customer_support_router, prefix=API_PREFIX)
 app.include_router(storefront_router, prefix=API_PREFIX)
+
+# Notifications Module APIs
+app.include_router(notifications_router, prefix=API_PREFIX)
 
 
 # =========================

@@ -62,6 +62,13 @@ from app.models.whatsapp import (
     WhatsAppLog,
     KhataFollowup,
 )
+from app.models.notification import (
+    Notification,
+    NotificationRecipient,
+    NotificationPreference,
+    NotificationTemplate,
+    NotificationDeliveryLog,
+)
 
 
 __all__ = [
@@ -130,4 +137,9 @@ __all__ = [
     "WhatsAppSetting",
     "WhatsAppLog",
     "KhataFollowup",
+    "Notification",
+    "NotificationRecipient",
+    "NotificationPreference",
+    "NotificationTemplate",
+    "NotificationDeliveryLog",
 ]
