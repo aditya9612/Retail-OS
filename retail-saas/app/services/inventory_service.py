@@ -1568,28 +1568,62 @@ class InventoryService:
         tenant_id: int,
         store_id: Optional[int] = None,
     ):
+        from sqlalchemy import or_
+
         if store_id is not None:
             self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
+
+        today = date.today()
+        active_non_expired_product_filter = (
+            (Product.tenant_id == tenant_id)
+            & Product.is_active.is_(True)
+            & or_(Product.expiry_date.is_(None), Product.expiry_date >= today)
+        )
 
         inv_query = (
             self.db.query(Inventory)
             .join(Product, Inventory.product_id == Product.id)
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+            )
         )
         if store_id is not None:
             inv_query = inv_query.filter(Inventory.store_id == store_id)
 
         inventories = inv_query.all()
 
-        prod_query = self.db.query(func.count(distinct(Inventory.product_id))).filter(Inventory.tenant_id == tenant_id)
+        prod_query = (
+            self.db.query(func.count(distinct(Inventory.product_id)))
+            .join(Product, Inventory.product_id == Product.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                active_non_expired_product_filter,
+            )
+        )
         if store_id is not None:
             prod_query = prod_query.filter(Inventory.store_id == store_id)
-        total_products = prod_query.scalar() or 0
+        total_products = int(prod_query.scalar() or 0)
 
-        stock_query = self.db.query(func.coalesce(func.sum(Inventory.quantity), 0)).filter(Inventory.tenant_id == tenant_id)
+        total_catalog_products = int(
+            self.db.query(func.count(Product.id))
+            .filter(active_non_expired_product_filter)
+            .scalar()
+            or 0
+        )
+
+        stock_query = (
+            self.db.query(func.coalesce(func.sum(Inventory.quantity), 0))
+            .join(Product, Inventory.product_id == Product.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                active_non_expired_product_filter,
+            )
+        )
         if store_id is not None:
             stock_query = stock_query.filter(Inventory.store_id == store_id)
-        total_stock = stock_query.scalar() or 0
+        total_stock = int(stock_query.scalar() or 0)
 
         low_stock_threshold_expr = func.coalesce(
             func.nullif(Inventory.min_stock_level, 0),
@@ -1602,18 +1636,39 @@ class InventoryService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                active_non_expired_product_filter,
                 Inventory.quantity <= low_stock_threshold_expr,
             )
         )
         if store_id is not None:
             low_stock_query = low_stock_query.filter(Inventory.store_id == store_id)
-        low_stock = low_stock_query.scalar() or 0
+        low_stock = int(low_stock_query.scalar() or 0)
 
         inventory_value = Decimal("0.00")
-        today = date.today()
-        expired_products = 0
+        expired_product_ids: set[int] = set()
 
         for inv in inventories:
+            prod_exp = getattr(inv.product, "expiry_date", None)
+            if isinstance(prod_exp, str):
+                try:
+                    prod_exp = date.fromisoformat(prod_exp)
+                except (ValueError, TypeError):
+                    prod_exp = None
+
+            exp_date = inv.expiry_date
+            if isinstance(exp_date, str):
+                try:
+                    exp_date = date.fromisoformat(exp_date)
+                except (ValueError, TypeError):
+                    exp_date = None
+
+            is_expired = (exp_date is not None and exp_date < today) or (
+                prod_exp is not None and prod_exp < today
+            )
+            if is_expired:
+                expired_product_ids.add(inv.product_id)
+                continue
+
             unit_val = (
                 inv.product.cost_price
                 if inv.product.cost_price > Decimal("0.00")
@@ -1624,14 +1679,8 @@ class InventoryService:
                 )
             )
             inventory_value += inv.quantity * unit_val
-            exp_date = inv.expiry_date
-            if isinstance(exp_date, str):
-                try:
-                    exp_date = date.fromisoformat(exp_date)
-                except (ValueError, TypeError):
-                    exp_date = None
-            if exp_date is not None and exp_date < today:
-                expired_products += 1
+
+        expired_products = len(expired_product_ids)
 
         transfer_query = (
             self.db.query(func.count(StoreTransfer.id))
@@ -1660,6 +1709,7 @@ class InventoryService:
 
         return {
             "total_products": total_products,
+            "total_catalog_products": total_catalog_products,
             "total_stock": total_stock,
             "total_stock_value": inventory_value,
             "low_stock_items": low_stock,

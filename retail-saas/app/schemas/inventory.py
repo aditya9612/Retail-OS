@@ -401,6 +401,7 @@ class InventoryAdjustmentRequest(BaseModel):
 
 class InventoryDashboardResponse(BaseModel):
     total_products: int
+    total_catalog_products: int = 0
     total_stock: int
     total_stock_value: Decimal
     low_stock_items: int
