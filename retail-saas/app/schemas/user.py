@@ -318,12 +318,6 @@ class UserUpdate(BaseModel):
         examples=[2],
     )
 
-    is_active: Optional[bool] = Field(
-        default=None,
-        description="Account active status",
-        examples=[True],
-    )
-
     password: Optional[str] = Field(
         default=None,
         min_length=8,
@@ -577,6 +571,13 @@ class MyProfileUpdate(BaseModel):
             raise ValueError("Phone cannot be null")
 
         return self
+
+
+class UserStatusUpdate(BaseModel):
+    is_active: bool = Field(
+        description="Set true to activate the account or false to deactivate it",
+        examples=[True],
+    )
 
 
 class RoleResponse(BaseModel):
