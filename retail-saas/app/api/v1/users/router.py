@@ -18,13 +18,12 @@ from app.core.security import (
     resolve_effective_store_id,
 )
 from app.models.user import User
-from app.schemas.common import BasicStatusCounts, ListWithCountsResponse
+from app.schemas.common import ActiveStatusUpdate, BasicStatusCounts, ListWithCountsResponse
 from app.schemas.user import (
     MyProfileUpdate,
     RoleResponse,
     UserCreate,
     UserResponse,
-    UserStatusUpdate,
     UserUpdate,
     AssignStoreRequest,
     AssignStoreResponse,
@@ -508,7 +507,7 @@ def update_user(
 )
 def update_user_status(
     user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
-    data: UserStatusUpdate,
+    data: ActiveStatusUpdate,
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):

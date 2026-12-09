@@ -13,6 +13,15 @@ class BasicStatusCounts(BaseModel):
     inactive: int = 0
 
 
+class ActiveStatusUpdate(BaseModel):
+    is_active: bool = Field(
+        description="Set true to activate the resource or false to deactivate it",
+        examples=[True],
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class TotalCountOnly(BaseModel):
     """Summary count when items only have a total count."""
 

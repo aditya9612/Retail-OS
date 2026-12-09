@@ -573,13 +573,6 @@ class MyProfileUpdate(BaseModel):
         return self
 
 
-class UserStatusUpdate(BaseModel):
-    is_active: bool = Field(
-        description="Set true to activate the account or false to deactivate it",
-        examples=[True],
-    )
-
-
 class RoleResponse(BaseModel):
     id: int = Field(..., description="Role ID", examples=[1])
     name: str = Field(..., description="Role name", examples=["cashier"])

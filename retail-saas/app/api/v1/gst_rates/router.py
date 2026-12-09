@@ -159,14 +159,13 @@ def get_gst_rate(
     return GstService(db).get_rate(user.tenant_id, rate_id, supply_type=supply_type)
 
 
-@router.put(
+@router.patch(
     "/{rate_id}",
     response_model=GstRateResponse,
     dependencies=[Depends(require_operational_write)],
     summary="Update GST Rate",
-    description="Updates existing GST rate, HSN code, description, or active status.",
+    description="Updates supplied GST rate fields, HSN code, description, or active status.",
 )
-@router.patch("/{rate_id}", response_model=GstRateResponse)
 def update_gst_rate(
     rate_id: int,
     payload: GstRateUpdate,

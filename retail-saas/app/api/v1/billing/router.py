@@ -747,7 +747,7 @@ def cart_apply_discount(
 )
 def billing_preview(
     payload: InvoicePreviewRequest,
-    user: User = Depends(require_permission("billing:create")),
+    user: User = Depends(require_permission("billing:create", "invoices:create")),
     db: Session = Depends(get_db),
 ):
     """Previews invoice totals, product metadata, GST split, and live store stock before POS checkout."""

@@ -34,7 +34,7 @@ from app.core.security import (
 from app.core.tenant import get_request_store_id_ctx
 from app.models.product import ProductImage
 from app.models.user import User
-from app.schemas.common import ListWithCountsResponse, TotalCountOnly
+from app.schemas.common import ActiveStatusUpdate, ListWithCountsResponse, TotalCountOnly
 from app.schemas.product import (
     BarcodeBatchItem,
     BarcodeBatchPrintRequest,
@@ -1408,13 +1408,6 @@ PRODUCT_UPDATE_OPENAPI_EXTRA = {
     openapi_extra=PRODUCT_UPDATE_OPENAPI_EXTRA,
     dependencies=[Depends(require_operational_write)],
 )
-@router.patch(
-    "/{product_id}",
-    response_model=ProductResponse,
-    summary="Update Product (Deprecated)",
-    include_in_schema=False,
-    dependencies=[Depends(require_operational_write)],
-)
 async def update_product(
     product_id: int,
     request: Request,
@@ -1584,12 +1577,15 @@ async def update_product(
 
 
 @router.patch(
-    "/{product_id}/toggle-status",
+    "/{product_id}/status",
     response_model=ProductResponse,
     dependencies=[Depends(require_operational_write)],
+    summary="Update Product Status",
+    description="Activates or deactivates the product according to is_active.",
 )
-def toggle_product_status(
+def update_product_status(
     product_id: int,
+    data: ActiveStatusUpdate,
     store_id: Optional[int] = Query(
         default=None,
         gt=0,
@@ -1600,9 +1596,10 @@ def toggle_product_status(
     ),
     db: Session = Depends(get_db),
 ):
-    return ProductService(db).toggle_status(
+    return ProductService(db).set_active_status(
         user.tenant_id,
         product_id,
+        is_active=data.is_active,
         store_id=store_id,
         user=user,
     )
@@ -1874,52 +1871,6 @@ def download_product_barcode(
             "Content-Disposition": f'attachment; filename="barcode-{product.barcode}.png"'
         },
     )
-
-
-@router.get(
-    "/{product_id}/label/download",
-    summary="Download Product Label Sticker",
-    description="Directly downloads the 50x25mm thermal sticker label as a PNG image file.",
-)
-def download_product_label(
-    product_id: int,
-    store_id: Optional[int] = Query(default=None, gt=0),
-    user: User = Depends(require_permission("products:read")),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = resolve_effective_store_id(
-        db,
-        user,
-        store_id,
-        cross_store_msg="Access denied: cannot download label for another store",
-    )
-    product = ProductService(db).get_product(
-        user.tenant_id,
-        product_id,
-        store_id=effective_store_id,
-        user=user,
-    )
-    if not product.barcode:
-        product = ProductService(db).generate_barcode_for_product(
-            user.tenant_id,
-            product_id,
-            store_id=effective_store_id,
-            user=user,
-        )
-
-    sticker_bytes = ProductService(db).get_barcode_sticker_image(
-        user.tenant_id, product_id, store_id=effective_store_id, user=user
-    )
-    return Response(
-        content=sticker_bytes,
-        media_type="image/png",
-        headers={
-            "Content-Disposition": f'attachment; filename="label-sticker-{product.barcode}.png"'
-        },
-    )
-
-
-
 
 
 @router.post(

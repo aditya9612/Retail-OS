@@ -232,7 +232,6 @@ class ProductVariantUpdate(BaseModel):
         ge=0,
         le=PRICE_MAX,
     )
-    is_active: Optional[bool] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -251,7 +250,6 @@ class ProductVariantUpdate(BaseModel):
             "size",
             "color",
             "attributes",
-            "is_active",
         ):
             if field_name in value and value[field_name] is None:
                 raise ValueError(

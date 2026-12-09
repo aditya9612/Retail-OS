@@ -10,6 +10,7 @@ from app.core.security import (
     require_permission,
 )
 from app.models.user import User
+from app.schemas.common import ActiveStatusUpdate
 from app.schemas.product_variant import (
     ProductVariantDirectCreate,
     ProductVariantListResponse,
@@ -273,41 +274,22 @@ def delete_variant(
 
 
 @router.patch(
-    "/{variant_id}/activate",
+    "/{variant_id}/status",
     response_model=ProductVariantResponse,
     dependencies=[Depends(require_operational_write)],
-    summary="Activate Variant",
-    description="Marks a deactivated product variant as active.",
+    summary="Update Variant Status",
+    description="Activates or deactivates the variant according to is_active.",
 )
-def activate_variant(
-    variant_id: int = Path(..., gt=0, description="Variant ID to activate"),
+def update_variant_status(
+    data: ActiveStatusUpdate,
+    variant_id: int = Path(..., gt=0, description="Variant ID"),
     user: User = Depends(require_permission("products:update")),
     db: Session = Depends(get_db),
 ):
     return ProductVariantService(db).set_variant_active_status(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
-        is_active=True,
-        user=user,
-    )
-
-
-@router.patch(
-    "/{variant_id}/deactivate",
-    response_model=ProductVariantResponse,
-    dependencies=[Depends(require_operational_write)],
-    summary="Deactivate Variant",
-    description="Marks a product variant inactive (reversible soft-disable for POS and catalog).",
-)
-def deactivate_variant(
-    variant_id: int = Path(..., gt=0, description="Variant ID to deactivate"),
-    user: User = Depends(require_permission("products:update")),
-    db: Session = Depends(get_db),
-):
-    return ProductVariantService(db).set_variant_active_status(
-        tenant_id=user.tenant_id,
-        variant_id=variant_id,
-        is_active=False,
+        is_active=data.is_active,
         user=user,
     )
 

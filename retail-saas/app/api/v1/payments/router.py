@@ -77,22 +77,6 @@ def list_payments(
     )
 
 
-@router.get("/history", response_model=ListWithCountsResponse[PaymentResponse, PaymentCounts])
-def payment_history(
-    user: User = Depends(require_permission("payments:read")),
-    status: PaymentStatusValue | None = Query(default=None),
-    payment_method: PaymentMethodValue | None = Query(default=None),
-    store_id: int | None = Query(default=None, gt=0, description="Filter payment history by store ID"),
-    service: PaymentService = Depends(get_payment_service),
-):
-    return service.list_payments_with_counts(
-        status=status,
-        method=payment_method,
-        store_id=store_id,
-        user=user,
-    )
-
-
 @router.get(
     "/qr/preview",
     summary="Generate Store-wise Dynamic UPI QR from Cart or Payable Amount",
