@@ -19,6 +19,7 @@ from app.core.security import (
     resolve_authorized_store_id,
     resolve_effective_store_id,
 )
+from app.core.config import get_settings
 from app.models.customer import (
     Customer,
     CustomerFeedback,
@@ -47,6 +48,10 @@ from app.utils.constants import OrderStatus
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+from app.utils.public_links import create_public_document_token
+
+
+settings = get_settings()
 
 
 def fetch_customers(
@@ -1307,7 +1312,7 @@ class CustomerService:
             customer_id=data.customer_id,
             communication_type=comm_type,
             message=data.message.strip(),
-            delivery_status="SENT",
+            delivery_status="PENDING" if comm_type == "WHATSAPP" else "SENT",
             sent_at=datetime.utcnow(),
         )
 
@@ -1318,6 +1323,23 @@ class CustomerService:
         except IntegrityError:
             self.db.rollback()
             raise
+
+        if comm_type == "WHATSAPP":
+            try:
+                from app.tasks.whatsapp_tasks import send_whatsapp_message_task
+                send_whatsapp_message_task.delay(
+                    phone=customer.phone,
+                    message=data.message.strip(),
+                    tenant_id=tenant_id,
+                    communication_id=communication.id,
+                )
+            except Exception as exc:
+                communication.delivery_status = "FAILED"
+                self.db.commit()
+                raise AppException(
+                    f"Could not queue WhatsApp communication: {exc}",
+                    status_code=503,
+                )
 
         return communication
 
@@ -1608,10 +1630,13 @@ class CustomerService:
 
         for customer_id in data.customer_ids:
             customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
-            if comm_type == "SMS" and customer.sms_opt_in is False:
+            if comm_type == "SMS" and getattr(customer, "sms_opt_in", True) is False:
                 failed_count += 1
                 continue
-            if comm_type == "WHATSAPP" and customer.whatsapp_opt_in is False:
+            if comm_type == "WHATSAPP" and getattr(customer, "whatsapp_opt_in", True) is False:
+                failed_count += 1
+                continue
+            if comm_type == "WHATSAPP" and not customer.phone:
                 failed_count += 1
                 continue
 
@@ -1619,10 +1644,26 @@ class CustomerService:
                 customer_id=customer_id,
                 communication_type=comm_type,
                 message=data.message.strip(),
-                delivery_status="SENT",
+                delivery_status="PENDING" if comm_type == "WHATSAPP" else "SENT",
             )
             self.db.add(communication)
-            sent_count += 1
+            self.db.flush()
+
+            if comm_type == "WHATSAPP":
+                try:
+                    from app.tasks.whatsapp_tasks import send_whatsapp_message_task
+                    send_whatsapp_message_task.delay(
+                        phone=customer.phone,
+                        message=data.message.strip(),
+                        tenant_id=tenant_id,
+                        communication_id=communication.id,
+                    )
+                    sent_count += 1
+                except Exception:
+                    communication.delivery_status = "FAILED"
+                    failed_count += 1
+            else:
+                sent_count += 1
 
         self.db.commit()
 
@@ -2458,19 +2499,49 @@ class CustomerService:
         message_body = (
             f"Dear {customer.name}, your account khata statement has been generated. "
             f"Current Outstanding Dues: Rs. {customer.outstanding_balance:,.2f}. "
-            f"Official Ledger PDF has been sent to your {comm_type}."
+            f"Your ledger statement is queued for delivery via {comm_type}."
         )
 
         communication = CustomerCommunication(
             customer_id=customer.id,
             communication_type=comm_type,
             message=message_body,
-            delivery_status="SENT",
+            delivery_status="PENDING" if comm_type == "WHATSAPP" else "SENT",
             sent_at=datetime.utcnow(),
         )
         self.db.add(communication)
         self.db.commit()
         self.db.refresh(communication)
+
+        if comm_type == "WHATSAPP":
+            try:
+                from app.tasks.whatsapp_tasks import send_whatsapp_message_task
+                ledger_token = create_public_document_token(
+                    "customer-ledger",
+                    customer.id,
+                    tenant_id,
+                )
+                ledger_url = (
+                    f"{settings.APP_BASE_URL.rstrip('/')}"
+                    f"/api/v1/customers/{customer.id}/public-ledger-pdf"
+                    f"?token={ledger_token}"
+                )
+                send_whatsapp_message_task.delay(
+                    phone=customer.phone,
+                    message=message_body,
+                    tenant_id=tenant_id,
+                    store_id=store_id,
+                    communication_id=communication.id,
+                    document_url=ledger_url,
+                    document_filename=f"Customer_{customer.id}_Ledger.pdf",
+                )
+            except Exception as exc:
+                communication.delivery_status = "FAILED"
+                self.db.commit()
+                raise AppException(
+                    f"Could not queue WhatsApp ledger statement: {exc}",
+                    status_code=503,
+                )
 
         return {
             "success": True,

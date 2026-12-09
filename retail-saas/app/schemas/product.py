@@ -1099,7 +1099,6 @@ class ProductUpdate(BaseModel):
     min_stock_alert: Optional[int] = Field(default=None, ge=0, le=999999, description="Minimum stock threshold for low stock alert")
     stock_status: Optional[str] = None
     unit: Optional[str] = None
-    is_active: Optional[bool] = None
 
     price: Optional[Decimal] = Field(
         default=None,
@@ -1163,6 +1162,11 @@ class ProductUpdate(BaseModel):
         data: Any,
     ) -> Any:
         if isinstance(data, dict):
+            if "is_active" in data:
+                raise ValueError(
+                    "Use the product status endpoint to change is_active"
+                )
+
             if (
                 data.get("selling_price") is None
                 and data.get("price") is not None

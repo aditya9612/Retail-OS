@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal
 from typing import Literal, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -70,22 +70,6 @@ def list_payments(
 ):
     return service.list_payments_with_counts(
         order_id=order_id,
-        status=status,
-        method=payment_method,
-        store_id=store_id,
-        user=user,
-    )
-
-
-@router.get("/history", response_model=ListWithCountsResponse[PaymentResponse, PaymentCounts])
-def payment_history(
-    user: User = Depends(require_permission("payments:read")),
-    status: PaymentStatusValue | None = Query(default=None),
-    payment_method: PaymentMethodValue | None = Query(default=None),
-    store_id: int | None = Query(default=None, gt=0, description="Filter payment history by store ID"),
-    service: PaymentService = Depends(get_payment_service),
-):
-    return service.list_payments_with_counts(
         status=status,
         method=payment_method,
         store_id=store_id,
@@ -249,12 +233,24 @@ def _require_tenant_wide_payment_admin(service: PaymentService, user: User) -> N
 
 
 @router.post("/webhook")
-def process_webhook(
+async def process_webhook(
+    request: Request,
     data: PaymentWebhookRequest,
     user: User = Depends(require_permission("payments:create")),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.webhook_handler(data, user=user)
+    raw_body = await request.body()
+    signature = (
+        request.headers.get("x-razorpay-signature")
+        or request.headers.get("x-webhook-signature")
+        or request.headers.get("x-hub-signature-256")
+    )
+    return service.webhook_handler(
+        data,
+        raw_body=raw_body,
+        signature=signature,
+        user=user,
+    )
 
 
 @router.post("/webhooks", response_model=PaymentWebhookLogResponse, status_code=status.HTTP_201_CREATED)

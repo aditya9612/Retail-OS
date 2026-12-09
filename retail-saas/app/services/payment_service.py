@@ -4,6 +4,8 @@ import base64
 import io
 import json
 import re
+import hashlib
+import hmac
 from urllib.parse import urlencode
 
 import qrcode
@@ -15,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
+from app.core.logger import logger
 from app.models.order import Order
 from app.models.store import Store
 from app.models.payment import (
@@ -1185,6 +1188,8 @@ class PaymentService:
     def webhook_handler(
         self,
         data: PaymentWebhookRequest,
+        raw_body: bytes | None = None,
+        signature: str | None = None,
         user=None,
     ):
         payment = get_payment_by_transaction_id(
@@ -1199,6 +1204,44 @@ class PaymentService:
                 detail="Payment transaction not found",
             )
         self._enforce_payment_store(user, payment, not_found_msg="Payment transaction not found")
+
+        gateway = None
+        if payment.gateway_id:
+            gateway = (
+                self.db.query(PaymentGateway)
+                .filter(
+                    PaymentGateway.id == payment.gateway_id,
+                    PaymentGateway.tenant_id == self.tenant_id,
+                )
+                .first()
+            )
+        if gateway is None:
+            gateway = (
+                self.db.query(PaymentGateway)
+                .filter(
+                    PaymentGateway.tenant_id == self.tenant_id,
+                    PaymentGateway.is_active.is_(True),
+                )
+                .first()
+            )
+
+        webhook_secret = (gateway.webhook_secret if gateway else None) or None
+        if webhook_secret:
+            if not raw_body or not signature:
+                raise HTTPException(status_code=401, detail="Payment webhook signature required")
+            supplied = signature.removeprefix("sha256=").strip()
+            expected = hmac.new(
+                webhook_secret.encode("utf-8"),
+                raw_body,
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(supplied, expected):
+                raise HTTPException(status_code=401, detail="Invalid payment webhook signature")
+        elif settings.APP_ENV == "production":
+            raise HTTPException(
+                status_code=503,
+                detail="Payment gateway webhook secret is not configured",
+            )
 
         existing = (
             self.db.query(PaymentWebhookLog)
@@ -1247,6 +1290,28 @@ class PaymentService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Webhook could not be processed",
             )
+
+        if normalized_status == "completed":
+            try:
+                order = payment.order
+                customer = getattr(order, "customer", None) if order else None
+                if customer and customer.phone and getattr(customer, "whatsapp_opt_in", True):
+                    from app.tasks.whatsapp_tasks import send_whatsapp_message_task
+                    send_whatsapp_message_task.delay(
+                        phone=customer.phone,
+                        message=(
+                            f"Payment received for order #{order.order_number}. "
+                            f"Amount: Rs. {payment.amount:,.2f}. Thank you."
+                        ),
+                        tenant_id=self.tenant_id,
+                        store_id=order.store_id,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Could not queue WhatsApp payment confirmation for payment %s: %s",
+                    payment.id,
+                    exc,
+                )
 
         return {
             "message": "Webhook processed successfully",

@@ -857,24 +857,6 @@ class ProductService:
                     "expiry_date cannot be in the past"
                 )
 
-        if (
-            "is_active" in update_data
-            and not product.is_active
-            and update_data["is_active"] is True
-        ):
-            if effective_expiry_date and effective_expiry_date < date.today():
-                raise ConflictException("Cannot activate an expired product")
-            entitlement_svc = SaaSEntitlementService(
-                self.db
-            )
-
-            entitlement_svc.require_limit(
-                tenant_id=tenant_id,
-                dimension=EntitlementDimension.PRODUCTS,
-                requested_amount=1,
-                lock_tenant=True,
-            )
-
         for key, value in update_data.items():
             setattr(
                 product,
@@ -891,10 +873,11 @@ class ProductService:
             eff_store_id = resolve_effective_store_id(self.db, user, None)
         return self._enrich_product_metadata(refreshed, tenant_id, store_id=eff_store_id)
 
-    def toggle_status(
+    def set_active_status(
         self,
         tenant_id: int,
         product_id: int,
+        is_active: bool,
         store_id: Optional[int] = None,
         user: Optional[Any] = None,
     ) -> Product:
@@ -905,8 +888,7 @@ class ProductService:
             user=user,
         )
 
-        # Quota check only when toggling inactive -> active
-        if not product.is_active:
+        if product.is_active != is_active and is_active:
             from datetime import date
             if product.expiry_date and product.expiry_date < date.today():
                 raise ConflictException("Cannot activate an expired product")
@@ -918,7 +900,7 @@ class ProductService:
                 lock_tenant=True,
             )
 
-        product.is_active = not product.is_active
+        product.is_active = is_active
 
         updated = self.repo.update(product)
         refreshed = self.repo.get_by_id(product.id, tenant_id) or updated

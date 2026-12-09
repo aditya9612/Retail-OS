@@ -17,8 +17,6 @@ from app.schemas.billing import (
     InvoiceCounts,
     InvoiceCreate,
     InvoicePdfStatusResponse,
-    InvoicePreviewRequest,
-    InvoicePreviewResponse,
     InvoiceReprintRequest,
     InvoiceThermalMode,
     InvoiceThermalResponse,
@@ -27,6 +25,8 @@ from app.schemas.billing import (
 from app.schemas.order import InvoiceResponse
 from app.services.billing_service import BillingService
 from app.tasks.invoice_tasks import generate_invoice_pdf_task
+from app.models.invoice import Invoice
+from app.utils.public_links import verify_public_invoice_token
 
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
@@ -47,20 +47,6 @@ def create_invoice(
     )
 
     return BillingService(db).create_invoice_from_cart(
-        user.tenant_id,
-        user.id,
-        payload,
-        user=user,
-    )
-
-
-@router.post("/preview", response_model=InvoicePreviewResponse)
-def preview_invoice(
-    payload: InvoicePreviewRequest,
-    user: User = Depends(require_permission("invoices:create")),
-    db: Session = Depends(get_db),
-):
-    return BillingService(db).preview_invoice(
         user.tenant_id,
         user.id,
         payload,
@@ -254,6 +240,35 @@ def invoice_pdf(
         pdf_content=pdf_bytes,
         filename_base=f"{filename_prefix}{invoice.invoice_number}",
         mode=mode,
+    )
+
+
+@router.get(
+    "/{invoice_id}/public-pdf",
+    summary="Signed Public Invoice PDF",
+    include_in_schema=False,
+)
+def public_invoice_pdf(
+    invoice_id: int,
+    token: str = Query(..., min_length=20),
+    document_type: Literal["invoice", "bill"] = Query(default="invoice"),
+    db: Session = Depends(get_db),
+):
+    invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
+    if not invoice:
+        raise NotFoundException("Invoice not found")
+    if not verify_public_invoice_token(token, invoice.id, invoice.tenant_id):
+        raise HTTPException(status_code=403, detail="Invalid or expired invoice link")
+
+    pdf_bytes = BillingService(db).generate_pdf(
+        invoice.tenant_id,
+        invoice.id,
+        document_type=document_type,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename={invoice.invoice_number}.pdf"},
     )
 
 
@@ -470,31 +485,3 @@ def void_invoice(
         reason=payload.reason,
         user=user,
     )
-
-
-
-@router.post(
-    "/{invoice_id}/whatsapp",
-    summary="Send Invoice PDF Receipt via WhatsApp",
-    description="Queues a background job to send this tax invoice PDF to the customer's WhatsApp number via Meta Cloud API.",
-)
-def send_invoice_whatsapp(
-    invoice_id: int,
-    user: User = Depends(require_permission("invoices:read")),
-    db: Session = Depends(get_db),
-):
-    invoice = BillingService(db).get_invoice(
-        user.tenant_id,
-        invoice_id,
-        user=user,
-    )
-    from app.tasks.whatsapp_tasks import send_whatsapp_invoice_task
-    task = send_whatsapp_invoice_task.delay(
-        tenant_id=user.tenant_id,
-        invoice_id=invoice.id,
-    )
-    return {
-        "message": f"Invoice {invoice.invoice_number} WhatsApp dispatch queued",
-        "task_id": task.id,
-        "invoice_id": invoice.id,
-    }

@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_BUSINESS_ACCOUNT_ID: str = ""
     WHATSAPP_WEBHOOK_VERIFY_TOKEN: str = "retail_os_webhook_verify_token"
+    WHATSAPP_APP_SECRET: str = ""
     APP_BASE_URL: str = "https://testing.myretailos.com"
 
     # Gemini GenAI configuration

@@ -228,11 +228,6 @@ def slow_moving_stock(
     summary="Retail-OS AI Chat Assistant",
     description="Answers natural language business questions about sales, revenue, low stock, and customer stats.",
 )
-@router.post(
-    "/chat-query",
-    response_model=AIChatQueryResponse,
-    include_in_schema=False,
-)
 def chat_query(
     payload: AIChatQueryRequest,
     user: User = Depends(require_permission("ai:read")),
@@ -260,11 +255,6 @@ def chat_query(
         "[http://127.0.0.1:8000/voice-assistant](/voice-assistant) or `/api/v1/ai/voice-assistant`."
     ),
 )
-@router.post(
-    "/voice-query",
-    response_model=AIVoiceQueryResponse,
-    include_in_schema=False,
-)
 def voice_query(
     payload: AIVoiceQueryRequest,
     user: User = Depends(require_permission("ai:read")),
@@ -289,11 +279,6 @@ def voice_query(
 
 @router.get(
     "/voice-assistant",
-    response_class=HTMLResponse,
-    include_in_schema=False,
-)
-@router.get(
-    "/voice",
     response_class=HTMLResponse,
     include_in_schema=False,
 )

@@ -645,6 +645,12 @@ async def whatsapp_webhook(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    raw_body = await request.body()
+    signature_header = request.headers.get("x-hub-signature-256")
+    signature_service = WhatsAppService()
+    if not signature_service.verify_webhook_signature(raw_body, signature_header):
+        raise HTTPException(status_code=403, detail="Invalid WhatsApp webhook signature")
+
     try:
         payload = await request.json()
     except Exception:

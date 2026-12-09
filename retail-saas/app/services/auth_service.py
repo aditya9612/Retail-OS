@@ -955,13 +955,15 @@ class AuthService:
     def reset_password(
         self,
         data: ResetPasswordRequest,
+        *,
+        reset_token: str,
     ) -> str:
 
         _validate_password(
             data.new_password
         )
 
-        token = data.token.strip()
+        token = reset_token.strip()
 
         token_hash = hashlib.sha256(
             token.encode("utf-8")

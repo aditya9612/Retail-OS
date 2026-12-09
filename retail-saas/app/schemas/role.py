@@ -338,7 +338,7 @@ class RoleUpdate(BaseModel):
     permissions: Optional[list[str]] = Field(
         default=None,
         max_length=200,
-        description="Updated list of permission strings (must be valid system permissions)",
+        description="Replacement list of permission strings (must be valid system permissions)",
         examples=[["products:read", "inventory:read", "inventory:write", "batches:read"]],
     )
 

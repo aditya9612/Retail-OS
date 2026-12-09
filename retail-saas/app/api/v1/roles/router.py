@@ -16,7 +16,6 @@ from app.schemas.role import (
     RoleMatrixResponse,
     RoleReassignUsersRequest,
     RoleReassignUsersResponse,
-    RolePermissionsModifyRequest,
     RoleUpdate,
     RoleUsersResponse,
 )
@@ -204,12 +203,7 @@ def reset_role_to_default(
     "/{role_id}",
     response_model=RoleDetailResponse,
     summary="Update Role",
-    description="Store Owner updates the name or permissions of an existing role.",
-)
-@router.put(
-    "/{role_id}",
-    response_model=RoleDetailResponse,
-    include_in_schema=False,
+    description="Updates role details; permissions, when provided, replace the role's full permission list.",
 )
 def update_role(
     role_id: Annotated[str, Depends(resolve_role_param)],
@@ -221,50 +215,6 @@ def update_role(
         raise ForbiddenException("Only Store Owner or Tenant Administrator can update roles")
 
     return RoleService(db).update_role(
-        tenant_id=current_user.tenant_id,
-        role_id=role_id,
-        data=data,
-    )
-
-
-@router.post(
-    "/{role_id}/permissions/add",
-    response_model=RoleDetailResponse,
-    summary="Add Permissions to Role",
-    description="Adds one or more permissions to an existing system or custom role and updates access for assigned users.",
-)
-def add_role_permissions(
-    role_id: Annotated[str, Depends(resolve_role_param)],
-    data: RolePermissionsModifyRequest,
-    current_user: User = Depends(require_permission("users:update")),
-    db: Session = Depends(get_db),
-):
-    if not is_tenant_wide_authorized(current_user, db):
-        raise ForbiddenException("Only Store Owner or Tenant Administrator can modify role permissions")
-
-    return RoleService(db).add_permissions(
-        tenant_id=current_user.tenant_id,
-        role_id=role_id,
-        data=data,
-    )
-
-
-@router.post(
-    "/{role_id}/permissions/remove",
-    response_model=RoleDetailResponse,
-    summary="Remove Permissions from Role",
-    description="Removes one or more permissions from an existing role and revokes them immediately for assigned users.",
-)
-def remove_role_permissions(
-    role_id: Annotated[str, Depends(resolve_role_param)],
-    data: RolePermissionsModifyRequest,
-    current_user: User = Depends(require_permission("users:update")),
-    db: Session = Depends(get_db),
-):
-    if not is_tenant_wide_authorized(current_user, db):
-        raise ForbiddenException("Only Store Owner or Tenant Administrator can modify role permissions")
-
-    return RoleService(db).remove_permissions(
         tenant_id=current_user.tenant_id,
         role_id=role_id,
         data=data,
