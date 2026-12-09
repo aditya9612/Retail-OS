@@ -44,6 +44,17 @@ def dashboard(
         description="KPI period: this_month, last_month, or this_year",
         pattern="^(this_month|last_month|this_year)$",
     ),
+    overview_period: str = Query(
+        default="this_year",
+        description="Sales overview chart period: this_month, last_month, or this_year",
+        pattern="^(this_month|last_month|this_year)$",
+    ),
+    top_products_limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Number of top products to return",
+    ),
     store_id: Optional[int] = Query(
         default=None,
         gt=0,
@@ -62,6 +73,8 @@ def dashboard(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
         period=period,
+        overview_period=overview_period,
+        top_products_limit=top_products_limit,
     )
 
 
@@ -69,6 +82,7 @@ def dashboard(
     "/overview",
     response_model=DashboardOverviewResponse,
     summary="Get dashboard sales overview",
+    include_in_schema=False,
 )
 def dashboard_overview(
     period: str = Query(
@@ -101,6 +115,7 @@ def dashboard_overview(
     "/revenue-vs-cost",
     response_model=RevenueVsCostResponse,
     summary="Get revenue, cost, gross profit, and gross margin",
+    include_in_schema=False,
 )
 def revenue_vs_cost(
     period: str = Query(
@@ -133,6 +148,7 @@ def revenue_vs_cost(
     "/top-products",
     response_model=TopProductsResponse,
     summary="Get top selling products",
+    include_in_schema=False,
 )
 def top_products(
     limit: int = Query(
@@ -172,6 +188,7 @@ def top_products(
     "/recent-transactions",
     response_model=RecentTransactionsResponse,
     summary="Get latest orders and payment statuses",
+    include_in_schema=False,
 )
 def recent_transactions(
     limit: int = Query(

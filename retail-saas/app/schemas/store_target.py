@@ -48,6 +48,8 @@ class TargetType(str, Enum):
     SALES = "Sales"
     REVENUE = "Revenue"
     PROFIT = "Profit"
+    COST = "Cost"
+    COGS = "COGS"
     CUSTOMER_ACQUISITION = "Customer Acquisition"
     NEW_CUSTOMERS = "New Customers"
     ORDERS = "Orders"

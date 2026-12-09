@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class StoreSummaryItem(BaseModel):
@@ -10,6 +10,7 @@ class StoreSummaryItem(BaseModel):
     store_name: str
     today_sales: float
     monthly_sales: float
+    period_sales: float = 0.0
     orders_count: int
     low_stock_count: int
     is_active: bool = True
@@ -30,8 +31,44 @@ class RecentTransaction(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class PaymentSummary(BaseModel):
+    collected_amount: float = 0.0
+    pending_amount: float = 0.0
+    cash: float = 0.0
+    upi: float = 0.0
+    card: float = 0.0
+    other: float = 0.0
+
+
+class PendingAlerts(BaseModel):
+    unpaid_orders: int = 0
+    pending_returns: int = 0
+    pending_purchase_orders: int = 0
+
+
+class MonthlySales(BaseModel):
+    month: str
+    sales: float
+    target: float = 0.0
+
+
+class MonthlyRevCost(BaseModel):
+    month: str
+    revenue: float = 0.0
+    cost: float = 0.0
+    gross_profit: float = 0.0
+
+
+class TopProduct(BaseModel):
+    product_id: Optional[int] = None
+    product_name: Optional[str] = "Unknown Product"
+    quantity_sold: int
+    revenue: float
+
+
 class DashboardResponse(BaseModel):
     mode: str = "all_stores"
+    period: str = "this_month"
     store_id: Optional[int] = None
     store_name: Optional[str] = None
     today_sales: float
@@ -42,6 +79,9 @@ class DashboardResponse(BaseModel):
     stores_summary: Optional[List[StoreSummaryItem]] = None
 
     total_sales: float = 0.0
+    net_revenue: float = 0.0
+    tax_amount: float = 0.0
+    refund_amount: float = 0.0
     sales_target: float = 0.0
     sales_achievement_percentage: float = 0.0
 
@@ -58,13 +98,29 @@ class DashboardResponse(BaseModel):
 
     recent_transactions: List[RecentTransaction] = []
 
+    orders_count: int = 0
+    average_order_value: float = 0.0
+    sales_growth_percentage: float = 0.0
+
+    operating_expenses: float = 0.0
+    net_profit: float = 0.0
+
+    pos_sales: float = 0.0
+    online_sales: float = 0.0
+    exchange_sales: float = 0.0
+
+    out_of_stock_products: int = 0
+    near_expiry_products: int = 0
+    total_inventory_value: float = 0.0
+
+    payment_summary: PaymentSummary = Field(default_factory=PaymentSummary)
+    pending_alerts: PendingAlerts = Field(default_factory=PendingAlerts)
+
+    sales_overview: List[MonthlySales] = Field(default_factory=list)
+    revenue_vs_cost_monthly: List[MonthlyRevCost] = Field(default_factory=list)
+    top_products: List[TopProduct] = Field(default_factory=list)
+
     model_config = ConfigDict(from_attributes=True)
-
-
-class MonthlySales(BaseModel):
-    month: str
-    sales: float
-    target: float = 0.0
 
 
 class DashboardOverviewResponse(BaseModel):
@@ -75,17 +131,13 @@ class DashboardOverviewResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class MonthlyRevCost(BaseModel):
-    month: str
-    revenue: float = 0.0
-    cost: float = 0.0
-    gross_profit: float = 0.0
-
-
 class RevenueVsCostResponse(BaseModel):
     store_id: Optional[int] = None
     period: str
     revenue: float
+    net_revenue: float = 0.0
+    tax_amount: float = 0.0
+    refund_amount: float = 0.0
     cost: float
     gross_profit: float = 0.0
     gross_margin_percentage: float = 0.0
@@ -94,14 +146,9 @@ class RevenueVsCostResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class TopProduct(BaseModel):
-    product_name: Optional[str] = "Unknown Product"
-    quantity_sold: int
-    revenue: float
-
-
 class TopProductsResponse(BaseModel):
     store_id: Optional[int] = None
+    period: Optional[str] = None
     top_products: List[TopProduct]
 
 

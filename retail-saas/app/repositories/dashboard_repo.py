@@ -1,23 +1,42 @@
-
-from calendar import monthrange
 from datetime import date, datetime, time, timedelta
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import NotFoundException
 from app.models.customer import Customer
 from app.models.inventory import Inventory
+from app.models.invoice import Invoice
 from app.models.order import Order
 from app.models.order_item import OrderItem
+from app.models.order_return import OrderReturn
+from app.models.payment import Payment
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
+from app.models.purchase_order import PurchaseOrder
+from app.models.refund import Refund
 from app.models.store import Store
+from app.models.store_expense import StoreExpense
 from app.models.store_target import StoreTarget
 
 
 class DashboardRepository:
-    EXCLUDED_ORDER_STATUSES = (
+    # Unpaid pending, returned, refunded, and failed orders are excluded from sales/revenue KPIs.
+    EXCLUDED_SALES_STATUSES = (
+        "draft",
+        "pending",
+        "cancelled",
+        "canceled",
+        "void",
+        "deleted",
+        "returned",
+        "refunded",
+        "failed",
+    )
+
+    # Recent transactions list shows active operational orders (including pending/returned) while hiding drafts/voids.
+    EXCLUDED_TRANSACTION_STATUSES = (
         "draft",
         "cancelled",
         "canceled",
@@ -26,33 +45,19 @@ class DashboardRepository:
     )
 
     TARGET_TYPES = {
-        "sales": (
-            "sales",
-            "total_sales",
-            "revenue",
-            "sales_target",
-            "sales_revenue",
-        ),
-        "cost": (
-            "cost",
-            "cogs",
-            "total_cost",
-            "total_cogs",
-            "cost_of_goods_sold",
-        ),
-        "products": (
-            "products_sold",
-            "quantity",
-            "quantity_sold",
-            "units_sold",
-            "product_quantity",
-        ),
+        "sales": {"sales", "total sales", "revenue", "sales target", "sales revenue"},
+        "cost": {"cost", "cogs", "total cost", "total cogs", "cost of goods sold", "purchase cost"},
+        "products": {"products sold", "quantity", "quantity sold", "units sold", "units", "product quantity"},
     }
 
-    TARGET_PERIODS = {
-        "day": ("day", "daily", "this_day"),
-        "month": ("month", "monthly", "this_month"),
-        "year": ("year", "yearly", "annual", "annually", "this_year"),
+    TARGET_PERIOD_ALIASES = {
+        "day": {"day", "daily", "this_day"},
+        "week": {"week", "weekly"},
+        "15_days": {"15_days", "15 days"},
+        "month": {"month", "monthly", "this_month"},
+        "quarter": {"quarter", "quarterly"},
+        "year": {"year", "yearly", "annual", "annually", "this_year"},
+        "all": {"all"},
     }
 
     MONTH_NAMES = (
@@ -79,100 +84,324 @@ class DashboardRepository:
             )
             .first()
         )
-
         if not store:
             raise NotFoundException("Store not found")
-
         return store
 
     @staticmethod
-    def _period_dates(period: str):
+    def _period_dates(period: str) -> Tuple[date, date]:
         today = date.today()
-
         if period == "this_month":
             start_date = today.replace(day=1)
             end_date = today + timedelta(days=1)
-
         elif period == "last_month":
             end_date = today.replace(day=1)
             start_date = (end_date - timedelta(days=1)).replace(day=1)
-
         elif period == "this_year":
             start_date = today.replace(month=1, day=1)
             end_date = today + timedelta(days=1)
-
         else:
-            raise ValueError(
-                "Invalid period. Use this_month, last_month, or this_year."
-            )
-
+            raise ValueError("Invalid period. Use this_month, last_month, or this_year.")
         return start_date, end_date
 
     @staticmethod
-    def _datetime_bounds(start_date: date, end_date: date):
+    def _previous_period_dates(period: str) -> Tuple[date, date]:
+        today = date.today()
+        if period == "this_month":
+            end_date = today.replace(day=1)
+            start_date = (end_date - timedelta(days=1)).replace(day=1)
+        elif period == "last_month":
+            last_month_end = today.replace(day=1)
+            end_date = (last_month_end - timedelta(days=1)).replace(day=1)
+            start_date = (end_date - timedelta(days=1)).replace(day=1)
+        elif period == "this_year":
+            start_date = date(today.year - 1, 1, 1)
+            end_date = date(today.year, 1, 1)
+        else:
+            raise ValueError("Invalid period. Use this_month, last_month, or this_year.")
+        return start_date, end_date
+
+    @staticmethod
+    def _datetime_bounds(start_date: date, end_date: date) -> Tuple[datetime, datetime]:
         return (
             datetime.combine(start_date, time.min),
             datetime.combine(end_date, time.min),
         )
 
+    @staticmethod
+    def _normalize_target_type(val: Optional[str]) -> str:
+        return " ".join((val or "").strip().lower().replace("_", " ").split())
+
     def _sales_orders_query(self, tenant_id: int):
         return self.db.query(Order).filter(
             Order.tenant_id == tenant_id,
-            func.lower(Order.status).notin_(
-                self.EXCLUDED_ORDER_STATUSES
-            ),
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
         )
 
-    def _get_target_value(
+    def _load_active_targets(
         self,
         tenant_id: int,
         store_id: Optional[int],
-        target_type: str,
-        target_period: str,
         start_date: date,
         end_date: date,
-    ) -> float:
-        type_aliases = self.TARGET_TYPES[target_type]
-        period_aliases = self.TARGET_PERIODS[target_period]
-        start_dt, end_dt = self._datetime_bounds(
-            start_date,
-            end_date,
-        )
-
+    ) -> List[StoreTarget]:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
         query = (
-            self.db.query(
-                func.coalesce(
-                    func.sum(StoreTarget.target_value),
-                    0,
-                )
-            )
-            .join(
-                Store,
-                Store.id == StoreTarget.store_id,
-            )
+            self.db.query(StoreTarget)
+            .join(Store, Store.id == StoreTarget.store_id)
             .filter(
                 Store.tenant_id == tenant_id,
                 func.lower(StoreTarget.status) == "active",
-                func.lower(StoreTarget.target_type).in_(type_aliases),
-                func.lower(StoreTarget.period).in_(period_aliases),
                 StoreTarget.start_date < end_dt,
                 StoreTarget.end_date >= start_dt,
             )
         )
-
         if store_id is not None:
-            query = query.filter(
-                StoreTarget.store_id == store_id,
-            )
+            query = query.filter(StoreTarget.store_id == store_id)
+        return query.all()
 
-        return float(query.scalar() or 0)
+    def _resolve_store_target_for_window(
+        self,
+        targets: List[StoreTarget],
+        target_category: str,
+        desired_bucket: str,
+        window_days: int,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> float:
+        """
+        Compute target value from pre-loaded StoreTarget rows with per-store fallback
+        so stores configured with annual/quarterly targets are combined cleanly with
+        stores configured with monthly/daily targets.
+        """
+        type_aliases = self.TARGET_TYPES[target_category]
+        matching = [
+            t
+            for t in targets
+            if self._normalize_target_type(t.target_type) in type_aliases
+            and t.start_date < window_end
+            and t.end_date >= window_start
+        ]
+        if not matching:
+            return 0.0
+
+        by_store: Dict[int, List[StoreTarget]] = {}
+        for t in matching:
+            by_store.setdefault(t.store_id, []).append(t)
+
+        def _matches_period(p_str: Optional[str], bucket: str) -> bool:
+            return (p_str or "").strip().lower() in self.TARGET_PERIOD_ALIASES[bucket]
+
+        total = 0.0
+        for store_targets in by_store.values():
+            exact = sum(
+                float(t.target_value or 0)
+                for t in store_targets
+                if _matches_period(t.period, desired_bucket)
+            )
+            if exact > 0:
+                total += exact
+                continue
+
+            if desired_bucket == "day":
+                monthly_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "month")
+                )
+                if monthly_val > 0 and window_days > 0:
+                    total += monthly_val / window_days
+                    continue
+                yearly_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "year")
+                )
+                if yearly_val > 0:
+                    total += yearly_val / 365.0
+                    continue
+
+            elif desired_bucket == "month":
+                yearly_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "year")
+                )
+                if yearly_val > 0:
+                    total += yearly_val / 12.0
+                    continue
+                quarterly_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "quarter")
+                )
+                if quarterly_val > 0:
+                    total += quarterly_val / 3.0
+                    continue
+                weekly_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "week")
+                )
+                if weekly_val > 0:
+                    total += weekly_val * (30.0 / 7.0)
+                    continue
+                daily_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "day")
+                )
+                if daily_val > 0 and window_days > 0:
+                    total += daily_val * window_days
+                    continue
+
+            elif desired_bucket == "year":
+                monthly_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "month")
+                )
+                if monthly_val > 0:
+                    total += monthly_val
+                    continue
+                quarterly_val = sum(
+                    float(t.target_value or 0)
+                    for t in store_targets
+                    if _matches_period(t.period, "quarter")
+                )
+                if quarterly_val > 0:
+                    total += quarterly_val
+                    continue
+
+            all_val = sum(
+                float(t.target_value or 0)
+                for t in store_targets
+                if _matches_period(t.period, "all")
+            )
+            if all_val > 0:
+                total += all_val
+
+        return round(total, 2)
 
     @staticmethod
     def _achievement(actual: float, target: float) -> float:
         if target <= 0:
             return 0.0
-
         return round((actual / target) * 100, 2)
+
+    def _get_approved_refund_map_by_store(
+        self,
+        tenant_id: int,
+        start_date: date,
+        end_date: date,
+    ) -> Dict[int, float]:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        rows = (
+            self.db.query(
+                Order.store_id,
+                func.coalesce(func.sum(Refund.refund_amount), 0),
+            )
+            .join(Invoice, Refund.invoice_id == Invoice.id)
+            .join(Order, Invoice.order_id == Order.id)
+            .filter(
+                Refund.tenant_id == tenant_id,
+                Order.tenant_id == tenant_id,
+                func.lower(Refund.status) == "approved",
+                Refund.created_at >= start_dt,
+                Refund.created_at < end_dt,
+            )
+            .group_by(Order.store_id)
+            .all()
+        )
+        return {int(r[0]): float(r[1] or 0) for r in rows if r[0] is not None}
+
+    def _get_approved_refund_map_by_date(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> Dict[date, float]:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        q = self.db.query(Refund.created_at, Refund.refund_amount).filter(
+            Refund.tenant_id == tenant_id,
+            func.lower(Refund.status) == "approved",
+            Refund.created_at >= start_dt,
+            Refund.created_at < end_dt,
+        )
+        if store_id is not None:
+            q = (
+                q.join(Invoice, Refund.invoice_id == Invoice.id)
+                .join(Order, Invoice.order_id == Order.id)
+                .filter(Order.store_id == store_id)
+            )
+        by_date: Dict[date, float] = {}
+        for created_at, amt in q.all():
+            d = created_at.date()
+            by_date[d] = by_date.get(d, 0.0) + float(amt or 0)
+        return by_date
+
+    def _get_approved_refund_total(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> float:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        q = self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0)).filter(
+            Refund.tenant_id == tenant_id,
+            func.lower(Refund.status) == "approved",
+            Refund.created_at >= start_dt,
+            Refund.created_at < end_dt,
+        )
+        if store_id is not None:
+            q = (
+                q.join(Invoice, Refund.invoice_id == Invoice.id)
+                .join(Order, Invoice.order_id == Order.id)
+                .filter(Order.store_id == store_id)
+            )
+        return float(q.scalar() or 0)
+
+    def _get_sales_breakdown(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> dict:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        # Tax-exclusive line/order value: fall back cleanly to total_amount - tax_amount if synthetic row had subtotal=0.
+        net_ex_tax_expr = case(
+            ((Order.subtotal == 0) & (Order.total_amount > 0), Order.total_amount - Order.tax_amount),
+            else_=Order.subtotal - Order.discount_amount,
+        )
+        q = self.db.query(
+            func.coalesce(func.sum(Order.total_amount), 0),
+            func.coalesce(func.sum(Order.tax_amount), 0),
+            func.coalesce(func.sum(net_ex_tax_expr), 0),
+        ).filter(
+            Order.tenant_id == tenant_id,
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+            Order.created_at >= start_dt,
+            Order.created_at < end_dt,
+        )
+        if store_id is not None:
+            q = q.filter(Order.store_id == store_id)
+        row = q.first()
+        gross_total = float(row[0] or 0)
+        tax_total = float(row[1] or 0)
+        net_before_refunds = float(row[2] or 0)
+        refund_total = self._get_approved_refund_total(tenant_id, store_id, start_date, end_date)
+
+        total_sales = round(max(0.0, gross_total - refund_total), 2)
+        net_revenue = round(max(0.0, net_before_refunds - refund_total), 2)
+        return {
+            "total_sales": total_sales,
+            "net_revenue": net_revenue,
+            "tax_amount": round(tax_total, 2),
+            "refund_amount": round(refund_total, 2),
+        }
 
     def _get_sales_total(
         self,
@@ -181,29 +410,7 @@ class DashboardRepository:
         start_date: date,
         end_date: date,
     ) -> float:
-        start_dt, end_dt = self._datetime_bounds(
-            start_date,
-            end_date,
-        )
-
-        query = (
-            self.db.query(
-                func.coalesce(func.sum(Order.total_amount), 0)
-            )
-            .filter(
-                Order.tenant_id == tenant_id,
-                func.lower(Order.status).notin_(
-                    self.EXCLUDED_ORDER_STATUSES
-                ),
-                Order.created_at >= start_dt,
-                Order.created_at < end_dt,
-            )
-        )
-
-        if store_id is not None:
-            query = query.filter(Order.store_id == store_id)
-
-        return float(query.scalar() or 0)
+        return self._get_sales_breakdown(tenant_id, store_id, start_date, end_date)["total_sales"]
 
     def _get_cost_total(
         self,
@@ -212,43 +419,27 @@ class DashboardRepository:
         start_date: date,
         end_date: date,
     ) -> float:
-        start_dt, end_dt = self._datetime_bounds(
-            start_date,
-            end_date,
-        )
-
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
         query = (
             self.db.query(
                 func.coalesce(
-                    func.sum(
-                        OrderItem.quantity * func.coalesce(Product.cost_price, 0)
-                    ),
+                    func.sum(OrderItem.quantity * func.coalesce(Product.cost_price, 0)),
                     0,
                 )
             )
-            .join(
-                Order,
-                Order.id == OrderItem.order_id,
-            )
-            .join(
-                Product,
-                Product.id == OrderItem.product_id,
-            )
+            .join(Order, Order.id == OrderItem.order_id)
+            .join(Product, Product.id == OrderItem.product_id)
             .filter(
                 Order.tenant_id == tenant_id,
                 Product.tenant_id == tenant_id,
-                func.lower(Order.status).notin_(
-                    self.EXCLUDED_ORDER_STATUSES
-                ),
+                func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
                 Order.created_at >= start_dt,
                 Order.created_at < end_dt,
             )
         )
-
         if store_id is not None:
             query = query.filter(Order.store_id == store_id)
-
-        return float(query.scalar() or 0)
+        return round(float(query.scalar() or 0), 2)
 
     def _get_products_sold(
         self,
@@ -257,38 +448,446 @@ class DashboardRepository:
         start_date: date,
         end_date: date,
     ) -> int:
-        start_dt, end_dt = self._datetime_bounds(
-            start_date,
-            end_date,
-        )
-
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
         query = (
-            self.db.query(
-                func.coalesce(func.sum(OrderItem.quantity), 0)
-            )
-            .join(
-                Order,
-                Order.id == OrderItem.order_id,
-            )
-            .join(
-                Product,
-                Product.id == OrderItem.product_id,
-            )
+            self.db.query(func.coalesce(func.sum(OrderItem.quantity), 0))
+            .join(Order, Order.id == OrderItem.order_id)
+            .join(Product, Product.id == OrderItem.product_id)
             .filter(
                 Order.tenant_id == tenant_id,
                 Product.tenant_id == tenant_id,
-                func.lower(Order.status).notin_(
-                    self.EXCLUDED_ORDER_STATUSES
-                ),
+                func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
                 Order.created_at >= start_dt,
                 Order.created_at < end_dt,
             )
         )
-
         if store_id is not None:
             query = query.filter(Order.store_id == store_id)
-
         return int(query.scalar() or 0)
+
+    def _get_low_stock_map(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> Dict[int, int]:
+        """
+        Count distinct low-stock products per store by summing multi-batch Inventory rows
+        and falling back to Product.min_stock_alert when Inventory.min_stock_level == 0.
+        """
+        threshold_expr = case(
+            (Inventory.min_stock_level > 0, Inventory.min_stock_level),
+            (Inventory.reorder_point > 0, Inventory.reorder_point),
+            else_=func.coalesce(Product.min_stock_alert, 5),
+        )
+        subq = (
+            self.db.query(
+                Inventory.store_id.label("store_id"),
+                Inventory.product_id.label("product_id"),
+                func.coalesce(func.sum(Inventory.quantity), 0).label("total_qty"),
+                func.max(threshold_expr).label("threshold"),
+            )
+            .join(Product, Product.id == Inventory.product_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+            )
+        )
+        if store_id is not None:
+            subq = subq.filter(Inventory.store_id == store_id)
+
+        rows = (
+            subq.group_by(Inventory.store_id, Inventory.product_id)
+            .having(func.coalesce(func.sum(Inventory.quantity), 0) <= func.max(threshold_expr))
+            .all()
+        )
+        counts: Dict[int, int] = {}
+        for r in rows:
+            counts[r.store_id] = counts.get(r.store_id, 0) + 1
+        return counts
+
+    def _get_total_customers(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+    ) -> int:
+        order_q = self.db.query(Order.customer_id).filter(
+            Order.tenant_id == tenant_id,
+            Order.customer_id.isnot(None),
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+        )
+        cust_q = self.db.query(Customer.id).filter(
+            Customer.tenant_id == tenant_id,
+            func.lower(Customer.status) != "deleted",
+        )
+        if store_id is not None:
+            order_ids = {r[0] for r in order_q.filter(Order.store_id == store_id).distinct().all()}
+            store_cust_ids = {r[0] for r in cust_q.filter(Customer.store_id == store_id).all()}
+            return len(order_ids | store_cust_ids)
+
+        order_ids = {r[0] for r in order_q.distinct().all()}
+        tenant_cust_ids = {r[0] for r in cust_q.all()}
+        return len(order_ids | tenant_cust_ids)
+
+    def _get_orders_count(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> int:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        q = self.db.query(func.count(Order.id)).filter(
+            Order.tenant_id == tenant_id,
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+            Order.created_at >= start_dt,
+            Order.created_at < end_dt,
+        )
+        if store_id is not None:
+            q = q.filter(Order.store_id == store_id)
+        return int(q.scalar() or 0)
+
+    def _get_operating_expenses(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> float:
+        q = (
+            self.db.query(func.coalesce(func.sum(StoreExpense.amount), 0))
+            .join(Store, StoreExpense.store_id == Store.id)
+            .filter(
+                Store.tenant_id == tenant_id,
+                func.lower(StoreExpense.status) == "active",
+                StoreExpense.expense_date >= start_date,
+                StoreExpense.expense_date < end_date,
+            )
+        )
+        if store_id is not None:
+            q = q.filter(StoreExpense.store_id == store_id)
+        return round(float(q.scalar() or 0), 2)
+
+    def _get_channel_sales(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> Tuple[float, float, float]:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        order_q = self.db.query(
+            func.lower(Order.order_type),
+            func.coalesce(func.sum(Order.total_amount), 0),
+        ).filter(
+            Order.tenant_id == tenant_id,
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+            Order.created_at >= start_dt,
+            Order.created_at < end_dt,
+        )
+        if store_id is not None:
+            order_q = order_q.filter(Order.store_id == store_id)
+        order_rows = order_q.group_by(func.lower(Order.order_type)).all()
+
+        refund_q = (
+            self.db.query(
+                func.lower(Order.order_type),
+                func.coalesce(func.sum(Refund.refund_amount), 0),
+            )
+            .join(Invoice, Refund.invoice_id == Invoice.id)
+            .join(Order, Invoice.order_id == Order.id)
+            .filter(
+                Refund.tenant_id == tenant_id,
+                Order.tenant_id == tenant_id,
+                func.lower(Refund.status) == "approved",
+                Refund.created_at >= start_dt,
+                Refund.created_at < end_dt,
+            )
+        )
+        if store_id is not None:
+            refund_q = refund_q.filter(Order.store_id == store_id)
+        refund_rows = refund_q.group_by(func.lower(Order.order_type)).all()
+
+        pos_gross = 0.0
+        online_gross = 0.0
+        exchange_gross = 0.0
+        for o_type, amt in order_rows:
+            t = (o_type or "pos").strip().lower()
+            if t in ("online", "ecommerce"):
+                online_gross += float(amt or 0)
+            elif t == "exchange":
+                exchange_gross += float(amt or 0)
+            else:
+                pos_gross += float(amt or 0)
+
+        pos_ref = 0.0
+        online_ref = 0.0
+        exchange_ref = 0.0
+        for o_type, amt in refund_rows:
+            t = (o_type or "pos").strip().lower()
+            if t in ("online", "ecommerce"):
+                online_ref += float(amt or 0)
+            elif t == "exchange":
+                exchange_ref += float(amt or 0)
+            else:
+                pos_ref += float(amt or 0)
+
+        return (
+            round(max(0.0, pos_gross - pos_ref), 2),
+            round(max(0.0, online_gross - online_ref), 2),
+            round(max(0.0, exchange_gross - exchange_ref), 2),
+        )
+
+    def _get_inventory_health(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+    ) -> Tuple[int, int, float]:
+        oos_q = (
+            self.db.query(Inventory.store_id, Inventory.product_id)
+            .join(Product, Product.id == Inventory.product_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+            )
+        )
+        if store_id is not None:
+            oos_q = oos_q.filter(Inventory.store_id == store_id)
+        out_of_stock_products = len(
+            oos_q.group_by(Inventory.store_id, Inventory.product_id)
+            .having(func.coalesce(func.sum(Inventory.quantity), 0) <= 0)
+            .all()
+        )
+
+        today = date.today()
+        horizon = today + timedelta(days=30)
+        eff_expiry = func.coalesce(Inventory.expiry_date, ProductBatch.expiry_date)
+        exp_q = (
+            self.db.query(func.count(Inventory.id))
+            .join(Product, Product.id == Inventory.product_id)
+            .outerjoin(ProductBatch, Inventory.batch_id == ProductBatch.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                Inventory.quantity > 0,
+                eff_expiry.isnot(None),
+                eff_expiry >= today,
+                eff_expiry <= horizon,
+            )
+        )
+        if store_id is not None:
+            exp_q = exp_q.filter(Inventory.store_id == store_id)
+        near_expiry_products = int(exp_q.scalar() or 0)
+
+        val_q = (
+            self.db.query(
+                func.coalesce(
+                    func.sum(Inventory.quantity * func.coalesce(Product.cost_price, 0)),
+                    0,
+                )
+            )
+            .join(Product, Product.id == Inventory.product_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                Inventory.quantity > 0,
+            )
+        )
+        if store_id is not None:
+            val_q = val_q.filter(Inventory.store_id == store_id)
+        total_inventory_value = round(float(val_q.scalar() or 0), 2)
+
+        return out_of_stock_products, near_expiry_products, total_inventory_value
+
+    @staticmethod
+    def _bucket_payment_method(method: Optional[str]) -> str:
+        m = (method or "").strip().lower()
+        if m == "cash":
+            return "cash"
+        if m in ("upi", "qr"):
+            return "upi"
+        if m == "card":
+            return "card"
+        return "other"
+
+    def _get_payment_summary(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> dict:
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        ord_q = self.db.query(
+            Order.id,
+            Order.total_amount,
+            Order.payment_status,
+            Order.payment_method,
+        ).filter(
+            Order.tenant_id == tenant_id,
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+            Order.created_at >= start_dt,
+            Order.created_at < end_dt,
+        )
+        if store_id is not None:
+            ord_q = ord_q.filter(Order.store_id == store_id)
+        orders = ord_q.all()
+
+        pay_q = (
+            self.db.query(
+                Payment.order_id,
+                Payment.payment_method,
+                Payment.amount,
+            )
+            .join(Order, Payment.order_id == Order.id)
+            .filter(
+                Payment.tenant_id == tenant_id,
+                Order.tenant_id == tenant_id,
+                func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+                Order.created_at >= start_dt,
+                Order.created_at < end_dt,
+                func.lower(Payment.status).in_(("completed", "success")),
+            )
+        )
+        if store_id is not None:
+            pay_q = pay_q.filter(Order.store_id == store_id)
+        payments = pay_q.all()
+
+        refund_q = (
+            self.db.query(
+                Invoice.order_id,
+                Refund.refund_method,
+                func.coalesce(func.sum(Refund.refund_amount), 0),
+            )
+            .join(Invoice, Refund.invoice_id == Invoice.id)
+            .join(Order, Invoice.order_id == Order.id)
+            .filter(
+                Refund.tenant_id == tenant_id,
+                Order.tenant_id == tenant_id,
+                func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+                Order.created_at >= start_dt,
+                Order.created_at < end_dt,
+                func.lower(Refund.status) == "approved",
+            )
+        )
+        if store_id is not None:
+            refund_q = refund_q.filter(Order.store_id == store_id)
+        refund_rows = refund_q.group_by(Invoice.order_id, Refund.refund_method).all()
+
+        order_refunds: Dict[int, float] = {}
+        order_refund_methods: Dict[int, List[Tuple[str, float]]] = {}
+        for o_id, r_method, r_amt in refund_rows:
+            amt = float(r_amt or 0)
+            if amt <= 0:
+                continue
+            order_refunds[o_id] = order_refunds.get(o_id, 0.0) + amt
+            order_refund_methods.setdefault(o_id, []).append(
+                (self._bucket_payment_method(r_method), amt)
+            )
+
+        order_buckets: Dict[int, Dict[str, float]] = {}
+        paid_by_order: Dict[int, float] = {}
+        for o_id, p_method, p_amt in payments:
+            amt = float(p_amt or 0)
+            if amt <= 0:
+                continue
+            paid_by_order[o_id] = paid_by_order.get(o_id, 0.0) + amt
+            b_map = order_buckets.setdefault(
+                o_id, {"cash": 0.0, "upi": 0.0, "card": 0.0, "other": 0.0}
+            )
+            b_map[self._bucket_payment_method(p_method)] += amt
+
+        buckets = {"cash": 0.0, "upi": 0.0, "card": 0.0, "other": 0.0}
+        pending_amount = 0.0
+        for o_id, total_amt, p_status, o_method in orders:
+            ord_total = float(total_amt or 0)
+            effective_total = max(0.0, ord_total - order_refunds.get(o_id, 0.0))
+
+            if o_id in paid_by_order:
+                b_map = order_buckets[o_id]
+                raw_paid = paid_by_order[o_id]
+            elif (p_status or "").strip().lower() in ("paid", "completed", "success"):
+                raw_paid = ord_total
+                b_map = {"cash": 0.0, "upi": 0.0, "card": 0.0, "other": 0.0}
+                b_map[self._bucket_payment_method(o_method or "cash")] = ord_total
+            else:
+                raw_paid = 0.0
+                b_map = {"cash": 0.0, "upi": 0.0, "card": 0.0, "other": 0.0}
+
+            if raw_paid > effective_total:
+                to_deduct = raw_paid - effective_total
+                for r_bucket, _ in order_refund_methods.get(o_id, []):
+                    if to_deduct <= 0:
+                        break
+                    take = min(b_map[r_bucket], to_deduct)
+                    b_map[r_bucket] -= take
+                    to_deduct -= take
+                if to_deduct > 0:
+                    for key in ("cash", "upi", "card", "other"):
+                        if to_deduct <= 0:
+                            break
+                        take = min(b_map[key], to_deduct)
+                        b_map[key] -= take
+                        to_deduct -= take
+            elif effective_total > raw_paid:
+                pending_amount += effective_total - raw_paid
+
+            for key in buckets:
+                buckets[key] += b_map[key]
+
+        collected_amount = sum(buckets.values())
+
+        return {
+            "collected_amount": round(collected_amount, 2),
+            "pending_amount": round(pending_amount, 2),
+            "cash": round(buckets["cash"], 2),
+            "upi": round(buckets["upi"], 2),
+            "card": round(buckets["card"], 2),
+            "other": round(buckets["other"], 2),
+        }
+
+    def _get_pending_alerts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+    ) -> dict:
+        unpaid_q = self.db.query(func.count(Order.id)).filter(
+            Order.tenant_id == tenant_id,
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+            func.lower(Order.payment_status).in_(("pending", "partial", "unpaid")),
+        )
+        if store_id is not None:
+            unpaid_q = unpaid_q.filter(Order.store_id == store_id)
+
+        returns_q = (
+            self.db.query(func.count(OrderReturn.id))
+            .join(Order, OrderReturn.order_id == Order.id)
+            .filter(
+                OrderReturn.tenant_id == tenant_id,
+                Order.tenant_id == tenant_id,
+                func.lower(OrderReturn.status) == "requested",
+            )
+        )
+        if store_id is not None:
+            returns_q = returns_q.filter(Order.store_id == store_id)
+
+        po_q = self.db.query(func.count(PurchaseOrder.id)).filter(
+            PurchaseOrder.tenant_id == tenant_id,
+            func.lower(PurchaseOrder.status).in_(
+                ("draft", "approved", "partially_received")
+            ),
+        )
+        if store_id is not None:
+            po_q = po_q.filter(PurchaseOrder.store_id == store_id)
+
+        return {
+            "unpaid_orders": int(unpaid_q.scalar() or 0),
+            "pending_returns": int(returns_q.scalar() or 0),
+            "pending_purchase_orders": int(po_q.scalar() or 0),
+        }
 
     def get_recent_transactions(
         self,
@@ -297,26 +896,21 @@ class DashboardRepository:
         limit: int = 10,
     ):
         self._validate_store(tenant_id, store_id)
-
         query = self.db.query(Order).filter(
             Order.tenant_id == tenant_id,
-            func.lower(Order.status).notin_(self.EXCLUDED_ORDER_STATUSES),
+            func.lower(Order.status).notin_(self.EXCLUDED_TRANSACTION_STATUSES),
         )
-
         if store_id is not None:
             query = query.filter(Order.store_id == store_id)
 
         rows = (
-            query.order_by(
-                Order.created_at.desc(),
-                Order.id.desc(),
-            )
+            query.order_by(Order.created_at.desc(), Order.id.desc())
             .limit(limit)
             .all()
         )
 
         store_ids = {row.store_id for row in rows if getattr(row, "store_id", None) is not None}
-        store_name_map = {}
+        store_name_map: Dict[int, str] = {}
         if store_ids:
             store_rows = (
                 self.db.query(Store.id, Store.name)
@@ -347,6 +941,8 @@ class DashboardRepository:
         tenant_id: int,
         store_id: Optional[int] = None,
         period: str = "this_month",
+        overview_period: str = "this_year",
+        top_products_limit: int = 10,
     ):
         store = self._validate_store(tenant_id, store_id)
 
@@ -354,98 +950,47 @@ class DashboardRepository:
         tomorrow = today + timedelta(days=1)
         month_start = today.replace(day=1)
 
-        today_sales = self._get_sales_total(
-            tenant_id, store_id, today, tomorrow
-        )
-        monthly_sales = self._get_sales_total(
-            tenant_id, store_id, month_start, tomorrow
-        )
-        total_revenue = self._get_sales_total(
-            tenant_id,
-            store_id,
-            date(2000, 1, 1),
-            tomorrow,
-        )
+        today_sales = self._get_sales_total(tenant_id, store_id, today, tomorrow)
+        monthly_sales = self._get_sales_total(tenant_id, store_id, month_start, tomorrow)
+        total_revenue = self._get_sales_total(tenant_id, store_id, date(2000, 1, 1), tomorrow)
 
-        total_customers_query = self.db.query(
-            func.count(func.distinct(Order.customer_id))
-        ).filter(
-            Order.tenant_id == tenant_id,
-            Order.customer_id.isnot(None),
-        )
-
-        if store_id is not None:
-            total_customers_query = total_customers_query.filter(
-                Order.store_id == store_id
-            )
-
-        total_customers = int(total_customers_query.scalar() or 0)
-
-        low_stock_query = self.db.query(
-            func.count(Inventory.id)
-        ).filter(
-            Inventory.tenant_id == tenant_id,
-            Inventory.quantity <= Inventory.min_stock_level,
-        )
-
-        if store_id is not None:
-            low_stock_query = low_stock_query.filter(
-                Inventory.store_id == store_id
-            )
-
-        low_stock_products = int(low_stock_query.scalar() or 0)
+        total_customers = self._get_total_customers(tenant_id, store_id)
+        low_stock_map = self._get_low_stock_map(tenant_id, store_id)
+        low_stock_products = sum(low_stock_map.values())
 
         start_date, end_date = self._period_dates(period)
+        period_sales_info = self._get_sales_breakdown(tenant_id, store_id, start_date, end_date)
+        total_sales = period_sales_info["total_sales"]
+        net_revenue = period_sales_info["net_revenue"]
+        tax_amount = period_sales_info["tax_amount"]
+        refund_amount = period_sales_info["refund_amount"]
+        total_cost = self._get_cost_total(tenant_id, store_id, start_date, end_date)
+        products_sold = self._get_products_sold(tenant_id, store_id, start_date, end_date)
 
-        total_sales = self._get_sales_total(
-            tenant_id, store_id, start_date, end_date
-        )
-        total_cost = self._get_cost_total(
-            tenant_id, store_id, start_date, end_date
-        )
-        products_sold = self._get_products_sold(
-            tenant_id, store_id, start_date, end_date
+        gross_profit = round(net_revenue - total_cost, 2)
+        gross_margin_percentage = (
+            round((gross_profit / net_revenue) * 100, 2)
+            if net_revenue > 0
+            else 0.0
         )
 
-        target_period_key = "year" if period == "this_year" else "month"
-        sales_target = self._get_target_value(
-            tenant_id, store_id, "sales", target_period_key,
-            start_date, end_date,
-        )
-        if sales_target <= 0:
-            alt_key = "month" if target_period_key == "year" else "year"
-            alt_val = self._get_target_value(
-                tenant_id, store_id, "sales", alt_key,
-                start_date, end_date,
-            )
-            sales_target = alt_val if target_period_key == "year" else (alt_val / 12 if alt_val > 0 else 0.0)
+        # Resolve per-store targets cleanly without cross-store fallback drop
+        targets = self._load_active_targets(tenant_id, store_id, start_date, end_date)
+        target_bucket = "year" if period == "this_year" else "month"
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
+        window_days = max(1, (end_date - start_date).days)
 
-        cost_target = self._get_target_value(
-            tenant_id, store_id, "cost", target_period_key,
-            start_date, end_date,
+        sales_target = self._resolve_store_target_for_window(
+            targets, "sales", target_bucket, window_days, start_dt, end_dt
         )
-        if cost_target <= 0:
-            alt_key = "month" if target_period_key == "year" else "year"
-            alt_val = self._get_target_value(
-                tenant_id, store_id, "cost", alt_key,
-                start_date, end_date,
-            )
-            cost_target = alt_val if target_period_key == "year" else (alt_val / 12 if alt_val > 0 else 0.0)
-
-        products_target = self._get_target_value(
-            tenant_id, store_id, "products", target_period_key,
-            start_date, end_date,
+        cost_target = self._resolve_store_target_for_window(
+            targets, "cost", target_bucket, window_days, start_dt, end_dt
         )
-        if products_target <= 0:
-            alt_key = "month" if target_period_key == "year" else "year"
-            alt_val = self._get_target_value(
-                tenant_id, store_id, "products", alt_key,
-                start_date, end_date,
-            )
-            products_target = alt_val if target_period_key == "year" else (alt_val / 12 if alt_val > 0 else 0.0)
+        products_target = self._resolve_store_target_for_window(
+            targets, "products", target_bucket, window_days, start_dt, end_dt
+        )
 
         stores_summary = None
-
         if store_id is None:
             stores = (
                 self.db.query(Store)
@@ -453,90 +998,74 @@ class DashboardRepository:
                 .order_by(Store.id)
                 .all()
             )
-
             today_rows = (
                 self.db.query(
                     Order.store_id,
-                    func.coalesce(
-                        func.sum(Order.total_amount), 0
-                    ).label("sales"),
-                    func.count(Order.id).label("orders"),
+                    func.coalesce(func.sum(Order.total_amount), 0).label("sales"),
                 )
                 .filter(
                     Order.tenant_id == tenant_id,
-                    func.lower(Order.status).notin_(
-                        self.EXCLUDED_ORDER_STATUSES
-                    ),
+                    func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
                     Order.created_at >= datetime.combine(today, time.min),
                     Order.created_at < datetime.combine(tomorrow, time.min),
                 )
                 .group_by(Order.store_id)
                 .all()
             )
-            today_map = {
-                row.store_id: (float(row.sales), int(row.orders))
-                for row in today_rows
-            }
+            today_map = {row.store_id: float(row.sales) for row in today_rows}
 
             month_rows = (
                 self.db.query(
                     Order.store_id,
-                    func.coalesce(
-                        func.sum(Order.total_amount), 0
-                    ).label("sales"),
+                    func.coalesce(func.sum(Order.total_amount), 0).label("sales"),
                 )
                 .filter(
                     Order.tenant_id == tenant_id,
-                    func.lower(Order.status).notin_(
-                        self.EXCLUDED_ORDER_STATUSES
-                    ),
+                    func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
                     Order.created_at >= datetime.combine(month_start, time.min),
                     Order.created_at < datetime.combine(tomorrow, time.min),
                 )
                 .group_by(Order.store_id)
                 .all()
             )
-            month_map = {
-                row.store_id: float(row.sales)
-                for row in month_rows
-            }
+            month_map = {row.store_id: float(row.sales) for row in month_rows}
 
-            low_stock_rows = (
+            period_rows = (
                 self.db.query(
-                    Inventory.store_id,
-                    func.count(Inventory.id).label("low_count"),
+                    Order.store_id,
+                    func.coalesce(func.sum(Order.total_amount), 0).label("sales"),
+                    func.count(Order.id).label("orders"),
                 )
                 .filter(
-                    Inventory.tenant_id == tenant_id,
-                    Inventory.quantity <= Inventory.min_stock_level,
+                    Order.tenant_id == tenant_id,
+                    func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+                    Order.created_at >= start_dt,
+                    Order.created_at < end_dt,
                 )
-                .group_by(Inventory.store_id)
+                .group_by(Order.store_id)
                 .all()
             )
-            low_stock_map = {
-                row.store_id: int(row.low_count)
-                for row in low_stock_rows
-            }
+            period_map = {row.store_id: (float(row.sales), int(row.orders)) for row in period_rows}
+
+            today_refund_map = self._get_approved_refund_map_by_store(tenant_id, today, tomorrow)
+            month_refund_map = self._get_approved_refund_map_by_store(tenant_id, month_start, tomorrow)
+            period_refund_map = self._get_approved_refund_map_by_store(tenant_id, start_date, end_date)
 
             stores_summary = []
-
             for current_store in stores:
-                store_today_sales, store_orders = today_map.get(
-                    current_store.id, (0.0, 0)
-                )
-
+                p_sales, p_orders = period_map.get(current_store.id, (0.0, 0))
+                t_sales = max(0.0, today_map.get(current_store.id, 0.0) - today_refund_map.get(current_store.id, 0.0))
+                m_sales = max(0.0, month_map.get(current_store.id, 0.0) - month_refund_map.get(current_store.id, 0.0))
+                p_net = max(0.0, p_sales - period_refund_map.get(current_store.id, 0.0))
                 stores_summary.append(
                     {
                         "store_id": current_store.id,
                         "store_name": current_store.name,
-                        "today_sales": store_today_sales,
-                        "monthly_sales": month_map.get(
-                            current_store.id, 0.0
-                        ),
-                        "orders_count": store_orders,
-                        "low_stock_count": low_stock_map.get(
-                            current_store.id, 0
-                        ),
+                        "today_sales": round(t_sales, 2),
+                        "monthly_sales": round(m_sales, 2),
+                        "period_sales": round(p_net, 2),
+                        "orders_count": p_orders,
+                        "low_stock_count": low_stock_map.get(current_store.id, 0),
                         "is_active": current_store.is_active,
                     }
                 )
@@ -547,8 +1076,58 @@ class DashboardRepository:
             limit=10,
         )["transactions"]
 
+        orders_count = self._get_orders_count(tenant_id, store_id, start_date, end_date)
+        average_order_value = (
+            round(total_sales / orders_count, 2) if orders_count > 0 else 0.0
+        )
+
+        prev_start, prev_end = self._previous_period_dates(period)
+        prev_sales = self._get_sales_total(tenant_id, store_id, prev_start, prev_end)
+        if prev_sales > 0:
+            sales_growth_percentage = round(
+                ((total_sales - prev_sales) / prev_sales) * 100, 2
+            )
+        else:
+            sales_growth_percentage = 100.0 if total_sales > 0 else 0.0
+
+        operating_expenses = self._get_operating_expenses(
+            tenant_id, store_id, start_date, end_date
+        )
+        net_profit = round(gross_profit - operating_expenses, 2)
+
+        pos_sales, online_sales, exchange_sales = self._get_channel_sales(
+            tenant_id, store_id, start_date, end_date
+        )
+        (
+            out_of_stock_products,
+            near_expiry_products,
+            total_inventory_value,
+        ) = self._get_inventory_health(tenant_id, store_id)
+        payment_summary = self._get_payment_summary(
+            tenant_id, store_id, start_date, end_date
+        )
+        pending_alerts = self._get_pending_alerts(tenant_id, store_id)
+
+        sales_overview = self.get_dashboard_overview(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            period=overview_period,
+        )["overview"]
+        revenue_vs_cost_monthly = self.get_revenue_vs_cost(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            period=period,
+        )["monthly"]
+        top_products = self.get_top_products(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            limit=top_products_limit,
+            period=period,
+        )["top_products"]
+
         return {
             "mode": "single_store" if store else "all_stores",
+            "period": period,
             "store_id": store.id if store else None,
             "store_name": store.name if store else None,
             "today_sales": today_sales,
@@ -558,21 +1137,36 @@ class DashboardRepository:
             "low_stock_products": low_stock_products,
             "stores_summary": stores_summary,
             "total_sales": total_sales,
+            "net_revenue": net_revenue,
+            "tax_amount": tax_amount,
+            "refund_amount": refund_amount,
             "sales_target": sales_target,
-            "sales_achievement_percentage": self._achievement(
-                total_sales, sales_target
-            ),
+            "sales_achievement_percentage": self._achievement(total_sales, sales_target),
             "total_cost": total_cost,
             "cost_target": cost_target,
-            "cost_achievement_percentage": self._achievement(
-                total_cost, cost_target
-            ),
+            "cost_achievement_percentage": self._achievement(total_cost, cost_target),
             "products_sold": products_sold,
             "products_target": products_target,
-            "products_achievement_percentage": self._achievement(
-                products_sold, products_target
-            ),
+            "products_achievement_percentage": self._achievement(products_sold, products_target),
+            "gross_profit": gross_profit,
+            "gross_margin_percentage": gross_margin_percentage,
             "recent_transactions": recent,
+            "orders_count": orders_count,
+            "average_order_value": average_order_value,
+            "sales_growth_percentage": sales_growth_percentage,
+            "operating_expenses": operating_expenses,
+            "net_profit": net_profit,
+            "pos_sales": pos_sales,
+            "online_sales": online_sales,
+            "exchange_sales": exchange_sales,
+            "out_of_stock_products": out_of_stock_products,
+            "near_expiry_products": near_expiry_products,
+            "total_inventory_value": total_inventory_value,
+            "payment_summary": payment_summary,
+            "pending_alerts": pending_alerts,
+            "sales_overview": sales_overview,
+            "revenue_vs_cost_monthly": revenue_vs_cost_monthly,
+            "top_products": top_products,
         }
 
     def get_dashboard_overview(
@@ -582,98 +1176,64 @@ class DashboardRepository:
         period: str = "this_year",
     ):
         self._validate_store(tenant_id, store_id)
-
         start_date, end_date = self._period_dates(period)
-        start_dt, end_dt = self._datetime_bounds(
-            start_date, end_date
-        )
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
 
         query = (
             self._sales_orders_query(tenant_id)
             .with_entities(Order.created_at, Order.total_amount)
-            .filter(
-                Order.created_at >= start_dt,
-                Order.created_at < end_dt,
-            )
+            .filter(Order.created_at >= start_dt, Order.created_at < end_dt)
         )
-
         if store_id is not None:
             query = query.filter(Order.store_id == store_id)
 
         rows = query.order_by(Order.created_at).all()
-        sales_by_date = {}
-
+        sales_by_date: Dict[date, float] = {}
         for row in rows:
             order_date = row.created_at.date()
-            sales_by_date[order_date] = (
-                sales_by_date.get(order_date, 0.0)
-                + float(row.total_amount or 0)
-            )
+            sales_by_date[order_date] = sales_by_date.get(order_date, 0.0) + float(row.total_amount or 0)
+        refund_by_date = self._get_approved_refund_map_by_date(tenant_id, store_id, start_date, end_date)
+        for ref_date, ref_amt in refund_by_date.items():
+            sales_by_date[ref_date] = max(0.0, sales_by_date.get(ref_date, 0.0) - ref_amt)
 
+        # Single bulk load of targets instead of N+1 loop queries
+        targets = self._load_active_targets(tenant_id, store_id, start_date, end_date)
         overview = []
 
         if period in ("this_month", "last_month"):
             current_day = start_date
-            total_days = (end_date - start_date).days
-
-            monthly_target = self._get_target_value(
-                tenant_id, store_id, "sales", "month",
-                start_date, end_date,
-            )
-
+            total_days = max(1, (end_date - start_date).days)
             while current_day < end_date:
-                daily_target = self._get_target_value(
-                    tenant_id, store_id, "sales", "day",
-                    current_day,
-                    current_day + timedelta(days=1),
+                d_start, d_end = self._datetime_bounds(current_day, current_day + timedelta(days=1))
+                daily_target = self._resolve_store_target_for_window(
+                    targets, "sales", "day", total_days, d_start, d_end
                 )
-
-                if daily_target <= 0 and total_days > 0:
-                    daily_target = monthly_target / total_days
-
                 overview.append(
                     {
                         "month": current_day.strftime("%d %b"),
-                        "sales": round(
-                            sales_by_date.get(current_day, 0.0), 2
-                        ),
+                        "sales": round(sales_by_date.get(current_day, 0.0), 2),
                         "target": round(daily_target, 2),
                     }
                 )
-
                 current_day += timedelta(days=1)
-
         else:
             for month_number in range(1, 13):
-                month_start = date(
-                    start_date.year, month_number, 1
+                month_start = date(start_date.year, month_number, 1)
+                month_end = (
+                    date(start_date.year + 1, 1, 1)
+                    if month_number == 12
+                    else date(start_date.year, month_number + 1, 1)
                 )
-
-                if month_number == 12:
-                    month_end = date(start_date.year + 1, 1, 1)
-                else:
-                    month_end = date(
-                        start_date.year, month_number + 1, 1
-                    )
-
                 month_sales = sum(
                     value
                     for sale_date, value in sales_by_date.items()
                     if month_start <= sale_date < month_end
                 )
-
-                month_target = self._get_target_value(
-                    tenant_id, store_id, "sales", "month",
-                    month_start, month_end,
+                m_start_dt, m_end_dt = self._datetime_bounds(month_start, month_end)
+                m_days = (month_end - month_start).days
+                month_target = self._resolve_store_target_for_window(
+                    targets, "sales", "month", m_days, m_start_dt, m_end_dt
                 )
-
-                if month_target <= 0:
-                    annual_target = self._get_target_value(
-                        tenant_id, store_id, "sales", "year",
-                        start_date, end_date,
-                    )
-                    month_target = annual_target / 12
-
                 overview.append(
                     {
                         "month": self.MONTH_NAMES[month_number - 1],
@@ -695,30 +1255,109 @@ class DashboardRepository:
         period: str = "this_month",
     ):
         self._validate_store(tenant_id, store_id)
-
         start_date, end_date = self._period_dates(period)
+        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
 
-        revenue = self._get_sales_total(
-            tenant_id, store_id, start_date, end_date
-        )
-        cost = self._get_cost_total(
-            tenant_id, store_id, start_date, end_date
-        )
+        sales_info = self._get_sales_breakdown(tenant_id, store_id, start_date, end_date)
+        revenue = sales_info["total_sales"]
+        net_revenue = sales_info["net_revenue"]
+        cost = self._get_cost_total(tenant_id, store_id, start_date, end_date)
 
-        gross_profit = revenue - cost
+        gross_profit = round(net_revenue - cost, 2)
         gross_margin_percentage = (
-            round((gross_profit / revenue) * 100, 2)
-            if revenue > 0
+            round((gross_profit / net_revenue) * 100, 2)
+            if net_revenue > 0
             else 0.0
         )
+
+        # Build bucketed series (monthly for this_year, daily for this_month/last_month)
+        net_ex_tax_expr = case(
+            ((Order.subtotal == 0) & (Order.total_amount > 0), Order.total_amount - Order.tax_amount),
+            else_=Order.subtotal - Order.discount_amount,
+        )
+        rev_q = self.db.query(Order.created_at, net_ex_tax_expr).filter(
+            Order.tenant_id == tenant_id,
+            func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+            Order.created_at >= start_dt,
+            Order.created_at < end_dt,
+        )
+        cost_q = (
+            self.db.query(
+                Order.created_at,
+                (OrderItem.quantity * func.coalesce(Product.cost_price, 0)),
+            )
+            .join(Order, Order.id == OrderItem.order_id)
+            .join(Product, Product.id == OrderItem.product_id)
+            .filter(
+                Order.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
+                Order.created_at >= start_dt,
+                Order.created_at < end_dt,
+            )
+        )
+        if store_id is not None:
+            rev_q = rev_q.filter(Order.store_id == store_id)
+            cost_q = cost_q.filter(Order.store_id == store_id)
+
+        rev_by_date: Dict[date, float] = {}
+        for created_at, val in rev_q.all():
+            d = created_at.date()
+            rev_by_date[d] = rev_by_date.get(d, 0.0) + float(val or 0)
+        refund_by_date = self._get_approved_refund_map_by_date(tenant_id, store_id, start_date, end_date)
+        for ref_d, ref_amt in refund_by_date.items():
+            rev_by_date[ref_d] = max(0.0, rev_by_date.get(ref_d, 0.0) - ref_amt)
+
+        cost_by_date: Dict[date, float] = {}
+        for created_at, val in cost_q.all():
+            d = created_at.date()
+            cost_by_date[d] = cost_by_date.get(d, 0.0) + float(val or 0)
+
+        monthly = []
+        if period in ("this_month", "last_month"):
+            cur = start_date
+            while cur < end_date:
+                r_val = round(rev_by_date.get(cur, 0.0), 2)
+                c_val = round(cost_by_date.get(cur, 0.0), 2)
+                monthly.append(
+                    {
+                        "month": cur.strftime("%d %b"),
+                        "revenue": r_val,
+                        "cost": c_val,
+                        "gross_profit": round(r_val - c_val, 2),
+                    }
+                )
+                cur += timedelta(days=1)
+        else:
+            for month_num in range(1, 13):
+                m_start = date(start_date.year, month_num, 1)
+                m_end = (
+                    date(start_date.year + 1, 1, 1)
+                    if month_num == 12
+                    else date(start_date.year, month_num + 1, 1)
+                )
+                r_val = round(sum(v for d, v in rev_by_date.items() if m_start <= d < m_end), 2)
+                c_val = round(sum(v for d, v in cost_by_date.items() if m_start <= d < m_end), 2)
+                monthly.append(
+                    {
+                        "month": self.MONTH_NAMES[month_num - 1],
+                        "revenue": r_val,
+                        "cost": c_val,
+                        "gross_profit": round(r_val - c_val, 2),
+                    }
+                )
 
         return {
             "store_id": store_id,
             "period": period,
-            "revenue": round(revenue, 2),
-            "cost": round(cost, 2),
-            "gross_profit": round(gross_profit, 2),
+            "revenue": revenue,
+            "net_revenue": net_revenue,
+            "tax_amount": sales_info["tax_amount"],
+            "refund_amount": sales_info["refund_amount"],
+            "cost": cost,
+            "gross_profit": gross_profit,
             "gross_margin_percentage": gross_margin_percentage,
+            "monthly": monthly,
         }
 
     def get_top_products(
@@ -732,31 +1371,21 @@ class DashboardRepository:
 
         query = (
             self.db.query(
+                OrderItem.product_id,
                 Product.name.label("product_name"),
-                func.coalesce(
-                    func.sum(OrderItem.quantity), 0
-                ).label("quantity_sold"),
-                func.coalesce(
-                    func.sum(OrderItem.total_amount), 0
-                ).label("revenue"),
+                OrderItem.quantity,
+                OrderItem.total_amount,
+                Order.id.label("order_id"),
+                Order.discount_amount.label("order_discount"),
             )
-            .join(
-                OrderItem,
-                Product.id == OrderItem.product_id,
-            )
-            .join(
-                Order,
-                Order.id == OrderItem.order_id,
-            )
+            .join(Order, Order.id == OrderItem.order_id)
+            .join(Product, Product.id == OrderItem.product_id)
             .filter(
                 Product.tenant_id == tenant_id,
                 Order.tenant_id == tenant_id,
-                func.lower(Order.status).notin_(
-                    self.EXCLUDED_ORDER_STATUSES
-                ),
+                func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES),
             )
         )
-
         if store_id is not None:
             query = query.filter(Order.store_id == store_id)
 
@@ -765,23 +1394,40 @@ class DashboardRepository:
             start_dt, end_dt = self._datetime_bounds(start_date, end_date)
             query = query.filter(Order.created_at >= start_dt, Order.created_at < end_dt)
 
-        rows = (
-            query.group_by(Product.id, Product.name)
-            .order_by(
-                func.sum(OrderItem.total_amount).desc()
-            )
-            .limit(limit)
-            .all()
-        )
+        raw_rows = query.all()
+
+        # Allocate order-level discount proportionally across each order's line items
+        # so product revenue sums accurately without overstating discounted orders.
+        order_items_total: Dict[int, float] = {}
+        for r in raw_rows:
+            order_items_total[r.order_id] = order_items_total.get(r.order_id, 0.0) + float(r.total_amount or 0)
+
+        agg: Dict[int, dict] = {}
+        for r in raw_rows:
+            line_rev = float(r.total_amount or 0)
+            ord_disc = float(r.order_discount or 0)
+            ord_sum = order_items_total.get(r.order_id, 0.0)
+            if ord_disc > 0 and ord_sum > 0:
+                line_rev = max(0.0, line_rev - (ord_disc * (line_rev / ord_sum)))
+
+            entry = agg.get(r.product_id)
+            if entry is None:
+                entry = {
+                    "product_id": r.product_id,
+                    "product_name": r.product_name or "Unknown Product",
+                    "quantity_sold": 0,
+                    "revenue": 0.0,
+                }
+                agg[r.product_id] = entry
+            entry["quantity_sold"] += int(r.quantity or 0)
+            entry["revenue"] += line_rev
+
+        sorted_products = sorted(agg.values(), key=lambda x: x["revenue"], reverse=True)[:limit]
+        for item in sorted_products:
+            item["revenue"] = round(item["revenue"], 2)
 
         return {
             "store_id": store_id,
-            "top_products": [
-                {
-                    "product_name": row.product_name,
-                    "quantity_sold": int(row.quantity_sold or 0),
-                    "revenue": round(float(row.revenue or 0), 2),
-                }
-                for row in rows
-            ]
+            "period": period,
+            "top_products": sorted_products,
         }
