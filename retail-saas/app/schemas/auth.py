@@ -180,6 +180,16 @@ class OTPVerifyResponse(BaseModel):
 PINResetVerifyResponse = OTPVerifyResponse
 
 
+class PasswordResetOTPVerifiedResponse(BaseModel):
+    """Response when OTP verification authorizes a password reset cookie."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    success: bool = True
+    message: str
+    expires_in: int = Field(default=600, description="Reset authorization lifetime in seconds")
+
+
 class ForgotPasswordRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -211,23 +221,30 @@ class VerifyOTPRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    token: str = Field(..., description="Password reset authorization token", examples=["reset_token_xyz123"])
     new_password: str = Field(..., description="New account password (min 6 chars)", examples=["NewSecurePass@123"])
-
-    @field_validator("token")
-    @classmethod
-    def validate_token(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Reset token is required")
-        return value
+    confirm_password: str = Field(
+        ...,
+        description="Must match the new account password",
+        examples=["NewSecurePass@123"],
+    )
 
     @field_validator("new_password")
     @classmethod
     def validate_new_password(cls, value: str) -> str:
         return validate_password_value(value)
+
+    @field_validator("confirm_password")
+    @classmethod
+    def validate_confirm_password(cls, value: str) -> str:
+        return validate_password_value(value)
+
+    @model_validator(mode="after")
+    def passwords_must_match(self):
+        if self.new_password != self.confirm_password:
+            raise ValueError("New password and confirm password must match")
+        return self
 
 
 class ChangePasswordRequest(BaseModel):

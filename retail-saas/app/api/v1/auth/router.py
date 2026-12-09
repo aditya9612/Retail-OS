@@ -1,10 +1,11 @@
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.config import get_settings
 from app.core.security import (
     get_authenticated_entity,
     get_current_user,
@@ -20,7 +21,7 @@ from app.schemas.auth import (
     MobileOTPVerifySchema,
     MobilePINLoginRequest,
     OTPRequestResponse,
-    OTPVerifyResponse,
+    PasswordResetOTPVerifiedResponse,
     PINChangeRequest,
     PINResetRequestSchema,
     PINResetVerifyResponse,
@@ -188,22 +189,32 @@ def forgot_password(
 
 @router.post(
     "/verify-otp",
-    response_model=OTPVerifyResponse,
+    response_model=PasswordResetOTPVerifiedResponse,
     summary="Verify Password Reset OTP",
-    description="Verifies the 6-digit OTP sent via email and returns a temporary single-use reset token valid for 10 minutes.",
+    description="Verifies the emailed OTP and sets a short-lived HttpOnly cookie to authorize password reset.",
 )
 def verify_otp(
     data: VerifyOTPRequest,
+    response: Response,
     db: Session = Depends(get_db),
 ):
     reset_token = AuthService(db).verify_otp(
         data
     )
 
+    response.set_cookie(
+        key="retailos_password_reset",
+        value=reset_token,
+        max_age=600,
+        httponly=True,
+        secure=get_settings().APP_ENV == "production",
+        samesite="lax",
+        path=f"{get_settings().API_V1_PREFIX.rstrip('/')}/auth",
+    )
+
     return {
         "success": True,
         "message": "OTP verified successfully.",
-        "reset_token": reset_token,
         "expires_in": 600,
     }
 
@@ -212,14 +223,35 @@ def verify_otp(
     "/reset-password",
     response_model=AuthMessageResponse,
     summary="Reset Password",
-    description="Resets the account password using the single-use reset token obtained from /verify-otp.",
+    description=(
+        "Resets the account password using the short-lived HttpOnly cookie set by /verify-otp. "
+        "The new_password and confirm_password values must match."
+    ),
 )
 def reset_password(
     data: ResetPasswordRequest,
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ):
+    reset_token = request.cookies.get("retailos_password_reset")
+    if not reset_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Password reset authorization expired. Verify your OTP again.",
+        )
+
     message = AuthService(db).reset_password(
-        data
+        data,
+        reset_token=reset_token,
+    )
+
+    response.delete_cookie(
+        key="retailos_password_reset",
+        httponly=True,
+        secure=get_settings().APP_ENV == "production",
+        samesite="lax",
+        path=f"{get_settings().API_V1_PREFIX.rstrip('/')}/auth",
     )
 
     return {
