@@ -196,6 +196,9 @@ class CartSummaryResponse(BaseModel):
     notes: Optional[str] = None
     total_items: int = 0
     total_quantity: Decimal = Decimal("0.000")
+    pending_order_id: Optional[int] = None
+    pending_order_number: Optional[str] = None
+    payment_id: Optional[int] = None
 
 
 class CartBillInfoUpdate(BaseModel):

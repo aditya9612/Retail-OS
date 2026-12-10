@@ -1,5 +1,5 @@
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
@@ -28,6 +28,7 @@ from app.schemas.super_admin import (
     SuperAdminInvoiceListResponse,
     SuperAdminListResponse,
     SuperAdminLogin,
+    SuperAdminLogoutRequest,
     SuperAdminMessageResponse,
     SuperAdminOTPSend,
     SuperAdminOTPSendResponse,
@@ -35,7 +36,6 @@ from app.schemas.super_admin import (
     SuperAdminOverridePlanRequest,
     SuperAdminPINLogin,
     SuperAdminPINReset,
-    SuperAdminPINSetup,
     SuperAdminPINSetupResponse,
     SuperAdminProfileResponse,
     SuperAdminProfileUpdate,
@@ -54,6 +54,7 @@ from app.schemas.super_admin import (
     SuperAdminTenantUserListResponse,
     SuperAdminTenantUserResponse,
     SuperAdminTokenResponse,
+    SuperAdminTransferPrimaryResponse,
     SuperAdminUpdate,
     SystemHealthResponse,
     TenantImpersonationResponse,
@@ -63,15 +64,13 @@ from app.schemas.saas_plan import (
     SaaSPlanCreate,
     SaaSPlanListResponse,
     SaaSPlanResponse,
+    SaaSPlanStatusUpdate,
     SaaSPlanUpdate,
 )
 from app.schemas.saas_entitlement import (
     PlanLimitsConfigureRequest,
     PlanLimitsConfigureResponse,
-    SaaSPlanEntitlementCreate,
     SaaSPlanEntitlementListResponse,
-    SaaSPlanEntitlementResponse,
-    SaaSPlanEntitlementUpdate,
 )
 from app.schemas.saas_subscription import SaaSSubscriptionLifecycleRunResponse
 from app.schemas.saas_upi import (
@@ -171,6 +170,29 @@ def refresh_super_admin_token(
 
 
 @router.post(
+    "/logout",
+    response_model=SuperAdminMessageResponse,
+    summary="Super Admin Logout",
+    description="Revokes the active Super Admin access token (and optional refresh token).",
+)
+def super_admin_logout(
+    data: Optional[SuperAdminLogoutRequest] = Body(default=None),
+    current_super_admin: SuperAdmin = Depends(get_current_super_admin),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(
+        super_admin_security_scheme
+    ),
+):
+    if credentials and credentials.credentials:
+        blacklist_token(credentials.credentials)
+    if data and data.refresh_token:
+        blacklist_token(data.refresh_token)
+    return {
+        "success": True,
+        "message": "Super Admin logged out successfully",
+    }
+
+
+@router.post(
     "/login/pin",
     response_model=SuperAdminTokenResponse,
     summary="Super Admin PIN Login",
@@ -210,35 +232,6 @@ def super_admin_verify_otp(
 
 
 @router.post(
-    "/pin/setup",
-    response_model=SuperAdminPINSetupResponse,
-    summary="Setup / Change Security PIN",
-    description="Set or change a 4 or 6 digit security PIN using email or mobile number.",
-)
-def super_admin_setup_pin(
-    data: SuperAdminPINSetup,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(
-        super_admin_security_scheme
-    ),
-    db: Session = Depends(get_db),
-):
-    current_super_admin = None
-    if credentials and credentials.credentials:
-        try:
-            current_super_admin = get_current_super_admin(
-                credentials=credentials, db=db
-            )
-        except Exception:
-            current_super_admin = None
-
-    return SuperAdminService(db).setup_pin(
-        super_admin_id=current_super_admin.id if current_super_admin else None,
-        data=data,
-        current_super_admin=current_super_admin,
-    )
-
-
-@router.post(
     "/pin/reset",
     response_model=SuperAdminPINSetupResponse,
     summary="Reset Security PIN with OTP",
@@ -256,12 +249,6 @@ def super_admin_reset_pin(
     response_model=SuperAdminProfileResponse,
     summary="Get Current Super Admin Profile",
 )
-@router.get(
-    "/me",
-    response_model=SuperAdminResponse,
-    summary="Get Current Super Admin Profile (Alias)",
-    include_in_schema=False,
-)
 def get_current_super_admin_profile(
     current_super_admin: SuperAdmin = Depends(
         get_current_super_admin
@@ -275,12 +262,6 @@ def get_current_super_admin_profile(
     response_model=SuperAdminProfileResponse,
     summary="Unified Super Admin Profile Update",
     description="Single consolidated API to update all Super Admin profile information: full_name, phone, email, password, and security PIN.",
-)
-@router.patch(
-    "/me",
-    response_model=SuperAdminResponse,
-    summary="Update Current Super Admin Profile (Alias)",
-    include_in_schema=False,
 )
 def update_current_super_admin_profile(
     data: SuperAdminProfileUpdate,
@@ -319,14 +300,6 @@ def super_admin_dashboard(
     summary="Create Store Owner (Tenant)",
     description="Creates a new Store Owner (Tenant) account with initial store, admin credentials, and SaaS subscription.",
 )
-@router.post(
-    "/store-owners",
-    response_model=SuperAdminTenantDetailResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Create Store Owner",
-    description="Alias endpoint for creating a Store Owner (Tenant).",
-    include_in_schema=False,
-)
 def create_tenant(
     data: SuperAdminStoreOwnerCreate,
     current_super_admin: SuperAdmin = Depends(
@@ -341,12 +314,6 @@ def create_tenant(
     "/tenants",
     response_model=SuperAdminTenantListResponse,
     summary="List Store Owners (Tenants)",
-)
-@router.get(
-    "/store-owners",
-    response_model=SuperAdminTenantListResponse,
-    summary="List Store Owners",
-    include_in_schema=False,
 )
 def list_tenants(
     page: int = Query(1, ge=1, description="Page number (1-indexed)"),
@@ -375,12 +342,6 @@ def list_tenants(
     response_model=SuperAdminTenantDetailResponse,
     summary="Get Store Owner (Tenant)",
 )
-@router.get(
-    "/store-owners/{tenant_id}",
-    response_model=SuperAdminTenantDetailResponse,
-    summary="Get Store Owner",
-    include_in_schema=False,
-)
 def get_tenant(
     tenant_id: int,
     current_super_admin: SuperAdmin = Depends(
@@ -397,14 +358,7 @@ def get_tenant(
     "/tenants/{tenant_id}",
     response_model=SuperAdminTenantDetailResponse,
     summary="Update Store Owner (Tenant)",
-    description="Updates Store Owner (Tenant) information such as store name, address, owner contact, and status.",
-)
-@router.patch(
-    "/store-owners/{tenant_id}",
-    response_model=SuperAdminTenantDetailResponse,
-    summary="Update Store Owner",
-    description="Alias endpoint for updating a Store Owner (Tenant).",
-    include_in_schema=False,
+    description="Updates Store Owner (Tenant) information such as store name, address, and owner contact.",
 )
 def update_tenant(
     tenant_id: int,
@@ -426,13 +380,6 @@ def update_tenant(
     summary="Delete Store Owner (Tenant)",
     description="Deactivates a Store Owner (Tenant) account and disables all associated stores and user logins.",
 )
-@router.delete(
-    "/store-owners/{tenant_id}",
-    response_model=SuperAdminTenantDeleteResponse,
-    summary="Delete Store Owner",
-    description="Alias endpoint for deleting a Store Owner (Tenant).",
-    include_in_schema=False,
-)
 def delete_tenant(
     tenant_id: int,
     current_super_admin: SuperAdmin = Depends(
@@ -449,12 +396,6 @@ def delete_tenant(
     "/tenants/{tenant_id}/status",
     response_model=SuperAdminTenantResponse,
     summary="Activate or Deactivate Store Owner (Tenant)",
-)
-@router.patch(
-    "/store-owners/{tenant_id}/status",
-    response_model=SuperAdminTenantResponse,
-    summary="Activate or Deactivate Store Owner",
-    include_in_schema=False,
 )
 def update_tenant_status(
     tenant_id: int,
@@ -474,12 +415,6 @@ def update_tenant_status(
     "/tenants/{tenant_id}/users",
     response_model=SuperAdminTenantUserListResponse,
     summary="List Store Owner Users",
-)
-@router.get(
-    "/store-owners/{tenant_id}/users",
-    response_model=SuperAdminTenantUserListResponse,
-    summary="List Store Owner Users",
-    include_in_schema=False,
 )
 def list_tenant_users(
     tenant_id: int,
@@ -507,12 +442,6 @@ def list_tenant_users(
     "/tenants/{tenant_id}/stores",
     response_model=SuperAdminStoreListResponse,
     summary="List Store Owner Stores",
-)
-@router.get(
-    "/store-owners/{tenant_id}/stores",
-    response_model=SuperAdminStoreListResponse,
-    summary="List Store Owner Stores",
-    include_in_schema=False,
 )
 def list_tenant_stores(
     tenant_id: int,
@@ -545,12 +474,6 @@ def list_tenant_stores(
     response_model=SuperAdminTenantSubscriptionDetailResponse,
     summary="Get Store Owner Subscription Detail",
 )
-@router.get(
-    "/store-owners/{tenant_id}/subscription",
-    response_model=SuperAdminTenantSubscriptionDetailResponse,
-    summary="Get Store Owner Subscription Detail",
-    include_in_schema=False,
-)
 def get_tenant_subscription(
     tenant_id: int,
     current_super_admin: SuperAdmin = Depends(get_current_super_admin),
@@ -575,12 +498,6 @@ def get_tenant_subscription(
     summary="Impersonate Tenant / Store Owner (Support Mode)",
     description="Generates a scoped JWT access token for the tenant's primary admin, allowing Super Admin support staff to diagnose issues directly without knowing the owner's password.",
 )
-@router.post(
-    "/store-owners/{tenant_id}/impersonate",
-    response_model=TenantImpersonationResponse,
-    summary="Impersonate Store Owner (Alias)",
-    include_in_schema=False,
-)
 def impersonate_tenant(
     tenant_id: int,
     current_super_admin: SuperAdmin = Depends(get_current_super_admin),
@@ -597,12 +514,6 @@ def impersonate_tenant(
     response_model=SuperAdminMessageResponse,
     summary="End Tenant Impersonation Session",
     description="End and record completion of a tenant impersonation session.",
-)
-@router.post(
-    "/store-owners/{tenant_id}/impersonate/end",
-    response_model=SuperAdminMessageResponse,
-    summary="End Tenant Impersonation Session (Alias)",
-    include_in_schema=False,
 )
 def end_tenant_impersonation(
     tenant_id: int,
@@ -732,33 +643,23 @@ def update_saas_plan(
 
 
 @router.patch(
-    "/saas-plans/{plan_id}/activate",
+    "/saas-plans/{plan_id}/status",
     response_model=SaaSPlanResponse,
-    summary="Activate SaaS Plan",
+    summary="Activate or Deactivate SaaS Plan",
+    description="Activates or deactivates a SaaS plan using { is_active: true | false }.",
 )
-def activate_saas_plan(
+def update_saas_plan_status(
     plan_id: int,
+    data: SaaSPlanStatusUpdate,
     current_super_admin: SuperAdmin = Depends(
         get_current_super_admin
     ),
     db: Session = Depends(get_db),
 ):
-    return SuperAdminService(db).activate_plan(plan_id)
-
-
-@router.patch(
-    "/saas-plans/{plan_id}/deactivate",
-    response_model=SaaSPlanResponse,
-    summary="Deactivate SaaS Plan",
-)
-def deactivate_saas_plan(
-    plan_id: int,
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).deactivate_plan(plan_id)
+    return SuperAdminService(db).update_plan_status(
+        plan_id,
+        data.is_active,
+    )
 
 
 # ===============================
@@ -777,52 +678,6 @@ def list_plan_entitlements(
     db: Session = Depends(get_db),
 ):
     return SuperAdminService(db).list_plan_entitlements(plan_id)
-
-
-@router.post(
-    "/saas-plans/{plan_id}/entitlements",
-    response_model=SaaSPlanEntitlementResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Create SaaS Plan Entitlement",
-)
-def create_plan_entitlement(
-    plan_id: int,
-    data: SaaSPlanEntitlementCreate,
-    current_super_admin: SuperAdmin = Depends(get_current_super_admin),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).create_plan_entitlement(plan_id, data)
-
-
-@router.put(
-    "/saas-plans/{plan_id}/entitlements/{dimension}",
-    response_model=SaaSPlanEntitlementResponse,
-    summary="Update SaaS Plan Entitlement",
-)
-def update_plan_entitlement(
-    plan_id: int,
-    dimension: str,
-    data: SaaSPlanEntitlementUpdate,
-    current_super_admin: SuperAdmin = Depends(get_current_super_admin),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).update_plan_entitlement(plan_id, dimension, data)
-
-
-@router.delete(
-    "/saas-plans/{plan_id}/entitlements/{dimension}",
-    response_model=SuperAdminMessageResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Delete SaaS Plan Entitlement",
-)
-def delete_plan_entitlement(
-    plan_id: int,
-    dimension: str,
-    current_super_admin: SuperAdmin = Depends(get_current_super_admin),
-    db: Session = Depends(get_db),
-):
-    SuperAdminService(db).delete_plan_entitlement(plan_id, dimension)
-    return {"success": True, "message": f"Entitlement '{dimension}' deleted for plan {plan_id}"}
 
 
 @router.put(
@@ -1110,96 +965,6 @@ def delete_broadcast_announcement(
     return SuperAdminService(db).delete_broadcast_announcement()
 
 
-@router.get(
-    "",
-    response_model=SuperAdminListResponse,
-    summary="List Super Admins",
-    include_in_schema=False,
-)
-def list_super_admins(
-    page: int = Query(1, ge=1, description="Page number (1-indexed)"),
-    page_size: int = Query(20, ge=1, le=100, description="Items per page (1-100)"),
-    search: str | None = Query(None, description="Search by full name, email, or phone"),
-    is_active: bool | None = Query(None, description="Filter by active status"),
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).list_super_admins(
-        page=page,
-        page_size=page_size,
-        search=search,
-        is_active=is_active,
-    )
-
-
-@router.get(
-    "/{super_admin_id}",
-    response_model=SuperAdminResponse,
-    summary="Get Super Admin",
-    include_in_schema=False,
-)
-def get_super_admin(
-    super_admin_id: int,
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).get_by_id(
-        super_admin_id
-    )
-
-
-@router.patch(
-    "/{super_admin_id}",
-    response_model=SuperAdminResponse,
-    summary="Update Super Admin",
-    include_in_schema=False,
-)
-def update_super_admin(
-    super_admin_id: int,
-    data: SuperAdminUpdate,
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).update_super_admin(
-        super_admin_id,
-        data,
-    )
-
-
-@router.patch(
-    "/{super_admin_id}/status",
-    response_model=SuperAdminResponse,
-    summary="Activate or Deactivate Super Admin",
-    include_in_schema=False,
-)
-def update_super_admin_status(
-    super_admin_id: int,
-    data: SuperAdminStatusUpdate,
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    if (
-        super_admin_id == current_super_admin.id
-        and not data.is_active
-    ):
-        raise UnauthorizedException(
-            "You cannot deactivate your own account"
-        )
-
-    return SuperAdminService(db).update_status(
-        super_admin_id,
-        data.is_active,
-    )
-
-
 @router.post(
     "/change-password",
     response_model=SuperAdminMessageResponse,
@@ -1260,3 +1025,152 @@ def process_subscription_lifecycle(
         raise
     finally:
         lock.release()
+
+
+@router.post(
+    "",
+    response_model=SuperAdminResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create Super Admin",
+    description=(
+        "Creates a secondary Super Admin account (Primary Super Admin only). "
+        "Supports password and/or 4-6 digit security PIN."
+    ),
+)
+def create_super_admin(
+    data: SuperAdminCreate,
+    current_super_admin: SuperAdmin = Depends(
+        get_current_super_admin
+    ),
+    db: Session = Depends(get_db),
+):
+    return SuperAdminService(db).create_super_admin(
+        data,
+        current_super_admin=current_super_admin,
+    )
+
+
+@router.get(
+    "",
+    response_model=SuperAdminListResponse,
+    summary="List Super Admins",
+    description="Lists all platform Super Admin accounts with search and status filters.",
+)
+def list_super_admins(
+    page: int = Query(1, ge=1, description="Page number (1-indexed)"),
+    page_size: int = Query(20, ge=1, le=100, description="Items per page (1-100)"),
+    search: str | None = Query(None, description="Search by full name, email, or phone"),
+    is_active: bool | None = Query(None, description="Filter by active status"),
+    current_super_admin: SuperAdmin = Depends(
+        get_current_super_admin
+    ),
+    db: Session = Depends(get_db),
+):
+    return SuperAdminService(db).list_super_admins(
+        page=page,
+        page_size=page_size,
+        search=search,
+        is_active=is_active,
+    )
+
+
+@router.get(
+    "/{super_admin_id}",
+    response_model=SuperAdminResponse,
+    summary="Get Super Admin",
+)
+def get_super_admin(
+    super_admin_id: int,
+    current_super_admin: SuperAdmin = Depends(
+        get_current_super_admin
+    ),
+    db: Session = Depends(get_db),
+):
+    return SuperAdminService(db).get_by_id(
+        super_admin_id
+    )
+
+
+@router.patch(
+    "/{super_admin_id}",
+    response_model=SuperAdminResponse,
+    summary="Update Super Admin",
+    description="Updates Super Admin details, password, or PIN (Primary Super Admin for other accounts).",
+)
+def update_super_admin(
+    super_admin_id: int,
+    data: SuperAdminUpdate,
+    current_super_admin: SuperAdmin = Depends(
+        get_current_super_admin
+    ),
+    db: Session = Depends(get_db),
+):
+    return SuperAdminService(db).update_super_admin(
+        super_admin_id,
+        data,
+        current_super_admin=current_super_admin,
+    )
+
+
+@router.post(
+    "/{super_admin_id}/transfer-primary",
+    response_model=SuperAdminTransferPrimaryResponse,
+    summary="Transfer Primary Super Admin Role",
+    description=(
+        "Atomically transfers the is_primary role from the current Primary Super Admin "
+        "to another active Super Admin. Once transferred, the new Primary Super Admin can "
+        "activate, deactivate, or delete the previous Primary Super Admin."
+    ),
+)
+def transfer_primary_super_admin(
+    super_admin_id: int,
+    current_super_admin: SuperAdmin = Depends(
+        get_current_super_admin
+    ),
+    db: Session = Depends(get_db),
+):
+    return SuperAdminService(db).transfer_primary(
+        super_admin_id,
+        current_super_admin=current_super_admin,
+    )
+
+
+@router.patch(
+    "/{super_admin_id}/status",
+    response_model=SuperAdminResponse,
+    summary="Activate or Deactivate Super Admin",
+    description="Activates or deactivates a secondary Super Admin account (Primary Super Admin cannot be deactivated).",
+)
+def update_super_admin_status(
+    super_admin_id: int,
+    data: SuperAdminStatusUpdate,
+    current_super_admin: SuperAdmin = Depends(
+        get_current_super_admin
+    ),
+    db: Session = Depends(get_db),
+):
+    return SuperAdminService(db).update_status(
+        super_admin_id,
+        data.is_active,
+        current_super_admin=current_super_admin,
+    )
+
+
+@router.delete(
+    "/{super_admin_id}",
+    response_model=SuperAdminMessageResponse,
+    summary="Delete Super Admin",
+    description="Deletes a secondary Super Admin account (Primary Super Admin only; cannot delete self or primary).",
+)
+def delete_super_admin(
+    super_admin_id: int,
+    current_super_admin: SuperAdmin = Depends(
+        get_current_super_admin
+    ),
+    db: Session = Depends(get_db),
+):
+    return SuperAdminService(db).delete_super_admin(
+        super_admin_id,
+        current_super_admin.id,
+        current_super_admin=current_super_admin,
+    )

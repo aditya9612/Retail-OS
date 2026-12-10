@@ -56,7 +56,8 @@ def create_super_admin_bootstrap(
                 return
 
             print(
-                f"Error: Only ONE Super Admin is permitted in the system. A Super Admin already exists: {existing_any.email}",
+                f"Error: Initial Super Admin already exists: {existing_any.email}. "
+                "Use the primary Super Admin account or API to manage additional Super Admins.",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -67,6 +68,7 @@ def create_super_admin_bootstrap(
             hashed_password=get_password_hash(data.password),
             phone=data.phone,
             is_active=True,
+            is_primary=True,
         )
         db.add(super_admin)
         db.commit()

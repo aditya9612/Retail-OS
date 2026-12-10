@@ -4,6 +4,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
@@ -16,7 +17,7 @@ from app.schemas.product_variant import (
     VariantMatrixGenerateRequest,
 )
 from app.services.product_service import ProductService
-from app.utils.barcode_generator import generate_ean13_barcode
+from app.utils.barcode_generator import generate_ean13_barcode, generate_unique_ean13
 from app.utils.pagination import compute_total_pages
 
 
@@ -81,8 +82,13 @@ class ProductVariantService:
         barcode = data.barcode.strip() if data.barcode else None
         if barcode is None:
             barcode = self._generate_unique_barcode(tenant_id)
-        elif self.repo.is_barcode_taken(barcode, tenant_id):
-            raise ConflictException(f"Barcode '{barcode}' already exists")
+        else:
+            if not barcode.isdigit():
+                raise ConflictException("Barcode must contain digits only")
+            if len(barcode) < 8 or len(barcode) > 50:
+                raise ConflictException("Barcode must contain between 8 and 50 digits")
+            if self.repo.is_barcode_taken(barcode, tenant_id):
+                raise ConflictException(f"Barcode '{barcode}' already exists")
 
         # Check duplicate variant attribute matrix or name for this parent product
         existing_variants = (
@@ -127,6 +133,14 @@ class ProductVariantService:
             self.db.commit()
             self.db.refresh(variant)
             return variant
+        except IntegrityError as exc:
+            self.db.rollback()
+            err_msg = str(exc).lower()
+            if "barcode" in err_msg:
+                raise ConflictException(f"Barcode '{barcode}' already exists") from exc
+            if "sku" in err_msg:
+                raise ConflictException(f"SKU '{sku}' already exists") from exc
+            raise
         except Exception:
             self.db.rollback()
             raise
@@ -240,6 +254,11 @@ class ProductVariantService:
                 raise ConflictException(
                     "A product variant must have a barcode"
                 )
+            new_barcode = new_barcode.strip()
+            if not new_barcode.isdigit():
+                raise ConflictException("Barcode must contain digits only")
+            if len(new_barcode) < 8 or len(new_barcode) > 50:
+                raise ConflictException("Barcode must contain between 8 and 50 digits")
             if new_barcode != variant.barcode:
                 if self.repo.is_barcode_taken(
                     new_barcode,
@@ -289,6 +308,14 @@ class ProductVariantService:
 
         try:
             return self.repo.update_variant(variant)
+        except IntegrityError as exc:
+            self.db.rollback()
+            err_msg = str(exc).lower()
+            if "barcode" in err_msg:
+                raise ConflictException("Barcode already exists") from exc
+            if "sku" in err_msg:
+                raise ConflictException("SKU already exists") from exc
+            raise
         except Exception:
             self.db.rollback()
             raise
@@ -525,6 +552,7 @@ class ProductVariantService:
         generated_variants = []
         generated_barcodes: set[str] = set()
         skipped_count = 0
+        seen_barcodes: set[str] = set()
 
         def clean_token(val: str) -> str:
             return re.sub(r"[^A-Za-z0-9]", "", val).upper()
@@ -600,22 +628,68 @@ class ProductVariantService:
         overwrite: bool = False,
         user: Optional[Any] = None,
         store_id: Optional[int] = None,
+        reject_if_exists: bool = True,
     ) -> ProductVariant:
         variant = self.get_variant(tenant_id, variant_id, user=user, store_id=store_id)
-        if variant.barcode:
-            if overwrite:
-                raise ConflictException(
-                    "A variant barcode cannot be changed once assigned"
-                )
-            return variant
-
-        variant.barcode = self._generate_unique_barcode(
-            tenant_id,
-            exclude_variant_id=variant.id,
+        locked_variant = (
+            self.db.query(ProductVariant)
+            .filter(
+                ProductVariant.id == variant.id,
+                ProductVariant.tenant_id == tenant_id,
+            )
+            .with_for_update()
+            .first()
         )
-        self.db.commit()
-        self.db.refresh(variant)
-        return variant
+        if not locked_variant:
+            raise NotFoundException("Product variant not found")
+
+        if locked_variant.barcode:
+            if reject_if_exists or overwrite:
+                raise ConflictException(
+                    f"Variant '{locked_variant.sku}' already has barcode '{locked_variant.barcode}'. "
+                    "Existing barcodes cannot be overwritten or duplicated."
+                )
+            return locked_variant
+
+        seed_key = f"variant:{tenant_id}:{locked_variant.sku}"
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            candidate = generate_unique_ean13(
+                tenant_id,
+                lambda c: self.repo.is_barcode_taken(c, tenant_id, exclude_variant_id=locked_variant.id),
+                seed_key=seed_key if attempt == 0 else None,
+            )
+            if not candidate:
+                break
+            locked_variant.barcode = candidate
+            try:
+                self.db.commit()
+                self.db.refresh(locked_variant)
+                last_exc = None
+                break
+            except IntegrityError as exc:
+                self.db.rollback()
+                last_exc = exc
+                locked_variant = (
+                    self.db.query(ProductVariant)
+                    .filter(ProductVariant.id == variant.id, ProductVariant.tenant_id == tenant_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not locked_variant:
+                    raise NotFoundException("Product variant not found")
+                if locked_variant.barcode:
+                    if reject_if_exists or overwrite:
+                        raise ConflictException(
+                            f"Variant '{locked_variant.sku}' already has barcode '{locked_variant.barcode}'. "
+                            "Existing barcodes cannot be overwritten or duplicated."
+                        ) from exc
+                    last_exc = None
+                    break
+
+        if last_exc is not None or not locked_variant.barcode:
+            raise ConflictException("Failed to generate a unique barcode. Please try again.")
+        return locked_variant
 
     def generate_missing_barcodes(
         self,
@@ -669,23 +743,27 @@ class ProductVariantService:
 
         updated_count = 0
         updated_variants = []
-        generated_barcodes: set[str] = set()
+        seen_barcodes: set[str] = set()
         try:
             for v in variants_without_barcode:
-                candidate = self._generate_unique_barcode(
+                candidate = generate_unique_ean13(
                     tenant_id,
-                    exclude_variant_id=v.id,
-                    reserved_barcodes=generated_barcodes,
+                    lambda bc, vid=v.id: bc in seen_barcodes or self.repo.is_barcode_taken(
+                        bc, tenant_id, exclude_variant_id=vid
+                    ),
+                    seed_key=f"variant:{tenant_id}:{v.sku}",
                 )
-                v.barcode = candidate
-                generated_barcodes.add(candidate)
-                updated_count += 1
-                updated_variants.append({
-                    "id": v.id,
-                    "variant_name": v.variant_name,
-                    "sku": v.sku,
-                    "barcode": candidate,
-                })
+                if candidate:
+                    seen_barcodes.add(candidate)
+                    v.barcode = candidate
+                    self.db.flush()
+                    updated_count += 1
+                    updated_variants.append({
+                        "id": v.id,
+                        "variant_name": v.variant_name,
+                        "sku": v.sku,
+                        "barcode": candidate,
+                    })
 
             if updated_count > 0:
                 self.db.commit()

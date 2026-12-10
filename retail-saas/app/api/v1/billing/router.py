@@ -184,6 +184,9 @@ def _to_cart_response(
         notes=cart.get("notes"),
         total_items=int(cart.get("total_items", len(cart.get("items", [])))),
         total_quantity=Decimal(str(cart.get("total_quantity", "0.000"))),
+        pending_order_id=cart.get("pending_order_id"),
+        pending_order_number=cart.get("pending_order_number"),
+        payment_id=cart.get("payment_id"),
     )
 
 
@@ -496,20 +499,33 @@ def cart_remove_item(
 )
 def cart_clear(
     store_id: Optional[int] = Query(default=None, gt=0),
+    force: bool = Query(
+        default=False,
+        description="If true, discards active cart and cancels any linked pending order even when switching stores.",
+    ),
     user: User = Depends(require_permission("billing:delete")),
     db: Session = Depends(get_db),
 ):
-    """Empties/discards the current active cart completely."""
+    """Empties/discards the current active cart completely (and cancels any linked unpaid pending order)."""
     cart_svc = CartService(db)
-    effective_store_id = _resolve_cart_store(
-        db,
-        user,
-        cart_svc,
-        store_id,
-        cross_store_msg="Access denied: cannot clear another store's cart",
-    )
+    if force:
+        effective_store_id = resolve_effective_store_id(
+            db,
+            user,
+            store_id,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot clear another store's cart",
+        )
+    else:
+        effective_store_id = _resolve_cart_store(
+            db,
+            user,
+            cart_svc,
+            store_id,
+            cross_store_msg="Access denied: cannot clear another store's cart",
+        )
     cart_svc.clear_cart(user.tenant_id, user.id)
-    empty_cart = cart_svc.get_cart(user.tenant_id, user.id)
+    empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id)
     return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
 
 
@@ -636,7 +652,12 @@ def cart_set_customer(
             store_id=effective_store_id,
         )
 
-    cart = cart_svc.set_customer(user.tenant_id, user.id, customer_obj.id)
+    cart = cart_svc.set_customer(
+        user.tenant_id,
+        user.id,
+        customer_obj.id,
+        store_id=effective_store_id,
+    )
 
     return CartCustomerResponse(
         customer_id=customer_obj.id,
@@ -656,18 +677,42 @@ def cart_set_customer(
 )
 def cart_remove_customer(
     store_id: Optional[int] = Query(default=None, gt=0),
+    force: bool = Query(
+        default=False,
+        description="If true and active cart belongs to another store, resets stale cart for the requested store.",
+    ),
     user: User = Depends(require_permission("billing:delete")),
     db: Session = Depends(get_db),
 ):
     """Detaches/removes the customer from the active cart."""
     cart_svc = CartService(db)
-    effective_store_id = _resolve_cart_store(
-        db,
-        user,
-        cart_svc,
-        store_id,
-        cross_store_msg="Access denied: cannot modify another store's cart",
-    )
+    if force:
+        effective_store_id = resolve_effective_store_id(
+            db,
+            user,
+            store_id,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot modify another store's cart",
+        )
+        raw_cart = cart_svc._load_cart(user.tenant_id, user.id)
+        cart_store_id = raw_cart.get("store_id")
+        if (
+            effective_store_id is not None
+            and cart_store_id is not None
+            and int(cart_store_id) != int(effective_store_id)
+            and cart_svc._has_active_cart_state(raw_cart)
+        ):
+            cart_svc.clear_cart(user.tenant_id, user.id)
+            empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id)
+            return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
+    else:
+        effective_store_id = _resolve_cart_store(
+            db,
+            user,
+            cart_svc,
+            store_id,
+            cross_store_msg="Access denied: cannot modify another store's cart",
+        )
     cart = cart_svc.clear_customer(user.tenant_id, user.id)
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 

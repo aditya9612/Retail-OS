@@ -129,6 +129,10 @@ class SaaSPlanUpdate(BaseModel):
         return value
 
 
+class SaaSPlanStatusUpdate(BaseModel):
+    is_active: bool
+
+
 class SaaSPlanResponse(BaseModel):
     id: int
     name: str

@@ -53,11 +53,11 @@ class ProductRepository:
             .first()
         )
 
-    def get_by_barcode(
+    def get_by_barcode_with_variant(
         self,
         barcode: str,
         tenant_id: int,
-    ) -> Optional[Product]:
+    ) -> tuple[Optional[Product], Optional[ProductVariant]]:
         b = barcode.strip()
         # 1. Search in Product table
         product = (
@@ -74,7 +74,7 @@ class ProductRepository:
             .first()
         )
         if product:
-            return product
+            return product, None
 
         # 2. Search in ProductVariant table for barcode scanning at POS
         variant = (
@@ -86,7 +86,7 @@ class ProductRepository:
             .first()
         )
         if variant and variant.product_id:
-            return (
+            parent_product = (
                 self.db.query(Product)
                 .options(
                     selectinload(Product.images),
@@ -99,8 +99,18 @@ class ProductRepository:
                 )
                 .first()
             )
+            if parent_product:
+                return parent_product, variant
 
-        return None
+        return None, None
+
+    def get_by_barcode(
+        self,
+        barcode: str,
+        tenant_id: int,
+    ) -> Optional[Product]:
+        product, _ = self.get_by_barcode_with_variant(barcode, tenant_id)
+        return product
 
     def _build_search_query(
         self,
