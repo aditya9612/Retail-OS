@@ -915,7 +915,6 @@ class SuperAdminStoreOwnerUpdate(BaseModel):
     city: Optional[str] = Field(default=None, max_length=100)
     state: Optional[str] = Field(default=None, max_length=100)
     pincode: Optional[str] = Field(default=None, min_length=6, max_length=6, pattern=r"^[1-9][0-9]{5}$")
-    is_active: Optional[bool] = None
 
     model_config = ConfigDict(extra="ignore")
 

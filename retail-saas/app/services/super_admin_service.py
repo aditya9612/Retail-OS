@@ -1435,7 +1435,7 @@ class SuperAdminService:
             if main_store:
                 main_store.name = data.store_name.strip()
 
-        if data.is_active is not None:
+        if getattr(data, "is_active", None) is not None:
             tenant.is_active = data.is_active
 
         settings = dict(tenant.settings or {})
@@ -2010,6 +2010,13 @@ class SuperAdminService:
         self.db.commit()
         self.db.refresh(plan)
         return plan
+
+    def update_plan_status(
+        self,
+        plan_id: int,
+        is_active: bool,
+    ) -> SaaSPlan:
+        return self.activate_plan(plan_id) if is_active else self.deactivate_plan(plan_id)
 
     # =========================
     # SAAS PLAN ENTITLEMENTS

@@ -14,6 +14,7 @@ from app.core.security import enforce_single_store_access, resolve_effective_sto
 from app.models.category import Category
 from app.models.inventory import Inventory
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
 from app.models.product_variant import ProductVariant
 from app.models.saas_plan_entitlement import EntitlementDimension
 from app.models.store import Store
@@ -31,8 +32,47 @@ from app.utils.barcode_generator import (
     generate_barcode_image,
     generate_ean13_barcode,
     generate_thermal_sticker_image,
+    generate_unique_ean13,
 )
 from app.utils.gst_engine import resolve_gst_rate
+
+
+def get_pos_sellable_stock(
+    db: Session,
+    tenant_id: int,
+    store_id: int,
+    product: Product,
+    variant_id: Optional[int] = None,
+) -> Decimal:
+    """Return sellable stock for a product/variant, falling back to unbatched inventory only when unbatched."""
+    inv_svc = InventoryService(db)
+    avail = inv_svc.get_sellable_stock(
+        tenant_id=tenant_id,
+        store_id=store_id,
+        product_id=product.id,
+        variant_id=variant_id,
+    )
+    if variant_id is not None and avail <= Decimal("0") and not getattr(product, "track_batch", False):
+        has_variant_batches = (
+            db.query(ProductBatch.id)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.store_id == store_id,
+                ProductBatch.product_id == product.id,
+                ProductBatch.variant_id.isnot(None),
+                ProductBatch.is_active.is_(True),
+            )
+            .first()
+            is not None
+        )
+        if not has_variant_batches:
+            avail = inv_svc.get_sellable_stock(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product.id,
+                variant_id=None,
+            )
+    return avail
 
 
 class ProductService:
@@ -45,19 +85,31 @@ class ProductService:
         product: Product,
         tenant_id: int,
         store_id: Optional[int] = None,
+        variant: Optional[Any] = None,
     ) -> Product:
         try:
             product.effective_gst_rate = resolve_gst_rate(self.db, tenant_id, product)
         except Exception:
             product.effective_gst_rate = Decimal(str(getattr(product, "tax_rate", Decimal("0.00")) or Decimal("0.00")))
 
-        if store_id is not None:
-            from app.services.inventory_service import InventoryService
+        if variant is not None:
+            product.matched_variant_id = variant.id
+            product.matched_variant_name = variant.variant_name
+            product.matched_variant_sku = variant.sku
+            product.matched_variant_barcode = variant.barcode
+            product.matched_variant_price = (
+                variant.selling_price
+                if variant.selling_price is not None
+                else product.selling_price
+            )
 
-            qty_dec = InventoryService(self.db).get_sellable_stock(
+        if store_id is not None:
+            qty_dec = get_pos_sellable_stock(
+                self.db,
                 tenant_id=tenant_id,
                 store_id=store_id,
-                product_id=product.id,
+                product=product,
+                variant_id=variant.id if variant is not None else None,
             )
             product.store_id = store_id
             product.available_stock = qty_dec
@@ -166,11 +218,11 @@ class ProductService:
                 raise ConflictException("Cannot assign product to an inactive category")
 
         if not barcode:
-            for _ in range(10):
-                candidate = generate_ean13_barcode(tenant_id)
-                if not self.repo.is_barcode_taken(candidate, tenant_id):
-                    barcode = candidate
-                    break
+            barcode = generate_unique_ean13(
+                tenant_id,
+                lambda c: self.repo.is_barcode_taken(c, tenant_id),
+                seed_key=f"product:{tenant_id}:{sku}",
+            )
 
         if not sku:
             raise ConflictException(
@@ -329,11 +381,11 @@ class ProductService:
 
                 v_barcode = v_schema.barcode.strip() if v_schema.barcode else None
                 if not v_barcode and v_schema.auto_generate_barcode:
-                    for _ in range(10):
-                        cand = generate_ean13_barcode(tenant_id)
-                        if cand not in seen_variant_barcodes and not self.repo.is_barcode_taken(cand, tenant_id):
-                            v_barcode = cand
-                            break
+                    v_barcode = generate_unique_ean13(
+                        tenant_id,
+                        lambda c: c in seen_variant_barcodes or self.repo.is_barcode_taken(c, tenant_id),
+                        seed_key=f"variant:{tenant_id}:{v_sku}",
+                    )
                 if v_barcode:
                     if v_barcode in seen_variant_barcodes or self.repo.is_barcode_taken(v_barcode, tenant_id):
                         raise ConflictException(f"Variant barcode '{v_barcode}' already exists")
@@ -387,7 +439,16 @@ class ProductService:
                     product_id=product.id,
                 )
 
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            err_msg = str(exc).lower()
+            if "barcode" in err_msg:
+                raise ConflictException("Barcode already exists") from exc
+            if "sku" in err_msg:
+                raise ConflictException("SKU already exists") from exc
+            raise
         self.db.expire(product)
 
         loaded = self.repo.get_by_id(product.id, tenant_id) or product
@@ -431,6 +492,9 @@ class ProductService:
         barcode: str,
         store_id: Optional[int] = None,
         user: Optional[Any] = None,
+        include_inactive: bool = False,
+        in_store_only: bool = False,
+        in_stock_only: bool = False,
     ) -> Product:
         barcode = barcode.strip()
 
@@ -454,7 +518,7 @@ class ProductService:
                 "Invalid barcode"
             )
 
-        product = self.repo.get_by_barcode(
+        product, matched_variant = self.repo.get_by_barcode_with_variant(
             barcode,
             tenant_id,
         )
@@ -472,7 +536,44 @@ class ProductService:
             cross_store_msg="Access denied: cannot lookup product for another store",
             not_found_msg="Product not found for barcode",
         )
-        return self._enrich_product_metadata(product, tenant_id, store_id=effective_store_id)
+
+        if not include_inactive:
+            if hasattr(product, "is_active") and not product.is_active:
+                raise ConflictException(f"Product '{product.name}' is inactive")
+            if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+                raise ConflictException(f"Product '{product.name}' has expired")
+            if matched_variant is not None and hasattr(matched_variant, "is_active") and not matched_variant.is_active:
+                raise ConflictException(f"Product variant '{matched_variant.variant_name}' is inactive")
+
+        if effective_store_id is not None and in_store_only:
+            has_store_inv = (
+                self.db.query(Inventory.id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.product_id == product.id,
+                    Inventory.store_id == effective_store_id,
+                )
+                .first()
+                is not None
+            )
+            if not has_store_inv:
+                raise ConflictException(
+                    f"Product '{product.name}' does not belong to store #{effective_store_id}'s inventory"
+                )
+
+        enriched = self._enrich_product_metadata(
+            product,
+            tenant_id,
+            store_id=effective_store_id,
+            variant=matched_variant,
+        )
+        if effective_store_id is not None and in_stock_only:
+            avail = enriched.available_stock or Decimal("0")
+            if avail <= Decimal("0"):
+                raise ConflictException(
+                    f"Product '{product.name}' is out of stock in store #{effective_store_id}"
+                )
+        return enriched
 
     def search_products(
         self,
@@ -715,7 +816,10 @@ class ProductService:
         if "barcode" in update_data:
             barcode = update_data["barcode"]
 
-            if barcode is not None:
+            if barcode is None:
+                # Preserve existing barcode when edit payload omits/sends null
+                update_data.pop("barcode", None)
+            else:
                 barcode = barcode.strip()
 
                 if not barcode:
@@ -864,7 +968,16 @@ class ProductService:
                 value,
             )
 
-        updated = self.repo.update(product)
+        try:
+            updated = self.repo.update(product)
+        except IntegrityError as exc:
+            self.db.rollback()
+            err_msg = str(exc).lower()
+            if "barcode" in err_msg:
+                raise ConflictException("Barcode already exists") from exc
+            if "sku" in err_msg:
+                raise ConflictException("SKU already exists") from exc
+            raise
         refreshed = self.repo.get_by_id(product.id, tenant_id) or updated
         eff_store_id = store_id
         if eff_store_id is None and user is not None:
@@ -902,7 +1015,16 @@ class ProductService:
 
         product.is_active = is_active
 
-        updated = self.repo.update(product)
+        try:
+            updated = self.repo.update(product)
+        except IntegrityError as exc:
+            self.db.rollback()
+            err_msg = str(exc).lower()
+            if "barcode" in err_msg:
+                raise ConflictException("Barcode already exists") from exc
+            if "sku" in err_msg:
+                raise ConflictException("SKU already exists") from exc
+            raise
         refreshed = self.repo.get_by_id(product.id, tenant_id) or updated
         eff_store_id = store_id
         if eff_store_id is None and user is not None:
@@ -950,28 +1072,92 @@ class ProductService:
                 detail="Cannot delete product with existing sales, purchase, inventory movements, or order records. Please deactivate it instead.",
             )
 
-    def get_barcode_image(
+    def _resolve_barcode_subject(
         self,
         tenant_id: int,
         product_id: int,
         store_id: Optional[int] = None,
         user: Optional[Any] = None,
-    ) -> bytes:
+        variant_id: Optional[int] = None,
+        include_inactive: bool = True,
+    ) -> tuple[Product, Optional[ProductVariant], str, str, str, Any]:
         product = self.get_product(
             tenant_id,
             product_id,
             store_id=store_id,
             user=user,
         )
+        if not include_inactive:
+            if hasattr(product, "is_active") and not product.is_active:
+                raise ConflictException(f"Product '{product.name}' is inactive")
+            if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+                raise ConflictException(f"Product '{product.name}' has expired")
 
-        if not product.barcode:
-            raise NotFoundException(
-                "Product has no barcode"
+        target_variant: Optional[ProductVariant] = None
+        if variant_id is not None:
+            target_variant = (
+                self.db.query(ProductVariant)
+                .filter(
+                    ProductVariant.id == variant_id,
+                    ProductVariant.product_id == product.id,
+                    ProductVariant.tenant_id == tenant_id,
+                )
+                .first()
             )
+            if not target_variant:
+                raise NotFoundException("Product variant not found")
+            if not include_inactive and hasattr(target_variant, "is_active") and not target_variant.is_active:
+                raise ConflictException(f"Product variant '{target_variant.variant_name}' is inactive")
+            if not target_variant.barcode:
+                from app.services.product_variant_service import ProductVariantService
 
-        return generate_barcode_image(
-            product.barcode,
-            product.name,
+                target_variant = ProductVariantService(self.db).generate_barcode_for_variant(
+                    tenant_id,
+                    target_variant.id,
+                    store_id=store_id,
+                    user=user,
+                    reject_if_exists=False,
+                )
+            barcode_val = target_variant.barcode
+            display_name = target_variant.variant_name or product.name
+            sku_val = target_variant.sku
+            selling_price = target_variant.effective_selling_price
+        else:
+            if not product.barcode:
+                product = self.generate_barcode_for_product(
+                    tenant_id,
+                    product_id,
+                    store_id=store_id,
+                    user=user,
+                    reject_if_exists=False,
+                )
+            barcode_val = product.barcode
+            display_name = product.name
+            sku_val = product.sku
+            selling_price = product.selling_price
+
+        return product, target_variant, barcode_val, display_name, sku_val, selling_price
+
+    def get_barcode_image(
+        self,
+        tenant_id: int,
+        product_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+        variant_id: Optional[int] = None,
+        include_inactive: bool = True,
+    ) -> tuple[str, bytes]:
+        _, _, barcode_val, subject_name, _, _ = self._resolve_barcode_subject(
+            tenant_id=tenant_id,
+            product_id=product_id,
+            store_id=store_id,
+            user=user,
+            variant_id=variant_id,
+            include_inactive=include_inactive,
+        )
+        return barcode_val, generate_barcode_image(
+            barcode_val,
+            subject_name,
         )
 
     def list_low_stock(
@@ -1139,9 +1325,9 @@ class ProductService:
         self,
         tenant_id: int,
         product_id: int,
-        overwrite: bool = False,
         store_id: Optional[int] = None,
         user: Optional[Any] = None,
+        reject_if_exists: bool = True,
     ) -> Product:
         product = self.get_product(
             tenant_id,
@@ -1150,25 +1336,72 @@ class ProductService:
             user=user,
         )
 
-        # If product already has a barcode and overwrite is false,
-        # safely and idempotently return the existing barcode instead of raising 409
-        if product.barcode and not overwrite:
-            return product
+        # Acquire row lock before checking/assigning so concurrent calls cannot race
+        locked_product = (
+            self.db.query(Product)
+            .filter(
+                Product.id == product.id,
+                Product.tenant_id == tenant_id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if not locked_product:
+            raise NotFoundException("Product not found")
 
-        for _ in range(15):
-            candidate = generate_ean13_barcode(tenant_id)
-            if not self.repo.is_barcode_taken(candidate, tenant_id, exclude_product_id=product.id):
-                product.barcode = candidate
+        if locked_product.barcode:
+            if reject_if_exists:
+                raise ConflictException(
+                    f"Product '{locked_product.sku}' already has barcode '{locked_product.barcode}'. "
+                    "Existing barcodes cannot be overwritten or duplicated."
+                )
+            eff_store_id = store_id
+            if eff_store_id is None and user is not None:
+                eff_store_id = resolve_effective_store_id(self.db, user, None)
+            return self._enrich_product_metadata(locked_product, tenant_id, store_id=eff_store_id)
+
+        seed_key = f"product:{tenant_id}:{locked_product.sku}"
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            candidate = generate_unique_ean13(
+                tenant_id,
+                lambda c: self.repo.is_barcode_taken(c, tenant_id, exclude_product_id=locked_product.id),
+                seed_key=seed_key if attempt == 0 else None,
+            )
+            if not candidate:
+                break
+            locked_product.barcode = candidate
+            try:
                 self.db.commit()
-                self.db.refresh(product)
-                eff_store_id = store_id
-                if eff_store_id is None and user is not None:
-                    from app.core.security import resolve_effective_store_id
+                self.db.refresh(locked_product)
+                last_exc = None
+                break
+            except IntegrityError as exc:
+                self.db.rollback()
+                last_exc = exc
+                locked_product = (
+                    self.db.query(Product)
+                    .filter(Product.id == product.id, Product.tenant_id == tenant_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not locked_product:
+                    raise NotFoundException("Product not found")
+                if locked_product.barcode:
+                    if reject_if_exists:
+                        raise ConflictException(
+                            f"Product '{locked_product.sku}' already has barcode '{locked_product.barcode}'. "
+                            "Existing barcodes cannot be overwritten or duplicated."
+                        ) from exc
+                    last_exc = None
+                    break
 
-                    eff_store_id = resolve_effective_store_id(self.db, user, None)
-                return self._enrich_product_metadata(product, tenant_id, store_id=eff_store_id)
-
-        raise ConflictException("Failed to generate a unique barcode. Please try again.")
+        if last_exc is not None or not locked_product.barcode:
+            raise ConflictException("Failed to generate a unique barcode. Please try again.")
+        eff_store_id = store_id
+        if eff_store_id is None and user is not None:
+            eff_store_id = resolve_effective_store_id(self.db, user, None)
+        return self._enrich_product_metadata(locked_product, tenant_id, store_id=eff_store_id)
 
     def generate_missing_barcodes(
         self,
@@ -1189,13 +1422,18 @@ class ProductService:
         products_without_barcode = query.all()
 
         updated_count = 0
+        seen_barcodes: set[str] = set()
         for p in products_without_barcode:
-            for _ in range(10):
-                candidate = generate_ean13_barcode(tenant_id)
-                if not self.repo.is_barcode_taken(candidate, tenant_id):
-                    p.barcode = candidate
-                    updated_count += 1
-                    break
+            candidate = generate_unique_ean13(
+                tenant_id,
+                lambda c: c in seen_barcodes or self.repo.is_barcode_taken(c, tenant_id),
+                seed_key=f"product:{tenant_id}:{p.sku}",
+            )
+            if candidate:
+                seen_barcodes.add(candidate)
+                p.barcode = candidate
+                self.db.flush()
+                updated_count += 1
 
         if updated_count > 0:
             self.db.commit()
@@ -1229,22 +1467,11 @@ class ProductService:
             store_id=store_id,
         )
 
-    def get_barcode_label(
+    def _resolve_label_store_name(
         self,
         tenant_id: int,
-        product_id: int,
         store_id: Optional[int] = None,
-        user: Optional[Any] = None,
-    ) -> dict:
-        product = self.get_product(tenant_id, product_id, store_id=store_id, user=user)
-
-        # If product has no barcode, auto-generate one
-        if not product.barcode:
-            product = self.generate_barcode_for_product(
-                tenant_id, product_id, store_id=store_id, user=user
-            )
-
-        store_name = None
+    ) -> Optional[str]:
         if store_id is not None:
             store = (
                 self.db.query(Store)
@@ -1255,40 +1482,78 @@ class ProductService:
                 .first()
             )
             if store:
-                store_name = store.name
+                return store.name
 
-        if not store_name:
-            main_store = (
-                self.db.query(Store)
-                .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
-                .order_by(Store.is_main.desc(), Store.id.asc())
-                .first()
-            )
-            if main_store:
-                store_name = main_store.name
+        main_store = (
+            self.db.query(Store)
+            .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
+            .order_by(Store.is_main.desc(), Store.id.asc())
+            .first()
+        )
+        return main_store.name if main_store else None
 
+    def _build_barcode_sticker_payload(
+        self,
+        tenant_id: int,
+        product_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+        variant_id: Optional[int] = None,
+        include_inactive: bool = True,
+    ) -> tuple[dict, bytes]:
+        product, target_variant, barcode_val, display_name, sku_val, selling_price = self._resolve_barcode_subject(
+            tenant_id=tenant_id,
+            product_id=product_id,
+            store_id=store_id,
+            user=user,
+            variant_id=variant_id,
+            include_inactive=include_inactive,
+        )
+
+        store_name = self._resolve_label_store_name(tenant_id, store_id)
         sticker_bytes = generate_thermal_sticker_image(
-            barcode_value=product.barcode,
-            product_name=product.name,
-            selling_price=product.selling_price,
+            barcode_value=barcode_val,
+            product_name=display_name,
+            selling_price=selling_price,
             mrp=product.mrp,
             store_name=store_name,
-            sku=product.sku,
+            sku=sku_val,
         )
-        b64_str = base64.b64encode(sticker_bytes).decode("ascii")
-
-        return {
+        meta = {
             "product_id": product.id,
-            "product_name": product.name,
-            "sku": product.sku,
-            "barcode": product.barcode,
+            "variant_id": target_variant.id if target_variant else None,
+            "variant_name": target_variant.variant_name if target_variant else None,
+            "product_name": display_name,
+            "sku": sku_val,
+            "barcode": barcode_val,
             "mrp": product.mrp,
-            "selling_price": product.selling_price,
+            "selling_price": selling_price,
             "store_name": store_name,
             "currency_symbol": "₹",
-            "barcode_image_base64": f"data:image/png;base64,{b64_str}",
             "label_format": "50x25mm",
         }
+        return meta, sticker_bytes
+
+    def get_barcode_label(
+        self,
+        tenant_id: int,
+        product_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+        variant_id: Optional[int] = None,
+        include_inactive: bool = True,
+    ) -> dict:
+        meta, sticker_bytes = self._build_barcode_sticker_payload(
+            tenant_id=tenant_id,
+            product_id=product_id,
+            store_id=store_id,
+            user=user,
+            variant_id=variant_id,
+            include_inactive=include_inactive,
+        )
+        b64_str = base64.b64encode(sticker_bytes).decode("ascii")
+        meta["barcode_image_base64"] = f"data:image/png;base64,{b64_str}"
+        return meta
 
     def get_barcode_sticker_image(
         self,
@@ -1296,44 +1561,18 @@ class ProductService:
         product_id: int,
         store_id: Optional[int] = None,
         user: Optional[Any] = None,
-    ) -> bytes:
-        product = self.get_product(tenant_id, product_id, store_id=store_id, user=user)
-        if not product.barcode:
-            product = self.generate_barcode_for_product(
-                tenant_id, product_id, store_id=store_id, user=user
-            )
-
-        store_name = None
-        if store_id is not None:
-            store = (
-                self.db.query(Store)
-                .filter(
-                    Store.id == store_id,
-                    Store.tenant_id == tenant_id,
-                )
-                .first()
-            )
-            if store:
-                store_name = store.name
-
-        if not store_name:
-            main_store = (
-                self.db.query(Store)
-                .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
-                .order_by(Store.is_main.desc(), Store.id.asc())
-                .first()
-            )
-            if main_store:
-                store_name = main_store.name
-
-        return generate_thermal_sticker_image(
-            barcode_value=product.barcode,
-            product_name=product.name,
-            selling_price=product.selling_price,
-            mrp=product.mrp,
-            store_name=store_name,
-            sku=product.sku,
+        variant_id: Optional[int] = None,
+        include_inactive: bool = True,
+    ) -> tuple[str, bytes]:
+        meta, sticker_bytes = self._build_barcode_sticker_payload(
+            tenant_id=tenant_id,
+            product_id=product_id,
+            store_id=store_id,
+            user=user,
+            variant_id=variant_id,
+            include_inactive=include_inactive,
         )
+        return meta["barcode"], sticker_bytes
 
     def export_products(
         self,

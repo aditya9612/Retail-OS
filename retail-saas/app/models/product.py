@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     from app.models.product_variant import ProductVariant
 
 
-from sqlalchemy import JSON, Boolean, Date, ForeignKey, Index, Integer, Numeric, String, Text
+from sqlalchemy import JSON, Boolean, Date, ForeignKey, Index, Integer, Numeric, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin
@@ -16,6 +16,14 @@ class Product(Base, TimestampMixin):
     __tablename__ = "products"
     __table_args__ = (
         Index("ix_products_tenant_entitlement", "tenant_id", "is_active"),
+        Index(
+            "ix_products_tenant_barcode_unique",
+            "tenant_id",
+            "barcode",
+            unique=True,
+            sqlite_where=text("barcode IS NOT NULL AND barcode != ''"),
+            postgresql_where=text("barcode IS NOT NULL AND barcode != ''"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(

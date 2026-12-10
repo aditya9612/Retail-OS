@@ -2,15 +2,18 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Path, Query, status
+from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import (
     require_operational_write,
     require_permission,
+    resolve_effective_store_id,
 )
 from app.models.user import User
 from app.schemas.common import ActiveStatusUpdate
+from app.schemas.product import BarcodeLabelMode, ProductBarcodeLabelResponse
 from app.schemas.product_variant import (
     ProductVariantDirectCreate,
     ProductVariantListResponse,
@@ -23,7 +26,9 @@ from app.schemas.product_variant import (
     VariantMissingBarcodesResponse,
     VariantSortBy,
 )
+from app.services.product_service import ProductService
 from app.services.product_variant_service import ProductVariantService
+from app.utils.barcode_generator import render_barcode_sticker_html
 
 
 router = APIRouter(prefix="/variants", tags=["product-variants"])
@@ -299,18 +304,27 @@ def update_variant_status(
     response_model=VariantBarcodeGenerateResponse,
     dependencies=[Depends(require_operational_write)],
     summary="Generate Barcode For Variant",
-    description="Generates a unique EAN-13 barcode for a specific variant (set overwrite=true to replace an existing barcode).",
+    description=(
+        "Generates a unique 13-digit Indian EAN-13 barcode (890...) for a variant that does not yet have one. "
+        "Rejects with 409 Conflict if the variant already has a barcode (single immutable barcode per variant)."
+    ),
 )
 def generate_barcode_for_variant(
     variant_id: int = Path(..., gt=0, description="Variant ID"),
-    overwrite: bool = Query(False, description="Overwrite existing barcode if already set"),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID to validate store access"),
     user: User = Depends(require_permission("products:create")),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot generate barcode for another store",
+    )
     variant = ProductVariantService(db).generate_barcode_for_variant(
         tenant_id=user.tenant_id,
         variant_id=variant_id,
-        overwrite=overwrite,
+        store_id=effective_store_id,
         user=user,
     )
     return {
@@ -320,4 +334,124 @@ def generate_barcode_for_variant(
         "sku": variant.sku,
         "barcode": variant.barcode,
     }
+
+
+@router.get(
+    "/{variant_id}/barcode-label",
+    response_model=ProductBarcodeLabelResponse,
+    summary="Printable Variant Barcode Sticker",
+    description=(
+        "Generates print-ready thermal barcode sticker data (50x25mm) for a specific product variant. "
+        "Select mode: 'preview', 'download', 'html', or 'json'."
+    ),
+)
+def get_variant_barcode_label(
+    variant_id: int = Path(..., gt=0, description="Variant ID"),
+    mode: BarcodeLabelMode = Query(
+        default=BarcodeLabelMode.JSON,
+        description="Select output mode: json, preview, html, or download",
+    ),
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID to include store name on label",
+    ),
+    include_inactive: bool = Query(
+        default=True,
+        description="Set false to block printing labels for inactive products or variants",
+    ),
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot generate barcode label for another store",
+    )
+    variant = ProductVariantService(db).get_variant(
+        tenant_id=user.tenant_id,
+        variant_id=variant_id,
+        store_id=effective_store_id,
+        user=user,
+    )
+    selected_mode = mode.value.lower()
+    if selected_mode in ("preview", "download"):
+        barcode_val, sticker_bytes = ProductService(db).get_barcode_sticker_image(
+            tenant_id=user.tenant_id,
+            product_id=variant.product_id,
+            store_id=effective_store_id,
+            variant_id=variant.id,
+            include_inactive=include_inactive,
+            user=user,
+        )
+        disposition = "inline" if selected_mode == "preview" else "attachment"
+        return Response(
+            content=sticker_bytes,
+            media_type="image/png",
+            headers={
+                "Content-Disposition": f"{disposition}; filename=sticker-{barcode_val}.png"
+            },
+        )
+
+    label_data = ProductService(db).get_barcode_label(
+        tenant_id=user.tenant_id,
+        product_id=variant.product_id,
+        store_id=effective_store_id,
+        variant_id=variant.id,
+        include_inactive=include_inactive,
+        user=user,
+    )
+    label = (
+        ProductBarcodeLabelResponse.model_validate(label_data)
+        if isinstance(label_data, dict)
+        else label_data
+    )
+    if selected_mode == "html":
+        return HTMLResponse(content=render_barcode_sticker_html(label))
+    return label
+
+
+@router.get(
+    "/{variant_id}/barcode/download",
+    summary="Download Variant Barcode",
+    description="Directly downloads the product variant's barcode as a PNG image file.",
+)
+def download_variant_barcode(
+    variant_id: int = Path(..., gt=0, description="Variant ID"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to validate store access"),
+    include_inactive: bool = Query(
+        default=True,
+        description="Set false to block downloading barcodes for inactive products or variants",
+    ),
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot download barcode for another store",
+    )
+    variant = ProductVariantService(db).get_variant(
+        tenant_id=user.tenant_id,
+        variant_id=variant_id,
+        store_id=effective_store_id,
+        user=user,
+    )
+    barcode_val, image_bytes = ProductService(db).get_barcode_image(
+        user.tenant_id,
+        variant.product_id,
+        store_id=effective_store_id,
+        variant_id=variant.id,
+        include_inactive=include_inactive,
+        user=user,
+    )
+    return Response(
+        content=image_bytes,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'attachment; filename="barcode-{barcode_val}.png"'
+        },
+    )
 

@@ -588,7 +588,7 @@ class ProductBase(BaseModel):
     barcode: Optional[str] = Field(
         default=None,
         max_length=100,
-        description="Barcode (8-50 digits)",
+        description="13-digit Indian EAN-13 barcode starting with 890 (auto-generated if omitted)",
     )
 
     description: Optional[str] = Field(
@@ -1494,6 +1494,11 @@ class ProductResponse(BaseModel):
     is_active: bool
     available_stock: Optional[Decimal] = None
     effective_gst_rate: Optional[Decimal] = None
+    matched_variant_id: Optional[int] = None
+    matched_variant_name: Optional[str] = None
+    matched_variant_sku: Optional[str] = None
+    matched_variant_barcode: Optional[str] = None
+    matched_variant_price: Optional[Decimal] = None
     created_at: datetime
     updated_at: datetime
     images: list[ProductImageResponse] = Field(
@@ -1538,6 +1543,7 @@ class ProductResponse(BaseModel):
     @field_serializer(
         "available_stock",
         "effective_gst_rate",
+        "matched_variant_price",
         mode="plain",
         check_fields=False,
     )
@@ -1607,6 +1613,8 @@ class ProductCatalogSummaryResponse(BaseModel):
 
 class ProductBarcodeLabelResponse(BaseModel):
     product_id: int
+    variant_id: Optional[int] = None
+    variant_name: Optional[str] = None
     product_name: str
     sku: str
     barcode: str

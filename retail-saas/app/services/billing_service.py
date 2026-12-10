@@ -470,10 +470,13 @@ class BillingService:
             except ValueError as exc:
                 raise AppException(str(exc)) from exc
 
-            avail_stock = InventoryService(self.db).get_sellable_stock(
+            from app.services.product_service import get_pos_sellable_stock
+
+            avail_stock = get_pos_sellable_stock(
+                self.db,
                 tenant_id=tenant_id,
                 store_id=data.store_id,
-                product_id=prod.id,
+                product=prod,
                 variant_id=item.variant_id,
             )
             sufficient = avail_stock >= Decimal(str(item.quantity))
@@ -1056,13 +1059,24 @@ class BillingService:
             )
             notes_prefix = data.notes or cart.get("notes") or "POS cart pending payment"
 
-        inv_svc = InventoryService(self.db)
+        from app.services.product_service import get_pos_sellable_stock
+
         for oi in order_payload.items:
-            avail = inv_svc.get_sellable_stock(
-                tenant_id=tenant_id,
-                store_id=data.store_id,
-                product_id=oi.product_id,
-                variant_id=getattr(oi, "variant_id", None),
+            prod_row = (
+                self.db.query(Product)
+                .filter(Product.id == oi.product_id, Product.tenant_id == tenant_id)
+                .first()
+            )
+            avail = (
+                get_pos_sellable_stock(
+                    self.db,
+                    tenant_id=tenant_id,
+                    store_id=data.store_id,
+                    product=prod_row,
+                    variant_id=getattr(oi, "variant_id", None),
+                )
+                if prod_row
+                else Decimal("0")
             )
             if avail < Decimal(str(oi.quantity)):
                 raise AppException(f"Insufficient stock for product ID {oi.product_id} in store #{data.store_id}")

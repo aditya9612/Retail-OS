@@ -30,11 +30,204 @@ def generate_barcode(sku: str) -> str:
 
 
 def generate_ean13_barcode(tenant_id: int = 1) -> str:
-    t_part = f"{tenant_id % 1000:03d}"
-    r_part = f"{random.randint(100000, 999999)}"
+    t_part = f"{tenant_id % 100:02d}"
+    r_part = f"{random.randint(0, 9999999):07d}"
     base = f"890{t_part}{r_part}"[:12]
     check = calculate_ean13_check_digit(base)
     return f"{base}{check}"
+
+
+def generate_unique_ean13(
+    tenant_id: int,
+    is_taken,
+    seed_key: str | None = None,
+    exclude_barcode: str | None = None,
+) -> str | None:
+    """
+    Generate a unique 13-digit Indian EAN-13 ('890...') barcode.
+    Prefers a deterministic SKU-derived barcode when `seed_key` is given so the
+    first-time generated barcode is stable; falls back to random EAN-13 candidates.
+    """
+    if seed_key:
+        candidate = generate_barcode(seed_key)
+        if (
+            len(set(candidate)) > 1
+            and candidate != exclude_barcode
+            and not is_taken(candidate)
+        ):
+            return candidate
+
+    for _ in range(50):
+        candidate = generate_ean13_barcode(tenant_id)
+        if (
+            len(set(candidate)) > 1
+            and candidate != exclude_barcode
+            and not is_taken(candidate)
+        ):
+            return candidate
+    return None
+
+
+def render_barcode_sticker_html(label) -> str:
+    """Render a printable 50x25mm thermal barcode sticker HTML page."""
+    store_title = label.store_name or "RETAIL STORE"
+    curr = label.currency_symbol or "₹"
+    mrp_val = float(label.mrp) if label.mrp is not None else 0.0
+    price_val = float(label.selling_price) if label.selling_price is not None else 0.0
+    mrp_line = f'<span class="mrp">MRP: {curr}{mrp_val:.2f}</span>' if mrp_val > 0 else '<span></span>'
+    price_line = f'<span class="price">OUR PRICE: {curr}{price_val:.2f}</span>'
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Barcode Sticker - {label.product_name}</title>
+    <style>
+        @page {{
+            size: 50mm 25mm;
+            margin: 0;
+        }}
+        body {{
+            margin: 0;
+            padding: 24px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            background: #f8fafc;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 80vh;
+        }}
+        .controls {{
+            margin-bottom: 24px;
+            display: flex;
+            gap: 12px;
+        }}
+        .btn {{
+            background: #2563eb;
+            color: #ffffff;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 15px;
+            box-shadow: 0 2px 4px rgba(37, 99, 235, 0.2);
+            transition: all 0.2s;
+        }}
+        .btn:hover {{
+            background: #1d4ed8;
+            transform: translateY(-1px);
+        }}
+        .preview-wrapper {{
+            padding: 16px;
+            background: #ffffff;
+            border-radius: 12px;
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
+        }}
+        .sticker {{
+            width: 50mm;
+            height: 25mm;
+            box-sizing: border-box;
+            background: #ffffff;
+            border: 1px dashed #94a3b8;
+            padding: 1.5mm 2mm;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            align-items: center;
+            text-align: center;
+        }}
+        .store-name {{
+            font-size: 7.5pt;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            line-height: 1;
+            margin: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 46mm;
+            color: #0f172a;
+        }}
+        .prod-name {{
+            font-size: 7pt;
+            font-weight: 600;
+            line-height: 1.1;
+            margin: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 46mm;
+            color: #1e293b;
+        }}
+        .barcode-img {{
+            height: 11mm;
+            max-width: 46mm;
+            object-fit: contain;
+            margin: 0;
+        }}
+        .pricing {{
+            width: 100%;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 6.5pt;
+            line-height: 1;
+            margin: 0;
+            padding: 0 0.5mm;
+            box-sizing: border-box;
+        }}
+        .mrp {{
+            color: #64748b;
+            text-decoration: line-through;
+            font-weight: 500;
+        }}
+        .price {{
+            font-weight: 800;
+            font-size: 7.5pt;
+            color: #000000;
+        }}
+        @media print {{
+            body {{
+                background: none;
+                padding: 0;
+                display: block;
+            }}
+            .controls, .preview-wrapper {{
+                background: none;
+                padding: 0;
+                box-shadow: none;
+                border-radius: 0;
+            }}
+            .controls {{
+                display: none !important;
+            }}
+            .sticker {{
+                border: none;
+                margin: 0;
+                page-break-after: always;
+            }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="controls">
+        <button class="btn" onclick="window.print()">Print Barcode Sticker (50x25mm)</button>
+    </div>
+    <div class="preview-wrapper">
+        <div class="sticker">
+            <div class="store-name">{store_title}</div>
+            <div class="prod-name">{label.product_name}</div>
+            <img class="barcode-img" src="{label.barcode_image_base64}" alt="Barcode {label.barcode}" />
+            <div class="pricing">
+                {mrp_line}
+                {price_line}
+            </div>
+        </div>
+    </div>
+</body>
+</html>"""
 
 
 def generate_barcode_image(barcode_value: str, product_name: str = "") -> bytes:

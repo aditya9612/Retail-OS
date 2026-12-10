@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.core.redis_client import get_redis
+from app.models.inventory import Inventory
 from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.services.audit_service import AuditService
@@ -151,6 +152,51 @@ class CartService:
             store_id=store_id,
             not_found_msg=f"Product {product_id} not found",
         )
+
+    def _validate_store_inventory_and_stock(
+        self,
+        tenant_id: int,
+        store_id: int | None,
+        product: Product,
+        requested_qty: Decimal,
+        variant_id: int | None = None,
+    ) -> None:
+        if store_id is None:
+            return
+
+        has_store_inv = (
+            self.db.query(Inventory.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.product_id == product.id,
+                Inventory.store_id == store_id,
+            )
+            .first()
+            is not None
+        )
+        if not has_store_inv:
+            raise AppException(
+                f"Product '{product.name}' does not belong to store #{store_id}'s inventory"
+            )
+
+        from app.services.product_service import get_pos_sellable_stock
+
+        available = get_pos_sellable_stock(
+            self.db,
+            tenant_id=tenant_id,
+            store_id=store_id,
+            product=product,
+            variant_id=variant_id,
+        )
+        if available <= Decimal("0"):
+            raise AppException(
+                f"Product '{product.name}' is out of stock in store #{store_id} (Available: 0)"
+            )
+        if available < requested_qty:
+            raise AppException(
+                f"Insufficient stock for '{product.name}' in store #{store_id}. "
+                f"Requested: {requested_qty.normalize()}, Available: {available.normalize()}"
+            )
 
     def _get_product(
         self,
@@ -691,6 +737,13 @@ class CartService:
                 existing_price,
                 new_discount,
             )
+            self._validate_store_inventory_and_stock(
+                tenant_id,
+                store_id,
+                product,
+                new_quantity,
+                variant_id=variant_id,
+            )
 
             existing["quantity"] = str(
                 new_quantity
@@ -702,6 +755,13 @@ class CartService:
                 new_discount
             )
         else:
+            self._validate_store_inventory_and_stock(
+                tenant_id,
+                store_id,
+                product,
+                quantity,
+                variant_id=variant_id,
+            )
             cart["items"].append(
                 {
                     "product_id": product_id,
@@ -822,6 +882,15 @@ class CartService:
             new_price,
             new_discount,
         )
+        cart_store_id = cart.get("store_id")
+        if cart_store_id is not None:
+            self._validate_store_inventory_and_stock(
+                tenant_id,
+                int(cart_store_id),
+                product,
+                new_quantity,
+                variant_id=int(eff_var_id) if eff_var_id is not None else None,
+            )
 
         item["quantity"] = str(new_quantity)
         item["unit_price"] = str(new_price)
@@ -1412,19 +1481,19 @@ class CartService:
         is_all_valid = True
         insufficient_count = 0
 
-        from app.services.inventory_service import InventoryService
-
-        inv_svc = InventoryService(self.db)
+        from app.services.product_service import get_pos_sellable_stock
 
         for item in cart.get("items", []):
             prod_id = int(item["product_id"])
             variant_id = item.get("variant_id")
             qty_needed = Decimal(str(item["quantity"]))
+            prod = self._get_product(tenant_id, prod_id)
 
-            available = inv_svc.get_sellable_stock(
+            available = get_pos_sellable_stock(
+                self.db,
                 tenant_id=tenant_id,
                 store_id=effective_store_id,
-                product_id=prod_id,
+                product=prod,
                 variant_id=variant_id,
             )
 
@@ -1432,8 +1501,6 @@ class CartService:
             if not is_sufficient:
                 is_all_valid = False
                 insufficient_count += 1
-
-            prod = self._get_product(tenant_id, prod_id)
 
             items_validation.append({
                 "product_id": prod_id,
