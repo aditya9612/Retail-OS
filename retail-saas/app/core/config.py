@@ -82,6 +82,13 @@ class Settings(BaseSettings):
     SAAS_SUBSCRIPTION_GRACE_PERIOD_DAYS: int = 7
     SAAS_INVOICE_ADVANCE_DAYS: int = 7
 
+    # Initial Root Super Admin bootstrap configuration (loaded from .env / environment)
+    SUPER_ADMIN_EMAIL: str = ""
+    SUPER_ADMIN_NAME: str = "Platform Admin"
+    SUPER_ADMIN_PHONE: str = ""
+    SUPER_ADMIN_PIN: str = ""
+    SUPER_ADMIN_PASSWORD: str = ""
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors(cls, v):

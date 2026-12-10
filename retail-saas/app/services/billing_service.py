@@ -957,6 +957,15 @@ class BillingService:
                         upi_id=data.upi_id,
                         user=user,
                     )
+                    if existing_ord.status == OrderStatus.PENDING.value and existing_pmt:
+                        cart_svc.set_pending_order(
+                            tenant_id,
+                            user_id,
+                            existing_ord.store_id,
+                            existing_ord.id,
+                            existing_ord.order_number,
+                            existing_pmt.id,
+                        )
                     return PendingCartOrderResponse(
                         order_id=existing_ord.id,
                         order_number=existing_ord.order_number,
@@ -1098,6 +1107,15 @@ class BillingService:
                         redis_client.setex(idem_cache_key, 3600, str(order.id))
                     except Exception:
                         pass
+
+            cart_svc.set_pending_order(
+                tenant_id,
+                user_id,
+                order.store_id,
+                order.id,
+                order.order_number,
+                payment.id,
+            )
 
             return PendingCartOrderResponse(
                 order_id=order.id,
@@ -1247,7 +1265,9 @@ class BillingService:
             cart_svc = CartService(self.db)
             current_cart = cart_svc._load_cart(tenant_id, user_id)
             if current_cart.get("store_id") in (None, order.store_id) and current_cart.get("items"):
-                cart_svc.clear_cart(tenant_id, user_id)
+                cart_svc.clear_cart(tenant_id, user_id, cancel_pending=False)
+            else:
+                cart_svc.clear_pending_order(tenant_id, user_id, order_id=order.id)
 
             self.db.commit()
             return (
@@ -1310,6 +1330,7 @@ class BillingService:
         order.notes = f"{order.notes} | Failed: {reason_text}".strip(" |")
 
         self.db.commit()
+        CartService(self.db).clear_pending_order(tenant_id, user_id, order_id=order.id)
         return PendingOrderFailResponse(
             success=True,
             order_id=order.id,

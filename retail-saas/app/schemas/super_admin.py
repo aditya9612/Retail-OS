@@ -48,8 +48,26 @@ def _validate_strong_password(value: str) -> str:
     return value
 
 
+def _validate_pin_value(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    clean = str(value).strip()
+    if not clean:
+        return None
+    if not clean.isdigit() or len(clean) not in {4, 6}:
+        raise ValueError("PIN must be exactly 4 or 6 numeric digits")
+    return clean
+
+
 class SuperAdminRefreshToken(BaseModel):
     refresh_token: str = Field(..., min_length=1, description="Super Admin refresh token")
+
+
+class SuperAdminLogoutRequest(BaseModel):
+    refresh_token: Optional[str] = Field(
+        default=None,
+        description="Optional Super Admin refresh token to revoke alongside the active access token",
+    )
 
 
 class SuperAdminCreate(BaseModel):
@@ -59,10 +77,17 @@ class SuperAdminCreate(BaseModel):
         min_length=2,
         max_length=255,
     )
-    password: str = Field(
-        ...,
+    password: str | None = Field(
+        default=None,
         min_length=8,
         max_length=128,
+        description="Strong password (optional if security PIN is provided)",
+    )
+    pin: str | None = Field(
+        default=None,
+        min_length=4,
+        max_length=6,
+        description="Optional 4 or 6 digit security PIN",
     )
     phone: str | None = None
 
@@ -78,10 +103,17 @@ class SuperAdminCreate(BaseModel):
 
     @field_validator("password")
     @classmethod
-    def validate_password(cls, value: str) -> str:
+    def validate_password(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _validate_strong_password(value)
 
-    @field_validator("phone")
+    @field_validator("pin")
+    @classmethod
+    def validate_pin(cls, value: str | None) -> str | None:
+        return _validate_pin_value(value)
+
+    @field_validator("phone", mode="before")
     @classmethod
     def validate_phone(
         cls,
@@ -89,18 +121,16 @@ class SuperAdminCreate(BaseModel):
     ) -> str | None:
         if value is None:
             return None
+        clean = str(value).strip()
+        if not clean:
+            return None
+        return normalize_phone_number(clean)
 
-        value = value.strip()
-
-        if not re.fullmatch(
-            r"[6-9]\d{9}",
-            value,
-        ):
-            raise ValueError(
-                "Phone must be a valid 10-digit Indian mobile number starting with 6, 7, 8 or 9"
-            )
-
-        return value
+    @model_validator(mode="after")
+    def require_password_or_pin(self) -> "SuperAdminCreate":
+        if not self.password and not self.pin:
+            raise ValueError("Either password or 4/6-digit PIN is required")
+        return self
 
 
 class SuperAdminLogin(BaseModel):
@@ -142,6 +172,16 @@ class SuperAdminUpdate(BaseModel):
     )
     phone: str | None = None
     email: EmailStr | None = None
+    password: str | None = Field(
+        default=None,
+        min_length=8,
+        max_length=128,
+    )
+    pin: str | None = Field(
+        default=None,
+        min_length=4,
+        max_length=6,
+    )
 
     @field_validator("email")
     @classmethod
@@ -163,7 +203,7 @@ class SuperAdminUpdate(BaseModel):
             return None
         return _validate_super_admin_full_name(value)
 
-    @field_validator("phone")
+    @field_validator("phone", mode="before")
     @classmethod
     def validate_phone(
         cls,
@@ -171,18 +211,22 @@ class SuperAdminUpdate(BaseModel):
     ) -> str | None:
         if value is None:
             return None
+        clean = str(value).strip()
+        if not clean:
+            return None
+        return normalize_phone_number(clean)
 
-        value = value.strip()
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_strong_password(value)
 
-        if not re.fullmatch(
-            r"[6-9]\d{9}",
-            value,
-        ):
-            raise ValueError(
-                "Phone must be a valid 10-digit Indian mobile number starting with 6, 7, 8 or 9"
-            )
-
-        return value
+    @field_validator("pin")
+    @classmethod
+    def validate_pin(cls, value: str | None) -> str | None:
+        return _validate_pin_value(value)
 
 
 class SuperAdminStatusUpdate(BaseModel):
@@ -343,12 +387,11 @@ class SuperAdminResponse(BaseModel):
     full_name: str
     phone: str | None = None
     is_active: bool
+    is_primary: bool = False
+    created_by_id: int | None = None
+    has_pin: bool = False
     created_at: datetime
     updated_at: datetime
-
-
-class SuperAdminProfileResponse(SuperAdminResponse):
-    has_pin: bool = Field(default=True, examples=[True], description="Whether a security PIN is set")
 
     @model_validator(mode="before")
     @classmethod
@@ -360,6 +403,8 @@ class SuperAdminProfileResponse(SuperAdminResponse):
                 "full_name": data.full_name,
                 "phone": data.phone,
                 "is_active": data.is_active,
+                "is_primary": bool(getattr(data, "is_primary", False)),
+                "created_by_id": getattr(data, "created_by_id", None),
                 "has_pin": bool(data.pin_hash),
                 "created_at": data.created_at,
                 "updated_at": data.updated_at,
@@ -367,12 +412,25 @@ class SuperAdminProfileResponse(SuperAdminResponse):
         elif isinstance(data, dict):
             if "has_pin" not in data and "pin_hash" in data:
                 data["has_pin"] = bool(data["pin_hash"])
+            data.setdefault("is_primary", False)
+            data.setdefault("created_by_id", None)
         return data
+
+
+class SuperAdminProfileResponse(SuperAdminResponse):
+    has_pin: bool = Field(default=True, examples=[True], description="Whether a security PIN is set")
 
 
 class SuperAdminPINSetupResponse(SuperAdminProfileResponse):
     success: bool = Field(default=True, description="Indicates if the PIN operation succeeded")
     message: str = Field(default="Security PIN configured successfully", description="Status message")
+
+
+class SuperAdminTransferPrimaryResponse(BaseModel):
+    success: bool = True
+    message: str
+    previous_primary_id: int
+    new_primary: SuperAdminResponse
 
 
 class SuperAdminListResponse(BaseModel):

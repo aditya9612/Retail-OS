@@ -40,6 +40,9 @@ def _empty_cart() -> dict:
         "customer_email": None,
         "customer_gstin": None,
         "customer_address": None,
+        "pending_order_id": None,
+        "pending_order_number": None,
+        "payment_id": None,
         "items": [],
     }
 
@@ -539,6 +542,41 @@ class CartService:
         summary["notes"] = cart.get("notes")
         summary["total_items"] = len(items_list)
         summary["total_quantity"] = str(total_qty)
+
+        pending_order_id = cart.get("pending_order_id")
+        pending_order_number = None
+        pending_payment_id = None
+        if tenant_id and pending_order_id:
+            from app.models.payment import Payment
+            from app.utils.constants import OrderStatus, PaymentStatus
+
+            ord_row = self._get_unpaid_pending_order(tenant_id, int(pending_order_id))
+            if (
+                ord_row
+                and ord_row.status == OrderStatus.PENDING.value
+                and ord_row.payment_status == "pending"
+                and (not summary["store_id"] or ord_row.store_id == summary["store_id"])
+            ):
+                pending_order_id = ord_row.id
+                pending_order_number = ord_row.order_number
+                cart_pmt_id = cart.get("payment_id")
+                pmt_q = self.db.query(Payment).filter(
+                    Payment.tenant_id == tenant_id,
+                    Payment.order_id == ord_row.id,
+                    Payment.status == PaymentStatus.PENDING.value,
+                )
+                pmt_row = (
+                    pmt_q.filter(Payment.id == int(cart_pmt_id)).first()
+                    if cart_pmt_id
+                    else None
+                ) or pmt_q.order_by(Payment.id.desc()).first()
+                pending_payment_id = pmt_row.id if pmt_row else None
+            else:
+                pending_order_id = None
+
+        summary["pending_order_id"] = pending_order_id
+        summary["pending_order_number"] = pending_order_number
+        summary["payment_id"] = pending_payment_id
         return summary
 
     def add_item(
@@ -1138,11 +1176,102 @@ class CartService:
         self._save_cart(tenant_id, user_id, cart)
         return self.get_cart(tenant_id, user_id, store_id=store_id)
 
+    def set_pending_order(
+        self,
+        tenant_id: int,
+        user_id: int,
+        store_id: int,
+        order_id: int,
+        order_number: str,
+        payment_id: int | None,
+    ) -> None:
+        cart = self._load_cart(tenant_id, user_id)
+        if cart.get("store_id") in (None, store_id):
+            if cart.get("store_id") is None:
+                cart["store_id"] = store_id
+            cart["pending_order_id"] = order_id
+            cart["pending_order_number"] = order_number
+            cart["payment_id"] = payment_id
+            self._save_cart(tenant_id, user_id, cart)
+
+    def clear_pending_order(
+        self,
+        tenant_id: int,
+        user_id: int,
+        order_id: int | None = None,
+    ) -> None:
+        cart = self._load_cart(tenant_id, user_id)
+        if not cart.get("pending_order_id"):
+            return
+        if order_id is not None and int(cart["pending_order_id"]) != int(order_id):
+            return
+        cart["pending_order_id"] = None
+        cart["pending_order_number"] = None
+        cart["payment_id"] = None
+        self._save_cart(tenant_id, user_id, cart)
+
+    def _get_unpaid_pending_order(self, tenant_id: int, order_id: int):
+        from app.models.invoice import Invoice
+        from app.models.order import Order
+
+        ord_row = (
+            self.db.query(Order)
+            .filter(Order.id == order_id, Order.tenant_id == tenant_id)
+            .first()
+        )
+        if not ord_row:
+            return None
+        has_invoice = (
+            self.db.query(Invoice.id)
+            .filter(Invoice.order_id == ord_row.id, Invoice.tenant_id == tenant_id)
+            .first()
+            is not None
+        )
+        if has_invoice:
+            return None
+        return ord_row
+
+    def fail_cart_pending_order_if_any(
+        self,
+        tenant_id: int,
+        user_id: int,
+        reason: str = "Cart cleared before payment",
+    ) -> None:
+        cart = self._load_cart(tenant_id, user_id)
+        pending_order_id = cart.get("pending_order_id")
+        if not pending_order_id:
+            return
+        from app.models.payment import Payment
+        from app.utils.constants import OrderStatus, PaymentStatus
+
+        ord_row = self._get_unpaid_pending_order(tenant_id, int(pending_order_id))
+        if ord_row and ord_row.status == OrderStatus.PENDING.value and ord_row.payment_status != "paid":
+            payments = (
+                self.db.query(Payment)
+                .filter(
+                    Payment.tenant_id == tenant_id,
+                    Payment.order_id == ord_row.id,
+                    Payment.status == PaymentStatus.PENDING.value,
+                )
+                .all()
+            )
+            for pmt in payments:
+                pmt.status = PaymentStatus.FAILED.value
+                pmt.gateway_response = reason
+            ord_row.status = OrderStatus.CANCELLED.value
+            ord_row.payment_status = "failed"
+            ord_row.notes = f"{ord_row.notes or ''} | Failed: {reason}".strip(" |")
+            self.db.commit()
+
     def clear_cart(
         self,
         tenant_id: int,
         user_id: int,
+        cancel_pending: bool = True,
     ) -> None:
+        if cancel_pending:
+            self.fail_cart_pending_order_if_any(tenant_id, user_id)
+
         key = self._cart_key(
             tenant_id,
             user_id,
@@ -1161,6 +1290,7 @@ class CartService:
         tenant_id: int,
         user_id: int,
         customer_id: int | None,
+        store_id: int | None = None,
     ) -> dict:
         if customer_id is not None and customer_id <= 0:
             raise AppException(
@@ -1173,6 +1303,8 @@ class CartService:
         )
 
         cart["_tenant_id"] = tenant_id
+        if store_id is not None and not cart.get("store_id"):
+            cart["store_id"] = store_id
         cart["customer_id"] = customer_id
 
         self._save_cart(
@@ -1184,6 +1316,7 @@ class CartService:
         return self.get_cart(
             tenant_id,
             user_id,
+            store_id=store_id,
         )
 
     def scan_barcode(

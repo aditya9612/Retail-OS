@@ -74,6 +74,9 @@ async def lifespan(app: FastAPI):
     try:
         init_db()
         logger.info("Database connected and tables verified")
+        from app.services.super_admin_service import seed_initial_super_admin
+
+        seed_initial_super_admin()
     except Exception as exc:
         logger.error("Database initialization failed: %s", exc)
         raise
