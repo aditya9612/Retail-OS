@@ -121,7 +121,6 @@ class SMSService:
             result = get_sms_provider(message.provider).send_message(
                 message.recipient_phone,
                 message.message,
-                custom_field=str(message.id),
             )
         except SMSRetryableError as exc:
             message.error_message = str(exc)[:2000]
@@ -138,11 +137,11 @@ class SMSService:
         message.provider_message_id = result.get("provider_message_id")
         message.error_message = None
         if message.status not in {"DELIVERED", "FAILED"}:
-            if provider_status in {"sent", "delivered"}:
+            if provider_status == "delivered":
                 message.status = "DELIVERED"
                 message.delivered_at = datetime.utcnow()
                 message.sent_at = message.sent_at or message.delivered_at
-            elif provider_status.startswith("failed"):
+            elif provider_status in {"failed", "undelivered", "canceled"}:
                 message.status = "FAILED"
                 message.error_message = provider_status
             else:
@@ -159,36 +158,28 @@ class SMSService:
     def update_delivery_status(
         self,
         provider_message_id: Optional[str],
-        custom_field: Optional[str],
         provider_status: str,
         detail: Optional[str] = None,
     ) -> bool:
-        query = self.db.query(SMSMessage).filter(SMSMessage.provider == "exotel")
+        query = self.db.query(SMSMessage).filter(SMSMessage.provider == "twilio")
         message = None
         if provider_message_id:
             message = query.filter(
                 SMSMessage.provider_message_id == provider_message_id
             ).first()
-        if message is None and custom_field:
-            try:
-                message_id = int(custom_field)
-            except ValueError:
-                message_id = None
-            if message_id is not None:
-                message = query.filter(SMSMessage.id == message_id).first()
         if message is None:
             return False
 
         normalized_status = provider_status.strip().lower()
-        if normalized_status in {"sent", "delivered"}:
+        if normalized_status == "delivered":
             message.status = "DELIVERED"
             message.delivered_at = datetime.utcnow()
             message.sent_at = message.sent_at or message.delivered_at
             message.error_message = None
-        elif normalized_status.startswith("failed"):
+        elif normalized_status in {"failed", "undelivered", "canceled"}:
             message.status = "FAILED"
             message.error_message = (detail or normalized_status)[:2000]
-        elif normalized_status in {"queued", "sending", "submitted"}:
+        elif normalized_status in {"accepted", "queued", "sending", "sent"}:
             if message.status not in {"DELIVERED", "FAILED"}:
                 message.status = "SENT"
                 message.sent_at = message.sent_at or datetime.utcnow()

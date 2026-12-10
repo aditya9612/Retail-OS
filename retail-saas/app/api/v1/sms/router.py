@@ -71,10 +71,10 @@ def list_sms_history(
 
 
 @router.post(
-    "/exotel/status",
+    "/twilio/status",
     include_in_schema=False,
 )
-async def exotel_sms_status(
+async def twilio_sms_status(
     request: Request,
     token: str = Query(..., min_length=16),
     db: Session = Depends(get_db),
@@ -86,16 +86,17 @@ async def exotel_sms_status(
     raw_body = (await request.body()).decode("utf-8", errors="replace")
     form = parse_qs(raw_body, keep_blank_values=True)
     values = {key.lower(): items[0] for key, items in form.items() if items}
-    provider_status = values.get("status", "").strip()
+    provider_status = (
+        values.get("messagestatus") or values.get("status", "")
+    ).strip()
     if not provider_status:
         raise HTTPException(status_code=422, detail="SMS delivery status is required")
 
     service = SMSService(db)
     updated = service.update_delivery_status(
-        provider_message_id=values.get("smssid"),
-        custom_field=values.get("customfield"),
+        provider_message_id=values.get("messagesid"),
         provider_status=provider_status,
-        detail=values.get("detailedstatus"),
+        detail=values.get("errormessage") or values.get("errorcode"),
     )
     if not updated:
         raise NotFoundException("SMS message not found")

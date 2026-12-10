@@ -72,15 +72,11 @@ class Settings(BaseSettings):
     # SMS provider configuration (development defaults to mock)
     SMS_PROVIDER: str = "mock"
     INVOICE_SMS_PROVIDER: str = "mock"
-    SMS_API_KEY: str = ""
-    SMS_API_SECRET: str = ""
-    SMS_SENDER_ID: str = ""
-    SMS_BASE_URL: str = ""
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_FROM_NUMBER: str = ""
+    TWILIO_MESSAGING_SERVICE_SID: str = ""
     SMS_PUBLIC_API_URL: str = ""
-    SMS_ACCOUNT_SID: str = ""
-    SMS_DLT_ENTITY_ID: str = ""
-    SMS_DLT_TEMPLATE_ID: str = ""
-    SMS_OTP_DLT_TEMPLATE_ID: str = ""
     SMS_STATUS_CALLBACK_TOKEN: str = ""
     SMS_AUTO_SEND_INVOICES: bool = False
 

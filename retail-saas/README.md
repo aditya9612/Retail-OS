@@ -131,28 +131,29 @@ In Meta Business Manager:
 3. Create and approve the invoice and order-confirmation templates configured in WhatsApp settings.
 4. Use a permanent/system-user access token and keep it server-side.
 
-## Invoice SMS via Exotel
+## Invoice SMS via Twilio
 
-Invoice SMS is separate from WhatsApp. It uses the Exotel SMS API and has its
-own provider setting; changing `INVOICE_SMS_PROVIDER` does not change the SMS
-provider used by authentication OTPs.
+Invoice SMS is separate from WhatsApp. It uses Twilio Programmable Messaging
+and has its own provider setting; changing `INVOICE_SMS_PROVIDER` does not
+change the SMS provider used by authentication OTPs.
 
 For a no-cost local test, leave `INVOICE_SMS_PROVIDER=mock`. Mock messages are
 recorded locally and are not delivered to a phone; mock sends run inline and
-do not require Redis or a Celery worker. To use an Exotel trial,
-configure `INVOICE_SMS_PROVIDER=exotel` and set `SMS_API_KEY`,
-`SMS_API_SECRET`, `SMS_ACCOUNT_SID`, `SMS_SENDER_ID`, `SMS_DLT_ENTITY_ID`,
-`SMS_DLT_TEMPLATE_ID`, and `SMS_BASE_URL` in `.env`. Use
-`https://api.in.exotel.com` for the Mumbai region.
+do not require Redis or a Celery worker. To send a real test, configure
+`INVOICE_SMS_PROVIDER=twilio` and set `TWILIO_ACCOUNT_SID`,
+`TWILIO_AUTH_TOKEN`, and either `TWILIO_FROM_NUMBER` or
+`TWILIO_MESSAGING_SERVICE_SID` in `.env`. Use an E.164 destination number.
+Twilio trial accounts can only send to verified recipient numbers and may
+prefix trial messages.
 
-Indian SMS delivery requires an Exotel account with available credit and
-registered DLT entity, sender header, and matching message template. Set
-`SMS_STATUS_CALLBACK_TOKEN` to a random value of at least 16 characters to
-receive Exotel delivery updates at
-`https://<public-api-host>/api/v1/sms/exotel/status`. `APP_BASE_URL` must be
-reachable by customers because invoice SMS includes a signed PDF link.
-Set `SMS_PUBLIC_API_URL` to the public API origin if it differs from
-`APP_BASE_URL`; use `http://127.0.0.1:8000` for local API testing.
+Set `SMS_STATUS_CALLBACK_TOKEN` to a random value of at least 16 characters to
+receive Twilio delivery updates at
+`https://<public-api-host>/api/v1/sms/twilio/status`. For local callback
+testing, `SMS_PUBLIC_API_URL` must be a publicly reachable tunnel URL; Twilio
+cannot call `localhost`. `APP_BASE_URL` must be reachable by customers because
+invoice SMS includes a signed PDF link. Some destinations, including India,
+have additional sender-registration and messaging requirements; confirm these
+with Twilio before testing delivery there.
 
 Use `POST /api/v1/sms/invoices/{invoice_id}` to manually send an invoice SMS
 and `GET /api/v1/sms/history` to view SMS status. Sending automatically after
@@ -160,9 +161,6 @@ invoice creation is disabled by default; enable it with
 `SMS_AUTO_SEND_INVOICES=true` after verifying manual delivery. SMS is skipped
 for customers who have opted out.
 
-See the [Exotel SMS API overview](https://developer.exotel.com/docs/sms-api/overview)
-and [send SMS reference](https://developer.exotel.com/docs/sms-api/api-reference/send-sms)
-for account, DLT, and regional endpoint requirements.
 5. Start Redis, the Celery worker, and Celery beat when using Docker Compose.
 
 Run this readiness check before production testing:

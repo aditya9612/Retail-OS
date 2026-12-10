@@ -15,7 +15,12 @@ class ProductVariant(Base, TimestampMixin):
     __tablename__ = "product_variants"
     __table_args__ = (
         Index("ix_product_variants_tenant_sku", "tenant_id", "sku", unique=True),
-        Index("ix_product_variants_tenant_barcode", "tenant_id", "barcode"),
+        Index(
+            "uq_product_variants_tenant_barcode",
+            "tenant_id",
+            "barcode",
+            unique=True,
+        ),
         Index("ix_product_variants_product_active", "product_id", "is_active"),
     )
 
@@ -29,7 +34,7 @@ class ProductVariant(Base, TimestampMixin):
 
     variant_name: Mapped[str] = mapped_column(String(255), nullable=False)
     sku: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    barcode: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    barcode: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
 
     size: Mapped[str | None] = mapped_column(String(50), nullable=True)
     color: Mapped[str | None] = mapped_column(String(50), nullable=True)

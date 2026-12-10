@@ -57,8 +57,8 @@ class ProductVariantBase(BaseModel):
     )
     is_active: bool = True
     auto_generate_barcode: bool = Field(
-        default=False,
-        description="Auto-generate unique EAN-13 barcode if barcode is not provided",
+        default=True,
+        description="Compatibility field; a unique barcode is always assigned if omitted",
     )
 
     @field_validator("variant_name")
@@ -419,7 +419,7 @@ class ProductVariantResponse(BaseModel):
     product_id: int
     variant_name: str
     sku: str
-    barcode: Optional[str] = None
+    barcode: str
     size: Optional[str] = None
     color: Optional[str] = None
     attributes: Optional[Dict[str, Any]] = None
@@ -483,7 +483,7 @@ class VariantMatrixGenerateRequest(BaseModel):
     sku_prefix: Optional[str] = Field(default=None, max_length=50, description="Optional custom SKU prefix")
     auto_generate_barcode: bool = Field(
         default=True,
-        description="Automatically generate unique EAN-13 barcodes for all matrix variants",
+        description="Compatibility field; unique EAN-13 barcodes are always assigned",
     )
 
     @field_validator("sizes", "colors")

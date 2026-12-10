@@ -328,12 +328,16 @@ class ProductService:
                 seen_variant_skus.add(v_sku)
 
                 v_barcode = v_schema.barcode.strip() if v_schema.barcode else None
-                if not v_barcode and v_schema.auto_generate_barcode:
-                    for _ in range(10):
+                if not v_barcode:
+                    for _ in range(15):
                         cand = generate_ean13_barcode(tenant_id)
                         if cand not in seen_variant_barcodes and not self.repo.is_barcode_taken(cand, tenant_id):
                             v_barcode = cand
                             break
+                    if not v_barcode:
+                        raise ConflictException(
+                            f"Could not generate a unique barcode for variant '{v_schema.variant_name}'"
+                        )
                 if v_barcode:
                     if v_barcode in seen_variant_barcodes or self.repo.is_barcode_taken(v_barcode, tenant_id):
                         raise ConflictException(f"Variant barcode '{v_barcode}' already exists")

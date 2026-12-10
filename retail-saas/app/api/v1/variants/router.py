@@ -87,7 +87,7 @@ def list_variants(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_operational_write)],
     summary="Create Variant",
-    description="Creates a single product variant (size, color, SKU, barcode, optional price override).",
+    description="Creates a product variant and assigns a unique barcode if one is omitted.",
 )
 def create_variant(
     data: ProductVariantDirectCreate,
@@ -222,7 +222,7 @@ def get_variant(
     response_model=ProductVariantResponse,
     dependencies=[Depends(require_operational_write)],
     summary="Update Variant",
-    description="Updates a product variant's name, SKU, barcode, size, color, attributes, prices, or active status.",
+    description="Updates variant details. An assigned barcode is immutable; only an unassigned legacy variant may receive its initial barcode.",
 )
 def update_variant(
     data: ProductVariantUpdate,
@@ -299,11 +299,14 @@ def update_variant_status(
     response_model=VariantBarcodeGenerateResponse,
     dependencies=[Depends(require_operational_write)],
     summary="Generate Barcode For Variant",
-    description="Generates a unique EAN-13 barcode for a specific variant (set overwrite=true to replace an existing barcode).",
+    description="Assigns a unique EAN-13 barcode if missing. Existing barcodes cannot be overwritten.",
 )
 def generate_barcode_for_variant(
     variant_id: int = Path(..., gt=0, description="Variant ID"),
-    overwrite: bool = Query(False, description="Overwrite existing barcode if already set"),
+    overwrite: bool = Query(
+        False,
+        description="Deprecated; true returns 409 when a barcode already exists",
+    ),
     user: User = Depends(require_permission("products:create")),
     db: Session = Depends(get_db),
 ):

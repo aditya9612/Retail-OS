@@ -25,6 +25,27 @@ class ProductVariantService:
         self.db = db
         self.repo = ProductRepository(db)
 
+    def _generate_unique_barcode(
+        self,
+        tenant_id: int,
+        exclude_variant_id: Optional[int] = None,
+        reserved_barcodes: Optional[set[str]] = None,
+    ) -> str:
+        reserved = reserved_barcodes or set()
+        for _ in range(15):
+            candidate = generate_ean13_barcode(tenant_id)
+            if candidate in reserved:
+                continue
+            if not self.repo.is_barcode_taken(
+                candidate,
+                tenant_id,
+                exclude_variant_id=exclude_variant_id,
+            ):
+                return candidate
+        raise ConflictException(
+            "Failed to generate a unique barcode. Please try again."
+        )
+
     def create_variant(
         self,
         tenant_id: int,
@@ -58,20 +79,10 @@ class ProductVariantService:
             )
 
         barcode = data.barcode.strip() if data.barcode else None
-        if not barcode and getattr(data, "auto_generate_barcode", False):
-            for _ in range(10):
-                candidate_bc = generate_ean13_barcode(tenant_id)
-                if not self.repo.is_barcode_taken(candidate_bc, tenant_id):
-                    barcode = candidate_bc
-                    break
-
-        if barcode:
-            if not barcode.isdigit():
-                raise ConflictException("Barcode must contain digits only")
-            if len(barcode) < 8 or len(barcode) > 50:
-                raise ConflictException("Barcode must contain between 8 and 50 digits")
-            if self.repo.is_barcode_taken(barcode, tenant_id):
-                raise ConflictException(f"Barcode '{barcode}' already exists")
+        if barcode is None:
+            barcode = self._generate_unique_barcode(tenant_id)
+        elif self.repo.is_barcode_taken(barcode, tenant_id):
+            raise ConflictException(f"Barcode '{barcode}' already exists")
 
         # Check duplicate variant attribute matrix or name for this parent product
         existing_variants = (
@@ -221,19 +232,23 @@ class ProductVariantService:
 
         if "barcode" in update_data:
             new_barcode = update_data["barcode"]
-
-            if new_barcode is not None:
-                new_barcode = new_barcode.strip() or None
-
-            if new_barcode and self.repo.is_barcode_taken(
-                new_barcode,
-                tenant_id,
-                exclude_variant_id=variant.id,
-            ):
+            if variant.barcode and new_barcode != variant.barcode:
                 raise ConflictException(
-                    f"Barcode '{new_barcode}' already exists"
+                    "A variant barcode cannot be changed once assigned"
                 )
-
+            if not new_barcode:
+                raise ConflictException(
+                    "A product variant must have a barcode"
+                )
+            if new_barcode != variant.barcode:
+                if self.repo.is_barcode_taken(
+                    new_barcode,
+                    tenant_id,
+                    exclude_variant_id=variant.id,
+                ):
+                    raise ConflictException(
+                        f"Barcode '{new_barcode}' already exists"
+                    )
             update_data["barcode"] = new_barcode
 
         new_name = update_data.get("variant_name") or variant.variant_name
@@ -508,6 +523,7 @@ class ProductVariantService:
                 combos.append((None, c))
 
         generated_variants = []
+        generated_barcodes: set[str] = set()
         skipped_count = 0
 
         def clean_token(val: str) -> str:
@@ -539,13 +555,11 @@ class ProductVariantService:
                     final_sku = f"{cand_sku}-{counter}"
                     counter += 1
 
-                var_barcode = None
-                if getattr(data, "auto_generate_barcode", True):
-                    for _ in range(15):
-                        candidate_bc = generate_ean13_barcode(tenant_id)
-                        if not self.repo.is_barcode_taken(candidate_bc, tenant_id):
-                            var_barcode = candidate_bc
-                            break
+                var_barcode = self._generate_unique_barcode(
+                    tenant_id,
+                    reserved_barcodes=generated_barcodes,
+                )
+                generated_barcodes.add(var_barcode)
 
                 variant = ProductVariant(
                     tenant_id=tenant_id,
@@ -588,18 +602,20 @@ class ProductVariantService:
         store_id: Optional[int] = None,
     ) -> ProductVariant:
         variant = self.get_variant(tenant_id, variant_id, user=user, store_id=store_id)
-        if variant.barcode and not overwrite:
+        if variant.barcode:
+            if overwrite:
+                raise ConflictException(
+                    "A variant barcode cannot be changed once assigned"
+                )
             return variant
 
-        for _ in range(15):
-            candidate = generate_ean13_barcode(tenant_id)
-            if not self.repo.is_barcode_taken(candidate, tenant_id, exclude_variant_id=variant.id):
-                variant.barcode = candidate
-                self.db.commit()
-                self.db.refresh(variant)
-                return variant
-
-        raise ConflictException("Failed to generate a unique barcode. Please try again.")
+        variant.barcode = self._generate_unique_barcode(
+            tenant_id,
+            exclude_variant_id=variant.id,
+        )
+        self.db.commit()
+        self.db.refresh(variant)
+        return variant
 
     def generate_missing_barcodes(
         self,
@@ -653,20 +669,23 @@ class ProductVariantService:
 
         updated_count = 0
         updated_variants = []
+        generated_barcodes: set[str] = set()
         try:
             for v in variants_without_barcode:
-                for _ in range(15):
-                    candidate = generate_ean13_barcode(tenant_id)
-                    if not self.repo.is_barcode_taken(candidate, tenant_id, exclude_variant_id=v.id):
-                        v.barcode = candidate
-                        updated_count += 1
-                        updated_variants.append({
-                            "id": v.id,
-                            "variant_name": v.variant_name,
-                            "sku": v.sku,
-                            "barcode": candidate,
-                        })
-                        break
+                candidate = self._generate_unique_barcode(
+                    tenant_id,
+                    exclude_variant_id=v.id,
+                    reserved_barcodes=generated_barcodes,
+                )
+                v.barcode = candidate
+                generated_barcodes.add(candidate)
+                updated_count += 1
+                updated_variants.append({
+                    "id": v.id,
+                    "variant_name": v.variant_name,
+                    "sku": v.sku,
+                    "barcode": candidate,
+                })
 
             if updated_count > 0:
                 self.db.commit()
