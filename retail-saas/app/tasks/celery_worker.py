@@ -12,6 +12,7 @@ celery_app = Celery(
     include=[
         "app.tasks.invoice_tasks",
         "app.tasks.whatsapp_tasks",
+        "app.tasks.sms_tasks",
         "app.tasks.report_tasks",
         "app.tasks.saas_lifecycle_tasks",
         "app.tasks.store_target_tasks",

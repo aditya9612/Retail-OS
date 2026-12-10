@@ -46,6 +46,7 @@ from app.api.v1.whatsapp.router import router as whatsapp_router
 from app.api.v1.super_admins.router import router as super_admin_router
 from app.api.v1.saas_billing.router import router as saas_billing_router
 from app.api.v1.saas.router import router as saas_router
+from app.api.v1.sms.router import router as sms_router
 from app.api.v1.multi_store.router import router as multi_store_router
 from app.api.v1.document_settings.router import router as document_settings_router
 from app.api.v1.pos.router import router as pos_router
@@ -708,6 +709,7 @@ app.include_router(credit_notes_router, prefix=API_PREFIX)
 app.include_router(payments_router, prefix=API_PREFIX)
 app.include_router(customers_router, prefix=API_PREFIX)
 app.include_router(whatsapp_router, prefix=API_PREFIX)
+app.include_router(sms_router, prefix=API_PREFIX)
 app.include_router(reports_router, prefix=API_PREFIX)
 app.include_router(dashboard_router, prefix=API_PREFIX)
 app.include_router(ecommerce_router, prefix=API_PREFIX)

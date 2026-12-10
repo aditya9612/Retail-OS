@@ -78,6 +78,16 @@ class BillingService:
     def __init__(self, db: Session):
         self.db = db
 
+    def _queue_automatic_invoice_sms(self, invoice: Invoice) -> None:
+        if not settings.SMS_AUTO_SEND_INVOICES:
+            return
+        try:
+            from app.services.sms_service import SMSService
+
+            SMSService(self.db).queue_invoice_sms(invoice)
+        except Exception as exc:
+            logger.warning("Could not queue invoice SMS: %s", exc)
+
     def _next_document_number(self, tenant_id: int, doc_type: str, prefix: str) -> str:
         year = datetime.utcnow().year
         bind = self.db.get_bind()
@@ -365,6 +375,7 @@ class BillingService:
         if commit:
             self.db.commit()
             self.db.refresh(invoice)
+            self._queue_automatic_invoice_sms(invoice)
 
         return invoice
 
@@ -888,6 +899,8 @@ class BillingService:
             except Exception as exc:
                 logger.warning('Could not queue WhatsApp invoice dispatch: %s', exc)
 
+            self._queue_automatic_invoice_sms(invoice)
+
             if idempotency_key and redis_client:
                 try:
                     redis_client.setex(f"idempotency:invoice:{tenant_id}:{idempotency_key}", 86400, str(invoice.id))
@@ -1250,6 +1263,7 @@ class BillingService:
                 cart_svc.clear_cart(tenant_id, user_id)
 
             self.db.commit()
+            self._queue_automatic_invoice_sms(invoice)
             return (
                 self.db.query(Invoice)
                 .options(
