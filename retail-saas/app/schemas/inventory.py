@@ -169,8 +169,8 @@ class StockInRequest(BaseModel):
         cleaned = v.strip()
         if not cleaned:
             raise ValueError("batch_number cannot be empty or whitespace")
-        if len(cleaned) < 3:
-            raise ValueError("batch_number must be at least 3 characters")
+        if len(cleaned) < 2:
+            raise ValueError("batch_number must be at least 2 characters")
 
         lower = cleaned.lower()
         if lower in FORBIDDEN_BATCH_PLACEHOLDERS:
@@ -251,11 +251,48 @@ class StockInRequest(BaseModel):
         return _validate_semantic_text(cleaned, "notes", min_len=3)
 
 
+def _validate_optional_batch_number(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("batch_number must be a string")
+    if v != v.strip():
+        raise ValueError("batch_number cannot have leading or trailing whitespace")
+    cleaned = v.strip()
+    if not cleaned:
+        raise ValueError("batch_number cannot be empty or whitespace")
+    if len(cleaned) < 2:
+        raise ValueError("batch_number must be at least 2 characters")
+    lower = cleaned.lower()
+    if lower in FORBIDDEN_BATCH_PLACEHOLDERS:
+        raise ValueError("batch_number contains an invalid placeholder value")
+    norm = re.sub(r"[-_\s/.]", "", lower)
+    if norm in FORBIDDEN_BATCH_PLACEHOLDERS or (
+        norm and norm in {"na", "none", "null", "undefined", "dummy", "test", "string", "abc"}
+    ):
+        raise ValueError("batch_number contains an invalid placeholder value")
+    if not re.search(r"[a-zA-Z0-9]", cleaned):
+        raise ValueError("batch_number must contain alphanumeric characters")
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9\-_/. ]*$", cleaned) or "@" in cleaned or "*" in cleaned:
+        raise ValueError("batch_number contains invalid special characters")
+    alnum_only = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
+    if alnum_only and len(set(alnum_only.lower())) == 1 and len(alnum_only) > 1:
+        raise ValueError("batch_number cannot be repeated dummy characters")
+    return cleaned
+
+
 class StockOutRequest(BaseModel):
     store_id: int = Field(gt=0, description="Store ID must be positive")
     product_id: int = Field(gt=0, description="Product ID must be positive")
     quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0, description="Optional explicit batch ID for batch-tracked products")
+    batch_number: Optional[str] = Field(default=None, max_length=100, description="Optional explicit batch number for batch-tracked products")
     notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
 
     @field_validator("notes")
     @classmethod
@@ -284,7 +321,14 @@ class StockTransferRequest(BaseModel):
     from_store_id: int = Field(gt=0, description="From Store ID must be positive")
     to_store_id: int = Field(gt=0, description="To Store ID must be positive")
     quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0, description="Optional explicit source batch ID for batch-tracked products")
+    batch_number: Optional[str] = Field(default=None, max_length=100, description="Optional explicit source batch number for batch-tracked products")
     notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
 
     @field_validator("to_store_id")
     @classmethod
@@ -320,6 +364,8 @@ class StockMovementResponse(BaseModel):
     tenant_id: int
     store_id: int
     product_id: int
+    batch_id: Optional[int] = None
+    batch_number: Optional[str] = None
     movement_type: str
     quantity: int
     previous_stock: int = 0
@@ -375,6 +421,23 @@ class InventoryAdjustmentRequest(BaseModel):
         min_length=3,
         max_length=500,
     )
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0)
+    batch_number: Optional[str] = Field(default=None, max_length=100)
+    expiry_date: Optional[date] = None
+    unit_cost: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999.99"))
+    allow_expired: bool = False
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
+
+    @field_validator("expiry_date")
+    @classmethod
+    def validate_expiry_date(cls, v: Optional[date]) -> Optional[date]:
+        if v is not None and v <= date.today():
+            raise ValueError("Expiry date cannot be in the past or today (must be a future date)")
+        return v
 
     @field_validator("reason")
     @classmethod
@@ -496,6 +559,23 @@ class BulkAdjustmentItem(BaseModel):
     product_id: int = Field(gt=0, description="Product ID must be positive")
     counted_quantity: int = Field(ge=0, le=10000, description="Counted physical stock quantity must be between 0 and 10000")
     reason: Optional[str] = Field(default=None, max_length=255)
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0)
+    batch_number: Optional[str] = Field(default=None, max_length=100)
+    expiry_date: Optional[date] = None
+    unit_cost: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999.99"))
+    allow_expired: bool = False
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
+
+    @field_validator("expiry_date")
+    @classmethod
+    def validate_expiry_date(cls, v: Optional[date]) -> Optional[date]:
+        if v is not None and v <= date.today():
+            raise ValueError("Expiry date cannot be in the past or today (must be a future date)")
+        return v
 
     @field_validator("counted_quantity")
     @classmethod
@@ -537,6 +617,8 @@ class BulkAdjustmentProcessedItem(BaseModel):
     product_id: int
     product_name: str
     product_sku: str
+    batch_id: Optional[int] = None
+    batch_number: Optional[str] = None
     previous_stock: int
     counted_stock: int
     difference: int

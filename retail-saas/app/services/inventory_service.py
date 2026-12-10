@@ -2,10 +2,11 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import case, distinct, func, text
+from sqlalchemy import case, distinct, func, or_, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.exceptions import AppException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.models.category import Category
 from app.models.document_sequence import DocumentSequence
 from app.models.inventory import Inventory, StockMovement
@@ -29,6 +30,32 @@ from app.utils.helpers import cache_delete_pattern
 class InventoryService:
     def __init__(self, db: Session):
         self.db = db
+
+    @staticmethod
+    def _extract_mysql_errno(exc: BaseException) -> Optional[int]:
+        orig = getattr(exc, "orig", exc)
+        errno = getattr(orig, "errno", None)
+        if isinstance(errno, int):
+            return errno
+        args = getattr(orig, "args", None)
+        if args and isinstance(args[0], int):
+            return args[0]
+        return None
+
+    @classmethod
+    def _raise_if_mysql_lock_conflict(cls, exc: BaseException) -> None:
+        seen: set[int] = set()
+        queue: list[Optional[BaseException]] = [exc]
+        while queue:
+            curr = queue.pop(0)
+            if curr is None or id(curr) in seen:
+                continue
+            seen.add(id(curr))
+            if isinstance(curr, OperationalError) and cls._extract_mysql_errno(curr) in (1205, 1213):
+                raise ConflictException(
+                    "Concurrent inventory lock conflict detected; please retry the operation."
+                ) from exc
+            queue.extend([getattr(curr, "__cause__", None), getattr(curr, "__context__", None)])
 
     def _generate_movement_reference(self, tenant_id: int, prefix: str) -> tuple[int, str]:
         year = datetime.utcnow().year
@@ -78,15 +105,14 @@ class InventoryService:
         self.db.flush()
         return row.last_number, f"{prefix}-{year}-{row.last_number:06d}"
 
-    def _get_product(self, tenant_id: int, product_id: int) -> Product:
-        product = (
-            self.db.query(Product)
-            .filter(
-                Product.id == product_id,
-                Product.tenant_id == tenant_id,
-            )
-            .first()
+    def _get_product(self, tenant_id: int, product_id: int, *, for_update: bool = False) -> Product:
+        query = self.db.query(Product).filter(
+            Product.id == product_id,
+            Product.tenant_id == tenant_id,
         )
+        if for_update:
+            query = query.with_for_update()
+        product = query.first()
 
         if not product:
             raise NotFoundException(f"Product with ID {product_id} not found")
@@ -108,32 +134,58 @@ class InventoryService:
 
         return store
 
-    def _get_or_create_inventory(self, tenant_id: int, store_id: int, product_id: int) -> Inventory:
-        inventory = (
+    def _get_aggregate_inventory_query(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+        *,
+        for_update: bool = False,
+    ):
+        query = (
             self.db.query(Inventory)
             .filter(
                 Inventory.tenant_id == tenant_id,
                 Inventory.store_id == store_id,
                 Inventory.product_id == product_id,
+                Inventory.batch_id.is_(None),
             )
-            .first()
+            .order_by(Inventory.id.asc())
         )
+        if for_update:
+            query = query.with_for_update()
+        return query
+
+    def _get_or_create_inventory(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+        *,
+        for_update: bool = True,
+    ) -> Inventory:
+        # Strict global lock hierarchy: Product -> canonical Inventory (batch_id IS NULL)
+        # Locking Product BEFORE querying/creating Inventory prevents InnoDB gap-lock deadlocks (1213).
+        product_q = self.db.query(Product).filter(
+            Product.id == product_id,
+            Product.tenant_id == tenant_id,
+        )
+        if for_update:
+            product_q = product_q.with_for_update()
+        product = product_q.first()
+
+        inventory = self._get_aggregate_inventory_query(
+            tenant_id, store_id, product_id, for_update=for_update
+        ).first()
 
         if not inventory:
-            product = (
-                self.db.query(Product)
-                .filter(
-                    Product.id == product_id,
-                    Product.tenant_id == tenant_id,
-                )
-                .first()
-            )
             min_alert = getattr(product, "min_stock_alert", None) or 5
             inventory = Inventory(
                 tenant_id=tenant_id,
                 store_id=store_id,
                 product_id=product_id,
-                quantity=0,
+                batch_id=None,
+                quantity=Decimal("0.0000"),
                 min_stock_level=min_alert,
                 reorder_point=min_alert,
                 max_stock_level=max(min_alert * 20, 100),
@@ -143,6 +195,455 @@ class InventoryService:
 
         return inventory
 
+    def _acquire_or_create_product_batch(
+        self,
+        *,
+        tenant_id: int,
+        store_id: int,
+        product: Product,
+        effective_batch_number: str,
+        expiry_date: Optional[date],
+        unit_cost: Optional[Decimal],
+        qty_dec: Decimal,
+    ):
+        from app.models.product_batch import ProductBatch
+
+        def _apply_to_existing_batch(existing_batch: ProductBatch) -> None:
+            if not getattr(existing_batch, "is_active", True):
+                raise ConflictException(
+                    f"Batch '{effective_batch_number}' is inactive and cannot receive stock"
+                )
+            if existing_batch.variant_id is not None:
+                raise ConflictException(
+                    f"Batch '{effective_batch_number}' is bound to a specific product variant"
+                )
+            if (
+                existing_batch.expiry_date is not None
+                and expiry_date is not None
+                and existing_batch.expiry_date != expiry_date
+            ):
+                raise ConflictException(
+                    f"Conflicting expiry date for existing batch '{effective_batch_number}' "
+                    f"(existing: {existing_batch.expiry_date}, incoming: {expiry_date})"
+                )
+            if (
+                existing_batch.unit_cost is not None
+                and Decimal(str(existing_batch.unit_cost)) > Decimal("0")
+                and unit_cost is not None
+                and Decimal(str(existing_batch.unit_cost)).quantize(Decimal("0.01"))
+                != Decimal(str(unit_cost)).quantize(Decimal("0.01"))
+            ):
+                raise ConflictException(
+                    f"Conflicting unit cost for existing batch '{effective_batch_number}' "
+                    f"(existing: {existing_batch.unit_cost}, incoming: {unit_cost})"
+                )
+
+            existing_batch.quantity += qty_dec
+            existing_batch.remaining_quantity += qty_dec
+            if existing_batch.expiry_date is None and expiry_date is not None:
+                existing_batch.expiry_date = expiry_date
+            self.db.flush()
+
+        resolved_cost = (
+            unit_cost
+            if unit_cost is not None
+            else (getattr(product, "cost_price", None) or Decimal("0.00"))
+        )
+        bind = self.db.get_bind()
+        if bind is not None and bind.dialect.name == "mysql":
+            # Avoid InnoDB REPEATABLE READ gap-lock deadlock (1213) by seeding before FOR UPDATE
+            for _attempt in range(3):
+                self.db.execute(
+                    text(
+                        "INSERT INTO product_batches "
+                        "(tenant_id, store_id, product_id, variant_id, batch_number, "
+                        "expiry_date, unit_cost, quantity, remaining_quantity, is_active, created_at, updated_at) "
+                        "VALUES (:tenant_id, :store_id, :product_id, NULL, :batch_number, "
+                        ":expiry_date, :unit_cost, 0.0000, 0.0000, 1, UTC_TIMESTAMP(), UTC_TIMESTAMP()) "
+                        "ON DUPLICATE KEY UPDATE id = id"
+                    ),
+                    {
+                        "tenant_id": tenant_id,
+                        "store_id": store_id,
+                        "product_id": product.id,
+                        "batch_number": effective_batch_number,
+                        "expiry_date": expiry_date,
+                        "unit_cost": resolved_cost,
+                    },
+                )
+                self.db.flush()
+
+                batch = (
+                    self.db.query(ProductBatch)
+                    .populate_existing()
+                    .filter(
+                        ProductBatch.tenant_id == tenant_id,
+                        ProductBatch.store_id == store_id,
+                        ProductBatch.product_id == product.id,
+                        ProductBatch.batch_number == effective_batch_number,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if batch is not None:
+                    _apply_to_existing_batch(batch)
+                    return batch
+
+            raise ConflictException(
+                f"Concurrent batch creation conflict for '{effective_batch_number}'; please retry."
+            )
+
+        batch = (
+            self.db.query(ProductBatch)
+            .populate_existing()
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.store_id == store_id,
+                ProductBatch.product_id == product.id,
+                ProductBatch.batch_number == effective_batch_number,
+            )
+            .with_for_update()
+            .first()
+        )
+        if not batch:
+            candidate = ProductBatch(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product.id,
+                batch_number=effective_batch_number,
+                expiry_date=expiry_date,
+                unit_cost=resolved_cost,
+                quantity=qty_dec,
+                remaining_quantity=qty_dec,
+                is_active=True,
+            )
+            try:
+                with self.db.begin_nested():
+                    self.db.add(candidate)
+                    self.db.flush()
+                return candidate
+            except IntegrityError:
+                batch = (
+                    self.db.query(ProductBatch)
+                    .populate_existing()
+                    .filter(
+                        ProductBatch.tenant_id == tenant_id,
+                        ProductBatch.store_id == store_id,
+                        ProductBatch.product_id == product.id,
+                        ProductBatch.batch_number == effective_batch_number,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if not batch:
+                    raise
+                _apply_to_existing_batch(batch)
+                return batch
+
+        _apply_to_existing_batch(batch)
+        return batch
+
+    def _sync_batch_mirror(
+        self,
+        *,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+        batch,
+    ):
+        from app.services.batch_allocation_service import BatchAllocationService
+
+        return BatchAllocationService(self.db)._sync_inventory_batch_mirror(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            product_id=product_id,
+            batch=batch,
+            for_update=True,
+        )
+
+    def _deduct_product_batches(
+        self,
+        *,
+        tenant_id: int,
+        store_id: int,
+        product: Product,
+        qty_dec: Decimal,
+        batch_id: Optional[int] = None,
+        batch_number: Optional[str] = None,
+        allow_expired: bool = False,
+    ) -> list[tuple]:
+        """
+        Deduct `qty_dec` from an explicit batch (`batch_id`/`batch_number`) or via FEFO/FIFO,
+        synchronizing batch mirror Inventory rows inside the active transaction.
+        Caller must already hold `Product -> Canonical Inventory (batch_id IS NULL)` row locks.
+        """
+        from app.models.product_batch import ProductBatch
+
+        cleaned_bn = (
+            batch_number.strip()
+            if isinstance(batch_number, str) and batch_number.strip()
+            else None
+        )
+        today = date.today()
+
+        if batch_id is not None or cleaned_bn is not None:
+            q = self.db.query(ProductBatch).populate_existing().filter(
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.store_id == store_id,
+                ProductBatch.product_id == product.id,
+                ProductBatch.variant_id.is_(None),
+            )
+            if batch_id is not None:
+                q = q.filter(ProductBatch.id == batch_id)
+            if cleaned_bn is not None:
+                q = q.filter(ProductBatch.batch_number == cleaned_bn)
+
+            batch = q.with_for_update().first()
+            if not batch:
+                target_label = f"id={batch_id}" if batch_id is not None else f"'{cleaned_bn}'"
+                raise NotFoundException(
+                    f"Batch {target_label} not found for product '{product.name}' in store #{store_id}"
+                )
+            if not getattr(batch, "is_active", True):
+                raise AppException(
+                    f"Batch '{batch.batch_number}' is inactive and cannot be deducted.",
+                    status_code=422,
+                )
+            if (not allow_expired) and batch.expiry_date is not None and batch.expiry_date < today:
+                raise AppException(
+                    f"Batch '{batch.batch_number}' expired on {batch.expiry_date} and cannot be deducted.",
+                    status_code=422,
+                )
+            if batch.remaining_quantity < qty_dec:
+                raise AppException(
+                    f"Insufficient stock in batch '{batch.batch_number}'. "
+                    f"Available: {batch.remaining_quantity}, requested: {qty_dec}"
+                )
+            prev_rem = batch.remaining_quantity
+            batch.remaining_quantity = prev_rem - qty_dec
+            self.db.flush()
+            self._sync_batch_mirror(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product.id,
+                batch=batch,
+            )
+            return [(batch, qty_dec, prev_rem, batch.remaining_quantity)]
+
+        # Automatic policy: FEFO when track_expiry is enabled, otherwise FIFO
+        q = self.db.query(ProductBatch).populate_existing().filter(
+            ProductBatch.tenant_id == tenant_id,
+            ProductBatch.store_id == store_id,
+            ProductBatch.product_id == product.id,
+            ProductBatch.variant_id.is_(None),
+            ProductBatch.is_active.is_(True),
+            ProductBatch.remaining_quantity > 0,
+            or_(ProductBatch.expiry_date.is_(None), ProductBatch.expiry_date >= today),
+        )
+        if getattr(product, "track_expiry", False):
+            q = q.order_by(
+                case((ProductBatch.expiry_date.is_(None), 1), else_=0).asc(),
+                ProductBatch.expiry_date.asc(),
+                ProductBatch.created_at.asc(),
+                ProductBatch.id.asc(),
+            )
+        else:
+            q = q.order_by(ProductBatch.created_at.asc(), ProductBatch.id.asc())
+
+        batches = q.with_for_update().all()
+        total_avail = sum((b.remaining_quantity for b in batches), Decimal("0"))
+        if total_avail < qty_dec:
+            raise AppException(
+                f"Insufficient active unexpired batch stock for product '{product.name}'. "
+                f"Available: {total_avail}, requested: {qty_dec}"
+            )
+
+        deductions = []
+        remaining_needed = qty_dec
+        for batch in batches:
+            if remaining_needed <= Decimal("0"):
+                break
+            take = min(batch.remaining_quantity, remaining_needed)
+            if take <= Decimal("0"):
+                continue
+            prev_rem = batch.remaining_quantity
+            batch.remaining_quantity = prev_rem - take
+            remaining_needed -= take
+            self.db.flush()
+            self._sync_batch_mirror(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product.id,
+                batch=batch,
+            )
+            deductions.append((batch, take, prev_rem, batch.remaining_quantity))
+
+        return deductions
+
+    def _increase_or_create_batch_for_adjustment(
+        self,
+        *,
+        tenant_id: int,
+        store_id: int,
+        product: Product,
+        qty_dec: Decimal,
+        batch_id: Optional[int] = None,
+        batch_number: Optional[str] = None,
+        expiry_date: Optional[date] = None,
+        unit_cost: Optional[Decimal] = None,
+    ):
+        """
+        Lock & increment an existing batch or create a validated real batch during positive adjustment.
+        Never synthesizes fake batch numbers or ignores expiry/cost requirements.
+        """
+        from app.models.product_batch import ProductBatch
+
+        cleaned_bn = (
+            batch_number.strip()
+            if isinstance(batch_number, str) and batch_number.strip()
+            else None
+        )
+        if batch_id is None and cleaned_bn is None:
+            raise AppException(
+                f"batch_id or batch_number is required for positive stock adjustment of batch-tracked product '{product.name}'.",
+                status_code=422,
+            )
+
+        today = date.today()
+        if batch_id is not None:
+            batch = (
+                self.db.query(ProductBatch)
+                .populate_existing()
+                .filter(
+                    ProductBatch.id == batch_id,
+                    ProductBatch.tenant_id == tenant_id,
+                    ProductBatch.store_id == store_id,
+                    ProductBatch.product_id == product.id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if not batch:
+                raise NotFoundException(
+                    f"Batch id={batch_id} not found for product '{product.name}' in store #{store_id}"
+                )
+            if cleaned_bn is not None and batch.batch_number != cleaned_bn:
+                raise AppException(
+                    f"Provided batch_number '{cleaned_bn}' does not match batch id={batch_id} ('{batch.batch_number}').",
+                    status_code=422,
+                )
+            if not getattr(batch, "is_active", True):
+                raise AppException(
+                    f"Batch '{batch.batch_number}' is inactive and cannot receive positive stock adjustment.",
+                    status_code=422,
+                )
+            if batch.variant_id is not None:
+                raise ConflictException(
+                    f"Batch '{batch.batch_number}' is bound to a specific product variant."
+                )
+            if batch.expiry_date is not None and batch.expiry_date < today:
+                raise AppException(
+                    f"Batch '{batch.batch_number}' is expired and cannot receive positive stock adjustment.",
+                    status_code=422,
+                )
+            if expiry_date is not None and batch.expiry_date is not None and batch.expiry_date != expiry_date:
+                raise ConflictException(
+                    f"Conflicting expiry date for batch '{batch.batch_number}' (existing: {batch.expiry_date}, incoming: {expiry_date})"
+                )
+            if (
+                unit_cost is not None
+                and batch.unit_cost is not None
+                and Decimal(str(batch.unit_cost)) > Decimal("0")
+                and Decimal(str(batch.unit_cost)).quantize(Decimal("0.01"))
+                != Decimal(str(unit_cost)).quantize(Decimal("0.01"))
+            ):
+                raise ConflictException(
+                    f"Conflicting unit cost for batch '{batch.batch_number}' (existing: {batch.unit_cost}, incoming: {unit_cost})"
+                )
+            batch.quantity += qty_dec
+            batch.remaining_quantity += qty_dec
+            if batch.expiry_date is None and expiry_date is not None:
+                batch.expiry_date = expiry_date
+            self.db.flush()
+            self._sync_batch_mirror(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product.id,
+                batch=batch,
+            )
+            return batch
+
+        existing_batch = (
+            self.db.query(ProductBatch)
+            .populate_existing()
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.store_id == store_id,
+                ProductBatch.product_id == product.id,
+                ProductBatch.batch_number == cleaned_bn,
+            )
+            .with_for_update()
+            .first()
+        )
+        if existing_batch is not None:
+            if not getattr(existing_batch, "is_active", True):
+                raise AppException(
+                    f"Batch '{cleaned_bn}' is inactive and cannot receive positive stock adjustment.",
+                    status_code=422,
+                )
+            if existing_batch.expiry_date is not None and existing_batch.expiry_date < today:
+                raise AppException(
+                    f"Batch '{cleaned_bn}' is expired and cannot receive positive stock adjustment.",
+                    status_code=422,
+                )
+            batch = self._acquire_or_create_product_batch(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product=product,
+                effective_batch_number=cleaned_bn,
+                expiry_date=expiry_date,
+                unit_cost=unit_cost,
+                qty_dec=qty_dec,
+            )
+        else:
+            if getattr(product, "track_expiry", False) and expiry_date is None:
+                raise AppException(
+                    f"Expiry date is required when creating batch '{cleaned_bn}' for expiry-tracked product '{product.name}'.",
+                    status_code=422,
+                )
+            if expiry_date is not None and expiry_date <= today:
+                raise AppException(
+                    "Expiry date cannot be in the past or today (must be a future date).",
+                    status_code=422,
+                )
+            resolved_cost = (
+                unit_cost
+                if unit_cost is not None
+                else getattr(product, "cost_price", None)
+            )
+            if resolved_cost is None or Decimal(str(resolved_cost)) < Decimal("1.00"):
+                raise AppException(
+                    f"Valid unit_cost (>= 1.00) is required when creating new batch '{cleaned_bn}' for product '{product.name}'.",
+                    status_code=422,
+                )
+            batch = self._acquire_or_create_product_batch(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product=product,
+                effective_batch_number=cleaned_bn,
+                expiry_date=expiry_date,
+                unit_cost=Decimal(str(resolved_cost)),
+                qty_dec=qty_dec,
+            )
+
+        self._sync_batch_mirror(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            product_id=product.id,
+            batch=batch,
+        )
+        return batch
+
     def stock_in(
         self,
         tenant_id: int,
@@ -151,6 +652,8 @@ class InventoryService:
         movement_type: Optional[str] = None,
         reference_id: Optional[int] = None,
         reference_type: Optional[str] = None,
+        created_by: Optional[int] = None,
+        allow_historical_unbatched_return: bool = False,
     ) -> StockMovement:
         product = self._get_product(tenant_id, data.product_id)
         self._get_store(tenant_id, data.store_id)
@@ -163,6 +666,27 @@ class InventoryService:
 
         if data.expiry_date and data.expiry_date <= date.today():
             raise AppException("Expiry date cannot be in the past or today (must be a future date)")
+
+        is_batch_tracked = bool(getattr(product, "track_batch", False))
+        cleaned_batch_number = (
+            data.batch_number.strip()
+            if isinstance(data.batch_number, str) and data.batch_number.strip()
+            else None
+        )
+        if is_batch_tracked and not cleaned_batch_number and not allow_historical_unbatched_return:
+            raise AppException(
+                f"Batch number is required when adding stock for batch-tracked product '{product.name}'.",
+                status_code=422,
+            )
+        if (
+            getattr(product, "track_expiry", False)
+            and data.expiry_date is None
+            and not allow_historical_unbatched_return
+        ):
+            raise AppException(
+                f"Expiry date is required when adding stock for expiry-tracked product '{product.name}'.",
+                status_code=422,
+            )
 
         supplier = None
         if data.supplier_id:
@@ -179,13 +703,53 @@ class InventoryService:
             if movement_type is None and not getattr(supplier, "is_active", True):
                 raise AppException(f"Supplier '{supplier.name}' is inactive", status_code=422)
 
-        inventory = self._get_or_create_inventory(
-            tenant_id,
-            data.store_id,
-            data.product_id,
-        )
+        try:
+            inventory = self._get_or_create_inventory(
+                tenant_id,
+                data.store_id,
+                data.product_id,
+                for_update=True,
+            )
+        except OperationalError as exc:
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
+
         if supplier is not None:
             inventory.supplier_id = supplier.id
+
+        batch = None
+        if is_batch_tracked and cleaned_batch_number:
+            try:
+                batch = self._acquire_or_create_product_batch(
+                    tenant_id=tenant_id,
+                    store_id=data.store_id,
+                    product=product,
+                    effective_batch_number=cleaned_batch_number,
+                    expiry_date=data.expiry_date,
+                    unit_cost=data.unit_cost,
+                    qty_dec=Decimal(str(data.quantity)),
+                )
+            except OperationalError as exc:
+                self._raise_if_mysql_lock_conflict(exc)
+                raise
+
+            # Keep canonical aggregate Inventory.batch_id as None (transient label only),
+            # and sync any existing batch mirror row if one is already present.
+            inventory.batch_number = cleaned_batch_number
+            existing_mirror = (
+                self.db.query(Inventory)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == data.store_id,
+                    Inventory.product_id == data.product_id,
+                    Inventory.batch_id == batch.id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if existing_mirror is not None:
+                existing_mirror.quantity = batch.remaining_quantity
+                self.db.flush()
 
         previous_stock = inventory.quantity
         inventory.quantity += data.quantity
@@ -193,48 +757,6 @@ class InventoryService:
 
         if data.unit_cost is not None and data.unit_cost > Decimal("0.00"):
             product.cost_price = data.unit_cost
-
-        batch = None
-        effective_batch_number = data.batch_number
-        if not effective_batch_number and getattr(product, "track_batch", False):
-            sku_token = (getattr(product, "sku", None) or f"PRD{product.id}")[:20]
-            effective_batch_number = getattr(product, "batch_number", None) or f"BATCH-{sku_token}"
-
-        if effective_batch_number:
-            from app.models.product_batch import ProductBatch
-            batch = (
-                self.db.query(ProductBatch)
-                .filter(
-                    ProductBatch.tenant_id == tenant_id,
-                    ProductBatch.store_id == data.store_id,
-                    ProductBatch.product_id == data.product_id,
-                    ProductBatch.batch_number == effective_batch_number,
-                )
-                .first()
-            )
-            if not batch:
-                batch = ProductBatch(
-                    tenant_id=tenant_id,
-                    store_id=data.store_id,
-                    product_id=data.product_id,
-                    batch_number=effective_batch_number,
-                    expiry_date=data.expiry_date or getattr(product, "expiry_date", None),
-                    unit_cost=data.unit_cost or getattr(product, "cost_price", None) or Decimal("0.00"),
-                    quantity=data.quantity,
-                    remaining_quantity=data.quantity,
-                    is_active=True,
-                )
-                self.db.add(batch)
-                self.db.flush()
-            else:
-                batch.quantity += data.quantity
-                batch.remaining_quantity += data.quantity
-                if data.expiry_date:
-                    batch.expiry_date = data.expiry_date
-                self.db.flush()
-
-            inventory.batch_id = batch.id
-            inventory.batch_number = effective_batch_number
 
         if data.expiry_date:
             inventory.expiry_date = data.expiry_date
@@ -259,6 +781,7 @@ class InventoryService:
             supplier_id=data.supplier_id if supplier else None,
             unit_cost=data.unit_cost,
             notes=data.notes,
+            created_by=created_by,
         )
 
         if commit:
@@ -266,6 +789,10 @@ class InventoryService:
                 self.db.add(movement)
                 self.db.commit()
                 self.db.refresh(movement)
+            except OperationalError as exc:
+                self.db.rollback()
+                self._raise_if_mysql_lock_conflict(exc)
+                raise
             except Exception:
                 self.db.rollback()
                 raise
@@ -273,7 +800,7 @@ class InventoryService:
             self.db.add(movement)
             self.db.flush()
 
-        movement.batch_number = data.batch_number
+        movement.batch_number = batch.batch_number if batch else None
         movement.expiry_date = data.expiry_date
         movement.unit_cost = data.unit_cost
 
@@ -281,69 +808,159 @@ class InventoryService:
 
         return movement
 
-    def stock_out(self, tenant_id: int, data: StockOutRequest, commit: bool = True) -> StockMovement:
-        self._get_product(tenant_id, data.product_id)
+    def stock_out(
+        self,
+        tenant_id: int,
+        data: StockOutRequest,
+        commit: bool = True,
+        created_by: Optional[int] = None,
+    ) -> StockMovement:
+        product = self._get_product(tenant_id, data.product_id)
         self._get_store(tenant_id, data.store_id)
 
         if data.quantity <= 0:
             raise AppException("quantity must be greater than 0")
 
-        inventory = (
-            self.db.query(Inventory)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Inventory.store_id == data.store_id,
-                Inventory.product_id == data.product_id,
-            )
-            .first()
-        )
+        try:
+            product = self._get_product(tenant_id, data.product_id, for_update=True)
+            inventory = self._get_aggregate_inventory_query(
+                tenant_id, data.store_id, data.product_id, for_update=True
+            ).first()
+        except OperationalError as exc:
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
 
         if not inventory:
             raise NotFoundException(
                 f"Inventory record for product with ID {data.product_id} in store with ID {data.store_id} not found"
             )
 
-        if inventory.quantity < data.quantity:
+        qty_dec = Decimal(str(data.quantity))
+        if inventory.quantity < qty_dec:
             raise AppException(
                 f"Insufficient stock. Available: {inventory.quantity}, requested: {data.quantity}"
             )
 
         previous_stock = inventory.quantity
-        inventory.quantity -= data.quantity
-        new_stock = inventory.quantity
+        is_batch_tracked = bool(getattr(product, "track_batch", False))
+        movements_to_add: list[StockMovement] = []
 
-        ref_id, ref_str = self._generate_movement_reference(tenant_id, "OUT")
+        try:
+            if is_batch_tracked:
+                batch_deductions = self._deduct_product_batches(
+                    tenant_id=tenant_id,
+                    store_id=data.store_id,
+                    product=product,
+                    qty_dec=qty_dec,
+                    batch_id=getattr(data, "batch_id", None),
+                    batch_number=getattr(data, "batch_number", None),
+                    allow_expired=False,
+                )
+                updated = (
+                    self.db.query(Inventory)
+                    .filter(
+                        Inventory.id == inventory.id,
+                        Inventory.quantity >= qty_dec,
+                    )
+                    .update(
+                        {Inventory.quantity: Inventory.quantity - qty_dec},
+                        synchronize_session=False,
+                    )
+                )
+                if updated == 0:
+                    raise AppException(
+                        f"Insufficient stock. Available: {inventory.quantity}, requested: {data.quantity}"
+                    )
+                self.db.expire(inventory, ["quantity"])
+                self.db.refresh(inventory)
 
-        movement = StockMovement(
-            tenant_id=tenant_id,
-            store_id=data.store_id,
-            product_id=data.product_id,
-            movement_type=StockMovementType.STOCK_OUT.value,
-            quantity=data.quantity,
-            previous_stock=previous_stock,
-            new_stock=new_stock,
-            reference_id=ref_id,
-            reference_type=ref_str,
-            notes=data.notes,
-        )
+                running_prev = previous_stock
+                for batch, take, _prev_rem, _new_rem in batch_deductions:
+                    ref_id, ref_str = self._generate_movement_reference(tenant_id, "OUT")
+                    running_new = running_prev - take
+                    mv = StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product_id=data.product_id,
+                        batch_id=batch.id,
+                        movement_type=StockMovementType.STOCK_OUT.value,
+                        quantity=take,
+                        previous_stock=running_prev,
+                        new_stock=running_new,
+                        reference_id=ref_id,
+                        reference_type=ref_str,
+                        notes=data.notes,
+                        created_by=created_by,
+                    )
+                    mv.batch_number = batch.batch_number
+                    movements_to_add.append(mv)
+                    running_prev = running_new
+            else:
+                updated = (
+                    self.db.query(Inventory)
+                    .filter(
+                        Inventory.id == inventory.id,
+                        Inventory.quantity >= qty_dec,
+                    )
+                    .update(
+                        {Inventory.quantity: Inventory.quantity - qty_dec},
+                        synchronize_session=False,
+                    )
+                )
+                if updated == 0:
+                    raise AppException(
+                        f"Insufficient stock. Available: {inventory.quantity}, requested: {data.quantity}"
+                    )
+                self.db.expire(inventory, ["quantity"])
+                self.db.refresh(inventory)
+                new_stock = inventory.quantity
 
-        if commit:
-            try:
-                self.db.add(movement)
+                ref_id, ref_str = self._generate_movement_reference(tenant_id, "OUT")
+                movements_to_add.append(
+                    StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product_id=data.product_id,
+                        movement_type=StockMovementType.STOCK_OUT.value,
+                        quantity=qty_dec,
+                        previous_stock=previous_stock,
+                        new_stock=new_stock,
+                        reference_id=ref_id,
+                        reference_type=ref_str,
+                        notes=data.notes,
+                        created_by=created_by,
+                    )
+                )
+
+            for mv in movements_to_add:
+                self.db.add(mv)
+
+            if commit:
                 self.db.commit()
-                self.db.refresh(movement)
-            except Exception:
+                for mv in movements_to_add:
+                    self.db.refresh(mv)
+            else:
+                self.db.flush()
+        except OperationalError as exc:
+            if commit:
                 self.db.rollback()
-                raise
-        else:
-            self.db.add(movement)
-            self.db.flush()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            if commit:
+                self.db.rollback()
+            raise
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
 
-        return movement
+        return movements_to_add[-1]
 
-    def transfer_stock(self, tenant_id: int, data: StockTransferRequest) -> StockMovement:
+    def transfer_stock(
+        self,
+        tenant_id: int,
+        data: StockTransferRequest,
+        created_by: Optional[int] = None,
+    ) -> StockMovement:
         if data.from_store_id == data.to_store_id:
             raise AppException("from_store_id and to_store_id must be different")
 
@@ -359,71 +976,177 @@ class InventoryService:
             tenant_id, data.to_store_id, f"Destination store with ID {data.to_store_id} not found"
         )
 
-        from_inventory = (
-            self.db.query(Inventory)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Inventory.store_id == data.from_store_id,
-                Inventory.product_id == data.product_id,
-            )
-            .first()
-        )
+        try:
+            # Lock Product first to keep global lock order (Product -> Inventory) consistent with stock_in
+            product = self._get_product(tenant_id, data.product_id, for_update=True)
+            # Lock both canonical store inventory rows in deterministic store_id order
+            if data.from_store_id < data.to_store_id:
+                from_inventory = self._get_aggregate_inventory_query(
+                    tenant_id, data.from_store_id, data.product_id, for_update=True
+                ).first()
+                to_inventory = self._get_or_create_inventory(
+                    tenant_id, data.to_store_id, data.product_id, for_update=True
+                )
+            else:
+                to_inventory = self._get_or_create_inventory(
+                    tenant_id, data.to_store_id, data.product_id, for_update=True
+                )
+                from_inventory = self._get_aggregate_inventory_query(
+                    tenant_id, data.from_store_id, data.product_id, for_update=True
+                ).first()
+        except OperationalError as exc:
+            self.db.rollback()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
 
         if not from_inventory:
             raise NotFoundException(
                 f"Source inventory not found for product with ID {data.product_id} in store with ID {data.from_store_id}"
             )
 
-        if from_inventory.quantity < data.quantity:
+        qty_dec = Decimal(str(data.quantity))
+        if from_inventory.quantity < qty_dec:
             raise AppException(
                 f"Insufficient stock in source store. Available: {from_inventory.quantity}, requested: {data.quantity}"
             )
 
-        to_inventory = self._get_or_create_inventory(
-            tenant_id,
-            data.to_store_id,
-            data.product_id,
-        )
-
-        previous_stock = from_inventory.quantity
-        from_inventory.quantity -= data.quantity
-        new_stock = from_inventory.quantity
-        to_inventory.quantity += data.quantity
-
-        if from_inventory.expiry_date and not to_inventory.expiry_date:
-            to_inventory.expiry_date = from_inventory.expiry_date
-        if from_inventory.batch_id and not to_inventory.batch_id:
-            to_inventory.batch_id = from_inventory.batch_id
-
-        ref_id, ref_str = self._generate_movement_reference(tenant_id, "TR")
-
-        movement = StockMovement(
-            tenant_id=tenant_id,
-            store_id=data.from_store_id,
-            product_id=data.product_id,
-            batch_id=from_inventory.batch_id,
-            movement_type=StockMovementType.TRANSFER.value,
-            quantity=data.quantity,
-            previous_stock=previous_stock,
-            new_stock=new_stock,
-            reference_id=ref_id,
-            reference_type=ref_str,
-            from_store_id=data.from_store_id,
-            to_store_id=data.to_store_id,
-            notes=data.notes,
-        )
+        previous_from_stock = from_inventory.quantity
+        previous_to_stock = to_inventory.quantity
+        is_batch_tracked = bool(getattr(product, "track_batch", False))
+        movements_to_add: list[StockMovement] = []
 
         try:
-            self.db.add(movement)
+            if is_batch_tracked:
+                batch_chunks = self._deduct_product_batches(
+                    tenant_id=tenant_id,
+                    store_id=data.from_store_id,
+                    product=product,
+                    qty_dec=qty_dec,
+                    batch_id=getattr(data, "batch_id", None),
+                    batch_number=getattr(data, "batch_number", None),
+                    allow_expired=False,
+                )
+                from_inventory.quantity -= qty_dec
+                to_inventory.quantity += qty_dec
+
+                running_from = previous_from_stock
+                running_to = previous_to_stock
+                for src_batch, take, _prev_rem, _new_rem in batch_chunks:
+                    dst_batch = self._acquire_or_create_product_batch(
+                        tenant_id=tenant_id,
+                        store_id=data.to_store_id,
+                        product=product,
+                        effective_batch_number=src_batch.batch_number,
+                        expiry_date=src_batch.expiry_date,
+                        unit_cost=src_batch.unit_cost,
+                        qty_dec=take,
+                    )
+                    self._sync_batch_mirror(
+                        tenant_id=tenant_id,
+                        store_id=data.to_store_id,
+                        product_id=data.product_id,
+                        batch=dst_batch,
+                    )
+
+                    ref_id_out, ref_str_out = self._generate_movement_reference(tenant_id, "TR")
+                    next_from = running_from - take
+                    mv_out = StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=data.from_store_id,
+                        product_id=data.product_id,
+                        batch_id=src_batch.id,
+                        movement_type=StockMovementType.TRANSFER.value,
+                        quantity=take,
+                        previous_stock=running_from,
+                        new_stock=next_from,
+                        reference_id=ref_id_out,
+                        reference_type=ref_str_out,
+                        notes=data.notes or f"Transferred to store {data.to_store_id}",
+                        created_by=created_by,
+                    )
+                    mv_out.batch_number = src_batch.batch_number
+                    movements_to_add.append(mv_out)
+                    running_from = next_from
+
+                    ref_id_in, ref_str_in = self._generate_movement_reference(tenant_id, "TR")
+                    next_to = running_to + take
+                    mv_in = StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=data.to_store_id,
+                        product_id=data.product_id,
+                        batch_id=dst_batch.id,
+                        movement_type="transfer_in",
+                        quantity=take,
+                        previous_stock=running_to,
+                        new_stock=next_to,
+                        reference_id=ref_id_in,
+                        reference_type=ref_str_in,
+                        notes=data.notes or f"Transferred from store {data.from_store_id}",
+                        created_by=created_by,
+                    )
+                    mv_in.batch_number = dst_batch.batch_number
+                    movements_to_add.append(mv_in)
+                    running_to = next_to
+
+                primary_movement = next(
+                    mv for mv in reversed(movements_to_add)
+                    if mv.movement_type == StockMovementType.TRANSFER.value
+                )
+            else:
+                from_inventory.quantity -= qty_dec
+                new_stock = from_inventory.quantity
+                to_inventory.quantity += qty_dec
+
+                if from_inventory.expiry_date and not to_inventory.expiry_date:
+                    to_inventory.expiry_date = from_inventory.expiry_date
+
+                ref_id, ref_str = self._generate_movement_reference(tenant_id, "TR")
+                mv_out = StockMovement(
+                    tenant_id=tenant_id,
+                    store_id=data.from_store_id,
+                    product_id=data.product_id,
+                    batch_id=None,
+                    movement_type=StockMovementType.TRANSFER.value,
+                    quantity=qty_dec,
+                    previous_stock=previous_from_stock,
+                    new_stock=new_stock,
+                    reference_id=ref_id,
+                    reference_type=ref_str,
+                    notes=data.notes or f"Transferred to store {data.to_store_id}",
+                    created_by=created_by,
+                )
+                mv_in = StockMovement(
+                    tenant_id=tenant_id,
+                    store_id=data.to_store_id,
+                    product_id=data.product_id,
+                    batch_id=None,
+                    movement_type="transfer_in",
+                    quantity=qty_dec,
+                    previous_stock=previous_to_stock,
+                    new_stock=to_inventory.quantity,
+                    reference_id=ref_id,
+                    reference_type=ref_str,
+                    notes=data.notes or f"Transferred from store {data.from_store_id}",
+                    created_by=created_by,
+                )
+                movements_to_add.extend([mv_out, mv_in])
+                primary_movement = mv_out
+
+            for mv in movements_to_add:
+                self.db.add(mv)
             self.db.commit()
-            self.db.refresh(movement)
+            self.db.refresh(primary_movement)
+        except OperationalError as exc:
+            self.db.rollback()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
         except Exception:
             self.db.rollback()
             raise
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
 
-        return movement
+        return primary_movement
 
     def get_low_stock(
         self,
@@ -449,6 +1172,7 @@ class InventoryService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.quantity <= threshold_expr,
             )
         )
@@ -550,7 +1274,10 @@ class InventoryService:
                 joinedload(Inventory.store),
                 joinedload(Inventory.supplier),
             )
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
 
         if store_id is not None:
@@ -668,7 +1395,10 @@ class InventoryService:
                 func.count(case((Inventory.quantity > threshold_expr, 1))).label("in_stock"),
             )
             .join(Product, Inventory.product_id == Product.id)
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             query = query.filter(Inventory.store_id == store_id)
@@ -728,7 +1458,10 @@ class InventoryService:
                 joinedload(Inventory.store),
                 joinedload(Inventory.supplier),
             )
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             query = query.filter(Inventory.store_id == store_id)
@@ -851,6 +1584,7 @@ class InventoryService:
         query = self.db.query(Inventory).filter(
             Inventory.tenant_id == tenant_id,
             Inventory.product_id == product_id,
+            Inventory.batch_id.is_(None),
         )
         if store_id is not None:
             self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
@@ -895,7 +1629,10 @@ class InventoryService:
         query = (
             self.db.query(Inventory)
             .join(Product, Inventory.product_id == Product.id)
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             query = query.filter(Inventory.store_id == store_id)
@@ -925,7 +1662,10 @@ class InventoryService:
     ):
         if store_id is not None:
             self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
-        query = self.db.query(Inventory).filter(Inventory.tenant_id == tenant_id)
+        query = self.db.query(Inventory).filter(
+            Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
+        )
         if store_id is not None:
             query = query.filter(Inventory.store_id == store_id)
         inventories = query.all()
@@ -1000,6 +1740,7 @@ class InventoryService:
         self,
         tenant_id: int,
         data: InventoryAdjustmentRequest,
+        created_by: Optional[int] = None,
     ):
         self._get_product(tenant_id, data.product_id)
         self._get_store(tenant_id, data.store_id)
@@ -1007,53 +1748,144 @@ class InventoryService:
         if data.quantity <= 0:
             raise AppException("quantity must be greater than 0")
 
-        inventory = self._get_or_create_inventory(
-            tenant_id,
-            data.store_id,
-            data.product_id,
-        )
+        try:
+            product = self._get_product(tenant_id, data.product_id, for_update=True)
+            inventory = self._get_or_create_inventory(
+                tenant_id,
+                data.store_id,
+                data.product_id,
+                for_update=True,
+            )
+        except OperationalError as exc:
+            self.db.rollback()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
 
+        qty_dec = Decimal(str(data.quantity))
         previous_stock = inventory.quantity
-
-        if data.adjustment_type == "increase":
-            inventory.quantity += data.quantity
-            new_stock = inventory.quantity
-        elif data.adjustment_type == "decrease":
-            if inventory.quantity < data.quantity:
-                raise AppException(
-                    f"Insufficient stock for adjustment decrease. Available: {inventory.quantity}, requested: {data.quantity}"
-                )
-            inventory.quantity -= data.quantity
-            new_stock = inventory.quantity
-        else:
-            raise AppException("Adjustment type must be increase or decrease")
-
-        ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
-
-        movement = StockMovement(
-            tenant_id=tenant_id,
-            store_id=data.store_id,
-            product_id=data.product_id,
-            movement_type=StockMovementType.ADJUSTMENT.value,
-            quantity=data.quantity,
-            previous_stock=previous_stock,
-            new_stock=new_stock,
-            reference_id=ref_id,
-            reference_type=ref_str,
-            notes=data.reason,
-        )
+        is_batch_tracked = bool(getattr(product, "track_batch", False))
+        movements_to_add: list[StockMovement] = []
 
         try:
-            self.db.add(movement)
+            if is_batch_tracked:
+                if data.adjustment_type == "increase":
+                    batch = self._increase_or_create_batch_for_adjustment(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product=product,
+                        qty_dec=qty_dec,
+                        batch_id=getattr(data, "batch_id", None),
+                        batch_number=getattr(data, "batch_number", None),
+                        expiry_date=getattr(data, "expiry_date", None),
+                        unit_cost=getattr(data, "unit_cost", None),
+                    )
+                    inventory.quantity += qty_dec
+                    ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
+                    mv = StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product_id=data.product_id,
+                        batch_id=batch.id,
+                        movement_type=StockMovementType.ADJUSTMENT.value,
+                        quantity=qty_dec,
+                        previous_stock=previous_stock,
+                        new_stock=inventory.quantity,
+                        reference_id=ref_id,
+                        reference_type=ref_str,
+                        notes=data.reason,
+                        created_by=created_by,
+                    )
+                    mv.batch_number = batch.batch_number
+                    movements_to_add.append(mv)
+                elif data.adjustment_type == "decrease":
+                    if inventory.quantity < qty_dec:
+                        raise AppException(
+                            f"Insufficient stock for adjustment decrease. Available: {inventory.quantity}, requested: {data.quantity}"
+                        )
+                    explicit_batch_target = bool(
+                        getattr(data, "batch_id", None) is not None
+                        or (isinstance(getattr(data, "batch_number", None), str) and data.batch_number.strip())
+                    )
+                    batch_deductions = self._deduct_product_batches(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product=product,
+                        qty_dec=qty_dec,
+                        batch_id=getattr(data, "batch_id", None),
+                        batch_number=getattr(data, "batch_number", None),
+                        allow_expired=bool(getattr(data, "allow_expired", False)) and explicit_batch_target,
+                    )
+                    inventory.quantity -= qty_dec
+                    running_prev = previous_stock
+                    for batch, take, _prev_rem, _new_rem in batch_deductions:
+                        ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
+                        running_new = running_prev - take
+                        mv = StockMovement(
+                            tenant_id=tenant_id,
+                            store_id=data.store_id,
+                            product_id=data.product_id,
+                            batch_id=batch.id,
+                            movement_type=StockMovementType.ADJUSTMENT.value,
+                            quantity=take,
+                            previous_stock=running_prev,
+                            new_stock=running_new,
+                            reference_id=ref_id,
+                            reference_type=ref_str,
+                            notes=data.reason,
+                            created_by=created_by,
+                        )
+                        mv.batch_number = batch.batch_number
+                        movements_to_add.append(mv)
+                        running_prev = running_new
+                else:
+                    raise AppException("Adjustment type must be increase or decrease")
+            else:
+                if data.adjustment_type == "increase":
+                    inventory.quantity += qty_dec
+                    new_stock = inventory.quantity
+                elif data.adjustment_type == "decrease":
+                    if inventory.quantity < qty_dec:
+                        raise AppException(
+                            f"Insufficient stock for adjustment decrease. Available: {inventory.quantity}, requested: {data.quantity}"
+                        )
+                    inventory.quantity -= qty_dec
+                    new_stock = inventory.quantity
+                else:
+                    raise AppException("Adjustment type must be increase or decrease")
+
+                ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
+                movements_to_add.append(
+                    StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product_id=data.product_id,
+                        movement_type=StockMovementType.ADJUSTMENT.value,
+                        quantity=qty_dec,
+                        previous_stock=previous_stock,
+                        new_stock=new_stock,
+                        reference_id=ref_id,
+                        reference_type=ref_str,
+                        notes=data.reason,
+                        created_by=created_by,
+                    )
+                )
+
+            for mv in movements_to_add:
+                self.db.add(mv)
             self.db.commit()
-            self.db.refresh(movement)
+            for mv in movements_to_add:
+                self.db.refresh(mv)
+        except OperationalError as exc:
+            self.db.rollback()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
         except Exception:
             self.db.rollback()
             raise
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
 
-        return movement
+        return movements_to_add[-1]
 
     def get_dashboard(
         self,
@@ -1077,6 +1909,7 @@ class InventoryService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.tenant_id == tenant_id,
                 Product.is_active.is_(True),
             )
@@ -1091,6 +1924,7 @@ class InventoryService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 active_non_expired_product_filter,
             )
         )
@@ -1110,6 +1944,7 @@ class InventoryService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 active_non_expired_product_filter,
             )
         )
@@ -1128,6 +1963,7 @@ class InventoryService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 active_non_expired_product_filter,
                 Inventory.quantity <= low_stock_threshold_expr,
             )
@@ -1228,6 +2064,7 @@ class InventoryService:
             .join(Store, Inventory.store_id == Store.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.expiry_date.isnot(None),
                 Inventory.expiry_date >= today,
                 Inventory.expiry_date <= target_date,
@@ -1294,6 +2131,7 @@ class InventoryService:
         inv_query = self.db.query(Inventory).filter(
             Inventory.tenant_id == tenant_id,
             Inventory.product_id == product_id,
+            Inventory.batch_id.is_(None),
         )
         if store_id is not None:
             inv_query = inv_query.filter(Inventory.store_id == store_id)
@@ -1346,7 +2184,10 @@ class InventoryService:
             self.db.query(Inventory)
             .join(Product, Inventory.product_id == Product.id)
             .join(Store, Inventory.store_id == Store.id)
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             query = query.filter(Inventory.store_id == store_id)
@@ -1445,77 +2286,392 @@ class InventoryService:
         self,
         tenant_id: int,
         data: BulkInventoryAdjustmentRequest,
+        created_by: Optional[int] = None,
     ) -> dict:
+        from app.models.product_batch import ProductBatch
+
         store = self._get_store(tenant_id, data.store_id)
+
+        # Reject duplicate (product_id, batch_id, batch_number) adjustment targets AND
+        # forbid mixing unbatched counted_quantity with batch-specific targets for the same product.
+        seen_targets: set[tuple] = set()
+        product_modes: dict[int, bool] = {}  # True = batch-targeted, False = unbatched
+        for item in data.items:
+            bn_norm = (
+                item.batch_number.strip().lower()
+                if isinstance(getattr(item, "batch_number", None), str) and item.batch_number.strip()
+                else None
+            )
+            req_bid = getattr(item, "batch_id", None)
+            is_batched_entry = req_bid is not None or bn_norm is not None
+            prev_mode = product_modes.get(item.product_id)
+            if prev_mode is not None and prev_mode != is_batched_entry:
+                raise AppException(
+                    f"Cannot combine batch-specific and unbatched counted_quantity adjustments for product #{item.product_id} in the same request.",
+                    status_code=422,
+                )
+            product_modes[item.product_id] = is_batched_entry
+
+            target_key = (item.product_id, req_bid, bn_norm)
+            if target_key in seen_targets:
+                raise AppException(
+                    f"Duplicate adjustment entry detected for product #{item.product_id}"
+                    + (f" (batch '{item.batch_number}')" if bn_norm else ""),
+                    status_code=422,
+                )
+            seen_targets.add(target_key)
 
         processed_items = []
         adjusted_count = 0
         unchanged_count = 0
         net_quantity_change = 0
 
-        for item in data.items:
-            product = self._get_product(tenant_id, item.product_id)
-            inventory = self._get_or_create_inventory(tenant_id, data.store_id, item.product_id)
-
-            prev_stock = int(inventory.quantity)
-            counted = item.counted_quantity
-            if counted < 0:
-                raise AppException("Counted quantity cannot be negative")
-            if counted > 10000:
-                raise AppException("Counted quantity cannot exceed 10,000 (extremely high stock quantity)")
-            diff = counted - prev_stock
-
-            if diff == 0:
-                unchanged_count += 1
-                processed_items.append({
-                    "product_id": product.id,
-                    "product_name": product.name,
-                    "product_sku": product.sku,
-                    "previous_stock": prev_stock,
-                    "counted_stock": counted,
-                    "difference": 0,
-                    "movement_type": None,
-                    "movement_reference": None,
-                })
-                continue
-
-            adjusted_count += 1
-            net_quantity_change += diff
-            inventory.quantity = Decimal(str(counted))
-
-            ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
-            m_type = "increase" if diff > 0 else "decrease"
-            reason_str = item.reason or f"Bulk stocktaking adjustment ({m_type})"
-            if data.audit_reference:
-                reason_str = f"[{data.audit_reference}] {reason_str}"
-
-            movement = StockMovement(
-                tenant_id=tenant_id,
-                store_id=data.store_id,
-                product_id=product.id,
-                movement_type=StockMovementType.ADJUSTMENT.value,
-                quantity=abs(diff),
-                previous_stock=prev_stock,
-                new_stock=counted,
-                reference_id=ref_id,
-                reference_type=ref_str,
-                notes=reason_str[:255],
-            )
-            self.db.add(movement)
-
-            processed_items.append({
-                "product_id": product.id,
-                "product_name": product.name,
-                "product_sku": product.sku,
-                "previous_stock": prev_stock,
-                "counted_stock": counted,
-                "difference": diff,
-                "movement_type": m_type,
-                "movement_reference": ref_str,
-            })
+        # Deterministic product_id lock ordering: Product -> Canonical Inventory
+        unique_product_ids = sorted({item.product_id for item in data.items})
+        locked_products: dict[int, Product] = {}
+        locked_inventories: dict[int, Inventory] = {}
+        try:
+            for pid in unique_product_ids:
+                locked_products[pid] = self._get_product(tenant_id, pid, for_update=True)
+                locked_inventories[pid] = self._get_or_create_inventory(
+                    tenant_id, data.store_id, pid, for_update=True
+                )
+        except OperationalError as exc:
+            self.db.rollback()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 
         try:
+            for item in data.items:
+                product = locked_products[item.product_id]
+                inventory = locked_inventories[item.product_id]
+
+                counted = item.counted_quantity
+                if counted < 0:
+                    raise AppException("Counted quantity cannot be negative")
+                if counted > 10000:
+                    raise AppException("Counted quantity cannot exceed 10,000 (extremely high stock quantity)")
+
+                counted_dec = Decimal(str(counted))
+                is_batch_tracked = bool(getattr(product, "track_batch", False))
+                req_batch_id = getattr(item, "batch_id", None)
+                req_batch_no = (
+                    item.batch_number.strip()
+                    if isinstance(getattr(item, "batch_number", None), str) and item.batch_number.strip()
+                    else None
+                )
+
+                if is_batch_tracked:
+                    if req_batch_id is not None or req_batch_no is not None:
+                        q = self.db.query(ProductBatch).populate_existing().filter(
+                            ProductBatch.tenant_id == tenant_id,
+                            ProductBatch.store_id == data.store_id,
+                            ProductBatch.product_id == product.id,
+                            ProductBatch.variant_id.is_(None),
+                        )
+                        if req_batch_id is not None:
+                            q = q.filter(ProductBatch.id == req_batch_id)
+                        if req_batch_no is not None:
+                            q = q.filter(ProductBatch.batch_number == req_batch_no)
+                        target_batch = q.with_for_update().first()
+
+                        if target_batch is None:
+                            if req_batch_id is not None:
+                                raise NotFoundException(
+                                    f"Batch id={req_batch_id} not found for product '{product.name}' in store #{data.store_id}"
+                                )
+                            if counted_dec == Decimal("0"):
+                                unchanged_count += 1
+                                processed_items.append({
+                                    "product_id": product.id,
+                                    "product_name": product.name,
+                                    "product_sku": product.sku,
+                                    "batch_id": None,
+                                    "batch_number": req_batch_no,
+                                    "previous_stock": 0,
+                                    "counted_stock": 0,
+                                    "difference": 0,
+                                    "movement_type": None,
+                                    "movement_reference": None,
+                                })
+                                continue
+
+                            batch = self._increase_or_create_batch_for_adjustment(
+                                tenant_id=tenant_id,
+                                store_id=data.store_id,
+                                product=product,
+                                qty_dec=counted_dec,
+                                batch_number=req_batch_no,
+                                expiry_date=getattr(item, "expiry_date", None),
+                                unit_cost=getattr(item, "unit_cost", None),
+                            )
+                            prev_agg = inventory.quantity
+                            inventory.quantity += counted_dec
+                            ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
+                            reason_str = item.reason or "Bulk stocktaking adjustment (increase)"
+                            if data.audit_reference:
+                                reason_str = f"[{data.audit_reference}] {reason_str}"
+                            movement = StockMovement(
+                                tenant_id=tenant_id,
+                                store_id=data.store_id,
+                                product_id=product.id,
+                                batch_id=batch.id,
+                                movement_type=StockMovementType.ADJUSTMENT.value,
+                                quantity=counted_dec,
+                                previous_stock=prev_agg,
+                                new_stock=inventory.quantity,
+                                reference_id=ref_id,
+                                reference_type=ref_str,
+                                notes=reason_str[:255],
+                                created_by=created_by,
+                            )
+                            self.db.add(movement)
+                            adjusted_count += 1
+                            net_quantity_change += counted
+                            processed_items.append({
+                                "product_id": product.id,
+                                "product_name": product.name,
+                                "product_sku": product.sku,
+                                "batch_id": batch.id,
+                                "batch_number": batch.batch_number,
+                                "previous_stock": 0,
+                                "counted_stock": counted,
+                                "difference": counted,
+                                "movement_type": "increase",
+                                "movement_reference": ref_str,
+                            })
+                            continue
+
+                        if not getattr(target_batch, "is_active", True):
+                            raise AppException(
+                                f"Batch '{target_batch.batch_number}' is inactive and cannot be adjusted.",
+                                status_code=422,
+                            )
+                        prev_batch_rem = target_batch.remaining_quantity
+                        diff_dec = counted_dec - prev_batch_rem
+                        if diff_dec == Decimal("0"):
+                            unchanged_count += 1
+                            processed_items.append({
+                                "product_id": product.id,
+                                "product_name": product.name,
+                                "product_sku": product.sku,
+                                "batch_id": target_batch.id,
+                                "batch_number": target_batch.batch_number,
+                                "previous_stock": int(prev_batch_rem),
+                                "counted_stock": counted,
+                                "difference": 0,
+                                "movement_type": None,
+                                "movement_reference": None,
+                            })
+                            continue
+
+                        if diff_dec > Decimal("0"):
+                            batch = self._increase_or_create_batch_for_adjustment(
+                                tenant_id=tenant_id,
+                                store_id=data.store_id,
+                                product=product,
+                                qty_dec=diff_dec,
+                                batch_id=target_batch.id,
+                                batch_number=req_batch_no,
+                                expiry_date=getattr(item, "expiry_date", None),
+                                unit_cost=getattr(item, "unit_cost", None),
+                            )
+                            prev_agg = inventory.quantity
+                            inventory.quantity += diff_dec
+                            m_type = "increase"
+                        else:
+                            abs_diff = abs(diff_dec)
+                            if inventory.quantity < abs_diff:
+                                raise AppException(
+                                    f"Insufficient aggregate stock for batch '{target_batch.batch_number}' decrease. "
+                                    f"Available aggregate: {inventory.quantity}, decrease: {abs_diff}"
+                                )
+                            deducted = self._deduct_product_batches(
+                                tenant_id=tenant_id,
+                                store_id=data.store_id,
+                                product=product,
+                                qty_dec=abs_diff,
+                                batch_id=target_batch.id,
+                                batch_number=req_batch_no,
+                                allow_expired=bool(getattr(item, "allow_expired", False)),
+                            )
+                            batch = deducted[0][0]
+                            prev_agg = inventory.quantity
+                            inventory.quantity -= abs_diff
+                            m_type = "decrease"
+
+                        ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
+                        reason_str = item.reason or f"Bulk stocktaking adjustment ({m_type})"
+                        if data.audit_reference:
+                            reason_str = f"[{data.audit_reference}] {reason_str}"
+                        movement = StockMovement(
+                            tenant_id=tenant_id,
+                            store_id=data.store_id,
+                            product_id=product.id,
+                            batch_id=batch.id,
+                            movement_type=StockMovementType.ADJUSTMENT.value,
+                            quantity=abs(diff_dec),
+                            previous_stock=prev_agg,
+                            new_stock=inventory.quantity,
+                            reference_id=ref_id,
+                            reference_type=ref_str,
+                            notes=reason_str[:255],
+                            created_by=created_by,
+                        )
+                        self.db.add(movement)
+                        adjusted_count += 1
+                        net_quantity_change += int(diff_dec)
+                        processed_items.append({
+                            "product_id": product.id,
+                            "product_name": product.name,
+                            "product_sku": product.sku,
+                            "batch_id": batch.id,
+                            "batch_number": batch.batch_number,
+                            "previous_stock": int(prev_batch_rem),
+                            "counted_stock": counted,
+                            "difference": int(diff_dec),
+                            "movement_type": m_type,
+                            "movement_reference": ref_str,
+                        })
+                    else:
+                        prev_stock_dec = inventory.quantity
+                        diff_dec = counted_dec - prev_stock_dec
+                        if diff_dec == Decimal("0"):
+                            unchanged_count += 1
+                            processed_items.append({
+                                "product_id": product.id,
+                                "product_name": product.name,
+                                "product_sku": product.sku,
+                                "batch_id": None,
+                                "batch_number": None,
+                                "previous_stock": int(prev_stock_dec),
+                                "counted_stock": counted,
+                                "difference": 0,
+                                "movement_type": None,
+                                "movement_reference": None,
+                            })
+                            continue
+                        if diff_dec > Decimal("0"):
+                            raise AppException(
+                                f"Batch number or batch_id is required to increase stock during bulk adjustment of batch-tracked product '{product.name}'.",
+                                status_code=422,
+                            )
+
+                        abs_diff = abs(diff_dec)
+                        deductions = self._deduct_product_batches(
+                            tenant_id=tenant_id,
+                            store_id=data.store_id,
+                            product=product,
+                            qty_dec=abs_diff,
+                            allow_expired=False,
+                        )
+                        inventory.quantity -= abs_diff
+                        running_prev = prev_stock_dec
+                        last_ref_str = None
+                        for batch, take, _pr, _nr in deductions:
+                            ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
+                            last_ref_str = ref_str
+                            running_new = running_prev - take
+                            reason_str = item.reason or "Bulk stocktaking adjustment (decrease)"
+                            if data.audit_reference:
+                                reason_str = f"[{data.audit_reference}] {reason_str}"
+                            movement = StockMovement(
+                                tenant_id=tenant_id,
+                                store_id=data.store_id,
+                                product_id=product.id,
+                                batch_id=batch.id,
+                                movement_type=StockMovementType.ADJUSTMENT.value,
+                                quantity=take,
+                                previous_stock=running_prev,
+                                new_stock=running_new,
+                                reference_id=ref_id,
+                                reference_type=ref_str,
+                                notes=reason_str[:255],
+                                created_by=created_by,
+                            )
+                            self.db.add(movement)
+                            running_prev = running_new
+
+                        adjusted_count += 1
+                        net_quantity_change += int(diff_dec)
+                        processed_items.append({
+                            "product_id": product.id,
+                            "product_name": product.name,
+                            "product_sku": product.sku,
+                            "batch_id": deductions[-1][0].id if len(deductions) == 1 else None,
+                            "batch_number": deductions[-1][0].batch_number if len(deductions) == 1 else None,
+                            "previous_stock": int(prev_stock_dec),
+                            "counted_stock": counted,
+                            "difference": int(diff_dec),
+                            "movement_type": "decrease",
+                            "movement_reference": last_ref_str,
+                        })
+                else:
+                    prev_stock = int(inventory.quantity)
+                    diff = counted - prev_stock
+
+                    if diff == 0:
+                        unchanged_count += 1
+                        processed_items.append({
+                            "product_id": product.id,
+                            "product_name": product.name,
+                            "product_sku": product.sku,
+                            "batch_id": None,
+                            "batch_number": None,
+                            "previous_stock": prev_stock,
+                            "counted_stock": counted,
+                            "difference": 0,
+                            "movement_type": None,
+                            "movement_reference": None,
+                        })
+                        continue
+
+                    adjusted_count += 1
+                    net_quantity_change += diff
+                    inventory.quantity = counted_dec
+
+                    ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
+                    m_type = "increase" if diff > 0 else "decrease"
+                    reason_str = item.reason or f"Bulk stocktaking adjustment ({m_type})"
+                    if data.audit_reference:
+                        reason_str = f"[{data.audit_reference}] {reason_str}"
+
+                    movement = StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=data.store_id,
+                        product_id=product.id,
+                        movement_type=StockMovementType.ADJUSTMENT.value,
+                        quantity=abs(diff),
+                        previous_stock=prev_stock,
+                        new_stock=counted,
+                        reference_id=ref_id,
+                        reference_type=ref_str,
+                        notes=reason_str[:255],
+                        created_by=created_by,
+                    )
+                    self.db.add(movement)
+
+                    processed_items.append({
+                        "product_id": product.id,
+                        "product_name": product.name,
+                        "product_sku": product.sku,
+                        "batch_id": None,
+                        "batch_number": None,
+                        "previous_stock": prev_stock,
+                        "counted_stock": counted,
+                        "difference": diff,
+                        "movement_type": m_type,
+                        "movement_reference": ref_str,
+                    })
+
             self.db.commit()
+        except OperationalError as exc:
+            self.db.rollback()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
         except Exception:
             self.db.rollback()
             raise

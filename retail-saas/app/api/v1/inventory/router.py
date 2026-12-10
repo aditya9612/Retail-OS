@@ -139,7 +139,7 @@ def stock_in(
         missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot perform stock-in for another store",
     )
-    return InventoryService(db).stock_in(user.tenant_id, data)
+    return InventoryService(db).stock_in(user.tenant_id, data, created_by=user.id)
 
 
 @router.post("/stock-out", response_model=StockMovementResponse, status_code=201, dependencies=[Depends(require_operational_write)])
@@ -156,7 +156,7 @@ def stock_out(
         missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot perform stock-out for another store",
     )
-    return InventoryService(db).stock_out(user.tenant_id, data)
+    return InventoryService(db).stock_out(user.tenant_id, data, created_by=user.id)
 
 
 @router.post("/transfer", response_model=StockMovementResponse, status_code=201, dependencies=[Depends(require_operational_write)])
@@ -182,7 +182,7 @@ def transfer_stock(
             alt_record_store_id=data.to_store_id,
             cross_store_msg="Access denied: transfer does not involve the selected store",
         )
-    return InventoryService(db).transfer_stock(user.tenant_id, data)
+    return InventoryService(db).transfer_stock(user.tenant_id, data, created_by=user.id)
 
 
 @router.post("/bulk-adjust", response_model=BulkInventoryAdjustmentResponse, status_code=201, dependencies=[Depends(require_operational_write)])
@@ -202,6 +202,7 @@ def bulk_adjust_inventory(
     return InventoryService(db).bulk_adjust_inventory(
         tenant_id=user.tenant_id,
         data=data,
+        created_by=user.id,
     )
 
 
@@ -307,6 +308,7 @@ def adjust_inventory(
     return InventoryService(db).adjust_inventory(
         user.tenant_id,
         data,
+        created_by=user.id,
     )
 
 

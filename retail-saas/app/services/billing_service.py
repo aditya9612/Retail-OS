@@ -469,6 +469,7 @@ class BillingService:
                     Inventory.tenant_id == tenant_id,
                     Inventory.store_id == data.store_id,
                     Inventory.product_id == prod.id,
+                    Inventory.batch_id.is_(None),
                 )
                 .scalar()
             )
@@ -742,6 +743,7 @@ class BillingService:
             order = order_svc.confirm_order(
                 tenant_id,
                 order.id,
+                user=user,
                 commit=False,
             )
 
@@ -2433,6 +2435,8 @@ class BillingService:
                 batch_allocations = (
                     self.db.query(OrderItemBatchAllocation)
                     .filter(OrderItemBatchAllocation.order_item_id == order_item.id)
+                    .order_by(OrderItemBatchAllocation.id.asc())
+                    .with_for_update()
                     .all()
                 )
 
@@ -2466,6 +2470,8 @@ class BillingService:
                         movement_type=StockMovementType.RETURN.value,
                         reference_id=invoice.id,
                         reference_type="INVOICE_RETURN",
+                        created_by=getattr(user, "id", None) if user else None,
+                        allow_historical_unbatched_return=bool(is_batch_tracked),
                     )
                 else:
                     inv = InventoryService(self.db)._get_or_create_inventory(tenant_id, store_id, product_id)
@@ -4805,7 +4811,7 @@ class BillingService:
         from app.models.order_item import OrderItem
         from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 
-        for item in invoice.items:
+        for item in sorted(invoice.items, key=lambda it: (store_id, it.product_id, it.id)):
             order_item = None
             if order:
                 order_item = (
@@ -4822,26 +4828,34 @@ class BillingService:
                 batch_allocs = (
                     self.db.query(OrderItemBatchAllocation)
                     .filter(OrderItemBatchAllocation.order_item_id == order_item.id)
+                    .order_by(OrderItemBatchAllocation.id.asc())
+                    .with_for_update()
                     .all()
                 )
 
             restored_via_batch = False
             if batch_allocs:
-                try:
+                unreturned_qty = sum(
+                    (
+                        max(Decimal("0"), a.quantity - (getattr(a, "returned_quantity", None) or Decimal("0")))
+                        for a in batch_allocs
+                    ),
+                    Decimal("0"),
+                )
+                restore_qty = min(Decimal(str(item.quantity)), unreturned_qty)
+                if restore_qty > Decimal("0"):
                     BatchAllocationService(self.db, user=user).restore_batch_allocation(
                         tenant_id=tenant_id,
                         store_id=store_id,
                         order_item_id=order_item.id,
-                        quantity_to_restore=Decimal(str(item.quantity)),
+                        quantity_to_restore=restore_qty,
                         condition="sellable",
                         reference_id=invoice.id,
                         reference_type="INVOICE_VOID",
                         notes=reason or f"Restored from voided invoice {invoice.invoice_number}",
                         commit=False,
                     )
-                    restored_via_batch = True
-                except Exception:
-                    restored_via_batch = False
+                restored_via_batch = True
 
             if not restored_via_batch:
                 inv = (
@@ -4850,7 +4864,9 @@ class BillingService:
                         Inventory.tenant_id == tenant_id,
                         Inventory.store_id == store_id,
                         Inventory.product_id == item.product_id,
+                        Inventory.batch_id.is_(None),
                     )
+                    .order_by(Inventory.id.asc())
                     .with_for_update()
                     .first()
                 )

@@ -10,8 +10,10 @@ from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.product_batch import ProductBatch
 from app.repositories.product_batch_repo import ProductBatchRepository
-from app.core.security import require_permission
+from app.core.security import has_permission, is_tenant_wide_authorized
 from app.constants import permissions
+from app.schemas.inventory import StockInRequest
+from app.services.inventory_service import InventoryService
 
 
 class ProductBatchService:
@@ -19,6 +21,14 @@ class ProductBatchService:
         self.db = db
         self.user = user
         self.repo = ProductBatchRepository(db)
+
+    def _check_permission(self, permission: str) -> None:
+        if not self.user:
+            return
+        perms = getattr(self.user.role, "permissions", []) if getattr(self.user, "role", None) else []
+        if is_tenant_wide_authorized(self.user, self.db) or has_permission(perms, permission):
+            return
+        raise PermissionError(f"Missing permission: {permission}")
 
     # ---------------------------------------------------------------------
     # Helper validation
@@ -40,7 +50,88 @@ class ProductBatchService:
     # ---------------------------------------------------------------------
     # CRUD API operations
     # ---------------------------------------------------------------------
-    @require_permission(permissions.BATCHES_WRITE)
+    def _stock_in_batch(
+        self,
+        *,
+        tenant_id: int,
+        store_id: int,
+        product_id: int,
+        variant_id: Optional[int],
+        batch_number: str,
+        manufacturing_date: Optional[datetime.date],
+        expiry_date: Optional[datetime.date],
+        unit_cost: Optional[Decimal],
+        quantity: Decimal,
+        require_unit_cost: bool,
+        commit: bool,
+        notes: str,
+    ) -> ProductBatch:
+        self._check_permission(permissions.BATCHES_WRITE)
+        if tenant_id != self.user.tenant_id:
+            raise PermissionError("Tenant mismatch")
+        product = self._ensure_product(product_id)
+        self._ensure_variant(variant_id, product_id)
+
+        if not getattr(product, "track_batch", False):
+            raise ValueError("Cannot create ProductBatch directly when product.track_batch is False")
+        if variant_id is not None:
+            raise ValueError("Variant-bound batch creation must use variant-aware allocation paths")
+        if quantity <= 0:
+            raise ValueError("quantity must be greater than 0 to maintain synchronized Inventory")
+        if unit_cost is not None and unit_cost < Decimal("1.00"):
+            raise ValueError("unit_cost must be at least 1.00")
+        if require_unit_cost and unit_cost is None:
+            raise ValueError("unit_cost must be at least 1.00")
+        if expiry_date and manufacturing_date and expiry_date < manufacturing_date:
+            raise ValueError("expiry_date cannot be earlier than manufacturing_date")
+
+        if unit_cost is None:
+            existing_batch = self.repo.get_by_number(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                product_id=product_id,
+                variant_id=variant_id,
+                batch_number=batch_number.strip(),
+            )
+            if existing_batch is None:
+                raise ValueError("unit_cost must be at least 1.00 when creating a new batch")
+
+        qty_int = int(quantity)
+        if Decimal(qty_int) != Decimal(str(quantity)):
+            raise ValueError("quantity must be a whole number for synchronized stock-in")
+
+        # Omit expiry_date / unit_cost keys when None so StockInRequest's API-null validators
+        # do not reject valid track_expiry=False or existing-batch restocks while InventoryService.stock_in()
+        # continues enforcing track_expiry=True and unit_cost >= 1.00 business rules.
+        stock_in_kwargs = {
+            "store_id": store_id,
+            "product_id": product_id,
+            "quantity": qty_int,
+            "batch_number": batch_number,
+            "notes": notes,
+        }
+        if expiry_date is not None:
+            stock_in_kwargs["expiry_date"] = expiry_date
+        if unit_cost is not None:
+            stock_in_kwargs["unit_cost"] = unit_cost
+
+        inv_svc = InventoryService(self.db)
+        mv = inv_svc.stock_in(
+            tenant_id=tenant_id,
+            data=StockInRequest(**stock_in_kwargs),
+            commit=commit,
+            created_by=getattr(self.user, "id", None),
+        )
+        batch = self.repo.get_by_id(mv.batch_id)
+        if manufacturing_date is not None and batch is not None and batch.manufacturing_date is None:
+            batch.manufacturing_date = manufacturing_date
+            if commit:
+                self.db.commit()
+                self.db.refresh(batch)
+            else:
+                self.db.flush()
+        return batch
+
     def create(
         self,
         *,
@@ -54,18 +145,7 @@ class ProductBatchService:
         unit_cost: Decimal,
         quantity: Decimal,
     ) -> ProductBatch:
-        # Isolation checks
-        if tenant_id != self.user.tenant_id:
-            raise PermissionError("Tenant mismatch")
-        product = self._ensure_product(product_id)
-        self._ensure_variant(variant_id, product_id)
-
-        if quantity < 0 or unit_cost < 0:
-            raise ValueError("quantity and unit_cost must be non‑negative")
-        if expiry_date and manufacturing_date and expiry_date < manufacturing_date:
-            raise ValueError("expiry_date cannot be earlier than manufacturing_date")
-
-        batch = ProductBatch(
+        return self._stock_in_batch(
             tenant_id=tenant_id,
             store_id=store_id,
             product_id=product_id,
@@ -75,25 +155,18 @@ class ProductBatchService:
             expiry_date=expiry_date,
             unit_cost=unit_cost,
             quantity=quantity,
-            remaining_quantity=quantity,
-            is_active=True,
+            require_unit_cost=True,
+            commit=True,
+            notes=f"ProductBatchService.create ({batch_number})",
         )
-        try:
-            self.repo.create(batch)
-            self.db.commit()
-        except IntegrityError as exc:
-            self.db.rollback()
-            raise ValueError("Batch with same unique key already exists") from exc
-        return batch
 
-    @require_permission(permissions.BATCHES_READ)
     def get(self, batch_id: int) -> ProductBatch:
+        self._check_permission(permissions.BATCHES_READ)
         batch = self.repo.get_by_id(batch_id)
         if not batch or batch.tenant_id != self.user.tenant_id:
             raise ValueError("Batch not found")
         return batch
 
-    @require_permission(permissions.BATCHES_READ)
     def list(
         self,
         *,
@@ -106,6 +179,7 @@ class ProductBatchService:
         offset: int = 0,
         limit: int = 100,
     ) -> List[ProductBatch]:
+        self._check_permission(permissions.BATCHES_READ)
         batches = self.repo.list(
             tenant_id=tenant_id,
             store_id=store_id,
@@ -119,8 +193,8 @@ class ProductBatchService:
             batches = [b for b in batches if b.status == status.upper()]
         return batches
 
-    @require_permission(permissions.BATCHES_WRITE)
     def update(self, batch_id: int, update_data: dict) -> ProductBatch:
+        self._check_permission(permissions.BATCHES_WRITE)
         batch = self.get(batch_id)
         # Immutable fields protection
         immutable = {"tenant_id", "store_id", "product_id", "variant_id", "quantity", "remaining_quantity"}
@@ -137,18 +211,14 @@ class ProductBatchService:
         self.db.commit()
         return batch
 
-    @require_permission(permissions.BATCHES_WRITE)
     def deactivate(self, batch_id: int) -> None:
+        self._check_permission(permissions.BATCHES_WRITE)
         batch = self.get(batch_id)
         if batch.remaining_quantity > 0:
             raise ValueError("Cannot deactivate batch with remaining stock")
         batch.is_active = False
         self.db.commit()
 
-    # ---------------------------------------------------------------------
-    # get_or_create_by_number – concurrency‑safe
-    # ---------------------------------------------------------------------
-    @require_permission(permissions.BATCHES_WRITE)
     def get_or_create_by_number(
         self,
         *,
@@ -162,74 +232,23 @@ class ProductBatchService:
         unit_cost: Optional[Decimal] = None,
         quantity: Decimal,
     ) -> ProductBatch:
-        with self.db.begin():
-            # SELECT … FOR UPDATE
-            stmt = select(ProductBatch).where(
-                ProductBatch.tenant_id == tenant_id,
-                ProductBatch.store_id == store_id,
-                ProductBatch.product_id == product_id,
-                ProductBatch.batch_number == batch_number,
-            )
-            if variant_id is None:
-                stmt = stmt.where(ProductBatch.variant_id.is_(None))
-            else:
-                stmt = stmt.where(ProductBatch.variant_id == variant_id)
-            existing = self.db.execute(stmt.with_for_update()).scalar_one_or_none()
+        return self._stock_in_batch(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            product_id=product_id,
+            variant_id=variant_id,
+            batch_number=batch_number,
+            manufacturing_date=manufacturing_date,
+            expiry_date=expiry_date,
+            unit_cost=unit_cost,
+            quantity=quantity,
+            require_unit_cost=False,
+            commit=False,
+            notes=f"ProductBatchService.get_or_create_by_number ({batch_number})",
+        )
 
-            if existing:
-                # Validate immutable meta‑data – reject if conflict
-                if (
-                    existing.manufacturing_date
-                    and manufacturing_date
-                    and existing.manufacturing_date != manufacturing_date
-                ) or (
-                    existing.expiry_date and expiry_date and existing.expiry_date != expiry_date
-                ):
-                    raise ValueError("Conflicting manufacturing/expiry dates for existing batch")
-                if unit_cost is not None and existing.unit_cost != unit_cost:
-                    raise ValueError("Conflicting unit_cost for existing batch")
-                # Update quantities atomically
-                existing.quantity += quantity
-                existing.remaining_quantity += quantity
-                self.db.flush()
-                return existing
-
-            # No row – attempt insert
-            batch = ProductBatch(
-                tenant_id=tenant_id,
-                store_id=store_id,
-                product_id=product_id,
-                variant_id=variant_id,
-                batch_number=batch_number,
-                manufacturing_date=manufacturing_date,
-                expiry_date=expiry_date,
-                unit_cost=unit_cost or Decimal("0"),
-                quantity=quantity,
-                remaining_quantity=quantity,
-                is_active=True,
-            )
-            self.db.add(batch)
-            try:
-                self.db.flush()
-            except IntegrityError:
-                # Another concurrent transaction inserted the same batch – fetch it and add quantity
-                self.db.rollback()
-                existing = self.repo.get_by_number(
-                    tenant_id, store_id, product_id, batch_number, variant_id
-                )
-                if not existing:
-                    raise RuntimeError("Race condition handling failed")
-                existing.quantity += quantity
-                existing.remaining_quantity += quantity
-                self.db.flush()
-                return existing
-            return batch
-
-    # ---------------------------------------------------------------------
-    # Convenience queries
-    # ---------------------------------------------------------------------
-    @require_permission(permissions.BATCHES_READ)
     def expired(self, *, tenant_id: int, store_id: int) -> List[ProductBatch]:
+        self._check_permission(permissions.BATCHES_READ)
         today = datetime.date.today()
         stmt = select(ProductBatch).where(
             ProductBatch.tenant_id == tenant_id,
@@ -240,8 +259,8 @@ class ProductBatchService:
         )
         return self.db.execute(stmt).scalars().all()
 
-    @require_permission(permissions.BATCHES_READ)
     def near_expiry(self, *, tenant_id: int, store_id: int, days: int = 30) -> List[ProductBatch]:
+        self._check_permission(permissions.BATCHES_READ)
         today = datetime.date.today()
         horizon = today + datetime.timedelta(days=days)
         stmt = select(ProductBatch).where(

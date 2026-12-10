@@ -802,6 +802,7 @@ async def create_product(
             user.tenant_id,
             create_data,
             user_store_id=eff_store_for_create,
+            created_by_id=user.id,
         )
         if product.image_url:
             _ensure_product_image_record(db, product.id, product.image_url)
@@ -958,6 +959,7 @@ async def create_product(
         user.tenant_id,
         create_data,
         user_store_id=eff_store_for_create,
+        created_by_id=user.id,
     )
     img_added = False
     for idx, img_url in enumerate(uploaded_urls):

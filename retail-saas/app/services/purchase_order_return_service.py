@@ -5,10 +5,13 @@ import io
 import secrets
 from typing import Any, Optional
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
+from app.models.inventory import Inventory, StockMovement
+from app.models.product import Product
+from app.models.product_batch import ProductBatch
 from app.models.purchase_order import (
     PurchaseOrder,
     PurchaseOrderItem,
@@ -29,7 +32,10 @@ from app.schemas.purchase_order_return import (
     PurchaseOrderReturnStatusUpdate,
     PurchaseOrderReturnUpdate,
 )
+from app.services.batch_allocation_service import BatchAllocationService
 from app.services.inventory_service import InventoryService
+from app.utils.constants import StockMovementType
+from app.utils.helpers import cache_delete_pattern
 
 
 class PurchaseOrderReturnService:
@@ -543,26 +549,181 @@ class PurchaseOrderReturnService:
         self,
         tenant_id: int,
         por: PurchaseOrderReturn,
+        user_id: Optional[int] = None,
+        user=None,
     ) -> None:
-        """Executes inventory stock-out deduction for completed vendor return."""
+        """Executes deterministic, batch-aware inventory stock-out deduction for a completed vendor return."""
         po = por.purchase_order
         target_store_id = self._resolve_target_store_id(tenant_id, por, po)
+        actor_id = user_id if user_id is not None else (getattr(user, "id", None) if user else None)
         inventory_service = InventoryService(self.db)
+        batch_alloc_svc = BatchAllocationService(self.db, user=user)
+        batch_touched = False
 
-        for item in por.items:
-            inventory_service.stock_out(
-                tenant_id,
-                StockOutRequest(
-                    store_id=target_store_id,
-                    product_id=item.product_id,
-                    quantity=item.quantity,
-                    notes=(
-                        f"Vendor Return #{por.return_number} (Ref: {por.debit_note_number or 'N/A'}, "
-                        f"PO: {po.order_number})"
-                    ),
-                ),
-                commit=False,
+        sorted_items = sorted(
+            por.items,
+            key=lambda it: (target_store_id, it.product_id, it.id or 0),
+        )
+        for item in sorted_items:
+            product = (
+                self.db.query(Product)
+                .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
             )
+            if not product:
+                raise NotFoundException(f"Product with ID {item.product_id} not found")
+
+            notes_str = (
+                f"Vendor Return #{por.return_number} (Ref: {por.debit_note_number or 'N/A'}, "
+                f"PO: {po.order_number})"
+            )
+
+            if getattr(product, "track_batch", False):
+                qty_dec = Decimal(str(item.quantity))
+                agg_inv = (
+                    self.db.query(Inventory)
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == target_store_id,
+                        Inventory.product_id == item.product_id,
+                        Inventory.batch_id.is_(None),
+                    )
+                    .order_by(Inventory.id.asc())
+                    .with_for_update()
+                    .first()
+                )
+                if not agg_inv:
+                    raise NotFoundException(
+                        f"Inventory record for product with ID {item.product_id} in store with ID {target_store_id} not found"
+                    )
+                if agg_inv.quantity < qty_dec:
+                    raise AppException(
+                        f"Insufficient stock for PO return. Available: {agg_inv.quantity}, requested: {qty_dec}"
+                    )
+
+                cleaned_batch = (
+                    item.batch_number.strip()
+                    if isinstance(item.batch_number, str) and item.batch_number.strip()
+                    else None
+                )
+                if cleaned_batch:
+                    batch = (
+                        self.db.query(ProductBatch)
+                        .filter(
+                            ProductBatch.tenant_id == tenant_id,
+                            ProductBatch.store_id == target_store_id,
+                            ProductBatch.product_id == item.product_id,
+                            ProductBatch.batch_number == cleaned_batch,
+                        )
+                        .order_by(ProductBatch.id.asc())
+                        .with_for_update()
+                        .first()
+                    )
+                    if not batch:
+                        raise NotFoundException(
+                            f"Batch '{cleaned_batch}' not found for product #{item.product_id} in store #{target_store_id}"
+                        )
+                    if batch.remaining_quantity < qty_dec:
+                        raise AppException(
+                            f"Insufficient batch stock in '{cleaned_batch}'. Available: {batch.remaining_quantity}, requested: {qty_dec}"
+                        )
+                    batches_to_deduct = [(batch, qty_dec)]
+                else:
+                    # Prefer batches received from the originating PO when batch_number was not explicitly given
+                    po_batch_ids = [
+                        row[0]
+                        for row in self.db.query(StockMovement.batch_id)
+                        .filter(
+                            StockMovement.tenant_id == tenant_id,
+                            StockMovement.product_id == item.product_id,
+                            StockMovement.reference_id == po.id,
+                            StockMovement.movement_type == "PO_RECEIVED",
+                            StockMovement.batch_id.isnot(None),
+                        )
+                        .distinct()
+                        .all()
+                    ]
+                    batch_q = (
+                        self.db.query(ProductBatch)
+                        .filter(
+                            ProductBatch.tenant_id == tenant_id,
+                            ProductBatch.store_id == target_store_id,
+                            ProductBatch.product_id == item.product_id,
+                            ProductBatch.is_active.is_(True),
+                            ProductBatch.remaining_quantity > 0,
+                        )
+                    )
+                    if po_batch_ids:
+                        batch_q = batch_q.order_by(
+                            case((ProductBatch.id.in_(po_batch_ids), 0), else_=1).asc(),
+                            ProductBatch.created_at.asc(),
+                            ProductBatch.id.asc(),
+                        )
+                    else:
+                        batch_q = batch_q.order_by(ProductBatch.created_at.asc(), ProductBatch.id.asc())
+
+                    candidate_batches = batch_q.with_for_update().all()
+                    total_batch_avail = sum((b.remaining_quantity for b in candidate_batches), Decimal("0"))
+                    if total_batch_avail < qty_dec:
+                        raise AppException(
+                            f"Insufficient batch stock for PO return of product #{item.product_id}. "
+                            f"Available across batches: {total_batch_avail}, requested: {qty_dec}"
+                        )
+                    batches_to_deduct = []
+                    rem_needed = qty_dec
+                    for candidate in candidate_batches:
+                        if rem_needed <= Decimal("0"):
+                            break
+                        take = min(candidate.remaining_quantity, rem_needed)
+                        if take > Decimal("0"):
+                            batches_to_deduct.append((candidate, take))
+                            rem_needed -= take
+
+                for batch, take in batches_to_deduct:
+                    prev_rem = batch.remaining_quantity
+                    batch.remaining_quantity = prev_rem - take
+                    batch_alloc_svc._sync_inventory_batch_mirror(
+                        tenant_id=tenant_id,
+                        store_id=target_store_id,
+                        product_id=item.product_id,
+                        batch=batch,
+                        for_update=True,
+                    )
+                    self.db.add(
+                        StockMovement(
+                            tenant_id=tenant_id,
+                            store_id=target_store_id,
+                            product_id=item.product_id,
+                            batch_id=batch.id,
+                            movement_type=StockMovementType.STOCK_OUT.value,
+                            quantity=take,
+                            previous_stock=prev_rem,
+                            new_stock=batch.remaining_quantity,
+                            reference_id=por.id,
+                            reference_type=por.return_number,
+                            notes=notes_str,
+                            created_by=actor_id,
+                        )
+                    )
+                agg_inv.quantity -= qty_dec
+                batch_touched = True
+            else:
+                inventory_service.stock_out(
+                    tenant_id,
+                    StockOutRequest(
+                        store_id=target_store_id,
+                        product_id=item.product_id,
+                        quantity=item.quantity,
+                        notes=notes_str,
+                    ),
+                    commit=False,
+                    created_by=actor_id,
+                )
+
+        if batch_touched:
+            self.db.flush()
+            cache_delete_pattern(f"inventory:{tenant_id}:*")
 
     def update_status(
         self,
@@ -575,48 +736,91 @@ class PurchaseOrderReturnService:
         if not isinstance(return_id, int) or return_id <= 0:
             raise BadRequestException("Purchase order return ID must be a positive integer")
 
-        purchase_order_return = self._get_return(
+        # 0. Authorization & existence check
+        self._get_return(
             tenant_id,
             return_id,
             user=user,
         )
 
-        current_status = purchase_order_return.status
-        new_status = data.status
-
-        allowed_transitions = {
-            "requested": {"approved", "rejected"},
-            "approved": {"completed"},
-            "rejected": set(),
-            "completed": set(),
-        }
-
-        if new_status == current_status:
-            raise ConflictException(f"Purchase Order Return is already in '{current_status}' status")
-
-        if new_status not in allowed_transitions.get(current_status, set()):
-            raise ConflictException(
-                f"Cannot change return status from '{current_status}' to '{new_status}'"
+        try:
+            # 1. Row-lock the PurchaseOrderReturn before checking/transitioning status
+            purchase_order_return = (
+                self.db.query(PurchaseOrderReturn)
+                .populate_existing()
+                .filter(
+                    PurchaseOrderReturn.id == return_id,
+                    PurchaseOrderReturn.tenant_id == tenant_id,
+                )
+                .with_for_update()
+                .first()
             )
+            if not purchase_order_return:
+                raise NotFoundException("Purchase Order Return not found")
 
-        # Enforce workflow actions & audit timestamps per transition
-        if new_status == "completed":
-            self._process_stock_out(tenant_id, purchase_order_return)
-            purchase_order_return.completed_at = datetime.utcnow()
-        elif new_status == "approved":
-            purchase_order_return.approved_at = datetime.utcnow()
-            if user_id:
-                purchase_order_return.approved_by_id = user_id
-        elif new_status == "rejected":
-            if not data.rejection_reason or not data.rejection_reason.strip():
-                raise BadRequestException("Rejection reason is required when status is 'rejected'")
-            purchase_order_return.rejected_at = datetime.utcnow()
-            purchase_order_return.rejection_reason = data.rejection_reason.strip()
-            if user_id:
-                purchase_order_return.rejected_by_id = user_id
+            current_status = purchase_order_return.status
+            new_status = data.status
 
-        purchase_order_return.status = new_status
-        return self.repo.update(purchase_order_return)
+            allowed_transitions = {
+                "requested": {"approved", "rejected"},
+                "approved": {"completed"},
+                "rejected": set(),
+                "completed": set(),
+            }
+
+            if new_status == current_status:
+                raise ConflictException(f"Purchase Order Return is already in '{current_status}' status")
+
+            if new_status not in allowed_transitions.get(current_status, set()):
+                raise ConflictException(
+                    f"Cannot change return status from '{current_status}' to '{new_status}'"
+                )
+
+            # 2. Enforce workflow actions & atomic transition
+            if new_status == "completed":
+                claimed = (
+                    self.db.query(PurchaseOrderReturn)
+                    .filter(
+                        PurchaseOrderReturn.id == return_id,
+                        PurchaseOrderReturn.tenant_id == tenant_id,
+                        PurchaseOrderReturn.status == "approved",
+                    )
+                    .update(
+                        {
+                            PurchaseOrderReturn.status: "completed",
+                            PurchaseOrderReturn.completed_at: datetime.utcnow(),
+                        },
+                        synchronize_session=False,
+                    )
+                )
+                if claimed == 0:
+                    raise ConflictException("Purchase Order Return has already been transitioned by another request")
+                purchase_order_return.status = "completed"
+                purchase_order_return.completed_at = datetime.utcnow()
+                self._process_stock_out(
+                    tenant_id,
+                    purchase_order_return,
+                    user_id=user_id,
+                    user=user,
+                )
+            elif new_status == "approved":
+                purchase_order_return.approved_at = datetime.utcnow()
+                if user_id:
+                    purchase_order_return.approved_by_id = user_id
+                purchase_order_return.status = new_status
+            elif new_status == "rejected":
+                if not data.rejection_reason or not data.rejection_reason.strip():
+                    raise BadRequestException("Rejection reason is required when status is 'rejected'")
+                purchase_order_return.rejected_at = datetime.utcnow()
+                purchase_order_return.rejection_reason = data.rejection_reason.strip()
+                if user_id:
+                    purchase_order_return.rejected_by_id = user_id
+                purchase_order_return.status = new_status
+
+            return self.repo.update(purchase_order_return)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def delete_return(
         self,

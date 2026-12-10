@@ -57,6 +57,7 @@ class ProductService:
                     Inventory.tenant_id == tenant_id,
                     Inventory.store_id == store_id,
                     Inventory.product_id == product.id,
+                    Inventory.batch_id.is_(None),
                 )
                 .scalar()
             )
@@ -70,6 +71,7 @@ class ProductService:
         tenant_id: int,
         data: ProductCreate,
         user_store_id: Optional[int] = None,
+        created_by_id: Optional[int] = None,
     ) -> Product:
         name_val = str(data.name).strip() if data.name else ""
         if not name_val or len(name_val) < 2:
@@ -311,6 +313,7 @@ class ProductService:
                 tenant_id=tenant_id,
                 data=StockInRequest(**stock_in_kwargs),
                 commit=False,
+                created_by=created_by_id,
             )
 
         self.db.commit()
@@ -1261,7 +1264,10 @@ class ProductService:
                 Inventory.product_id,
                 func.coalesce(func.sum(Inventory.quantity), 0).label("tot_qty"),
             )
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             inv_query = inv_query.filter(Inventory.store_id == store_id)

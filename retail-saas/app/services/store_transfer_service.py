@@ -11,12 +11,21 @@ from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
 from app.models.store import Store
 from app.models.store_transfer import StoreTransfer
+from app.models.store_transfer_batch_allocation import StoreTransferBatchAllocation
 from app.models.store_transfer_item import StoreTransferItem
 from app.repositories.store_transfer_repo import StoreTransferRepository
 from app.schemas.store_transfer import StoreTransferDiscrepancyRequest
+from app.services.inventory_service import InventoryService
+from app.utils.helpers import cache_delete_pattern
 
 
 class StoreTransferService:
+
+    @staticmethod
+    def _rollback_and_raise(db: Session, exc: BaseException) -> None:
+        db.rollback()
+        InventoryService._raise_if_mysql_lock_conflict(exc)
+        raise exc
 
     @staticmethod
     def create_transfer(
@@ -142,10 +151,12 @@ class StoreTransferService:
         for item in items:
             p_id = item["product_id"] if isinstance(item, dict) else item.product_id
             qty = item["quantity"] if isinstance(item, dict) else item.quantity
+            bn = item.get("batch_number") if isinstance(item, dict) else getattr(item, "batch_number", None)
             transfer.items.append(
                 StoreTransferItem(
                     product_id=p_id,
-                    quantity=qty
+                    quantity=qty,
+                    batch_number=bn.strip() if isinstance(bn, str) and bn.strip() else None,
                 )
             )
 
@@ -259,141 +270,314 @@ class StoreTransferService:
     def dispatch_transfer(
         db: Session,
         transfer_id: int,
-        tenant_id: int
+        tenant_id: int,
+        user_id: Optional[int] = None,
     ):
-        transfer = StoreTransferService.get_transfer(
+        # Authorization & existence pre-check
+        StoreTransferService.get_transfer(
             db,
             transfer_id,
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
         )
 
-        if transfer.status != "Approved":
-            raise ValueError(
-                "Only approved transfers can be dispatched"
-            )
-
-        source_store = db.query(Store).filter(Store.id == transfer.source_store_id).first()
-        if not source_store or not source_store.is_active:
-            raise ValueError("Source store is inactive or has been deleted")
-
-        destination_store = db.query(Store).filter(Store.id == transfer.destination_store_id).first()
-        if not destination_store or not destination_store.is_active:
-            raise ValueError("Destination store is inactive or has been deleted")
-
-        for item in transfer.items:
-            qty_dec = Decimal(str(item.quantity))
-            src_inv = (
-                db.query(Inventory)
-                .filter(
-                    Inventory.tenant_id == tenant_id,
-                    Inventory.store_id == transfer.source_store_id,
-                    Inventory.product_id == item.product_id,
-                )
+        inv_svc = InventoryService(db)
+        try:
+            transfer = (
+                db.query(StoreTransfer)
+                .populate_existing()
+                .filter(StoreTransfer.id == transfer_id)
+                .with_for_update()
                 .first()
             )
-            prev_stock = Decimal("0.0000")
-            new_stock = Decimal("0.0000")
+            if not transfer:
+                raise ValueError("Transfer not found")
 
-            if src_inv is not None:
+            if transfer.status != "Approved":
+                raise ValueError("Only approved transfers can be dispatched")
+
+            claimed = (
+                db.query(StoreTransfer)
+                .filter(StoreTransfer.id == transfer_id, StoreTransfer.status == "Approved")
+                .update({StoreTransfer.status: "Dispatched"}, synchronize_session=False)
+            )
+            if claimed == 0:
+                raise ValueError("Only approved transfers can be dispatched")
+            transfer.status = "Dispatched"
+
+            source_store = (
+                db.query(Store)
+                .filter(Store.id == transfer.source_store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not source_store or not source_store.is_active:
+                raise ValueError("Source store is inactive or has been deleted")
+
+            destination_store = (
+                db.query(Store)
+                .filter(Store.id == transfer.destination_store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not destination_store or not destination_store.is_active:
+                raise ValueError("Destination store is inactive or has been deleted")
+
+            sorted_items = sorted(
+                transfer.items,
+                key=lambda it: (it.product_id, it.id),
+            )
+            for item in sorted_items:
+                qty_dec = Decimal(str(item.quantity))
+                product = (
+                    db.query(Product)
+                    .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not product:
+                    raise ValueError(f"Product {item.product_id} not found")
+
+                src_inv = (
+                    db.query(Inventory)
+                    .populate_existing()
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == transfer.source_store_id,
+                        Inventory.product_id == item.product_id,
+                        Inventory.batch_id.is_(None),
+                    )
+                    .order_by(Inventory.id.asc())
+                    .with_for_update()
+                    .first()
+                )
+                if src_inv is None:
+                    raise ValueError(
+                        f"Source inventory not found for product {item.product_id} at source store {transfer.source_store_id}"
+                    )
                 if src_inv.quantity < qty_dec:
                     raise ValueError(
                         f"Insufficient stock for product {item.product_id} at source store "
                         f"(Available: {src_inv.quantity}, Requested: {qty_dec})"
                     )
+
                 prev_stock = src_inv.quantity
-                src_inv.quantity -= qty_dec
-                new_stock = src_inv.quantity
+                if getattr(product, "track_batch", False):
+                    try:
+                        batch_chunks = inv_svc._deduct_product_batches(
+                            tenant_id=tenant_id,
+                            store_id=transfer.source_store_id,
+                            product=product,
+                            qty_dec=qty_dec,
+                            batch_number=getattr(item, "batch_number", None),
+                            allow_expired=False,
+                        )
+                    except Exception as exc:
+                        raise ValueError(str(getattr(exc, "detail", str(exc)))) from exc
 
-            movement = StockMovement(
-                tenant_id=tenant_id,
-                product_id=item.product_id,
-                store_id=transfer.source_store_id,
-                movement_type="transfer_out",
-                quantity=qty_dec,
-                previous_stock=prev_stock,
-                new_stock=new_stock,
-                reference_id=transfer.id,
-                reference_type="store_transfer",
-                notes=f"Dispatched to store {transfer.destination_store_id}",
-            )
-            db.add(movement)
+                    src_inv.quantity -= qty_dec
+                    running_prev = prev_stock
+                    for src_batch, take, _pr, _nr in batch_chunks:
+                        db.add(
+                            StoreTransferBatchAllocation(
+                                transfer_item_id=item.id,
+                                source_batch_id=src_batch.id,
+                                batch_number=src_batch.batch_number,
+                                expiry_date=src_batch.expiry_date,
+                                unit_cost=src_batch.unit_cost,
+                                dispatched_quantity=take,
+                            )
+                        )
+                        running_new = running_prev - take
+                        db.add(
+                            StockMovement(
+                                tenant_id=tenant_id,
+                                product_id=item.product_id,
+                                store_id=transfer.source_store_id,
+                                batch_id=src_batch.id,
+                                movement_type="transfer_out",
+                                quantity=take,
+                                previous_stock=running_prev,
+                                new_stock=running_new,
+                                reference_id=transfer.id,
+                                reference_type="store_transfer",
+                                notes=f"Dispatched batch {src_batch.batch_number} to store {transfer.destination_store_id}",
+                                created_by=user_id,
+                            )
+                        )
+                        running_prev = running_new
+                else:
+                    src_inv.quantity -= qty_dec
+                    new_stock = src_inv.quantity
+                    db.add(
+                        StockMovement(
+                            tenant_id=tenant_id,
+                            product_id=item.product_id,
+                            store_id=transfer.source_store_id,
+                            batch_id=None,
+                            movement_type="transfer_out",
+                            quantity=qty_dec,
+                            previous_stock=prev_stock,
+                            new_stock=new_stock,
+                            reference_id=transfer.id,
+                            reference_type="store_transfer",
+                            notes=f"Dispatched to store {transfer.destination_store_id}",
+                            created_by=user_id,
+                        )
+                    )
 
-        transfer.status = "Dispatched"
+            StoreTransferRepository.update(db, transfer)
+        except Exception as exc:
+            StoreTransferService._rollback_and_raise(db, exc)
 
-        StoreTransferRepository.update(
-            db,
-            transfer
-        )
+        cache_delete_pattern(f"inventory:{tenant_id}:*")
         return StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
 
     @staticmethod
     def receive_transfer(
         db: Session,
         transfer_id: int,
-        tenant_id: int
+        tenant_id: int,
+        user_id: Optional[int] = None,
     ):
-        transfer = StoreTransferService.get_transfer(
+        StoreTransferService.get_transfer(
             db,
             transfer_id,
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
         )
 
-        if transfer.status != "Dispatched":
-            raise ValueError(
-                "Only dispatched transfers can be received"
-            )
-
-        destination_store = db.query(Store).filter(Store.id == transfer.destination_store_id).first()
-        if not destination_store or not destination_store.is_active:
-            raise ValueError("Destination store is inactive or has been deleted")
-
-        for item in transfer.items:
-            qty_dec = Decimal(str(item.quantity))
-            dst_inv = (
-                db.query(Inventory)
-                .filter(
-                    Inventory.tenant_id == tenant_id,
-                    Inventory.store_id == transfer.destination_store_id,
-                    Inventory.product_id == item.product_id,
-                )
+        inv_svc = InventoryService(db)
+        try:
+            transfer = (
+                db.query(StoreTransfer)
+                .populate_existing()
+                .filter(StoreTransfer.id == transfer_id)
+                .with_for_update()
                 .first()
             )
+            if not transfer:
+                raise ValueError("Transfer not found")
 
-            if dst_inv:
-                prev_stock = dst_inv.quantity
-                dst_inv.quantity += qty_dec
-                new_stock = dst_inv.quantity
-            else:
-                prev_stock = Decimal("0.0000")
-                new_stock = qty_dec
-                dst_inv = Inventory(
-                    tenant_id=tenant_id,
-                    store_id=transfer.destination_store_id,
-                    product_id=item.product_id,
-                    quantity=new_stock,
-                )
-                db.add(dst_inv)
+            if transfer.status != "Dispatched":
+                raise ValueError("Only dispatched transfers can be received")
 
-            movement = StockMovement(
-                tenant_id=tenant_id,
-                product_id=item.product_id,
-                store_id=transfer.destination_store_id,
-                movement_type="transfer_in",
-                quantity=qty_dec,
-                previous_stock=prev_stock,
-                new_stock=new_stock,
-                reference_id=transfer.id,
-                reference_type="store_transfer",
-                notes=f"Received from store {transfer.source_store_id}",
+            claimed = (
+                db.query(StoreTransfer)
+                .filter(StoreTransfer.id == transfer_id, StoreTransfer.status == "Dispatched")
+                .update({StoreTransfer.status: "Received"}, synchronize_session=False)
             )
-            db.add(movement)
+            if claimed == 0:
+                raise ValueError("Only dispatched transfers can be received")
+            transfer.status = "Received"
 
-        transfer.status = "Received"
+            destination_store = (
+                db.query(Store)
+                .filter(Store.id == transfer.destination_store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not destination_store or not destination_store.is_active:
+                raise ValueError("Destination store is inactive or has been deleted")
 
-        StoreTransferRepository.update(
-            db,
-            transfer
-        )
+            sorted_items = sorted(
+                transfer.items,
+                key=lambda it: (it.product_id, it.id),
+            )
+            for item in sorted_items:
+                qty_dec = Decimal(str(item.quantity))
+                product = (
+                    db.query(Product)
+                    .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not product:
+                    raise ValueError(f"Product {item.product_id} not found")
+
+                dst_inv = inv_svc._get_or_create_inventory(
+                    tenant_id,
+                    transfer.destination_store_id,
+                    item.product_id,
+                    for_update=True,
+                )
+                prev_stock = dst_inv.quantity
+
+                if getattr(product, "track_batch", False):
+                    allocations = (
+                        db.query(StoreTransferBatchAllocation)
+                        .filter(StoreTransferBatchAllocation.transfer_item_id == item.id)
+                        .order_by(StoreTransferBatchAllocation.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+                    if not allocations:
+                        raise ValueError(
+                            f"Missing source batch allocations for batch-tracked transfer item #{item.id} (product #{item.product_id}); "
+                            "cannot create destination stock without source batch records."
+                        )
+
+                    running_prev = prev_stock
+                    total_inward = Decimal("0")
+                    for alloc in allocations:
+                        take = alloc.dispatched_quantity
+                        dst_batch = inv_svc._acquire_or_create_product_batch(
+                            tenant_id=tenant_id,
+                            store_id=transfer.destination_store_id,
+                            product=product,
+                            effective_batch_number=alloc.batch_number,
+                            expiry_date=alloc.expiry_date,
+                            unit_cost=alloc.unit_cost,
+                            qty_dec=take,
+                        )
+                        inv_svc._sync_batch_mirror(
+                            tenant_id=tenant_id,
+                            store_id=transfer.destination_store_id,
+                            product_id=item.product_id,
+                            batch=dst_batch,
+                        )
+                        alloc.destination_batch_id = dst_batch.id
+                        alloc.received_quantity = take
+                        running_new = running_prev + take
+                        total_inward += take
+                        db.add(
+                            StockMovement(
+                                tenant_id=tenant_id,
+                                product_id=item.product_id,
+                                store_id=transfer.destination_store_id,
+                                batch_id=dst_batch.id,
+                                movement_type="transfer_in",
+                                quantity=take,
+                                previous_stock=running_prev,
+                                new_stock=running_new,
+                                reference_id=transfer.id,
+                                reference_type="store_transfer",
+                                notes=f"Received batch {dst_batch.batch_number} from store {transfer.source_store_id}",
+                                created_by=user_id,
+                            )
+                        )
+                        running_prev = running_new
+
+                    dst_inv.quantity += total_inward
+                else:
+                    dst_inv.quantity += qty_dec
+                    db.add(
+                        StockMovement(
+                            tenant_id=tenant_id,
+                            product_id=item.product_id,
+                            store_id=transfer.destination_store_id,
+                            batch_id=None,
+                            movement_type="transfer_in",
+                            quantity=qty_dec,
+                            previous_stock=prev_stock,
+                            new_stock=dst_inv.quantity,
+                            reference_id=transfer.id,
+                            reference_type="store_transfer",
+                            notes=f"Received from store {transfer.source_store_id}",
+                            created_by=user_id,
+                        )
+                    )
+
+            StoreTransferRepository.update(db, transfer)
+        except Exception as exc:
+            StoreTransferService._rollback_and_raise(db, exc)
+
+        cache_delete_pattern(f"inventory:{tenant_id}:*")
         return StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
 
     @staticmethod
@@ -401,146 +585,329 @@ class StoreTransferService:
         db: Session,
         transfer_id: int,
         discrepancy_data: StoreTransferDiscrepancyRequest,
-        tenant_id: int
+        tenant_id: int,
+        user_id: Optional[int] = None,
     ):
-        transfer = StoreTransferService.get_transfer(
+        StoreTransferService.get_transfer(
             db,
             transfer_id,
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
         )
 
-        if transfer.status != "Dispatched":
-            raise ValueError(
-                "Only dispatched transfers can be received with discrepancy"
+        inv_svc = InventoryService(db)
+        try:
+            transfer = (
+                db.query(StoreTransfer)
+                .populate_existing()
+                .filter(StoreTransfer.id == transfer_id)
+                .with_for_update()
+                .first()
             )
+            if not transfer:
+                raise ValueError("Transfer not found")
 
-        destination_store = db.query(Store).filter(Store.id == transfer.destination_store_id).first()
-        if not destination_store or not destination_store.is_active:
-            raise ValueError("Destination store is inactive or has been deleted")
+            if transfer.status != "Dispatched":
+                raise ValueError("Only dispatched transfers can be received with discrepancy")
 
-        transfer_items_map = {item.product_id: item for item in transfer.items}
-        req_items_map = {item.product_id: item for item in discrepancy_data.items}
+            claimed = (
+                db.query(StoreTransfer)
+                .filter(StoreTransfer.id == transfer_id, StoreTransfer.status == "Dispatched")
+                .update({StoreTransfer.status: "Received"}, synchronize_session=False)
+            )
+            if claimed == 0:
+                raise ValueError("Only dispatched transfers can be received with discrepancy")
+            transfer.status = "Received"
 
-        for pid, d_item in req_items_map.items():
-            if pid not in transfer_items_map:
-                raise ValueError(f"Product {pid} was not part of this transfer")
-            orig_qty = int(transfer_items_map[pid].quantity)
-            total_accounted = d_item.received_quantity + d_item.damaged_quantity + d_item.missing_quantity
-            if total_accounted != orig_qty:
-                raise ValueError(
-                    f"Product {pid}: sum of received ({d_item.received_quantity}), "
-                    f"damaged ({d_item.damaged_quantity}), and missing ({d_item.missing_quantity}) "
-                    f"must equal dispatched quantity ({orig_qty})"
-                )
+            destination_store = (
+                db.query(Store)
+                .filter(Store.id == transfer.destination_store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not destination_store or not destination_store.is_active:
+                raise ValueError("Destination store is inactive or has been deleted")
 
-        for pid in transfer_items_map:
-            if pid not in req_items_map:
-                raise ValueError(f"Product {pid} is missing from the discrepancy receipt details")
+            transfer_items_map = {item.product_id: item for item in transfer.items}
+            req_items_map = {item.product_id: item for item in discrepancy_data.items}
 
-        items_response_data = []
-        total_dispatched = 0
-        total_received = 0
-        total_damaged = 0
-        total_missing = 0
-
-        for item in transfer.items:
-            d_item = req_items_map[item.product_id]
-            dispatched_qty = int(item.quantity)
-            rcv_qty = d_item.received_quantity
-            dmg_qty = d_item.damaged_quantity
-            miss_qty = d_item.missing_quantity
-
-            total_dispatched += dispatched_qty
-            total_received += rcv_qty
-            total_damaged += dmg_qty
-            total_missing += miss_qty
-
-            if rcv_qty > 0:
-                dst_inv = (
-                    db.query(Inventory)
-                    .filter(
-                        Inventory.tenant_id == tenant_id,
-                        Inventory.store_id == transfer.destination_store_id,
-                        Inventory.product_id == item.product_id,
+            for pid, d_item in req_items_map.items():
+                if pid not in transfer_items_map:
+                    raise ValueError(f"Product {pid} was not part of this transfer")
+                orig_qty = int(transfer_items_map[pid].quantity)
+                total_accounted = d_item.received_quantity + d_item.damaged_quantity + d_item.missing_quantity
+                if total_accounted != orig_qty:
+                    raise ValueError(
+                        f"Product {pid}: sum of received ({d_item.received_quantity}), "
+                        f"damaged ({d_item.damaged_quantity}), and missing ({d_item.missing_quantity}) "
+                        f"must equal dispatched quantity ({orig_qty})"
                     )
+
+            for pid in transfer_items_map:
+                if pid not in req_items_map:
+                    raise ValueError(f"Product {pid} is missing from the discrepancy receipt details")
+
+            items_response_data = []
+            total_dispatched = 0
+            total_received = 0
+            total_damaged = 0
+            total_missing = 0
+
+            sorted_items = sorted(
+                transfer.items,
+                key=lambda it: (it.product_id, it.id),
+            )
+            for item in sorted_items:
+                d_item = req_items_map[item.product_id]
+                dispatched_qty = int(item.quantity)
+                rcv_qty = d_item.received_quantity
+                dmg_qty = d_item.damaged_quantity
+                miss_qty = d_item.missing_quantity
+
+                total_dispatched += dispatched_qty
+                total_received += rcv_qty
+                total_damaged += dmg_qty
+                total_missing += miss_qty
+
+                product = (
+                    db.query(Product)
+                    .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                    .with_for_update()
                     .first()
                 )
-                rcv_dec = Decimal(str(rcv_qty))
-                if dst_inv:
-                    prev_stock = dst_inv.quantity
-                    dst_inv.quantity += rcv_dec
-                    new_stock = dst_inv.quantity
-                else:
-                    prev_stock = Decimal("0.0000")
-                    new_stock = rcv_dec
-                    dst_inv = Inventory(
-                        tenant_id=tenant_id,
-                        store_id=transfer.destination_store_id,
-                        product_id=item.product_id,
-                        quantity=new_stock,
+                if not product:
+                    raise ValueError(f"Product {item.product_id} not found")
+
+                is_batch_tracked = bool(getattr(product, "track_batch", False))
+                if is_batch_tracked:
+                    allocations = (
+                        db.query(StoreTransferBatchAllocation)
+                        .filter(StoreTransferBatchAllocation.transfer_item_id == item.id)
+                        .order_by(StoreTransferBatchAllocation.id.asc())
+                        .with_for_update()
+                        .all()
                     )
-                    db.add(dst_inv)
+                    if not allocations:
+                        raise ValueError(
+                            f"Missing source batch allocations for batch-tracked transfer item #{item.id} (product #{item.product_id}); "
+                            "cannot process receipt without source batch records."
+                        )
 
-                movement_in = StockMovement(
-                    tenant_id=tenant_id,
-                    product_id=item.product_id,
-                    store_id=transfer.destination_store_id,
-                    movement_type="transfer_in",
-                    quantity=rcv_dec,
-                    previous_stock=prev_stock,
-                    new_stock=new_stock,
-                    reference_id=transfer.id,
-                    reference_type="store_transfer",
-                    notes=f"Received from store {transfer.source_store_id}",
-                )
-                db.add(movement_in)
+                    dst_inv = inv_svc._get_or_create_inventory(
+                        tenant_id,
+                        transfer.destination_store_id,
+                        item.product_id,
+                        for_update=True,
+                    )
 
-            if dmg_qty > 0:
-                dmg_dec = Decimal(str(dmg_qty))
-                movement_dmg = StockMovement(
-                    tenant_id=tenant_id,
-                    product_id=item.product_id,
-                    store_id=transfer.destination_store_id,
-                    movement_type="damaged_in_transit",
-                    quantity=dmg_dec,
-                    previous_stock=Decimal("0.0000"),
-                    new_stock=Decimal("0.0000"),
-                    reference_id=transfer.id,
-                    reference_type="store_transfer",
-                    notes=d_item.remarks or "Goods received damaged during inter-store transit",
-                )
-                db.add(movement_dmg)
+                    alloc_outcomes: dict[int, tuple[Decimal, Decimal, Decimal]] = {}
+                    breakdown_list = getattr(d_item, "batch_breakdown", None)
+                    if breakdown_list:
+                        alloc_by_bn = {a.batch_number: a for a in allocations}
+                        sum_r = Decimal("0")
+                        sum_d = Decimal("0")
+                        sum_m = Decimal("0")
+                        for entry in breakdown_list:
+                            matched = alloc_by_bn.get(entry.batch_number)
+                            if not matched:
+                                raise ValueError(
+                                    f"Batch '{entry.batch_number}' was not dispatched on transfer item #{item.id}"
+                                )
+                            er = Decimal(str(entry.received_quantity))
+                            ed = Decimal(str(entry.damaged_quantity))
+                            em = Decimal(str(entry.missing_quantity))
+                            if er + ed + em != matched.dispatched_quantity:
+                                raise ValueError(
+                                    f"Batch '{entry.batch_number}': received+damaged+missing ({er+ed+em}) != dispatched ({matched.dispatched_quantity})"
+                                )
+                            alloc_outcomes[matched.id] = (er, ed, em)
+                            sum_r += er
+                            sum_d += ed
+                            sum_m += em
+                        if (
+                            len(alloc_outcomes) != len(allocations)
+                            or sum_r != Decimal(str(rcv_qty))
+                            or sum_d != Decimal(str(dmg_qty))
+                            or sum_m != Decimal(str(miss_qty))
+                        ):
+                            raise ValueError(
+                                f"Product {item.product_id}: batch_breakdown totals must cover all dispatched batches and match item totals"
+                            )
+                    else:
+                        rem_r = Decimal(str(rcv_qty))
+                        rem_d = Decimal(str(dmg_qty))
+                        rem_m = Decimal(str(miss_qty))
+                        for alloc in allocations:
+                            cap = alloc.dispatched_quantity
+                            ar = min(cap, rem_r)
+                            rem_r -= ar
+                            cap -= ar
+                            ad = min(cap, rem_d)
+                            rem_d -= ad
+                            cap -= ad
+                            am = min(cap, rem_m)
+                            rem_m -= am
+                            alloc_outcomes[alloc.id] = (ar, ad, am)
 
-            if miss_qty > 0:
-                miss_dec = Decimal(str(miss_qty))
-                movement_miss = StockMovement(
-                    tenant_id=tenant_id,
-                    product_id=item.product_id,
-                    store_id=transfer.destination_store_id,
-                    movement_type="missing_in_transit",
-                    quantity=miss_dec,
-                    previous_stock=Decimal("0.0000"),
-                    new_stock=Decimal("0.0000"),
-                    reference_id=transfer.id,
-                    reference_type="store_transfer",
-                    notes=d_item.remarks or "Goods missing / short received during inter-store transit",
-                )
-                db.add(movement_miss)
+                    running_dst = dst_inv.quantity
+                    total_dst_added = Decimal("0")
+                    for alloc in allocations:
+                        ar, ad, am = alloc_outcomes[alloc.id]
+                        alloc.received_quantity = ar
+                        alloc.damaged_quantity = ad
+                        alloc.missing_quantity = am
 
-            items_response_data.append({
-                "product_id": item.product_id,
-                "product_name": item.product.name if item.product else None,
-                "sku": item.product.sku if item.product else None,
-                "dispatched_quantity": dispatched_qty,
-                "received_quantity": rcv_qty,
-                "damaged_quantity": dmg_qty,
-                "missing_quantity": miss_qty,
-                "remarks": d_item.remarks,
-            })
+                        if ar > Decimal("0"):
+                            dst_batch = inv_svc._acquire_or_create_product_batch(
+                                tenant_id=tenant_id,
+                                store_id=transfer.destination_store_id,
+                                product=product,
+                                effective_batch_number=alloc.batch_number,
+                                expiry_date=alloc.expiry_date,
+                                unit_cost=alloc.unit_cost,
+                                qty_dec=ar,
+                            )
+                            inv_svc._sync_batch_mirror(
+                                tenant_id=tenant_id,
+                                store_id=transfer.destination_store_id,
+                                product_id=item.product_id,
+                                batch=dst_batch,
+                            )
+                            alloc.destination_batch_id = dst_batch.id
+                            next_dst = running_dst + ar
+                            total_dst_added += ar
+                            db.add(
+                                StockMovement(
+                                    tenant_id=tenant_id,
+                                    product_id=item.product_id,
+                                    store_id=transfer.destination_store_id,
+                                    batch_id=dst_batch.id,
+                                    movement_type="transfer_in",
+                                    quantity=ar,
+                                    previous_stock=running_dst,
+                                    new_stock=next_dst,
+                                    reference_id=transfer.id,
+                                    reference_type="store_transfer",
+                                    notes=f"Received batch {dst_batch.batch_number} from store {transfer.source_store_id}",
+                                    created_by=user_id,
+                                )
+                            )
+                            running_dst = next_dst
 
-        transfer.status = "Received"
-        StoreTransferRepository.update(db, transfer)
+                        if ad > Decimal("0"):
+                            db.add(
+                                StockMovement(
+                                    tenant_id=tenant_id,
+                                    product_id=item.product_id,
+                                    store_id=transfer.destination_store_id,
+                                    batch_id=alloc.source_batch_id,
+                                    movement_type="damaged_in_transit",
+                                    quantity=ad,
+                                    previous_stock=Decimal("0.0000"),
+                                    new_stock=Decimal("0.0000"),
+                                    reference_id=transfer.id,
+                                    reference_type="store_transfer",
+                                    notes=d_item.remarks or f"Goods damaged in transit (batch {alloc.batch_number})",
+                                    created_by=user_id,
+                                )
+                            )
 
+                        if am > Decimal("0"):
+                            db.add(
+                                StockMovement(
+                                    tenant_id=tenant_id,
+                                    product_id=item.product_id,
+                                    store_id=transfer.destination_store_id,
+                                    batch_id=alloc.source_batch_id,
+                                    movement_type="missing_in_transit",
+                                    quantity=am,
+                                    previous_stock=Decimal("0.0000"),
+                                    new_stock=Decimal("0.0000"),
+                                    reference_id=transfer.id,
+                                    reference_type="store_transfer",
+                                    notes=d_item.remarks or f"Goods missing in transit (batch {alloc.batch_number})",
+                                    created_by=user_id,
+                                )
+                            )
+
+                    if total_dst_added > Decimal("0"):
+                        dst_inv.quantity += total_dst_added
+                else:
+                    if rcv_qty > 0:
+                        dst_inv = inv_svc._get_or_create_inventory(
+                            tenant_id,
+                            transfer.destination_store_id,
+                            item.product_id,
+                            for_update=True,
+                        )
+                        rcv_dec = Decimal(str(rcv_qty))
+                        prev_stock = dst_inv.quantity
+                        dst_inv.quantity += rcv_dec
+                        db.add(
+                            StockMovement(
+                                tenant_id=tenant_id,
+                                product_id=item.product_id,
+                                store_id=transfer.destination_store_id,
+                                batch_id=None,
+                                movement_type="transfer_in",
+                                quantity=rcv_dec,
+                                previous_stock=prev_stock,
+                                new_stock=dst_inv.quantity,
+                                reference_id=transfer.id,
+                                reference_type="store_transfer",
+                                notes=f"Received from store {transfer.source_store_id}",
+                                created_by=user_id,
+                            )
+                        )
+
+                    if dmg_qty > 0:
+                        db.add(
+                            StockMovement(
+                                tenant_id=tenant_id,
+                                product_id=item.product_id,
+                                store_id=transfer.destination_store_id,
+                                movement_type="damaged_in_transit",
+                                quantity=Decimal(str(dmg_qty)),
+                                previous_stock=Decimal("0.0000"),
+                                new_stock=Decimal("0.0000"),
+                                reference_id=transfer.id,
+                                reference_type="store_transfer",
+                                notes=d_item.remarks or "Goods received damaged during inter-store transit",
+                                created_by=user_id,
+                            )
+                        )
+
+                    if miss_qty > 0:
+                        db.add(
+                            StockMovement(
+                                tenant_id=tenant_id,
+                                product_id=item.product_id,
+                                store_id=transfer.destination_store_id,
+                                movement_type="missing_in_transit",
+                                quantity=Decimal(str(miss_qty)),
+                                previous_stock=Decimal("0.0000"),
+                                new_stock=Decimal("0.0000"),
+                                reference_id=transfer.id,
+                                reference_type="store_transfer",
+                                notes=d_item.remarks or "Goods missing / short received during inter-store transit",
+                                created_by=user_id,
+                            )
+                        )
+
+                items_response_data.append({
+                    "product_id": item.product_id,
+                    "product_name": item.product.name if item.product else None,
+                    "sku": item.product.sku if item.product else None,
+                    "dispatched_quantity": dispatched_qty,
+                    "received_quantity": rcv_qty,
+                    "damaged_quantity": dmg_qty,
+                    "missing_quantity": miss_qty,
+                    "remarks": d_item.remarks,
+                })
+
+            StoreTransferRepository.update(db, transfer)
+        except Exception as exc:
+            StoreTransferService._rollback_and_raise(db, exc)
+
+        cache_delete_pattern(f"inventory:{tenant_id}:*")
         has_disc = (total_damaged > 0) or (total_missing > 0)
         return {
             "transfer_id": transfer.id,

@@ -27,6 +27,11 @@ from app.repositories.purchase_order_repo import (
 )
 from app.services.document_number_service import DocumentNumberService
 from app.services.inventory_service import InventoryService
+from app.services.receiving_validation import (
+    ReceivingValidationService,
+    to_decimal,
+    validate_and_resolve_receiving_item,
+)
 from app.schemas.inventory import StockInRequest
 from app.utils.gst_engine import resolve_gst_rate
 
@@ -710,84 +715,118 @@ class PurchaseOrderService:
         data: PurchaseOrderReceive,
         user=None,
     ) -> PurchaseOrder:
-        purchase_order = self.get_purchase_order(
+        # 0. Authorization & existence pre-check
+        self.get_purchase_order(
             tenant_id,
             purchase_order_id,
             user=user,
         )
 
-        if purchase_order.status == "received":
-            raise ConflictException(
-                f"Purchase order '{purchase_order.order_number}' has already been received in full"
+        validator = ReceivingValidationService(self.db)
+        try:
+            # 1. Lock PO & PO items deterministically
+            purchase_order = validator.lock_purchase_order_and_items(tenant_id, purchase_order_id)
+
+            po_status = (purchase_order.status or "").strip().lower()
+            if po_status == "received":
+                raise ConflictException(
+                    f"Purchase order '{purchase_order.order_number}' has already been received in full"
+                )
+
+            if po_status == "cancelled":
+                raise ConflictException(
+                    f"Cannot receive cancelled purchase order '{purchase_order.order_number}'"
+                )
+
+            # 2. Block direct PO receipt whenever a GRN workflow exists for this PO
+            validator.ensure_no_grn_for_direct_po_receive(tenant_id, purchase_order.id)
+
+            breakdown_map = validator.get_po_quantities_map(
+                tenant_id,
+                purchase_order,
+                lock_grns=True,
             )
 
-        if purchase_order.status == "cancelled":
-            raise ConflictException(
-                f"Cannot receive cancelled purchase order '{purchase_order.order_number}'"
-            )
+            if getattr(data, "invoice_number", None) is not None:
+                purchase_order.invoice_number = data.invoice_number
 
-        if getattr(data, "invoice_number", None) is not None:
-            purchase_order.invoice_number = data.invoice_number
+            target_store_id = self._resolve_receiving_store_id(tenant_id, purchase_order)
+            inventory_service = InventoryService(self.db)
+            resolved_notes = getattr(data, "notes", None)
 
-        target_store_id = self._resolve_receiving_store_id(tenant_id, purchase_order)
-        inventory_service = InventoryService(self.db)
+            # 3. Validate all requested items (quantities, batch/expiry flags, unit_cost) before mutating inventory or PO items
+            items_to_receive: list[tuple] = []
 
-        resolved_notes = getattr(data, "notes", None)
+            if data.items:
+                po_items_by_product = {po_item.product_id: po_item for po_item in purchase_order.items}
+                for rec_item in data.items:
+                    if rec_item.product_id not in po_items_by_product:
+                        raise NotFoundException(
+                            f"Product #{rec_item.product_id} is not part of purchase order '{purchase_order.order_number}'"
+                        )
 
-        # Partial receiving by specific item list vs receiving remaining balance
-        if data.items:
-            # Explicit item list provided
-            po_product_ids = {po_item.product_id for po_item in purchase_order.items}
-            for rec_item in data.items:
-                if rec_item.product_id not in po_product_ids:
-                    raise NotFoundException(
-                        f"Product #{rec_item.product_id} is not part of purchase order '{purchase_order.order_number}'"
+                    po_item = po_items_by_product[rec_item.product_id]
+                    qty_dec = validator.validate_requested_quantity(
+                        breakdown_map[po_item.product_id],
+                        rec_item.quantity,
                     )
 
-            item_map = {it.product_id: it for it in data.items}
-            for po_item in purchase_order.items:
-                if po_item.product_id not in item_map:
-                    continue
-
-                rec_item = item_map[po_item.product_id]
-                already_received = po_item.received_quantity or 0
-                remaining = max(0, po_item.quantity - already_received)
-
-                if rec_item.quantity <= 0:
-                    continue
-
-                if rec_item.quantity > remaining:
-                    raise ConflictException(
-                        f"Receive quantity {rec_item.quantity} exceeds unreceived balance {remaining} for product #{po_item.product_id}"
+                    product = po_item.product or (
+                        self.db.query(Product)
+                        .filter(Product.id == po_item.product_id, Product.tenant_id == tenant_id)
+                        .first()
                     )
+                    if not product:
+                        raise NotFoundException(f"Product #{po_item.product_id} not found")
 
-                qty_to_receive = rec_item.quantity
-                product = po_item.product
-                if product and getattr(product, "track_batch", False) and not rec_item.batch_number:
-                    raise BadRequestException(
-                        f"Batch number is required when receiving batch-tracked product '{product.name}'"
+                    validated_item = validate_and_resolve_receiving_item(
+                        product=product,
+                        batch_number=rec_item.batch_number,
+                        expiry_date=rec_item.expiry_date,
+                        po_item=po_item,
                     )
-                if product and getattr(product, "track_expiry", False) and rec_item.expiry_date is None:
-                    raise BadRequestException(
-                        f"Expiry date is required when receiving expiry-tracked product '{product.name}'"
+                    items_to_receive.append((po_item, qty_dec, validated_item))
+            else:
+                for po_item in purchase_order.items:
+                    remaining = breakdown_map[po_item.product_id].remaining_quantity
+                    if remaining <= Decimal("0"):
+                        continue
+
+                    product = po_item.product or (
+                        self.db.query(Product)
+                        .filter(Product.id == po_item.product_id, Product.tenant_id == tenant_id)
+                        .first()
                     )
+                    if not product:
+                        raise NotFoundException(f"Product #{po_item.product_id} not found")
 
-                po_item.received_quantity = already_received + qty_to_receive
+                    validated_item = validate_and_resolve_receiving_item(
+                        product=product,
+                        batch_number=None,
+                        expiry_date=None,
+                        po_item=po_item,
+                    )
+                    items_to_receive.append((po_item, remaining, validated_item))
 
-                batch_no = rec_item.batch_number or f"PO-{purchase_order.order_number[-6:]}-{po_item.product_id}"
-                cost = po_item.unit_price if po_item.unit_price and po_item.unit_price >= Decimal("1.00") else Decimal("10.00")
+            if not items_to_receive:
+                raise ConflictException(
+                    "Received quantity exceeds the remaining purchase order quantity. No receivable balance remains."
+                )
 
+            # 4. Perform atomic stock-in and update PO item received_quantity
+            for po_item, qty_dec, validated_item in items_to_receive:
                 stock_req_data = {
                     "store_id": target_store_id,
                     "product_id": po_item.product_id,
-                    "quantity": qty_to_receive,
+                    "quantity": int(qty_dec),
                     "supplier_id": purchase_order.supplier_id,
-                    "unit_cost": cost,
-                    "batch_number": batch_no,
+                    "unit_cost": validated_item.unit_cost,
                     "notes": resolved_notes or f"PO Received: {purchase_order.order_number}",
                 }
-                if rec_item.expiry_date is not None:
-                    stock_req_data["expiry_date"] = rec_item.expiry_date
+                if validated_item.batch_number is not None:
+                    stock_req_data["batch_number"] = validated_item.batch_number
+                if validated_item.expiry_date is not None:
+                    stock_req_data["expiry_date"] = validated_item.expiry_date
 
                 inventory_service.stock_in(
                     tenant_id,
@@ -796,63 +835,24 @@ class PurchaseOrderService:
                     movement_type="PO_RECEIVED",
                     reference_id=purchase_order.id,
                     reference_type=purchase_order.order_number,
+                    created_by=getattr(user, "id", None) if user else None,
                 )
-        else:
-            # Receive all remaining unreceived quantities (fixes over-crediting bug!)
-            for item in purchase_order.items:
-                already_received = item.received_quantity or 0
-                remaining = max(0, item.quantity - already_received)
-                if remaining <= 0:
-                    continue
 
-                product = item.product
-                if product and getattr(product, "track_batch", False):
-                    raise BadRequestException(
-                        f"Provide item-level 'items' with batch_number for batch-tracked product '{product.name}'"
-                    )
-                if product and getattr(product, "track_expiry", False):
-                    raise BadRequestException(
-                        f"Provide item-level 'items' with expiry_date for expiry-tracked product '{product.name}'"
-                    )
+                updated_received = to_decimal(po_item.received_quantity) + qty_dec
+                po_item.received_quantity = int(updated_received)
 
-                batch_no = f"PO-{purchase_order.order_number[-6:]}-{item.product_id}"
-                cost = item.unit_price if item.unit_price and item.unit_price >= Decimal("1.00") else Decimal("10.00")
+            # 5. Synchronize PO status strictly from accepted/received quantities
+            purchase_order.status = ReceivingValidationService.compute_po_status(purchase_order)
 
-                stock_req_data = {
-                    "store_id": target_store_id,
-                    "product_id": item.product_id,
-                    "quantity": remaining,
-                    "supplier_id": purchase_order.supplier_id,
-                    "unit_cost": cost,
-                    "batch_number": batch_no,
-                    "notes": resolved_notes or f"PO Received: {purchase_order.order_number}",
-                }
+            if resolved_notes:
+                purchase_order.notes = resolved_notes
 
-                inventory_service.stock_in(
-                    tenant_id,
-                    StockInRequest(**stock_req_data),
-                    commit=False,
-                    movement_type="PO_RECEIVED",
-                    reference_id=purchase_order.id,
-                    reference_type=purchase_order.order_number,
-                )
-                item.received_quantity = item.quantity
-
-        # Synchronize status based on actual receipts
-        total_ordered = sum(it.quantity for it in purchase_order.items)
-        total_received = sum(it.received_quantity or 0 for it in purchase_order.items)
-
-        if total_received >= total_ordered:
-            purchase_order.status = "received"
-        elif total_received > 0:
-            purchase_order.status = "partially_received"
-
-        if resolved_notes:
-            purchase_order.notes = resolved_notes
-
-        self.db.commit()
-        updated_po = self.repo.update(purchase_order)
-        return self._enrich_po_received_batches(updated_po)
+            self.db.commit()
+            self.db.refresh(purchase_order)
+            return self._enrich_po_received_batches(purchase_order)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def update_purchase_order_status(
         self,

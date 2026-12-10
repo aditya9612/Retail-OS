@@ -21,6 +21,7 @@ class StoreTransferRepository:
             db.query(StoreTransfer)
             .options(
                 joinedload(StoreTransfer.items).joinedload(StoreTransferItem.product),
+                joinedload(StoreTransfer.items).joinedload(StoreTransferItem.batch_allocations),
                 joinedload(StoreTransfer.source_store),
                 joinedload(StoreTransfer.destination_store),
                 joinedload(StoreTransfer.approver),
@@ -53,6 +54,7 @@ class StoreTransferRepository:
             db.query(StoreTransfer)
             .options(
                 joinedload(StoreTransfer.items).joinedload(StoreTransferItem.product),
+                joinedload(StoreTransfer.items).joinedload(StoreTransferItem.batch_allocations),
                 joinedload(StoreTransfer.source_store),
                 joinedload(StoreTransfer.destination_store),
                 joinedload(StoreTransfer.approver),

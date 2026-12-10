@@ -5,7 +5,7 @@ from fastapi import HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 import uuid
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import (
@@ -14,16 +14,333 @@ from app.core.security import (
     resolve_authorized_store_id,
     resolve_effective_store_id,
 )
+from app.models.product_batch import ProductBatch
 from app.models.sale import Sale, SaleItem
+from app.models.sale_item_batch_allocation import SaleItemBatchAllocation
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
 from app.models.store import Store
 from app.repositories.sale_repo import SaleRepository
 from app.schemas.sale import SaleCreate, SaleUpdate, SaleResponse, SaleThermalMode, SaleSummaryResponse
+from app.services.batch_allocation_service import BatchAllocationService
+from app.services.inventory_service import InventoryService
 from app.utils.constants import StockMovementType
+from app.utils.helpers import cache_delete_pattern
 
 
 class SaleService:
+
+    @staticmethod
+    def _deduct_sale_items(
+        db: Session,
+        *,
+        tenant_id: int,
+        store_id: int,
+        item_entries: list[tuple[SaleItem, Any, Product, int]],
+        reference_id: int,
+        reference_type: str,
+        notes: str,
+        actor_id: Optional[int],
+    ) -> None:
+        """
+        Deterministically lock and deduct stock for SaleItem lines in `(store_id, product_id, sale_item.id)` order.
+        - `track_batch=True`: deducts explicit batch or FIFO/FEFO via BatchAllocationService, creates SaleItemBatchAllocation.
+        - `track_batch=False`: deducts canonical Inventory (batch_id IS NULL) only with StockMovement(STOCK_OUT).
+        """
+        inv_svc = InventoryService(db)
+        alloc_svc = BatchAllocationService(db, user=None)
+
+        sorted_entries = sorted(
+            item_entries,
+            key=lambda entry: (store_id, entry[2].id, entry[0].id or 0),
+        )
+        for sale_item, item_req, product, qty in sorted_entries:
+            qty_dec = Decimal(str(qty))
+            if getattr(product, "track_batch", False):
+                req_batch_id = getattr(item_req, "batch_id", None)
+                req_batch_no = getattr(item_req, "batch_number", None)
+                if req_batch_id is not None or (isinstance(req_batch_no, str) and req_batch_no.strip()):
+                    # Explicit batch path following global lock order: Product -> Canonical Inv -> ProductBatch -> Mirror
+                    inv_svc._get_product(tenant_id, product.id, for_update=True)
+                    agg_inv = inv_svc._get_aggregate_inventory_query(
+                        tenant_id, store_id, product.id, for_update=True
+                    ).first()
+                    if not agg_inv:
+                        raise ValueError(
+                            f"Product {product.id} is not available in this store inventory"
+                        )
+                    if agg_inv.quantity < qty_dec:
+                        raise ValueError(
+                            f"Insufficient stock for product {product.id}. Available stock: {agg_inv.quantity}"
+                        )
+                    batch_chunks = inv_svc._deduct_product_batches(
+                        tenant_id=tenant_id,
+                        store_id=store_id,
+                        product=product,
+                        qty_dec=qty_dec,
+                        batch_id=req_batch_id,
+                        batch_number=req_batch_no,
+                        allow_expired=False,
+                    )
+                    agg_inv.quantity -= qty_dec
+                    for batch, take, prev_rem, new_rem in batch_chunks:
+                        db.add(
+                            SaleItemBatchAllocation(
+                                sale_item_id=sale_item.id,
+                                batch_id=batch.id,
+                                quantity=take,
+                                unit_cost=batch.unit_cost,
+                            )
+                        )
+                        db.add(
+                            StockMovement(
+                                tenant_id=tenant_id,
+                                store_id=store_id,
+                                product_id=product.id,
+                                batch_id=batch.id,
+                                movement_type=StockMovementType.ALLOCATION.value,
+                                quantity=take,
+                                previous_stock=prev_rem,
+                                new_stock=new_rem,
+                                reference_id=reference_id,
+                                reference_type=reference_type,
+                                notes=notes,
+                                created_by=actor_id,
+                            )
+                        )
+                else:
+                    alloc_result = alloc_svc.allocate(
+                        tenant_id=tenant_id,
+                        store_id=store_id,
+                        product_id=product.id,
+                        requested_quantity=qty_dec,
+                        strategy="AUTO",
+                        reference_id=reference_id,
+                        reference_type=reference_type,
+                        notes=notes,
+                        commit=False,
+                        created_by=actor_id,
+                    )
+                    for alloc in alloc_result.allocations:
+                        db.add(
+                            SaleItemBatchAllocation(
+                                sale_item_id=sale_item.id,
+                                batch_id=alloc.batch_id,
+                                quantity=alloc.allocated_quantity,
+                                unit_cost=alloc.unit_cost,
+                            )
+                        )
+            else:
+                inv_svc._get_product(tenant_id, product.id, for_update=True)
+                inventory = (
+                    db.query(Inventory)
+                    .populate_existing()
+                    .filter(
+                        Inventory.store_id == store_id,
+                        Inventory.product_id == product.id,
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.batch_id.is_(None),
+                    )
+                    .order_by(Inventory.id.asc())
+                    .with_for_update()
+                    .first()
+                )
+                if not inventory:
+                    raise ValueError(
+                        f"Product {product.id} is not available in this store inventory"
+                    )
+                if qty_dec > inventory.quantity:
+                    raise ValueError(
+                        f"Insufficient stock for product {product.id}. Available stock: {inventory.quantity}"
+                    )
+                prev_stock = inventory.quantity
+                inventory.quantity -= qty_dec
+                new_stock = inventory.quantity
+                db.add(
+                    StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=store_id,
+                        product_id=product.id,
+                        batch_id=None,
+                        movement_type=StockMovementType.STOCK_OUT.value,
+                        quantity=qty_dec,
+                        previous_stock=prev_stock,
+                        new_stock=new_stock,
+                        reference_id=reference_id,
+                        reference_type=reference_type,
+                        notes=notes,
+                        created_by=actor_id,
+                    )
+                )
+
+    @staticmethod
+    def _restore_sale_items(
+        db: Session,
+        *,
+        tenant_id: int,
+        sale: Sale,
+        movement_type: str,
+        reference_type: str,
+        note_text: str,
+        actor_id: Optional[int],
+    ) -> None:
+        """
+        Deterministically lock and restore inventory for existing SaleItems in `(store_id, product_id, sale_item.id)` order.
+        Maintains lock hierarchy:
+          Sale -> SaleItemBatchAllocation -> Product -> Canonical Inventory -> ProductBatch -> Mirror Inventory.
+        Rejects track_batch=True items lacking allocation records rather than bypassing batch restoration.
+        """
+        alloc_svc = BatchAllocationService(db, user=None)
+        sorted_items = sorted(
+            sale.items,
+            key=lambda it: (sale.store_id, it.product_id, it.id),
+        )
+        for item in sorted_items:
+            allocations = (
+                db.query(SaleItemBatchAllocation)
+                .populate_existing()
+                .filter(SaleItemBatchAllocation.sale_item_id == item.id)
+                .order_by(SaleItemBatchAllocation.id.asc())
+                .with_for_update()
+                .all()
+            )
+            product = (
+                db.query(Product)
+                .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
+            )
+            is_batch_tracked = bool(getattr(product, "track_batch", False)) if product else False
+
+            if allocations:
+                unreturned_pairs = []
+                for alloc in allocations:
+                    cur_ret = getattr(alloc, "returned_quantity", None) or Decimal("0")
+                    avail = alloc.quantity - cur_ret
+                    if avail > Decimal("0"):
+                        unreturned_pairs.append((alloc, cur_ret, avail))
+
+                if not unreturned_pairs:
+                    continue
+
+                agg_inv = (
+                    db.query(Inventory)
+                    .populate_existing()
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == sale.store_id,
+                        Inventory.product_id == item.product_id,
+                        Inventory.batch_id.is_(None),
+                    )
+                    .order_by(Inventory.id.asc())
+                    .with_for_update()
+                    .first()
+                )
+
+                distinct_batch_ids = sorted({alloc.batch_id for alloc, _, _ in unreturned_pairs})
+                batch_map: dict[int, ProductBatch] = {}
+                for bid in distinct_batch_ids:
+                    batch_row = db.execute(
+                        select(ProductBatch)
+                        .where(ProductBatch.id == bid)
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                    if not batch_row:
+                        raise ValueError(f"Product batch {bid} not found during sale restoration")
+                    batch_map[bid] = batch_row
+
+                # LIFO reversal of allocations
+                for alloc, cur_ret, to_restore in sorted(unreturned_pairs, key=lambda t: t[0].id, reverse=True):
+                    batch = batch_map[alloc.batch_id]
+                    if batch.remaining_quantity + to_restore > batch.quantity:
+                        raise ValueError(
+                            f"Batch restoration exceeds capacity for batch {batch.batch_number}: "
+                            f"{batch.remaining_quantity} + {to_restore} > {batch.quantity}"
+                        )
+                    alloc.returned_quantity = cur_ret + to_restore
+                    prev_rem = batch.remaining_quantity
+                    batch.remaining_quantity = prev_rem + to_restore
+                    new_rem = batch.remaining_quantity
+
+                    alloc_svc._sync_inventory_batch_mirror(
+                        tenant_id=tenant_id,
+                        store_id=sale.store_id,
+                        product_id=item.product_id,
+                        batch=batch,
+                        for_update=True,
+                    )
+                    if agg_inv is not None:
+                        agg_inv.quantity += to_restore
+
+                    db.add(
+                        StockMovement(
+                            tenant_id=tenant_id,
+                            store_id=sale.store_id,
+                            product_id=item.product_id,
+                            batch_id=batch.id,
+                            movement_type=movement_type,
+                            quantity=to_restore,
+                            previous_stock=prev_rem,
+                            new_stock=new_rem,
+                            reference_id=sale.id,
+                            reference_type=reference_type,
+                            notes=note_text,
+                            created_by=actor_id,
+                        )
+                    )
+            elif is_batch_tracked:
+                raise ValueError(
+                    f"Cannot safely restore batch allocations for batch-tracked sale item #{item.id} "
+                    f"(product #{item.product_id}) without allocation records."
+                )
+            else:
+                inventory = (
+                    db.query(Inventory)
+                    .populate_existing()
+                    .filter(
+                        Inventory.store_id == sale.store_id,
+                        Inventory.product_id == item.product_id,
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.batch_id.is_(None),
+                    )
+                    .order_by(Inventory.id.asc())
+                    .with_for_update()
+                    .first()
+                )
+                qty_dec = Decimal(str(item.quantity))
+                if inventory:
+                    prev_stock = inventory.quantity
+                    inventory.quantity += qty_dec
+                    new_stock = inventory.quantity
+                else:
+                    prev_stock = Decimal("0.0000")
+                    inventory = Inventory(
+                        tenant_id=tenant_id,
+                        store_id=sale.store_id,
+                        product_id=item.product_id,
+                        batch_id=None,
+                        quantity=qty_dec,
+                    )
+                    new_stock = qty_dec
+                    db.add(inventory)
+                    db.flush()
+
+                db.add(
+                    StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=sale.store_id,
+                        product_id=item.product_id,
+                        batch_id=None,
+                        movement_type=movement_type,
+                        quantity=qty_dec,
+                        previous_stock=prev_stock,
+                        new_stock=new_stock,
+                        reference_id=sale.id,
+                        reference_type=reference_type,
+                        notes=note_text,
+                        created_by=actor_id,
+                    )
+                )
 
     @staticmethod
     def create_sale(
@@ -80,22 +397,30 @@ class SaleService:
         total_discount = Decimal("0.00")
         tax_amount = Decimal("0.00")
 
+        sale_item_entries: list[tuple[SaleItem, Any, Product, int]] = []
         sale_items = []
-        stock_movements = []
 
         try:
+            distinct_product_ids = sorted({item.product_id for item in data.items})
+            locked_products = (
+                db.query(Product)
+                .filter(Product.id.in_(distinct_product_ids), Product.tenant_id == tenant_id)
+                .order_by(Product.id.asc())
+                .with_for_update()
+                .all()
+            )
+            product_map = {p.id: p for p in locked_products}
+
             for item in data.items:
                 qty = item.stock if item.stock is not None else item.quantity
                 if qty is None or qty <= 0:
                     raise ValueError(f"Quantity must be greater than 0 for product {item.product_id}")
 
-                product = (
-                    db.query(Product)
-                    .filter(Product.id == item.product_id)
-                    .first()
-                )
-
+                product = product_map.get(item.product_id)
                 if not product:
+                    other_tenant_product = db.query(Product).filter(Product.id == item.product_id).first()
+                    if other_tenant_product:
+                        raise ValueError(f"Product {item.product_id} does not belong to the user's tenant")
                     raise ValueError(f"Product {item.product_id} not found")
 
                 if product.tenant_id != tenant_id:
@@ -103,28 +428,6 @@ class SaleService:
 
                 if not product.is_active:
                     raise ValueError(f"Product {item.product_id} is inactive")
-
-                # Concurrency lock on inventory row
-                inventory = (
-                    db.query(Inventory)
-                    .filter(
-                        Inventory.store_id == data.store_id,
-                        Inventory.product_id == item.product_id,
-                        Inventory.tenant_id == tenant_id
-                    )
-                    .with_for_update()
-                    .first()
-                )
-
-                if not inventory:
-                    raise ValueError(
-                        f"Product {item.product_id} is not available in this store inventory"
-                    )
-
-                if qty > inventory.quantity:
-                    raise ValueError(
-                        f"Insufficient stock for product {item.product_id}. Available stock: {inventory.quantity}"
-                    )
 
                 unit_price = Decimal(str(item.unit_price)) if (item.unit_price is not None and item.unit_price > 0) else Decimal(str(product.selling_price))
                 item_gross = (unit_price * Decimal(str(qty))).quantize(Decimal("0.01"))
@@ -155,26 +458,7 @@ class SaleService:
                 )
                 sale_item.discount = item_discount
                 sale_items.append(sale_item)
-
-                # Track inventory decrement & stock movement audit
-                prev_stock = inventory.quantity
-                inventory.quantity -= qty
-                new_stock = inventory.quantity
-
-                movement = StockMovement(
-                    tenant_id=tenant_id,
-                    store_id=data.store_id,
-                    product_id=item.product_id,
-                    batch_id=inventory.batch_id,
-                    movement_type=StockMovementType.STOCK_OUT.value,
-                    quantity=Decimal(str(qty)),
-                    previous_stock=prev_stock,
-                    new_stock=new_stock,
-                    reference_type="SALE",
-                    notes="Sale line item deducted",
-                    created_by=getattr(current_user, "id", None),
-                )
-                stock_movements.append(movement)
+                sale_item_entries.append((sale_item, item, product, qty))
 
             sale_num = getattr(data, "sale_number", None) or getattr(data, "invoice_number", None)
             if sale_num:
@@ -205,13 +489,20 @@ class SaleService:
             db.add(sale)
             db.flush()
 
-            for sm in stock_movements:
-                sm.reference_id = sale.id
-                sm.notes = f"Sale created: {sale.sale_number}"
-                db.add(sm)
+            SaleService._deduct_sale_items(
+                db,
+                tenant_id=tenant_id,
+                store_id=data.store_id,
+                item_entries=sale_item_entries,
+                reference_id=sale.id,
+                reference_type="SALE",
+                notes=f"Sale created: {sale.sale_number}",
+                actor_id=getattr(current_user, "id", None),
+            )
 
             db.commit()
             db.refresh(sale)
+            cache_delete_pattern(f"inventory:{tenant_id}:*")
             return sale
         except Exception:
             db.rollback()
@@ -332,6 +623,18 @@ class SaleService:
                 raise ValueError("Customer does not belong to the user's tenant")
 
         try:
+            sale = (
+                db.query(Sale)
+                .populate_existing()
+                .filter(Sale.id == sale_id, Sale.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
+            )
+            if not sale:
+                raise ValueError(f"Sale with id {sale_id} not found")
+            if sale.payment_status in ("cancelled", "voided"):
+                raise ValueError(f"Cannot update a {sale.payment_status} sale")
+
             # Update sale_number if provided (supports invoice_number alias and preserves synchronization)
             raw_sale_num = getattr(data, "sale_number", None)
             raw_inv_num = getattr(data, "invoice_number", None)
@@ -366,75 +669,49 @@ class SaleService:
                 if not data.items:
                     raise ValueError("Sale must contain at least one item")
 
-                # Restore previous inventory with concurrency lock
-                for old_item in sale.items:
-                    old_inventory = (
-                        db.query(Inventory)
-                        .filter(
-                            Inventory.store_id == sale.store_id,
-                            Inventory.product_id == old_item.product_id,
-                            Inventory.tenant_id == tenant_id
-                        )
-                        .with_for_update()
-                        .first()
-                    )
-                    if old_inventory:
-                        prev_q = old_inventory.quantity
-                        old_inventory.quantity += old_item.quantity
-                        sm_restore = StockMovement(
-                            tenant_id=tenant_id,
-                            store_id=sale.store_id,
-                            product_id=old_item.product_id,
-                            batch_id=old_inventory.batch_id,
-                            movement_type=StockMovementType.ADJUSTMENT.value,
-                            quantity=Decimal(str(old_item.quantity)),
-                            previous_stock=prev_q,
-                            new_stock=old_inventory.quantity,
-                            reference_id=sale.id,
-                            reference_type="SALE_UPDATE_RESTORE",
-                            notes=f"Sale updated (restored previous items): {sale.sale_number}",
-                            created_by=getattr(user, "id", None),
-                        )
-                        db.add(sm_restore)
+                SaleService._restore_sale_items(
+                    db,
+                    tenant_id=tenant_id,
+                    sale=sale,
+                    movement_type=StockMovementType.ADJUSTMENT.value,
+                    reference_type="SALE_UPDATE_RESTORE",
+                    note_text=f"Sale updated (restored previous items): {sale.sale_number}",
+                    actor_id=getattr(user, "id", None),
+                )
 
                 sale.items.clear()
+                db.flush()
 
                 subtotal = Decimal("0.00")
                 total_discount = Decimal("0.00")
                 tax_amount = Decimal("0.00")
+                new_entries: list[tuple[SaleItem, Any, Product, int]] = []
+
+                distinct_new_pids = sorted({item.product_id for item in data.items})
+                locked_new_products = (
+                    db.query(Product)
+                    .filter(Product.id.in_(distinct_new_pids), Product.tenant_id == tenant_id)
+                    .order_by(Product.id.asc())
+                    .with_for_update()
+                    .all()
+                )
+                new_product_map = {p.id: p for p in locked_new_products}
 
                 for item in data.items:
                     qty = item.stock if item.stock is not None else item.quantity
                     if qty is None or qty <= 0:
                         raise ValueError(f"Quantity must be greater than 0 for product {item.product_id}")
 
-                    product = db.query(Product).filter(Product.id == item.product_id).first()
+                    product = new_product_map.get(item.product_id)
                     if not product:
+                        other_tenant_product = db.query(Product).filter(Product.id == item.product_id).first()
+                        if other_tenant_product:
+                            raise ValueError(f"Product {item.product_id} does not belong to the user's tenant")
                         raise ValueError(f"Product {item.product_id} not found")
                     if product.tenant_id != tenant_id:
                         raise ValueError(f"Product {item.product_id} does not belong to the user's tenant")
-
                     if not product.is_active:
                         raise ValueError(f"Product {item.product_id} is inactive")
-
-                    inventory = (
-                        db.query(Inventory)
-                        .filter(
-                            Inventory.store_id == target_store_id,
-                            Inventory.product_id == item.product_id,
-                            Inventory.tenant_id == tenant_id
-                        )
-                        .with_for_update()
-                        .first()
-                    )
-
-                    if not inventory:
-                        raise ValueError(f"Product {item.product_id} is not available in this store inventory")
-
-                    if qty > inventory.quantity:
-                        raise ValueError(
-                            f"Insufficient stock for product {item.product_id}. Available stock: {inventory.quantity}"
-                        )
 
                     unit_price = Decimal(str(item.unit_price)) if (item.unit_price is not None and item.unit_price > 0) else Decimal(str(product.selling_price))
                     item_gross = (unit_price * Decimal(str(qty))).quantize(Decimal("0.01"))
@@ -442,7 +719,6 @@ class SaleService:
 
                     if item_discount < 0:
                         raise ValueError(f"Discount cannot be negative for product {item.product_id}")
-
                     if item_discount > item_gross:
                         raise ValueError(f"Discount cannot exceed item value for product {item.product_id}")
 
@@ -461,32 +737,27 @@ class SaleService:
                         unit_price=unit_price,
                         tax_rate=gst_rate,
                         tax_amount=item_tax,
-                        total_price=item_total
+                        total_price=item_total,
                     )
                     sale_item.discount = item_discount
                     sale.items.append(sale_item)
-
-                    prev_q = inventory.quantity
-                    inventory.quantity -= qty
-                    sm_deduct = StockMovement(
-                        tenant_id=tenant_id,
-                        store_id=target_store_id,
-                        product_id=item.product_id,
-                        batch_id=inventory.batch_id,
-                        movement_type=StockMovementType.STOCK_OUT.value,
-                        quantity=Decimal(str(qty)),
-                        previous_stock=prev_q,
-                        new_stock=inventory.quantity,
-                        reference_id=sale.id,
-                        reference_type="SALE_UPDATE_DEDUCT",
-                        notes=f"Sale updated (deducted new items): {sale.sale_number}",
-                        created_by=getattr(user, "id", None),
-                    )
-                    db.add(sm_deduct)
+                    new_entries.append((sale_item, item, product, qty))
 
                 sale.subtotal = subtotal
                 sale.tax_amount = tax_amount
                 sale.total_amount = subtotal + tax_amount
+                db.flush()
+
+                SaleService._deduct_sale_items(
+                    db,
+                    tenant_id=tenant_id,
+                    store_id=target_store_id,
+                    item_entries=new_entries,
+                    reference_id=sale.id,
+                    reference_type="SALE_UPDATE_DEDUCT",
+                    notes=f"Sale updated (deducted new items): {sale.sale_number}",
+                    actor_id=getattr(user, "id", None),
+                )
 
             if target_store_id != sale.store_id:
                 sale.store_id = target_store_id
@@ -500,7 +771,9 @@ class SaleService:
                 sale.payment_status = data.status
             sale.updated_at = datetime.utcnow()
 
-            return SaleRepository.update(db, sale)
+            updated_sale = SaleRepository.update(db, sale)
+            cache_delete_pattern(f"inventory:{tenant_id}:*")
+            return updated_sale
         except Exception:
             db.rollback()
             raise
@@ -513,65 +786,56 @@ class SaleService:
         reason: str = "Cancelled by cashier",
         user=None,
     ):
-        sale = SaleRepository.get_by_id(db, sale_id=sale_id, tenant_id=tenant_id)
-        if not sale:
+        sale_pre = SaleRepository.get_by_id(db, sale_id=sale_id, tenant_id=tenant_id)
+        if not sale_pre:
             raise ValueError(f"Sale with id {sale_id} not found")
-
-        if sale.payment_status in ("cancelled", "voided"):
-            raise ValueError(f"Sale {sale_id} is already cancelled")
 
         if user is not None:
             enforce_single_store_access(
                 db,
                 user,
-                sale.store_id,
+                sale_pre.store_id,
                 cross_store_msg="Access denied: cannot void sales for another store",
                 not_found_msg=f"Sale with id {sale_id} not found",
             )
 
         try:
-            for item in sale.items:
-                inventory = (
-                    db.query(Inventory)
-                    .filter(
-                        Inventory.store_id == sale.store_id,
-                        Inventory.product_id == item.product_id,
-                        Inventory.tenant_id == tenant_id
-                    )
-                    .with_for_update()
-                    .first()
-                )
-                if inventory:
-                    prev_stock = inventory.quantity
-                    inventory.quantity += item.quantity
-                    new_stock = inventory.quantity
-                else:
-                    prev_stock = Decimal("0.0000")
-                    inventory = Inventory(
-                        tenant_id=tenant_id,
-                        store_id=sale.store_id,
-                        product_id=item.product_id,
-                        quantity=Decimal(str(item.quantity)),
-                    )
-                    new_stock = Decimal(str(item.quantity))
-                    db.add(inventory)
-                    db.flush()
+            sale = (
+                db.query(Sale)
+                .populate_existing()
+                .filter(Sale.id == sale_id, Sale.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
+            )
+            if not sale:
+                raise ValueError(f"Sale with id {sale_id} not found")
 
-                movement = StockMovement(
-                    tenant_id=tenant_id,
-                    store_id=sale.store_id,
-                    product_id=item.product_id,
-                    batch_id=getattr(inventory, "batch_id", None),
-                    movement_type=StockMovementType.RETURN.value,
-                    quantity=Decimal(str(item.quantity)),
-                    previous_stock=prev_stock,
-                    new_stock=new_stock,
-                    reference_id=sale.id,
-                    reference_type="SALE_VOID",
-                    notes=f"Sale voided: {reason}",
-                    created_by=getattr(user, "id", None),
+            # Idempotent repeated void protection
+            if sale.payment_status in ("cancelled", "voided"):
+                return SaleRepository.get_by_id(db, sale_id=sale_id, tenant_id=tenant_id)
+
+            claimed = (
+                db.query(Sale)
+                .filter(
+                    Sale.id == sale_id,
+                    Sale.tenant_id == tenant_id,
+                    Sale.payment_status.notin_(["cancelled", "voided"]),
                 )
-                db.add(movement)
+                .update({Sale.payment_status: "cancelled"}, synchronize_session=False)
+            )
+            if claimed == 0:
+                db.rollback()
+                return SaleRepository.get_by_id(db, sale_id=sale_id, tenant_id=tenant_id)
+
+            SaleService._restore_sale_items(
+                db,
+                tenant_id=tenant_id,
+                sale=sale,
+                movement_type=StockMovementType.RETURN.value,
+                reference_type="SALE_VOID",
+                note_text=f"Sale voided: {reason}",
+                actor_id=getattr(user, "id", None),
+            )
 
             if getattr(sale, "customer_id", None) is not None:
                 from app.models.customer import Customer
@@ -583,8 +847,8 @@ class SaleService:
             sale.updated_at = datetime.utcnow()
 
             db.commit()
-            db.refresh(sale)
-            return sale
+            cache_delete_pattern(f"inventory:{tenant_id}:*")
+            return SaleRepository.get_by_id(db, sale_id=sale_id, tenant_id=tenant_id)
         except Exception:
             db.rollback()
             raise
@@ -596,63 +860,40 @@ class SaleService:
         tenant_id: int,
         user=None,
     ):
-        sale = SaleRepository.get_by_id(db, sale_id=sale_id, tenant_id=tenant_id)
-        if not sale:
+        sale_pre = SaleRepository.get_by_id(db, sale_id=sale_id, tenant_id=tenant_id)
+        if not sale_pre:
             raise ValueError(f"Sale with id {sale_id} not found")
 
         if user is not None:
             enforce_single_store_access(
                 db,
                 user,
-                sale.store_id,
+                sale_pre.store_id,
                 cross_store_msg="Access denied: cannot delete sales for another store",
                 not_found_msg=f"Sale with id {sale_id} not found",
             )
 
         try:
-            if sale.payment_status not in ("cancelled", "voided"):
-                for item in sale.items:
-                    inventory = (
-                        db.query(Inventory)
-                        .filter(
-                            Inventory.store_id == sale.store_id,
-                            Inventory.product_id == item.product_id,
-                            Inventory.tenant_id == tenant_id
-                        )
-                        .with_for_update()
-                        .first()
-                    )
-                    if inventory:
-                        prev_stock = inventory.quantity
-                        inventory.quantity += item.quantity
-                        new_stock = inventory.quantity
-                    else:
-                        prev_stock = Decimal("0.0000")
-                        inventory = Inventory(
-                            tenant_id=tenant_id,
-                            store_id=sale.store_id,
-                            product_id=item.product_id,
-                            quantity=Decimal(str(item.quantity)),
-                        )
-                        new_stock = Decimal(str(item.quantity))
-                        db.add(inventory)
-                        db.flush()
+            sale = (
+                db.query(Sale)
+                .populate_existing()
+                .filter(Sale.id == sale_id, Sale.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
+            )
+            if not sale:
+                raise ValueError(f"Sale with id {sale_id} not found")
 
-                    movement = StockMovement(
-                        tenant_id=tenant_id,
-                        store_id=sale.store_id,
-                        product_id=item.product_id,
-                        batch_id=getattr(inventory, "batch_id", None),
-                        movement_type=StockMovementType.RETURN.value,
-                        quantity=Decimal(str(item.quantity)),
-                        previous_stock=prev_stock,
-                        new_stock=new_stock,
-                        reference_id=sale.id,
-                        reference_type="SALE_DELETE",
-                        notes="Sale deleted from system; inventory restored",
-                        created_by=getattr(user, "id", None),
-                    )
-                    db.add(movement)
+            if sale.payment_status not in ("cancelled", "voided"):
+                SaleService._restore_sale_items(
+                    db,
+                    tenant_id=tenant_id,
+                    sale=sale,
+                    movement_type=StockMovementType.RETURN.value,
+                    reference_type="SALE_DELETE",
+                    note_text="Sale deleted from system; inventory restored",
+                    actor_id=getattr(user, "id", None),
+                )
 
                 if getattr(sale, "customer_id", None) is not None:
                     from app.models.customer import Customer
@@ -661,6 +902,7 @@ class SaleService:
                         customer.total_spend = max(0, customer.total_spend - int(sale.total_amount))
 
             SaleRepository.delete(db, sale)
+            cache_delete_pattern(f"inventory:{tenant_id}:*")
 
             return {
                 "message": "Sale deleted successfully",

@@ -490,8 +490,8 @@ def validate_po_receive_batch_number(value: Optional[str]) -> Optional[str]:
 def validate_po_receive_expiry_date(value: Optional[date]) -> Optional[date]:
     if value is None:
         return None
-    if value < date.today():
-        raise ValueError("Expiry date cannot be in the past")
+    if value <= date.today():
+        raise ValueError("Expiry date cannot be in the past or today (must be a future date)")
     return value
 
 

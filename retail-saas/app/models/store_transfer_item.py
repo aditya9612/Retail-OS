@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, ForeignKey, Numeric
+from sqlalchemy import Column, Integer, ForeignKey, Numeric, String
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 
@@ -26,12 +26,23 @@ class StoreTransferItem(Base):
         nullable=False
     )
 
+    batch_number = Column(
+        String(64),
+        nullable=True
+    )
+
     transfer = relationship(
         "StoreTransfer",
         back_populates="items"
     )
 
     product = relationship("Product", foreign_keys=[product_id])
+
+    batch_allocations = relationship(
+        "StoreTransferBatchAllocation",
+        back_populates="transfer_item",
+        cascade="all, delete-orphan",
+    )
 
     @property
     def product_name(self):

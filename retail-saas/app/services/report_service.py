@@ -656,6 +656,7 @@ class ReportService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
         )
@@ -707,6 +708,7 @@ class ReportService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
                 Inventory.quantity <= Inventory.min_stock_level,
             )
@@ -761,6 +763,7 @@ class ReportService:
             .outerjoin(Category, Product.category_id == Category.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
         )
@@ -2723,7 +2726,10 @@ class ReportService:
                 Inventory.product_id,
                 func.sum(Inventory.quantity).label("stock_qty"),
             )
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             inv_q = inv_q.filter(Inventory.store_id == store_id)

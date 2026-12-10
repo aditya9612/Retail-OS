@@ -13,9 +13,11 @@ from app.models.customer import Customer, CustomerWallet, WalletTransaction
 from app.models.inventory import Inventory, StockMovement
 from app.models.order import Order
 from app.models.order_item import OrderItem
+from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 from app.models.order_return import OrderReturn, OrderReturnItem
 from app.models.product import Product
 from app.repositories.order_return_repo import OrderReturnRepository
+from app.services.batch_allocation_service import BatchAllocationService
 from app.schemas.order_return import (
     OrderReturnCreate,
     OrderReturnExchangeRequest,
@@ -669,22 +671,64 @@ class OrderReturnService:
         order = order_return.order
         store_id = order.store_id if order else None
 
-        # 1. Restock sellable items into inventory
+        # 1. Restock eligible items into inventory (and original batches when allocated)
+        actor_id = user_id or (getattr(user, "id", None) if user else None)
         if store_id and order_return.items:
-            for item in order_return.items:
-                if item.condition == "sellable":
-                    inventory = db.query(Inventory).filter(
-                        Inventory.tenant_id == tenant_id,
-                        Inventory.store_id == store_id,
-                        Inventory.product_id == item.product_id,
-                    ).first()
+            batch_alloc_svc = BatchAllocationService(db, user=user)
+            sorted_return_items = sorted(
+                order_return.items,
+                key=lambda it: (store_id, it.product_id, it.id or 0),
+            )
+            for item in sorted_return_items:
+                item_cond = (item.condition or "sellable").strip().lower()
+                allocations = []
+                if getattr(item, "order_item_id", None):
+                    allocations = (
+                        db.query(OrderItemBatchAllocation)
+                        .filter(OrderItemBatchAllocation.order_item_id == item.order_item_id)
+                        .order_by(OrderItemBatchAllocation.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+
+                if allocations:
+                    batch_alloc_svc.restore_batch_allocation(
+                        tenant_id=tenant_id,
+                        store_id=store_id,
+                        order_item_id=item.order_item_id,
+                        quantity_to_restore=Decimal(str(item.quantity)),
+                        condition=item_cond,
+                        reference_id=order_return.id,
+                        reference_type="order_return",
+                        notes=f"Restocked from Return {order_return.return_number}",
+                        commit=False,
+                        created_by=actor_id,
+                    )
+                elif item_cond == "sellable":
+                    db.query(Product).filter(
+                        Product.id == item.product_id,
+                        Product.tenant_id == tenant_id,
+                    ).with_for_update().first()
+                    inventory = (
+                        db.query(Inventory)
+                        .filter(
+                            Inventory.tenant_id == tenant_id,
+                            Inventory.store_id == store_id,
+                            Inventory.product_id == item.product_id,
+                            Inventory.batch_id.is_(None),
+                        )
+                        .order_by(Inventory.id.asc())
+                        .with_for_update()
+                        .first()
+                    )
 
                     if not inventory:
                         inventory = Inventory(
                             tenant_id=tenant_id,
                             store_id=store_id,
                             product_id=item.product_id,
-                            quantity=0,
+                            batch_id=None,
+                            quantity=Decimal("0.0000"),
                         )
                         db.add(inventory)
                         db.flush()
@@ -697,6 +741,7 @@ class OrderReturnService:
                         tenant_id=tenant_id,
                         store_id=store_id,
                         product_id=item.product_id,
+                        batch_id=None,
                         movement_type=StockMovementType.RETURN.value,
                         quantity=item.quantity,
                         previous_stock=prev_stock,
@@ -704,6 +749,7 @@ class OrderReturnService:
                         reference_id=order_return.id,
                         reference_type="order_return",
                         notes=f"Restocked from Return {order_return.return_number}",
+                        created_by=actor_id,
                     )
                     db.add(movement)
 

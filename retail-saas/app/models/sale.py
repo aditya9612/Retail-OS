@@ -205,3 +205,9 @@ class SaleItem(Base):
         "Sale",
         back_populates="items"
     )
+
+    batch_allocations = relationship(
+        "SaleItemBatchAllocation",
+        back_populates="sale_item",
+        cascade="all, delete-orphan",
+    )

@@ -50,6 +50,7 @@ class AIService:
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.quantity <= Inventory.min_stock_level,
             )
         )
@@ -283,7 +284,11 @@ class AIService:
                     Inventory.product_id,
                     func.coalesce(func.sum(Inventory.quantity), 0),
                 )
-                .filter(Inventory.tenant_id == tenant_id, Inventory.product_id.in_(p_ids))
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.batch_id.is_(None),
+                    Inventory.product_id.in_(p_ids),
+                )
             )
             if store_id is not None:
                 inv_stock_q = inv_stock_q.filter(Inventory.store_id == store_id)
@@ -642,6 +647,7 @@ class AIService:
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.quantity > 0,
             )
         )
@@ -788,10 +794,12 @@ class AIService:
 
         low_stock_filters = [
             Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
             Inventory.quantity <= Inventory.min_stock_level,
         ]
         out_of_stock_filters = [
             Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
             Inventory.quantity <= 0,
         ]
         if store_id is not None:
@@ -954,7 +962,11 @@ class AIService:
         if store_id is not None:
             stocked_prods_subq = (
                 self.db.query(Inventory.product_id)
-                .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.batch_id.is_(None),
+                )
                 .distinct()
                 .subquery()
             )
@@ -991,7 +1003,11 @@ class AIService:
         )
         categories_list = [{"id": c[0], "name": c[1], "product_count": c[2]} for c in categories_q]
 
-        inv_join = (Inventory.product_id == Product.id) & (Inventory.tenant_id == tenant_id)
+        inv_join = (
+            (Inventory.product_id == Product.id)
+            & (Inventory.tenant_id == tenant_id)
+            & Inventory.batch_id.is_(None)
+        )
         if store_id is not None:
             inv_join = inv_join & (Inventory.store_id == store_id)
 

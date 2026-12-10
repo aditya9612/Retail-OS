@@ -69,17 +69,7 @@ class OrderService:
     def _is_batch_managed(
         self, product: Product, store_id: int, variant_id: int | None = None
     ) -> bool:
-        if getattr(product, "track_batch", False):
-            return True
-        query = self.db.query(ProductBatch.id).filter(
-            ProductBatch.tenant_id == product.tenant_id,
-            ProductBatch.store_id == store_id,
-            ProductBatch.product_id == product.id,
-            ProductBatch.is_active.is_(True),
-        )
-        if variant_id is not None:
-            query = query.filter(ProductBatch.variant_id == variant_id)
-        return query.first() is not None
+        return bool(getattr(product, "track_batch", False))
 
     def _generate_order_number(
         self,
@@ -1079,7 +1069,10 @@ class OrderService:
 
         try:
             with self.db.begin_nested():
-                for item in order.items:
+                for item in sorted(
+                    order.items,
+                    key=lambda it: (order.store_id, it.product_id, it.id or 0),
+                ):
                     product = (
                         self.db.query(Product)
                         .filter(
@@ -1095,7 +1088,8 @@ class OrderService:
 
                     if self._is_batch_managed(product, order.store_id, variant_id=variant_id):
                         # Batch allocation path:
-                        alloc_result = self.batch_allocation_service.allocate(
+                        alloc_svc = BatchAllocationService(self.db, user=user)
+                        alloc_result = alloc_svc.allocate(
                             tenant_id=tenant_id,
                             store_id=order.store_id,
                             product_id=item.product_id,
@@ -1127,6 +1121,7 @@ class OrderService:
                                 quantity=item.quantity,
                             ),
                             commit=False,
+                            created_by=getattr(user, "id", None) if user else None,
                         )
 
                 if order.coupon_code and order.discount_amount == Decimal("0.00"):
@@ -1230,8 +1225,14 @@ class OrderService:
             OrderStatus.PROCESSING.value,
         ):
             from app.schemas.inventory import StockInRequest
-            from app.models.product_batch import ProductBatch
-            for item in order.items:
+
+            actor_id = getattr(user, "id", None) if user else None
+            alloc_svc = BatchAllocationService(self.db, user=user)
+
+            for item in sorted(
+                order.items,
+                key=lambda it: (order.store_id, it.product_id, it.id or 0),
+            ):
                 product = (
                     self.db.query(Product)
                     .filter(
@@ -1243,44 +1244,51 @@ class OrderService:
                 if not product:
                     continue
 
-                variant_id = getattr(item, "variant_id", None)
-                if self._is_batch_managed(product, order.store_id, variant_id=variant_id):
-                    allocations = (
-                        self.db.query(OrderItemBatchAllocation)
-                        .filter(OrderItemBatchAllocation.order_item_id == item.id)
-                        .all()
+                allocations = (
+                    self.db.query(OrderItemBatchAllocation)
+                    .filter(OrderItemBatchAllocation.order_item_id == item.id)
+                    .with_for_update()
+                    .all()
+                )
+                if allocations:
+                    unreturned = sum(
+                        (
+                            max(Decimal("0"), a.quantity - (getattr(a, "returned_quantity", None) or Decimal("0")))
+                            for a in allocations
+                        ),
+                        Decimal("0"),
                     )
-                    if allocations:
-                        for alloc in allocations:
-                            b = (
-                                self.db.query(ProductBatch)
-                                .filter(
-                                    ProductBatch.id == alloc.batch_id,
-                                    ProductBatch.tenant_id == tenant_id,
-                                )
-                                .first()
-                            )
-                            if b:
-                                b.remaining_quantity += alloc.quantity
-                    else:
-                        self.inventory_service.stock_in(
-                            tenant_id,
-                            StockInRequest(
-                                store_id=order.store_id,
-                                product_id=item.product_id,
-                                quantity=item.quantity,
-                            ),
+                    if unreturned > Decimal("0"):
+                        alloc_svc.restore_batch_allocation(
+                            tenant_id=tenant_id,
+                            store_id=order.store_id,
+                            order_item_id=item.id,
+                            quantity_to_restore=unreturned,
+                            condition="sellable",
+                            reference_id=order.id,
+                            reference_type="ORDER_CANCEL",
+                            notes=f"Order {order.order_number} cancelled (batch stock restored)",
                             commit=False,
                         )
                 else:
+                    is_batch_tracked = bool(getattr(product, "track_batch", False))
                     self.inventory_service.stock_in(
                         tenant_id,
                         StockInRequest(
                             store_id=order.store_id,
                             product_id=item.product_id,
                             quantity=item.quantity,
+                            notes=(
+                                f"Order {order.order_number} cancelled (stock restored)"
+                                + (" [historical unbatched]" if is_batch_tracked else "")
+                            ),
                         ),
                         commit=False,
+                        movement_type=StockMovementType.RETURN.value,
+                        reference_id=order.id,
+                        reference_type="ORDER_CANCEL",
+                        created_by=actor_id,
+                        allow_historical_unbatched_return=is_batch_tracked,
                     )
 
         tracking = OrderTracking(
@@ -1657,9 +1665,12 @@ class OrderService:
                 self.db.add(order)
                 self.db.flush()
 
-                # Deduct inventory immediately
+                # Deduct inventory immediately in deterministic (store_id, product_id, order_item_id) order
                 from app.schemas.inventory import StockOutRequest
-                for item in order.items:
+                for item in sorted(
+                    order.items,
+                    key=lambda it: (order.store_id, it.product_id, it.id or 0),
+                ):
                     product = (
                         self.db.query(Product)
                         .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
@@ -1667,7 +1678,7 @@ class OrderService:
                     )
                     variant_id = getattr(item, "variant_id", None)
                     if self._is_batch_managed(product, order.store_id, variant_id=variant_id):
-                        alloc_result = self.batch_allocation_service.allocate(
+                        alloc_result = BatchAllocationService(self.db, user=user).allocate(
                             tenant_id=tenant_id,
                             store_id=order.store_id,
                             product_id=item.product_id,
@@ -1696,6 +1707,7 @@ class OrderService:
                                 quantity=item.quantity,
                             ),
                             commit=False,
+                            created_by=user_id,
                         )
 
                 # Coupon redemption increment

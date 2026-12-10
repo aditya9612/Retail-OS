@@ -5,7 +5,7 @@ import math
 import re
 from typing import Any, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from app.schemas.inventory import _validate_optional_batch_number
 
 
 # ============================================================
@@ -168,6 +168,10 @@ def validate_mobile_number(value: Optional[str]) -> Optional[str]:
 # ITEM SCHEMAS
 # ============================================================
 
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from app.schemas.inventory import _validate_optional_batch_number
+
+
 class StoreTransferItemBase(BaseModel):
     product_id: StrictInt = Field(
         ...,
@@ -181,6 +185,17 @@ class StoreTransferItemBase(BaseModel):
         le=100000,
         description="Quantity must be a positive whole number between 1 and 100000",
     )
+
+    batch_number: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Optional explicit source batch number for batch-tracked products",
+    )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
 
     @field_validator("product_id", mode="before")
     @classmethod
@@ -409,11 +424,23 @@ class StoreTransferReject(BaseModel):
 # DISCREPANCY SCHEMAS
 # ============================================================
 
+class StoreTransferBatchDiscrepancyInput(BaseModel):
+    batch_number: str = Field(..., max_length=64)
+    received_quantity: StrictInt = Field(..., ge=0)
+    damaged_quantity: StrictInt = Field(default=0, ge=0)
+    missing_quantity: StrictInt = Field(default=0, ge=0)
+
+
 class StoreTransferDiscrepancyItemInput(BaseModel):
     product_id: StrictInt = Field(..., gt=0, description="Product ID being received")
     received_quantity: StrictInt = Field(..., ge=0, description="Quantity received in good sellable condition")
     damaged_quantity: StrictInt = Field(default=0, ge=0, description="Quantity received damaged or defective")
     missing_quantity: StrictInt = Field(default=0, ge=0, description="Quantity missing or lost in transit")
+    batch_number: Optional[str] = Field(default=None, max_length=64, description="Optional explicit batch number")
+    batch_breakdown: Optional[List[StoreTransferBatchDiscrepancyInput]] = Field(
+        default=None,
+        description="Optional batch-level breakdown when receiving multi-batch transfers with discrepancy",
+    )
     remarks: Optional[str] = Field(default=None, max_length=255, description="Item-level discrepancy remarks")
 
     @field_validator("product_id", mode="before")
@@ -532,9 +559,26 @@ class StoreTransferSummaryResponse(BaseModel):
 # RESPONSE SCHEMAS
 # ============================================================
 
+class StoreTransferBatchAllocationResponse(BaseModel):
+    id: int
+    source_batch_id: int
+    destination_batch_id: Optional[int] = None
+    batch_number: str
+    expiry_date: Optional[Any] = None
+    unit_cost: Decimal
+    dispatched_quantity: Decimal
+    received_quantity: Decimal = Decimal("0.0000")
+    damaged_quantity: Decimal = Decimal("0.0000")
+    missing_quantity: Decimal = Decimal("0.0000")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class StoreTransferItemResponse(BaseModel):
     product_id: int = Field(..., description="Product ID")
     quantity: int = Field(..., description="Quantity transferred")
+    batch_number: Optional[str] = Field(default=None, description="Explicit requested batch number if set")
+    batch_allocations: List[StoreTransferBatchAllocationResponse] = Field(default_factory=list)
     product_name: Optional[str] = Field(default=None, description="Product Name")
     sku: Optional[str] = Field(default=None, description="Product SKU")
 

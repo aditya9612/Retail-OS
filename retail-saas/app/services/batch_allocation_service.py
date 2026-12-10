@@ -304,6 +304,7 @@ class BatchAllocationService:
         reference_id: Optional[int] = None,
         reference_type: Optional[str] = None,
         commit: bool = False,
+        created_by: Optional[int] = None,
     ) -> BatchAllocationResult:
         """Atomically allocate stock from product batches using row locks."""
         self._check_permission(permissions.BATCHES_WRITE)
@@ -322,6 +323,34 @@ class BatchAllocationService:
         # Atomic execution protected by savepoint
         try:
             with self.db.begin_nested():
+                # Strict global lock order: Product -> Canonical Inventory (batch_id IS NULL) -> ProductBatch -> Mirror Inventory
+                self.db.execute(
+                    select(Product)
+                    .where(
+                        Product.id == product_id,
+                        Product.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
+
+                agg_inv = self.db.execute(
+                    select(Inventory)
+                    .where(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == store_id,
+                        Inventory.product_id == product_id,
+                        Inventory.batch_id.is_(None),
+                    )
+                    .order_by(Inventory.id.asc())
+                    .with_for_update()
+                ).scalar_one_or_none()
+
+                if agg_inv is not None and agg_inv.quantity < requested_quantity:
+                    raise InsufficientStockException(
+                        f"Insufficient stock for product {product_id}. "
+                        f"Requested: {requested_quantity}, Available: {agg_inv.quantity}"
+                    )
+
                 stmt = self._get_eligible_batches_query(
                     tenant_id=tenant_id,
                     store_id=store_id,
@@ -373,7 +402,11 @@ class BatchAllocationService:
                         reference_id=reference_id,
                         reference_type=reference_type or "ALLOCATION",
                         notes=notes or f"Batch allocation for batch {batch.batch_number}",
-                        created_by=getattr(self.user, "id", None) if self.user else None,
+                        created_by=(
+                            created_by
+                            if created_by is not None
+                            else (getattr(self.user, "id", None) if self.user else None)
+                        ),
                     )
                     self.db.add(movement)
 
@@ -393,6 +426,9 @@ class BatchAllocationService:
                         f"Could not satisfy requested allocation quantity. Remaining needed: {remaining_needed}"
                     )
 
+                if agg_inv is not None:
+                    agg_inv.quantity -= requested_quantity
+
                 self.db.flush()
 
             if commit:
@@ -411,9 +447,23 @@ class BatchAllocationService:
         except AppException:
             raise
         except (OperationalError, DatabaseError) as e:
-            err_msg = str(e).lower()
-            if "locked" in err_msg or "deadlock" in err_msg or "lock" in err_msg:
-                raise ConcurrencyException("Resource is locked by another transaction. Please retry.") from e
+            seen: set[int] = set()
+            queue: list[Optional[BaseException]] = [e]
+            while queue:
+                curr = queue.pop(0)
+                if curr is None or id(curr) in seen:
+                    continue
+                seen.add(id(curr))
+                orig = getattr(curr, "orig", curr)
+                errno = getattr(orig, "errno", None)
+                if errno is None and getattr(orig, "args", None) and isinstance(orig.args[0], int):
+                    errno = orig.args[0]
+                if errno in (1205, 1213):
+                    raise ConcurrencyException("Resource is locked by another transaction. Please retry.") from e
+                err_msg = str(curr).lower()
+                if "deadlock" in err_msg or "lock wait timeout" in err_msg:
+                    raise ConcurrencyException("Resource is locked by another transaction. Please retry.") from e
+                queue.extend([getattr(curr, "__cause__", None), getattr(curr, "__context__", None)])
             raise AppException(f"Database error during allocation: {str(e)}") from e
         except Exception as e:
             raise AppException(f"Unexpected error during allocation: {str(e)}") from e
@@ -430,6 +480,7 @@ class BatchAllocationService:
         reference_type: Optional[str] = "RETURN",
         notes: Optional[str] = None,
         commit: bool = False,
+        created_by: Optional[int] = None,
     ) -> List[dict]:
         """
         Atomically restores eligible returned quantity back to original batch allocations.
@@ -488,7 +539,58 @@ class BatchAllocationService:
                 f"Requested return quantity ({quantity_to_restore}) exceeds available unreturned batch allocations ({total_avail_on_allocs})"
             )
 
-        # Reverse allocations in reverse order (LIFO reversal of FIFO allocations)
+        # Lock Product and canonical aggregate Inventory (batch_id IS NULL) BEFORE locking ProductBatch rows
+        from app.models.order_item import OrderItem
+
+        actor_id = created_by if created_by is not None else (getattr(self.user, "id", None) if self.user else None)
+        order_item_row = self.db.get(OrderItem, order_item_id)
+        if order_item_row is not None:
+            target_product_ids = [order_item_row.product_id]
+        else:
+            batch_id_set = sorted({a.batch_id for a in allocations})
+            target_product_ids = sorted(
+                pid
+                for pid in self.db.execute(
+                    select(ProductBatch.product_id)
+                    .where(ProductBatch.id.in_(batch_id_set))
+                    .distinct()
+                ).scalars().all()
+            )
+
+        agg_inv_by_product: dict[int, Inventory] = {}
+        for pid in target_product_ids:
+            self.db.execute(
+                select(Product)
+                .where(Product.id == pid, Product.tenant_id == tenant_id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            agg_row = self.db.execute(
+                select(Inventory)
+                .where(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.product_id == pid,
+                    Inventory.batch_id.is_(None),
+                )
+                .order_by(Inventory.id.asc())
+                .with_for_update()
+            ).scalar_one_or_none()
+            if agg_row is not None:
+                agg_inv_by_product[pid] = agg_row
+
+        # Pre-lock all involved ProductBatch rows in deterministic ascending batch.id order
+        distinct_batch_ids = sorted({a.batch_id for a in allocations})
+        locked_batches_by_id: dict[int, ProductBatch] = {}
+        for bid in distinct_batch_ids:
+            batch_row = self.db.execute(
+                select(ProductBatch)
+                .where(ProductBatch.id == bid)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if batch_row is not None:
+                locked_batches_by_id[bid] = batch_row
+
+        # Reverse allocations in reverse order (LIFO accounting reversal of FIFO allocations)
         allocations_to_process = sorted(allocations, key=lambda a: a.id, reverse=True)
 
         for alloc in allocations_to_process:
@@ -502,13 +604,7 @@ class BatchAllocationService:
 
             to_restore = min(avail_on_alloc, remaining_needed)
 
-            # Row-lock the ProductBatch
-            batch = self.db.execute(
-                select(ProductBatch)
-                .where(ProductBatch.id == alloc.batch_id)
-                .with_for_update()
-            ).scalar_one_or_none()
-
+            batch = locked_batches_by_id.get(alloc.batch_id)
             if not batch:
                 raise NotFoundException(f"Product batch {alloc.batch_id} not found")
 
@@ -539,19 +635,8 @@ class BatchAllocationService:
                     for_update=True,
                 )
 
-                # Update aggregate Inventory row for product & store
-                agg_inv = self.db.execute(
-                    select(Inventory)
-                    .where(
-                        Inventory.tenant_id == tenant_id,
-                        Inventory.store_id == store_id,
-                        Inventory.product_id == batch.product_id,
-                        Inventory.batch_id.is_(None),
-                    )
-                    .with_for_update()
-                ).scalar_one_or_none()
-
-                if agg_inv:
+                agg_inv = agg_inv_by_product.get(batch.product_id)
+                if agg_inv is not None:
                     agg_inv.quantity += to_restore
 
                 # Record StockMovement as RETURN
@@ -567,7 +652,7 @@ class BatchAllocationService:
                     reference_id=reference_id,
                     reference_type=reference_type or "RETURN",
                     notes=notes or f"Restocked batch {batch.batch_number} from return",
-                    created_by=getattr(self.user, "id", None) if self.user else None,
+                    created_by=actor_id,
                 )
                 self.db.add(movement)
             else:
@@ -587,7 +672,7 @@ class BatchAllocationService:
                     reference_id=reference_id,
                     reference_type=reference_type or "RETURN_DAMAGED",
                     notes=note_text,
-                    created_by=getattr(self.user, "id", None) if self.user else None,
+                    created_by=actor_id,
                 )
                 self.db.add(movement)
 

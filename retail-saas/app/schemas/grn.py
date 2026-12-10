@@ -387,6 +387,13 @@ class GRNItemCreate(BaseModel):
                 f"Received quantity ({self.received_quantity}) cannot be greater than ordered quantity ({self.ordered_quantity})"
             )
         rej_qty = self.rejected_quantity or 0
+        if rej_qty > self.received_quantity:
+            raise ValueError("Accepted quantity plus rejected quantity must equal received quantity.")
+        if self.accepted_quantity is not None and not (
+            self.accepted_quantity == 0 and rej_qty == 0 and self.received_quantity > 0
+        ):
+            if self.accepted_quantity > self.received_quantity or (self.accepted_quantity + rej_qty) != self.received_quantity:
+                raise ValueError("Accepted quantity plus rejected quantity must equal received quantity.")
         has_reason = bool(self.damage_reason and self.damage_reason.strip())
         if rej_qty == 0 and has_reason:
             raise ValueError("Damage reason cannot be provided when rejected quantity is 0")

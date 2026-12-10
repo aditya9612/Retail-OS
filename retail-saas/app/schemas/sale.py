@@ -1,5 +1,6 @@
 from enum import Enum
 from datetime import datetime
+from decimal import Decimal
 import math
 import re
 from typing import List, Optional
@@ -13,6 +14,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from app.schemas.inventory import _validate_optional_batch_number
 
 
 VALID_PAYMENT_METHODS = {
@@ -106,6 +108,23 @@ class SaleItemCreate(BaseModel):
         allow_inf_nan=False,
         description="Discount must be greater than or equal to 0",
     )
+
+    batch_id: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="Optional explicit batch ID for batch-tracked products",
+    )
+
+    batch_number: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional explicit batch number for batch-tracked products",
+    )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
 
     @field_validator("product_id", mode="before")
     @classmethod
@@ -404,6 +423,23 @@ class SaleItemUpdate(BaseModel):
         description="Discount must be greater than or equal to 0",
     )
 
+    batch_id: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="Optional explicit batch ID for batch-tracked products",
+    )
+
+    batch_number: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional explicit batch number for batch-tracked products",
+    )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
+
     @field_validator("product_id", mode="before")
     @classmethod
     def validate_product_id(cls, value):
@@ -660,6 +696,16 @@ class SaleUpdate(BaseModel):
 # SALE ITEM RESPONSE
 # ============================================================
 
+class SaleItemBatchAllocationResponse(BaseModel):
+    id: int
+    batch_id: int
+    quantity: Decimal
+    unit_cost: Decimal
+    returned_quantity: Decimal = Decimal("0.0000")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class SaleItemResponse(BaseModel):
     id: int
     product_id: int
@@ -670,6 +716,7 @@ class SaleItemResponse(BaseModel):
     total_price: float
     discount: float = 0.0
     tax: float = 0.0
+    batch_allocations: List[SaleItemBatchAllocationResponse] = Field(default_factory=list)
 
     model_config = ConfigDict(
         from_attributes=True

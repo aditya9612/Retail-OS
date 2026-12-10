@@ -22,6 +22,13 @@ from app.repositories.grn_repo import GRNRepository
 from app.schemas.grn import GRNCreate, GRNQualityCheckRequest, GRNUpdate
 from app.schemas.inventory import StockInRequest
 from app.services.inventory_service import InventoryService
+from app.services.receiving_validation import (
+    ReceivingValidationService,
+    get_effective_grn_item_accepted_qty,
+    to_decimal,
+    validate_and_resolve_receiving_item,
+    validate_qc_quantities,
+)
 from app.utils.constants import StockMovementType
 
 
@@ -198,41 +205,28 @@ class GRNService:
             if not store:
                 raise NotFoundException("Store not found")
 
-        # 3. Validate PO if specified
+        # 3. Validate PO if specified (locked cleanly to prevent concurrent over-reservation)
         po = None
+        validator = ReceivingValidationService(self.db)
+        breakdown_map = {}
         if data.purchase_order_id is not None:
-            po = (
-                self.db.query(PurchaseOrder)
-                .filter(
-                    PurchaseOrder.id == data.purchase_order_id,
-                    PurchaseOrder.tenant_id == tenant_id,
-                )
-                .first()
-            )
-            if not po:
-                raise NotFoundException(
-                    f"Purchase order with ID {data.purchase_order_id} not found"
-                )
+            po = validator.lock_purchase_order_and_items(tenant_id, data.purchase_order_id)
 
-            if po.status == "received":
+            po_status = (po.status or "").strip().lower()
+            if po_status == "cancelled":
+                raise ConflictException(
+                    f"Cannot create GRN for cancelled Purchase Order #{po.order_number}"
+                )
+            if po_status == "received":
                 raise ConflictException(
                     f"Purchase Order #{po.order_number} has already been fully received. Cannot create another GRN."
                 )
 
-            # Prevent multiple simultaneous pending GRNs against the same PO
-            pending_po_grn = (
-                self.db.query(GRN)
-                .filter(
-                    GRN.tenant_id == tenant_id,
-                    GRN.purchase_order_id == data.purchase_order_id,
-                    GRN.status == "pending",
-                )
-                .first()
+            breakdown_map = validator.get_po_quantities_map(
+                tenant_id,
+                po,
+                lock_grns=True,
             )
-            if pending_po_grn:
-                raise ConflictException(
-                    f"A pending GRN ({pending_po_grn.grn_number}) already exists for Purchase Order #{po.order_number}. Please receive or reject it before creating a new GRN."
-                )
 
             if data.items:
                 po_items_map = {item.product_id: item for item in po.items}
@@ -246,6 +240,36 @@ class GRNService:
                         raise AppException(
                             f"Ordered quantity ({item.ordered_quantity}) for product ID {item.product_id} cannot exceed Purchase Order quantity ({po_item.quantity})"
                         )
+                    rej_qty = to_decimal(item.rejected_quantity or 0)
+                    if item.accepted_quantity is not None and not (
+                        item.accepted_quantity == 0 and rej_qty == Decimal("0") and item.received_quantity > 0
+                    ):
+                        _, acc_qty, _ = validate_qc_quantities(
+                            item.received_quantity,
+                            item.accepted_quantity,
+                            rej_qty,
+                            item_label=f"Product #{item.product_id}",
+                        )
+                    else:
+                        if rej_qty > to_decimal(item.received_quantity):
+                            raise AppException(
+                                "Accepted quantity plus rejected quantity must equal received quantity.",
+                                status_code=422,
+                            )
+                        acc_qty = max(Decimal("0"), to_decimal(item.received_quantity) - rej_qty)
+
+                    if to_decimal(item.received_quantity) <= Decimal("0"):
+                        raise AppException(
+                            f"Product #{item.product_id}: Received quantity must be greater than zero.",
+                            status_code=422,
+                        )
+
+                    # Validate against remaining receivable balance (including pending reservations)
+                    req_to_reserve = acc_qty if acc_qty > Decimal("0") else to_decimal(item.received_quantity)
+                    validator.validate_requested_quantity(
+                        breakdown_map[item.product_id],
+                        req_to_reserve,
+                    )
         else:
             if data.items:
                 for item in data.items:
@@ -337,13 +361,9 @@ class GRNService:
         timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
         grn_number = f"GRN-{timestamp}-{unique_suffix}"
 
-        # 8. Status and received_at determination
-        if data.remarks and "verified and received" in data.remarks.lower():
-            status = "received"
-            received_at = datetime.utcnow()
-        else:
-            status = "pending"
-            received_at = None
+        # 8. Always initialize GRNs in pending state (never bypass QC/receive via remarks)
+        status = "pending"
+        received_at = None
 
         grn = GRN(
             tenant_id=tenant_id,
@@ -382,18 +402,23 @@ class GRNService:
                 else:
                     accepted_qty = max(0, item.received_quantity - rejected_qty)
 
-                # Resolve unit cost from request, PO, or product catalog
+                # Resolve unit cost from request or linked PO only (never fabricate from product catalog)
                 cost = None
-                if item.unit_cost is not None and Decimal(str(item.unit_cost)) > Decimal("0.00"):
-                    cost = item.unit_cost
-                elif po and po.items:
+                if item.unit_cost is not None:
+                    item_cost_dec = to_decimal(item.unit_cost)
+                    if Decimal("0") < item_cost_dec < Decimal("1.00"):
+                        raise AppException(
+                            f"Product #{item.product_id}: Valid unit_cost (>= 1.00) is required.",
+                            status_code=422,
+                        )
+                    if item_cost_dec >= Decimal("1.00"):
+                        cost = item_cost_dec
+                if cost is None and po and po.items:
                     po_match = next((pi for pi in po.items if pi.product_id == item.product_id), None)
-                    if po_match and po_match.unit_cost:
-                        cost = po_match.unit_cost
-                if (cost is None or Decimal(str(cost)) == Decimal("0.00")) and product and product.cost_price:
-                    cost = product.cost_price
+                    if po_match and po_match.unit_cost is not None and to_decimal(po_match.unit_cost) > Decimal("0"):
+                        cost = to_decimal(po_match.unit_cost)
                 if cost is None and item.unit_cost is not None:
-                    cost = item.unit_cost
+                    cost = to_decimal(item.unit_cost)
 
                 grn_item = GRNItem(
                     product_id=item.product_id,
@@ -411,27 +436,36 @@ class GRNService:
                 grn.items.append(grn_item)
 
         elif po and po.items:
-            # Auto-populate items from purchase order where unreceived balance remains
+            # Auto-populate items from purchase order where remaining receivable balance > 0
             for po_item in po.items:
-                already_received = po_item.received_quantity or 0
-                remaining = max(0, po_item.quantity - already_received)
-                if remaining > 0 or not already_received:
-                    qty = remaining if remaining > 0 else po_item.quantity
+                breakdown = breakdown_map.get(po_item.product_id)
+                remaining = breakdown.remaining_quantity if breakdown else Decimal("0")
+                if remaining > Decimal("0"):
+                    qty_int = int(remaining)
                     grn_item = GRNItem(
                         product_id=po_item.product_id,
                         ordered_quantity=po_item.quantity,
-                        received_quantity=qty,
-                        accepted_quantity=qty,
+                        received_quantity=qty_int,
+                        accepted_quantity=qty_int,
                         rejected_quantity=0,
                         remarks=f"Auto-generated from PO #{po.order_number}",
                     )
                     grn_item.unit_cost = po_item.unit_cost
                     grn.items.append(grn_item)
 
+            if not grn.items:
+                raise ConflictException(
+                    "Received quantity exceeds the remaining purchase order quantity. No receivable balance remains."
+                )
+
         if not grn.items:
             raise AppException("GRN must contain at least one item")
 
-        return self.repo.create(grn)
+        try:
+            return self.repo.create(grn)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def list(
         self,
@@ -628,118 +662,175 @@ class GRNService:
         user_id: Optional[int] = None,
         user=None,
     ) -> GRN:
-        grn = self.get(
+        # 0. Authorization & existence pre-check
+        self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
             user=user,
         )
 
-        if grn.status == "received":
-            raise ConflictException("GRN has already been received and inventory updated")
+        validator = ReceivingValidationService(self.db)
+        try:
+            # 1. Acquire deterministic row locks: PO -> POItems -> GRN -> GRNItems
+            grn, po = validator.lock_grn_and_linked_po(tenant_id, grn_id)
 
-        if grn.status == "rejected":
-            raise ConflictException("Cannot receive a rejected GRN")
+            if grn.status == "received":
+                raise ConflictException("GRN has already been received.")
 
-        # 1. Resolve destination store
-        target_store_id = self._resolve_target_store_id(tenant_id, grn)
+            if grn.status == "rejected":
+                raise ConflictException("Cannot receive a rejected GRN")
 
-        # 2. Get linked PO if available
-        po = None
-        if grn.purchase_order_id:
-            po = (
-                self.db.query(PurchaseOrder)
-                .filter(
-                    PurchaseOrder.id == grn.purchase_order_id,
-                    PurchaseOrder.tenant_id == tenant_id,
-                )
-                .first()
-            )
-
-        supplier_id = po.supplier_id if po else None
-        inventory_service = InventoryService(self.db)
-
-        # 3. Process stock-in for every accepted item
-        for item in grn.items:
-            qty_to_inward = item.accepted_quantity if item.accepted_quantity is not None else item.received_quantity
-            if qty_to_inward <= 0:
-                continue
-
-            product = (
-                self.db.query(Product)
-                .filter(
-                    Product.id == item.product_id,
-                    Product.tenant_id == tenant_id,
-                )
-                .first()
-            )
-            if not product:
-                continue
-
-            # Determine unit cost
-            po_item = None
-            if po and po.items:
-                po_item = next((pi for pi in po.items if pi.product_id == item.product_id), None)
-
-            cost = None
-            if getattr(item, "unit_cost", None) and item.unit_cost >= Decimal("1.00"):
-                cost = item.unit_cost
-            elif po_item and po_item.unit_cost and po_item.unit_cost >= Decimal("1.00"):
-                cost = po_item.unit_cost
-            elif product.cost_price and product.cost_price >= Decimal("1.00"):
-                cost = product.cost_price
-            else:
-                cost = Decimal("10.00")
-
-            # Determine batch number: prioritize user/supplier batch, fallback to formatted GRN batch
-            batch_number = item.batch_number or f"GRN-{grn.grn_number[-6:]}-{item.product_id}"
-
-            stock_in_kwargs = {
-                "store_id": target_store_id,
-                "product_id": item.product_id,
-                "quantity": qty_to_inward,
-                "supplier_id": supplier_id,
-                "unit_cost": cost,
-                "batch_number": batch_number,
-                "notes": f"GRN Inward: {grn.grn_number}" + (f" (PO: {po.order_number})" if po else ""),
+            # Atomically claim the pending GRN row (CAS guard even if dialect ignores FOR UPDATE)
+            claimed_at = datetime.utcnow()
+            claim_values = {
+                GRN.status: "received",
+                GRN.received_at: claimed_at,
             }
-            if item.expiry_date is not None:
-                stock_in_kwargs["expiry_date"] = item.expiry_date
+            if user_id:
+                claim_values[GRN.received_by_id] = user_id
 
-            stock_in_req = StockInRequest(**stock_in_kwargs)
-
-            # Atomically increment stock and record movement
-            inventory_service.stock_in(
-                tenant_id=tenant_id,
-                data=stock_in_req,
-                commit=False,
-                movement_type=StockMovementType.STOCK_IN.value,
-                reference_id=grn.id,
-                reference_type=grn.grn_number,
+            claimed = (
+                self.db.query(GRN)
+                .filter(
+                    GRN.id == grn_id,
+                    GRN.tenant_id == tenant_id,
+                    GRN.status == "pending",
+                )
+                .update(claim_values, synchronize_session=False)
             )
+            if claimed == 0:
+                raise ConflictException("GRN has already been received.")
 
-            # Update PO item received quantity
-            if po_item:
-                po_item.received_quantity = (po_item.received_quantity or 0) + qty_to_inward
+            grn.status = "received"
+            grn.received_at = claimed_at
+            if user_id:
+                grn.received_by_id = user_id
 
-        # 4. If linked to PO, sync PO status
-        if po and po.items:
-            total_ordered = sum(pi.quantity for pi in po.items)
-            total_received = sum(pi.received_quantity or 0 for pi in po.items)
-            if total_received >= total_ordered:
-                po.status = "received"
-            elif total_received > 0:
-                po.status = "partially_received"
-            self.db.add(po)
+            if po is not None:
+                po_status = (po.status or "").strip().lower()
+                if po_status == "cancelled":
+                    raise ConflictException(
+                        f"Cannot receive GRN for cancelled purchase order '{po.order_number}'"
+                    )
 
-        # 5. Finalize GRN state
-        grn.status = "received"
-        grn.received_at = datetime.utcnow()
-        if user_id:
-            grn.received_by_id = user_id
+            # 2. Revalidate cumulative remaining PO quantities and accepted/rejected invariants before any stock write
+            breakdown_map = {}
+            po_items_by_product = {}
+            if po is not None:
+                breakdown_map = validator.get_po_quantities_map(
+                    tenant_id,
+                    po,
+                    exclude_grn_id=grn.id,
+                    lock_grns=True,
+                )
+                po_items_by_product = {pi.product_id: pi for pi in (po.items or [])}
 
-        self.db.commit()
-        self.db.refresh(grn)
-        return grn
+            validated_inwards: list[tuple] = []
+            total_accepted_inward = Decimal("0")
+
+            for item in grn.items:
+                if item.accepted_quantity is not None and item.rejected_quantity is not None:
+                    validate_qc_quantities(
+                        item.received_quantity,
+                        item.accepted_quantity,
+                        item.rejected_quantity,
+                        item_label=f"GRN Item #{item.id}",
+                    )
+                qty_to_inward = get_effective_grn_item_accepted_qty(item)
+                if qty_to_inward <= Decimal("0"):
+                    continue
+
+                if po is not None:
+                    if item.product_id not in breakdown_map:
+                        raise NotFoundException(
+                            f"Product #{item.product_id} is not part of purchase order '{po.order_number}'"
+                        )
+                    validator.validate_requested_quantity(
+                        breakdown_map[item.product_id],
+                        qty_to_inward,
+                    )
+
+                product = (
+                    self.db.query(Product)
+                    .filter(
+                        Product.id == item.product_id,
+                        Product.tenant_id == tenant_id,
+                    )
+                    .first()
+                )
+                if not product:
+                    raise NotFoundException(f"Product #{item.product_id} not found")
+
+                po_item = po_items_by_product.get(item.product_id)
+                validated_item = validate_and_resolve_receiving_item(
+                    product=product,
+                    batch_number=item.batch_number,
+                    expiry_date=item.expiry_date,
+                    grn_item=item,
+                    po_item=po_item,
+                )
+
+                total_accepted_inward += qty_to_inward
+                validated_inwards.append((item, qty_to_inward, validated_item, po_item))
+
+            if total_accepted_inward <= Decimal("0"):
+                raise ConflictException(
+                    "Cannot receive GRN with zero accepted quantity; reject the GRN instead."
+                )
+
+            # 3. Resolve destination store
+            target_store_id = self._resolve_target_store_id(tenant_id, grn)
+            supplier_id = po.supplier_id if po else None
+            inventory_service = InventoryService(self.db)
+
+            # 4. Process stock-in for every validated accepted item
+            for item, qty_to_inward, validated_item, po_item in validated_inwards:
+                stock_in_kwargs = {
+                    "store_id": target_store_id,
+                    "product_id": item.product_id,
+                    "quantity": int(qty_to_inward),
+                    "supplier_id": supplier_id,
+                    "unit_cost": validated_item.unit_cost,
+                    "notes": f"GRN Inward: {grn.grn_number}" + (f" (PO: {po.order_number})" if po else ""),
+                }
+                if validated_item.batch_number is not None:
+                    stock_in_kwargs["batch_number"] = validated_item.batch_number
+                if validated_item.expiry_date is not None:
+                    stock_in_kwargs["expiry_date"] = validated_item.expiry_date
+
+                stock_in_req = StockInRequest(**stock_in_kwargs)
+
+                inventory_service.stock_in(
+                    tenant_id=tenant_id,
+                    data=stock_in_req,
+                    commit=False,
+                    movement_type=StockMovementType.STOCK_IN.value,
+                    reference_id=grn.id,
+                    reference_type=grn.grn_number,
+                    created_by=user_id or (getattr(user, "id", None) if user else None),
+                )
+
+                if po_item is not None:
+                    updated_po_rec = to_decimal(po_item.received_quantity) + qty_to_inward
+                    po_item.received_quantity = int(updated_po_rec)
+
+            # 5. If linked to PO, sync PO status strictly from accepted/received quantities
+            if po is not None and po.items:
+                po.status = ReceivingValidationService.compute_po_status(po)
+                self.db.add(po)
+
+            # 6. Finalize GRN state only after all items succeed
+            grn.status = "received"
+            grn.received_at = datetime.utcnow()
+            if user_id:
+                grn.received_by_id = user_id
+
+            self.db.commit()
+            self.db.refresh(grn)
+            return grn
+        except Exception:
+            self.db.rollback()
+            raise
 
     def reject(
         self,
@@ -749,28 +840,37 @@ class GRNService:
         user_id: Optional[int] = None,
         user=None,
     ) -> GRN:
-        grn = self.get(
+        self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
             user=user,
         )
 
-        if grn.status == "received":
-            raise ConflictException("Cannot reject a GRN that has already been received into inventory")
+        validator = ReceivingValidationService(self.db)
+        try:
+            grn, _po = validator.lock_grn_and_linked_po(tenant_id, grn_id)
 
-        grn.status = "rejected"
-        if reason:
-            grn.rejection_reason = reason
-        if user_id:
-            grn.received_by_id = user_id
+            if grn.status == "received":
+                raise ConflictException("Cannot reject a GRN that has already been received into inventory")
+            if grn.status == "rejected":
+                raise ConflictException("GRN has already been rejected")
 
-        for item in grn.items:
-            item.rejected_quantity = item.received_quantity
-            item.accepted_quantity = 0
+            grn.status = "rejected"
             if reason:
-                item.damage_reason = reason
+                grn.rejection_reason = reason
+            if user_id:
+                grn.received_by_id = user_id
 
-        return self.repo.update(grn)
+            for item in grn.items:
+                item.rejected_quantity = item.received_quantity
+                item.accepted_quantity = 0
+                if reason:
+                    item.damage_reason = reason
+
+            return self.repo.update(grn)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def quality_check(
         self,
@@ -779,58 +879,91 @@ class GRNService:
         data: GRNQualityCheckRequest,
         user=None,
     ) -> GRN:
-        grn = self.get(
+        self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
             user=user,
         )
 
-        if grn.status != "pending":
-            raise ConflictException("Quality inspection can only be performed on pending GRNs")
+        validator = ReceivingValidationService(self.db)
+        try:
+            grn, po = validator.lock_grn_and_linked_po(tenant_id, grn_id)
 
-        item_map = {item.id: item for item in grn.items}
-        product_map = {item.product_id: item for item in grn.items}
-        for qc_item in data.items:
-            target_id = getattr(qc_item, "grn_item_id", None) or getattr(qc_item, "item_id", None) or getattr(qc_item, "id", None)
-            if target_id in item_map:
-                item = item_map[target_id]
-            elif target_id in product_map:
-                item = product_map[target_id]
-            else:
-                raise NotFoundException(f"Item #{target_id} does not belong to this GRN")
+            if grn.status != "pending":
+                raise ConflictException("Quality inspection can only be performed on pending GRNs")
 
-            total_inspected = qc_item.accepted_quantity + qc_item.rejected_quantity
-            if item.received_quantity > 0 and total_inspected == 0:
-                raise BadRequestException(
-                    f"Item #{item.id}: Received quantity ({item.received_quantity}) cannot be left without acceptance or rejection"
-                )
-            if total_inspected != item.received_quantity:
-                raise BadRequestException(
-                    f"Item #{item.id}: Sum of accepted quantity ({qc_item.accepted_quantity}) and rejected quantity ({qc_item.rejected_quantity}) must equal received quantity ({item.received_quantity})"
+            breakdown_map = {}
+            if po is not None:
+                breakdown_map = validator.get_po_quantities_map(
+                    tenant_id,
+                    po,
+                    exclude_grn_id=grn.id,
+                    lock_grns=True,
                 )
 
-            item.accepted_quantity = qc_item.accepted_quantity
-            item.rejected_quantity = qc_item.rejected_quantity
-            if qc_item.damage_reason:
-                item.damage_reason = qc_item.damage_reason
-            if qc_item.batch_number:
-                item.batch_number = qc_item.batch_number
-            if qc_item.expiry_date:
-                receiving_date = (
-                    grn.received_at.date()
-                    if grn.received_at
-                    else (grn.invoice_date if grn.invoice_date else (grn.created_at.date() if grn.created_at else date.today()))
-                )
-                ref_date = max(receiving_date, date.today())
-                if qc_item.expiry_date <= ref_date:
-                    raise BadRequestException(
-                        f"Product expiry date ({qc_item.expiry_date}) cannot be equal to or earlier than receiving date ({ref_date})"
+            item_map = {item.id: item for item in grn.items}
+            product_map = {item.product_id: item for item in grn.items}
+            for qc_item in data.items:
+                target_id = getattr(qc_item, "grn_item_id", None) or getattr(qc_item, "item_id", None) or getattr(qc_item, "id", None)
+                if target_id in item_map:
+                    item = item_map[target_id]
+                elif target_id in product_map:
+                    item = product_map[target_id]
+                else:
+                    raise NotFoundException(f"Item #{target_id} does not belong to this GRN")
+
+                if item.received_quantity > 0 and (qc_item.accepted_quantity + qc_item.rejected_quantity) == 0:
+                    raise AppException(
+                        f"Item #{item.id}: Received quantity ({item.received_quantity}) cannot be left without acceptance or rejection",
+                        status_code=422,
                     )
-                item.expiry_date = qc_item.expiry_date
-            if qc_item.remarks:
-                item.remarks = qc_item.remarks
 
-        return self.repo.update(grn)
+                validate_qc_quantities(
+                    item.received_quantity,
+                    qc_item.accepted_quantity,
+                    qc_item.rejected_quantity,
+                    item_label=f"Item #{item.id}",
+                )
+
+                if qc_item.rejected_quantity > 0 and (not qc_item.damage_reason or not qc_item.damage_reason.strip()):
+                    raise AppException(
+                        f"Item #{item.id}: Damage reason is required when rejected quantity is greater than 0",
+                        status_code=422,
+                    )
+
+                if po is not None and qc_item.accepted_quantity > 0 and item.product_id in breakdown_map:
+                    validator.validate_requested_quantity(
+                        breakdown_map[item.product_id],
+                        qc_item.accepted_quantity,
+                    )
+
+                item.accepted_quantity = qc_item.accepted_quantity
+                item.rejected_quantity = qc_item.rejected_quantity
+                if qc_item.damage_reason:
+                    item.damage_reason = qc_item.damage_reason
+                elif qc_item.rejected_quantity == 0:
+                    item.damage_reason = None
+                if qc_item.batch_number:
+                    item.batch_number = qc_item.batch_number
+                if qc_item.expiry_date:
+                    receiving_date = (
+                        grn.received_at.date()
+                        if grn.received_at
+                        else (grn.invoice_date if grn.invoice_date else (grn.created_at.date() if grn.created_at else date.today()))
+                    )
+                    ref_date = max(receiving_date, date.today())
+                    if qc_item.expiry_date <= ref_date:
+                        raise BadRequestException(
+                            f"Product expiry date ({qc_item.expiry_date}) cannot be equal to or earlier than receiving date ({ref_date})"
+                        )
+                    item.expiry_date = qc_item.expiry_date
+                if qc_item.remarks:
+                    item.remarks = qc_item.remarks
+
+            return self.repo.update(grn)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def update(
         self,
@@ -840,108 +973,145 @@ class GRNService:
         user_id: Optional[int] = None,
         user=None,
     ) -> GRN:
-        grn = self.get(
+        self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
             user=user,
         )
 
-        if grn.status in ("received", "rejected"):
-            raise ConflictException(f"Cannot update a GRN that has already been {grn.status}")
+        validator = ReceivingValidationService(self.db)
+        try:
+            grn, po = validator.lock_grn_and_linked_po(tenant_id, grn_id)
 
-        if data.warehouse_id is not None:
-            warehouse = (
-                self.db.query(Warehouse)
-                .filter(Warehouse.id == data.warehouse_id, Warehouse.tenant_id == tenant_id)
-                .first()
-            )
-            if not warehouse:
-                raise NotFoundException(f"Warehouse #{data.warehouse_id} not found")
-            grn.warehouse_id = data.warehouse_id
+            if grn.status in ("received", "rejected"):
+                raise ConflictException(f"Cannot update a GRN that has already been {grn.status}")
 
-        if data.store_id is not None:
-            store = (
-                self.db.query(Store)
-                .filter(Store.id == data.store_id, Store.tenant_id == tenant_id)
-                .first()
-            )
-            if not store:
-                raise NotFoundException(f"Store #{data.store_id} not found")
-            grn.store_id = data.store_id
-
-        if data.invoice_number is not None:
-            existing_inv = (
-                self.db.query(GRN)
-                .filter(
-                    GRN.tenant_id == tenant_id,
-                    GRN.invoice_number == data.invoice_number,
-                    GRN.id != grn_id,
+            if data.warehouse_id is not None:
+                warehouse = (
+                    self.db.query(Warehouse)
+                    .filter(Warehouse.id == data.warehouse_id, Warehouse.tenant_id == tenant_id)
+                    .first()
                 )
-                .first()
-            )
-            if existing_inv:
-                raise ConflictException(f"Invoice number '{data.invoice_number}' is already used by another GRN ({existing_inv.grn_number})")
-            grn.invoice_number = data.invoice_number
+                if not warehouse:
+                    raise NotFoundException(f"Warehouse #{data.warehouse_id} not found")
+                grn.warehouse_id = data.warehouse_id
 
-        if data.invoice_date is not None:
-            grn.invoice_date = data.invoice_date
+            if data.store_id is not None:
+                store = (
+                    self.db.query(Store)
+                    .filter(Store.id == data.store_id, Store.tenant_id == tenant_id)
+                    .first()
+                )
+                if not store:
+                    raise NotFoundException(f"Store #{data.store_id} not found")
+                grn.store_id = data.store_id
 
-        if data.vehicle_number is not None:
-            grn.vehicle_number = data.vehicle_number
+            if data.invoice_number is not None:
+                existing_inv = (
+                    self.db.query(GRN)
+                    .filter(
+                        GRN.tenant_id == tenant_id,
+                        GRN.invoice_number == data.invoice_number,
+                        GRN.id != grn_id,
+                    )
+                    .first()
+                )
+                if existing_inv:
+                    raise ConflictException(f"Invoice number '{data.invoice_number}' is already used by another GRN ({existing_inv.grn_number})")
+                grn.invoice_number = data.invoice_number
 
-        if data.transporter_name is not None:
-            grn.transporter_name = data.transporter_name
+            if data.invoice_date is not None:
+                grn.invoice_date = data.invoice_date
 
-        if data.remarks is not None:
-            grn.remarks = data.remarks
+            if data.vehicle_number is not None:
+                grn.vehicle_number = data.vehicle_number
 
-        if data.items:
-            item_map = {item.id: item for item in grn.items}
-            for item_data in data.items:
-                if item_data.id not in item_map:
-                    raise NotFoundException(f"Item #{item_data.id} does not belong to this GRN")
+            if data.transporter_name is not None:
+                grn.transporter_name = data.transporter_name
 
-                item = item_map[item_data.id]
+            if data.remarks is not None:
+                grn.remarks = data.remarks
 
-                if item_data.received_quantity is not None:
-                    if item.ordered_quantity and item.ordered_quantity > 0 and item_data.received_quantity > item.ordered_quantity:
-                        raise BadRequestException(
-                            f"Item #{item.id}: Received quantity ({item_data.received_quantity}) cannot be greater than ordered quantity ({item.ordered_quantity})"
-                        )
-                    item.received_quantity = item_data.received_quantity
+            if data.items:
+                breakdown_map = {}
+                if po is not None:
+                    breakdown_map = validator.get_po_quantities_map(
+                        tenant_id,
+                        po,
+                        exclude_grn_id=grn.id,
+                        lock_grns=True,
+                    )
 
-                if item_data.rejected_quantity is not None:
-                    rec_qty = item.received_quantity
-                    if item_data.rejected_quantity > rec_qty:
-                        raise BadRequestException(
-                            f"Item #{item.id}: Rejected quantity ({item_data.rejected_quantity}) cannot exceed received quantity ({rec_qty})"
-                        )
-                    item.rejected_quantity = item_data.rejected_quantity
-                    if item_data.damage_reason is not None:
-                        item.damage_reason = item_data.damage_reason
-                    elif item_data.rejected_quantity == 0:
-                        item.damage_reason = None
+                item_map = {item.id: item for item in grn.items}
+                for item_data in data.items:
+                    if item_data.id not in item_map:
+                        raise NotFoundException(f"Item #{item_data.id} does not belong to this GRN")
 
-                if item_data.accepted_quantity is not None:
-                    item.accepted_quantity = item_data.accepted_quantity
-                elif item_data.rejected_quantity is not None or item_data.received_quantity is not None:
-                    rej = item.rejected_quantity or 0
-                    rec = item.received_quantity or 0
-                    item.accepted_quantity = max(0, rec - rej)
+                    item = item_map[item_data.id]
 
-                if item_data.unit_cost is not None:
-                    item.unit_cost = item_data.unit_cost
+                    if item_data.received_quantity is not None:
+                        if item.ordered_quantity and item.ordered_quantity > 0 and item_data.received_quantity > item.ordered_quantity:
+                            raise BadRequestException(
+                                f"Item #{item.id}: Received quantity ({item_data.received_quantity}) cannot be greater than ordered quantity ({item.ordered_quantity})"
+                            )
+                        item.received_quantity = item_data.received_quantity
 
-                if item_data.batch_number is not None:
-                    item.batch_number = item_data.batch_number
+                    if item_data.rejected_quantity is not None:
+                        rec_qty = item.received_quantity
+                        if item_data.rejected_quantity > rec_qty:
+                            raise AppException(
+                                f"Item #{item.id}: Accepted quantity plus rejected quantity must equal received quantity.",
+                                status_code=422,
+                            )
+                        item.rejected_quantity = item_data.rejected_quantity
+                        if item_data.damage_reason is not None:
+                            item.damage_reason = item_data.damage_reason
+                        elif item_data.rejected_quantity == 0:
+                            item.damage_reason = None
 
-                if item_data.expiry_date is not None:
-                    item.expiry_date = item_data.expiry_date
+                    if item_data.accepted_quantity is not None:
+                        item.accepted_quantity = item_data.accepted_quantity
+                    elif item_data.rejected_quantity is not None or item_data.received_quantity is not None:
+                        rej = item.rejected_quantity or 0
+                        rec = item.received_quantity or 0
+                        item.accepted_quantity = max(0, rec - rej)
 
-                if item_data.remarks is not None:
-                    item.remarks = item_data.remarks
+                    validate_qc_quantities(
+                        item.received_quantity,
+                        item.accepted_quantity if item.accepted_quantity is not None else max(0, item.received_quantity - (item.rejected_quantity or 0)),
+                        item.rejected_quantity or 0,
+                        item_label=f"Item #{item.id}",
+                    )
 
-        return self.repo.update(grn)
+                    if po is not None and item.product_id in breakdown_map:
+                        eff_acc = get_effective_grn_item_accepted_qty(item)
+                        if eff_acc > Decimal("0"):
+                            validator.validate_requested_quantity(
+                                breakdown_map[item.product_id],
+                                eff_acc,
+                            )
+
+                    if item_data.unit_cost is not None:
+                        if to_decimal(item_data.unit_cost) < Decimal("1.00"):
+                            raise AppException(
+                                f"Item #{item.id}: Valid unit_cost (>= 1.00) is required.",
+                                status_code=422,
+                            )
+                        item.unit_cost = item_data.unit_cost
+
+                    if item_data.batch_number is not None:
+                        item.batch_number = item_data.batch_number
+
+                    if item_data.expiry_date is not None:
+                        item.expiry_date = item_data.expiry_date
+
+                    if item_data.remarks is not None:
+                        item.remarks = item_data.remarks
+
+            return self.repo.update(grn)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def delete(
         self,
@@ -949,21 +1119,28 @@ class GRNService:
         grn_id: int,
         user=None,
     ) -> dict:
-        grn = self.get(
+        self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
             user=user,
         )
 
-        if grn.status == "received":
-            raise ConflictException("Cannot delete a GRN that has already been received into inventory")
+        validator = ReceivingValidationService(self.db)
+        try:
+            grn, _po = validator.lock_grn_and_linked_po(tenant_id, grn_id)
 
-        self.repo.delete(grn)
-        return {
-            "success": True,
-            "message": "GRN deleted successfully",
-            "id": grn_id,
-        }
+            if grn.status == "received":
+                raise ConflictException("Cannot delete a GRN that has already been received into inventory")
+
+            self.repo.delete(grn)
+            return {
+                "success": True,
+                "message": "GRN deleted successfully",
+                "id": grn_id,
+            }
+        except Exception:
+            self.db.rollback()
+            raise
 
     def history(
         self,
