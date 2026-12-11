@@ -180,10 +180,10 @@ class ProductBatchService:
         offset: int = 0,
         limit: int = 100,
     ) -> List[ProductBatch]:
-        self._check_permission(permissions.BATCHES_READ)
+        resolved_store_id = self._resolve_authorized_read_store(tenant_id, store_id)
         batches = self.repo.list(
             tenant_id=tenant_id,
-            store_id=store_id,
+            store_id=resolved_store_id,
             product_id=product_id,
             variant_id=variant_id,
             batch_number=batch_number,
@@ -297,6 +297,8 @@ class ProductBatchService:
         )
 
     def near_expiry(self, *, tenant_id: int, store_id: int, days: int = 30) -> List[ProductBatch]:
+        if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > 365:
+            raise ValueError("days must be an integer between 1 and 365")
         today = datetime.date.today()
         horizon = today + datetime.timedelta(days=days)
         return self._query_expiry_batches(

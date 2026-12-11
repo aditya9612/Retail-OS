@@ -8,7 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from sqlalchemy import extract, func
 
 from app.services.excel_export_service import ExcelExportService
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
@@ -33,6 +33,7 @@ from app.models.customer import (
     CustomerReferral,
     CustomerNote,
 )
+from app.models.inventory import Inventory
 from app.models.invoice import Invoice
 from app.models.store import Store
 from app.models.user import User
@@ -1074,18 +1075,69 @@ class OrderService:
 
         try:
             with self.db.begin_nested():
+                # 1. Lock Order row first, re-verify DRAFT state, and claim status transition atomically
+                order = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if not order:
+                    raise NotFoundException("Order not found")
+
+                if order.status != OrderStatus.DRAFT.value:
+                    raise AppException("Only draft orders can be confirmed")
+
+                claimed = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                        Order.status == OrderStatus.DRAFT.value,
+                    )
+                    .update({Order.status: OrderStatus.CONFIRMED.value}, synchronize_session=False)
+                )
+                if claimed == 0:
+                    raise ConflictException("Order confirmation conflict: order status was already modified")
+
+                order.status = OrderStatus.CONFIRMED.value
+
+                # 2. Pre-lock distinct Product rows -> canonical Inventory rows in deterministic order
+                sorted_product_ids = sorted({int(it.product_id) for it in order.items})
+                prod_map: dict[int, Product] = {}
+                if sorted_product_ids:
+                    locked_products = (
+                        self.db.query(Product)
+                        .filter(
+                            Product.tenant_id == tenant_id,
+                            Product.id.in_(sorted_product_ids),
+                        )
+                        .order_by(Product.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+                    prod_map = {p.id: p for p in locked_products}
+                    (
+                        self.db.query(Inventory)
+                        .filter(
+                            Inventory.tenant_id == tenant_id,
+                            Inventory.store_id == order.store_id,
+                            Inventory.product_id.in_(sorted_product_ids),
+                            Inventory.batch_id.is_(None),
+                        )
+                        .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+
                 for item in sorted(
                     order.items,
                     key=lambda it: (order.store_id, it.product_id, it.id or 0),
                 ):
-                    product = (
-                        self.db.query(Product)
-                        .filter(
-                            Product.id == item.product_id,
-                            Product.tenant_id == tenant_id,
-                        )
-                        .first()
-                    )
+                    product = prod_map.get(item.product_id)
                     if not product:
                         raise NotFoundException(f"Product {item.product_id} not found")
 
@@ -1143,8 +1195,6 @@ class OrderService:
                     self._recalculate_order(order)
                     coupon.used_count += 1
 
-                order.status = OrderStatus.CONFIRMED.value
-
                 if order.order_type == "ecommerce" or order.delivery_address:
                     existing_delivery = (
                         self.db.query(Delivery)
@@ -1194,6 +1244,11 @@ class OrderService:
             else:
                 self.db.flush()
             return order
+        except OperationalError as exc:
+            if commit:
+                self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
         except Exception:
             if commit:
                 self.db.rollback()
@@ -1207,104 +1262,185 @@ class OrderService:
         user: Optional[User] = None,
     ) -> Order:
 
-        order = self.get_order(
+        self.get_order(
             tenant_id,
             order_id,
             user=user,
         )
 
-        if order.status not in (
+        cancellable_statuses = [
             OrderStatus.DRAFT.value,
+            OrderStatus.PENDING.value,
             OrderStatus.CONFIRMED.value,
             OrderStatus.PROCESSING.value,
-        ):
-            raise AppException(
-                "Order cannot be cancelled in current status"
+        ]
+
+        try:
+            # 1. Lock Order row first, validate status, and prepare cancellation
+            order = (
+                self.db.query(Order)
+                .filter(
+                    Order.id == order_id,
+                    Order.tenant_id == tenant_id,
+                )
+                .with_for_update()
+                .first()
             )
+            if not order:
+                raise NotFoundException("Order not found")
 
-        previous_status = order.status
-        order.status = OrderStatus.CANCELLED.value
+            if order.status not in cancellable_statuses:
+                raise AppException(
+                    "Order cannot be cancelled in current status"
+                )
 
-        if restore_stock and previous_status in (
-            OrderStatus.CONFIRMED.value,
-            OrderStatus.PROCESSING.value,
-        ):
-            from app.schemas.inventory import StockInRequest
-
-            actor_id = getattr(user, "id", None) if user else None
-            alloc_svc = BatchAllocationService(self.db, user=user)
-
-            for item in sorted(
-                order.items,
-                key=lambda it: (order.store_id, it.product_id, it.id or 0),
+            previous_status = order.status
+            if (
+                previous_status == OrderStatus.PENDING.value
+                and (order.order_type or "").strip().lower() == "online"
+                and order.customer_id is not None
             ):
-                product = (
-                    self.db.query(Product)
-                    .filter(
-                        Product.id == item.product_id,
-                        Product.tenant_id == tenant_id,
-                    )
-                    .first()
-                )
-                if not product:
-                    continue
+                # Route online PENDING orders through StorefrontService.cancel_order() so inventory,
+                # batch allocations, wallet refund, and delivery cancellation stay atomic & consistent.
+                from app.schemas.storefront import StorefrontOrderCancelRequest
+                from app.services.storefront_service import StorefrontService
 
-                allocations = (
-                    self.db.query(OrderItemBatchAllocation)
-                    .filter(OrderItemBatchAllocation.order_item_id == item.id)
-                    .with_for_update()
-                    .all()
+                StorefrontService(self.db).cancel_order(
+                    tenant_id=tenant_id,
+                    customer_id=order.customer_id,
+                    order_id=order.id,
+                    payload=StorefrontOrderCancelRequest(reason="Cancelled by store staff"),
+                    user=user,
+                    user_id=getattr(user, "id", None) if user else None,
                 )
-                if allocations:
-                    unreturned = sum(
-                        (
-                            max(Decimal("0"), a.quantity - (getattr(a, "returned_quantity", None) or Decimal("0")))
-                            for a in allocations
-                        ),
-                        Decimal("0"),
+                self.db.expire_all()
+                return self.get_order(tenant_id, order_id, user=user)
+
+            claimed = (
+                self.db.query(Order)
+                .filter(
+                    Order.id == order_id,
+                    Order.tenant_id == tenant_id,
+                    Order.status.in_(cancellable_statuses),
+                )
+                .update({Order.status: OrderStatus.CANCELLED.value}, synchronize_session=False)
+            )
+            if claimed == 0:
+                self.db.rollback()
+                raise ConflictException("Order cancellation conflict: order status was already modified")
+
+            order.status = OrderStatus.CANCELLED.value
+
+            if restore_stock and previous_status in (
+                OrderStatus.CONFIRMED.value,
+                OrderStatus.PROCESSING.value,
+            ):
+                from app.schemas.inventory import StockInRequest
+
+                actor_id = getattr(user, "id", None) if user else None
+                alloc_svc = BatchAllocationService(self.db, user=user)
+
+                # 2. Pre-lock Product -> canonical Inventory BEFORE locking OrderItemBatchAllocation rows
+                sorted_product_ids = sorted({int(it.product_id) for it in order.items})
+                prod_map: dict[int, Product] = {}
+                if sorted_product_ids:
+                    locked_products = (
+                        self.db.query(Product)
+                        .filter(
+                            Product.tenant_id == tenant_id,
+                            Product.id.in_(sorted_product_ids),
+                        )
+                        .order_by(Product.id.asc())
+                        .with_for_update()
+                        .all()
                     )
-                    if unreturned > Decimal("0"):
-                        alloc_svc.restore_batch_allocation(
-                            tenant_id=tenant_id,
-                            store_id=order.store_id,
-                            order_item_id=item.id,
-                            quantity_to_restore=unreturned,
-                            condition="sellable",
+                    prod_map = {p.id: p for p in locked_products}
+                    if order.store_id is not None:
+                        (
+                            self.db.query(Inventory)
+                            .filter(
+                                Inventory.tenant_id == tenant_id,
+                                Inventory.store_id == order.store_id,
+                                Inventory.product_id.in_(sorted_product_ids),
+                                Inventory.batch_id.is_(None),
+                            )
+                            .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                            .with_for_update()
+                            .all()
+                        )
+
+                for item in sorted(
+                    order.items,
+                    key=lambda it: (order.store_id, it.product_id, it.id or 0),
+                ):
+                    product = prod_map.get(item.product_id)
+                    if not product:
+                        continue
+
+                    allocations = (
+                        self.db.query(OrderItemBatchAllocation)
+                        .filter(OrderItemBatchAllocation.order_item_id == item.id)
+                        .order_by(OrderItemBatchAllocation.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+                    if allocations:
+                        unreturned = sum(
+                            (
+                                max(Decimal("0"), a.quantity - (getattr(a, "returned_quantity", None) or Decimal("0")))
+                                for a in allocations
+                            ),
+                            Decimal("0"),
+                        )
+                        if unreturned > Decimal("0"):
+                            alloc_svc.restore_batch_allocation(
+                                tenant_id=tenant_id,
+                                store_id=order.store_id,
+                                order_item_id=item.id,
+                                quantity_to_restore=unreturned,
+                                condition="sellable",
+                                reference_id=order.id,
+                                reference_type="ORDER_CANCEL",
+                                notes=f"Order {order.order_number} cancelled (batch stock restored)",
+                                commit=False,
+                            )
+                    else:
+                        is_batch_tracked = bool(getattr(product, "track_batch", False))
+                        self.inventory_service.stock_in(
+                            tenant_id,
+                            StockInRequest(
+                                store_id=order.store_id,
+                                product_id=item.product_id,
+                                quantity=item.quantity,
+                                notes=(
+                                    f"Order {order.order_number} cancelled (stock restored)"
+                                    + (" [historical unbatched]" if is_batch_tracked else "")
+                                ),
+                            ),
+                            commit=False,
+                            movement_type=StockMovementType.RETURN.value,
                             reference_id=order.id,
                             reference_type="ORDER_CANCEL",
-                            notes=f"Order {order.order_number} cancelled (batch stock restored)",
-                            commit=False,
+                            created_by=actor_id,
+                            allow_historical_unbatched_return=is_batch_tracked,
                         )
-                else:
-                    is_batch_tracked = bool(getattr(product, "track_batch", False))
-                    self.inventory_service.stock_in(
-                        tenant_id,
-                        StockInRequest(
-                            store_id=order.store_id,
-                            product_id=item.product_id,
-                            quantity=item.quantity,
-                            notes=(
-                                f"Order {order.order_number} cancelled (stock restored)"
-                                + (" [historical unbatched]" if is_batch_tracked else "")
-                            ),
-                        ),
-                        commit=False,
-                        movement_type=StockMovementType.RETURN.value,
-                        reference_id=order.id,
-                        reference_type="ORDER_CANCEL",
-                        created_by=actor_id,
-                        allow_historical_unbatched_return=is_batch_tracked,
-                    )
 
-        tracking = OrderTracking(
-            order_id=order.id,
-            status=OrderStatus.CANCELLED.value,
-            remarks="Order cancelled" + (" (stock restored)" if restore_stock else ""),
-        )
+            tracking = OrderTracking(
+                order_id=order.id,
+                status=OrderStatus.CANCELLED.value,
+                remarks="Order cancelled" + (" (stock restored)" if restore_stock else ""),
+            )
 
-        self.db.add(tracking)
+            self.db.add(tracking)
 
-        return self.repo.update(order)
+            return self.repo.update(order)
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 
     def update_order_status(
         self,
@@ -1313,34 +1449,27 @@ class OrderService:
         status: str,
         remarks: str | None = None,
         user: Optional[User] = None,
+        commit: bool = True,
     ):
 
-        order = self.get_order(
+        self.get_order(
             tenant_id,
             order_id,
             user=user,
         )
 
-        current_status = order.status
-
         allowed_transitions = {
-            OrderStatus.DRAFT.value: {
-                OrderStatus.CONFIRMED.value,
-                OrderStatus.CANCELLED.value,
-            },
+            OrderStatus.DRAFT.value: set(),
             OrderStatus.PENDING.value: {
                 OrderStatus.CONFIRMED.value,
                 OrderStatus.PROCESSING.value,
-                OrderStatus.CANCELLED.value,
             },
             OrderStatus.CONFIRMED.value: {
                 OrderStatus.PROCESSING.value,
                 OrderStatus.SHIPPED.value,
-                OrderStatus.CANCELLED.value,
             },
             OrderStatus.PROCESSING.value: {
                 OrderStatus.SHIPPED.value,
-                OrderStatus.CANCELLED.value,
             },
             OrderStatus.SHIPPED.value: {
                 OrderStatus.DELIVERED.value,
@@ -1363,63 +1492,118 @@ class OrderService:
             OrderStatus.REFUNDED.value: set(),
         }
 
-        if status == current_status:
-            raise AppException(
-                f"Order is already {current_status}"
-            )
+        cancellable_via_cancel_endpoint = {
+            OrderStatus.DRAFT.value,
+            OrderStatus.PENDING.value,
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+        }
 
-        if status not in allowed_transitions.get(
-            current_status,
-            set(),
-        ):
-            raise AppException(
-                f"Cannot change order status "
-                f"from '{current_status}' to '{status}'"
-            )
-
-        if current_status == OrderStatus.DRAFT.value and status == OrderStatus.CONFIRMED.value:
-            if order.coupon_code and order.discount_amount == Decimal("0.00"):
-                coupon = self._validate_coupon(
-                    tenant_id=tenant_id,
-                    coupon_code=order.coupon_code,
-                    order_amount=order.subtotal,
+        try:
+            with self.db.begin_nested():
+                # 1. Lock Order row first (Order -> Customer lock discipline)
+                order = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
                 )
-                coupon_discount = self._calculate_coupon_discount(
-                    coupon,
-                    order.subtotal,
+                if not order:
+                    raise NotFoundException("Order not found")
+
+                current_status = order.status
+
+                if current_status == OrderStatus.DRAFT.value and status == OrderStatus.CONFIRMED.value:
+                    raise AppException(
+                        "Draft orders cannot be confirmed via /status; use POST /api/v1/orders/{order_id}/confirm",
+                        status_code=422,
+                    )
+
+                if status == OrderStatus.CANCELLED.value and current_status in cancellable_via_cancel_endpoint:
+                    raise AppException(
+                        f"Orders in '{current_status}' status cannot be cancelled via /status; use POST /api/v1/orders/{{order_id}}/cancel",
+                        status_code=422,
+                    )
+
+                if status == current_status:
+                    raise AppException(
+                        f"Order is already {current_status}"
+                    )
+
+                if status not in allowed_transitions.get(
+                    current_status,
+                    set(),
+                ):
+                    raise AppException(
+                        f"Cannot change order status "
+                        f"from '{current_status}' to '{status}'"
+                    )
+
+                # 2. Tenant-scoped atomic conditional transition
+                claimed = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                        Order.status == current_status,
+                    )
+                    .update({Order.status: status}, synchronize_session=False)
                 )
-                order.discount_amount = coupon_discount
-                self._recalculate_order(order)
-                coupon.used_count += 1
+                if claimed == 0:
+                    raise ConflictException(
+                        "Order status update conflict: order status was already modified"
+                    )
 
-        order.status = status
+                order.status = status
 
-        if status == OrderStatus.DELIVERED.value and order.customer_id is not None:
-            try:
-                from app.models.customer import Customer, LoyaltyPoint
-                customer = self.db.query(Customer).filter(Customer.id == order.customer_id, Customer.tenant_id == tenant_id).first()
-                if customer:
-                    pts = int(order.total_amount // Decimal("100"))
-                    if pts > 0:
-                        customer.loyalty_points = (customer.loyalty_points or 0) + pts
-                        loyalty_entry = LoyaltyPoint(
-                            customer_id=customer.id,
-                            points_earned=pts,
-                            points_redeemed=0,
+                if status == OrderStatus.DELIVERED.value and order.customer_id is not None:
+                    customer = (
+                        self.db.query(Customer)
+                        .filter(
+                            Customer.id == order.customer_id,
+                            Customer.tenant_id == tenant_id,
                         )
-                        self.db.add(loyalty_entry)
-            except Exception:
-                pass
+                        .with_for_update()
+                        .first()
+                    )
+                    if customer:
+                        pts = int(order.total_amount // Decimal("100"))
+                        if pts > 0:
+                            customer.loyalty_points = (customer.loyalty_points or 0) + pts
+                            loyalty_entry = LoyaltyPoint(
+                                customer_id=customer.id,
+                                points_earned=pts,
+                                points_redeemed=0,
+                                balance_points=customer.loyalty_points,
+                            )
+                            self.db.add(loyalty_entry)
 
-        tracking = OrderTracking(
-            order_id=order.id,
-            status=status,
-            remarks=remarks,
-        )
+                tracking = OrderTracking(
+                    order_id=order.id,
+                    status=status,
+                    remarks=remarks,
+                )
+                self.db.add(tracking)
+                self.db.flush()
 
-        self.db.add(tracking)
-
-        return self.repo.update(order)
+            if commit:
+                self.db.commit()
+                self.db.refresh(order)
+            else:
+                self.db.flush()
+            return order
+        except OperationalError as exc:
+            if commit:
+                self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            if commit:
+                self.db.rollback()
+            raise
 
     def get_order_tracking(
         self,

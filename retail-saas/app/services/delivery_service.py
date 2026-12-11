@@ -5,6 +5,8 @@ from decimal import Decimal
 from io import BytesIO, StringIO
 
 from openpyxl import load_workbook
+from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.services.excel_export_service import ExcelExportService
@@ -126,6 +128,7 @@ class DeliveryService:
         delivery_id: int,
         status: str,
         user=None,
+        commit: bool = True,
     ):
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -140,53 +143,151 @@ class DeliveryService:
         )
 
         target_status = status.strip().lower()
-        current_status = (
-            delivery.status.strip().lower() if delivery.status else "pending"
-        )
+        order_id = delivery.order_id
+        from app.models.customer import Customer, LoyaltyPoint
+        from app.services.inventory_service import InventoryService
 
-        if target_status == current_status:
-            raise ConflictException(f"Delivery is already {current_status}")
+        try:
+            with self.db.begin_nested():
+                # 1. Strict global lock order: Order -> Delivery -> Customer
+                order = None
+                if order_id is not None:
+                    order = (
+                        self.db.query(Order)
+                        .filter(
+                            Order.id == order_id,
+                            Order.tenant_id == tenant_id,
+                        )
+                        .with_for_update()
+                        .first()
+                    )
+                    if order is not None and (order.status or "").strip().lower() in ("cancelled", "canceled"):
+                        raise ConflictException(
+                            f"Cannot update delivery status for cancelled order #{order.order_number}"
+                        )
 
-        allowed_next = DELIVERY_STATUS_TRANSITIONS.get(current_status, set())
-        if target_status not in allowed_next:
-            raise ConflictException(
-                f"Cannot change delivery status from '{current_status}' to '{target_status}'"
-            )
+                locked_delivery = (
+                    self.db.query(Delivery)
+                    .filter(
+                        Delivery.id == delivery_id,
+                        Delivery.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if not locked_delivery:
+                    raise NotFoundException("Delivery not found")
 
-        delivery.status = target_status
+                current_status = (
+                    locked_delivery.status.strip().lower() if locked_delivery.status else "pending"
+                )
 
-        if target_status == "delivered":
-            if not delivery.delivered_at:
-                delivery.delivered_at = datetime.utcnow()
-            if delivery.is_cod and not delivery.cod_collected:
-                delivery.cod_collected = True
-                delivery.cod_collected_at = datetime.utcnow()
+                if target_status == current_status:
+                    raise ConflictException(f"Delivery is already {current_status}")
 
-        if delivery.order:
-            delivery.order.delivery_status = target_status
-            current_order_status = (delivery.order.status or "").strip().lower()
-            if target_status == "delivered" and current_order_status in {
-                OrderStatus.CONFIRMED.value,
-                OrderStatus.PROCESSING.value,
-                OrderStatus.SHIPPED.value,
-            }:
-                delivery.order.status = OrderStatus.DELIVERED.value
-            elif target_status == "out_for_delivery" and current_order_status in {
-                OrderStatus.CONFIRMED.value,
-                OrderStatus.PROCESSING.value,
-            }:
-                delivery.order.status = OrderStatus.SHIPPED.value
-            elif target_status == "assigned" and current_order_status == OrderStatus.CONFIRMED.value:
-                delivery.order.status = OrderStatus.PROCESSING.value
+                allowed_next = DELIVERY_STATUS_TRANSITIONS.get(current_status, set())
+                if target_status not in allowed_next:
+                    raise ConflictException(
+                        f"Cannot change delivery status from '{current_status}' to '{target_status}'"
+                    )
 
-        tracking = OrderTracking(
-            order_id=delivery.order_id,
-            status=target_status,
-            remarks=f"Order {target_status.replace('_', ' ')}",
-        )
-        self.db.add(tracking)
+                claimed = (
+                    self.db.query(Delivery)
+                    .filter(
+                        Delivery.id == delivery_id,
+                        Delivery.tenant_id == tenant_id,
+                        func.lower(func.coalesce(Delivery.status, "pending")) == current_status,
+                    )
+                    .update({Delivery.status: target_status}, synchronize_session=False)
+                )
+                if claimed == 0:
+                    raise ConflictException(
+                        "Delivery status update conflict: delivery status was already modified"
+                    )
 
-        return self.repo.update(delivery)
+                locked_delivery.status = target_status
+
+                if target_status == "delivered":
+                    if not locked_delivery.delivered_at:
+                        locked_delivery.delivered_at = datetime.utcnow()
+                    if locked_delivery.is_cod and not locked_delivery.cod_collected:
+                        locked_delivery.cod_collected = True
+                        locked_delivery.cod_collected_at = datetime.utcnow()
+
+                if order is not None:
+                    previous_order_status = (order.status or "").strip().lower()
+                    if previous_order_status in ("cancelled", "canceled"):
+                        raise ConflictException(
+                            f"Cannot update delivery status for cancelled order #{order.order_number}"
+                        )
+
+                    order.delivery_status = target_status
+                    if target_status == "delivered" and previous_order_status in {
+                        OrderStatus.CONFIRMED.value,
+                        OrderStatus.PROCESSING.value,
+                        OrderStatus.SHIPPED.value,
+                    }:
+                        order.status = OrderStatus.DELIVERED.value
+                    elif target_status == "out_for_delivery" and previous_order_status in {
+                        OrderStatus.CONFIRMED.value,
+                        OrderStatus.PROCESSING.value,
+                    }:
+                        order.status = OrderStatus.SHIPPED.value
+                    elif target_status == "assigned" and previous_order_status == OrderStatus.CONFIRMED.value:
+                        order.status = OrderStatus.PROCESSING.value
+
+                    # Award loyalty points consistently if transitioning order into DELIVERED
+                    if (
+                        target_status == "delivered"
+                        and order.status == OrderStatus.DELIVERED.value
+                        and previous_order_status != OrderStatus.DELIVERED.value
+                        and order.customer_id is not None
+                    ):
+                        customer = (
+                            self.db.query(Customer)
+                            .filter(
+                                Customer.id == order.customer_id,
+                                Customer.tenant_id == tenant_id,
+                            )
+                            .with_for_update()
+                            .first()
+                        )
+                        if customer:
+                            pts = int(Decimal(str(order.total_amount or 0)) // Decimal("100"))
+                            if pts > 0:
+                                customer.loyalty_points = (customer.loyalty_points or 0) + pts
+                                self.db.add(
+                                    LoyaltyPoint(
+                                        customer_id=customer.id,
+                                        points_earned=pts,
+                                        points_redeemed=0,
+                                        balance_points=customer.loyalty_points,
+                                    )
+                                )
+
+                tracking = OrderTracking(
+                    order_id=locked_delivery.order_id,
+                    status=target_status,
+                    remarks=f"Order {target_status.replace('_', ' ')}",
+                )
+                self.db.add(tracking)
+                self.repo.update(locked_delivery, commit=False)
+
+            if commit:
+                self.db.commit()
+                self.db.refresh(locked_delivery)
+            else:
+                self.db.flush()
+            return locked_delivery
+        except OperationalError as exc:
+            if commit:
+                self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            if commit:
+                self.db.rollback()
+            raise
 
     def create_delivery(
         self,

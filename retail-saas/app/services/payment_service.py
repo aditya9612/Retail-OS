@@ -10,10 +10,11 @@ import qrcode
 
 from fastapi import HTTPException, status
 from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.exceptions import ConflictException
 from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.order import Order
 from app.models.store import Store
@@ -538,36 +539,127 @@ class PaymentService:
                 detail="Transaction ID already belongs to another payment",
             )
 
-        result = verify_payment(
-            self.db,
-            self.tenant_id,
-            payment_id,
-            data,
-        )
+        order_id = payment.order_id
+        from app.services.inventory_service import InventoryService
 
-        if result is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Payment not found",
-            )
-
-        if result.status == "completed":
-            result.paid_at = result.paid_at or datetime.utcnow()
-            if result.order_id:
-                order = (
-                    self.db.query(Order)
-                    .filter(
-                        Order.id == result.order_id,
-                        Order.tenant_id == self.tenant_id,
+        try:
+            with self.db.begin_nested():
+                # Strict global lock order: Order -> Payment
+                order = None
+                if order_id is not None:
+                    order = (
+                        self.db.query(Order)
+                        .filter(
+                            Order.id == order_id,
+                            Order.tenant_id == self.tenant_id,
+                        )
+                        .with_for_update()
+                        .first()
                     )
+
+                locked_payment = (
+                    self.db.query(Payment)
+                    .filter(
+                        Payment.id == payment_id,
+                        Payment.tenant_id == self.tenant_id,
+                    )
+                    .with_for_update()
                     .first()
                 )
-                if order and order.status in ("pending", "pending_payment"):
-                    order.status = "confirmed"
+                if locked_payment is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Payment not found",
+                    )
+
+                cur_pay_status = (locked_payment.status or "pending").strip().lower()
+                if cur_pay_status in ("completed", "cancelled", "canceled", "refunded"):
+                    raise ConflictException(
+                        f"Payment is already '{cur_pay_status}' and cannot be re-verified"
+                    )
+
+                if order is not None and (order.status or "").strip().lower() in ("cancelled", "canceled"):
+                    raise ConflictException(
+                        f"Cannot verify payment for cancelled order #{order.order_number}"
+                    )
+
+                claimed_payment = (
+                    self.db.query(Payment)
+                    .filter(
+                        Payment.id == payment_id,
+                        Payment.tenant_id == self.tenant_id,
+                        func.lower(func.coalesce(Payment.status, "pending")).notin_(
+                            ["completed", "cancelled", "canceled", "refunded"]
+                        ),
+                    )
+                    .update({Payment.status: "verifying"}, synchronize_session=False)
+                )
+                if claimed_payment == 0:
+                    raise ConflictException(
+                        "Payment verification conflict: payment status was already modified"
+                    )
+
+                result = verify_payment(
+                    self.db,
+                    self.tenant_id,
+                    payment_id,
+                    data,
+                    commit=False,
+                )
+                if result is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Payment not found",
+                    )
+
+                result_status = (
+                    result.status.value if hasattr(result.status, "value") else str(result.status)
+                ).strip().lower()
+                if result_status == "completed":
+                    result.paid_at = result.paid_at or datetime.utcnow()
+                    if order is not None:
+                        cur_order_status = (order.status or "").strip().lower()
+                        if cur_order_status in ("cancelled", "canceled"):
+                            raise ConflictException(
+                                f"Cannot confirm cancelled order #{order.order_number}"
+                            )
+                        if cur_order_status in ("pending", "pending_payment"):
+                            claimed_order = (
+                                self.db.query(Order)
+                                .filter(
+                                    Order.id == order.id,
+                                    Order.tenant_id == self.tenant_id,
+                                    func.lower(func.coalesce(Order.status, "")).in_(
+                                        ["pending", "pending_payment"]
+                                    ),
+                                )
+                                .update(
+                                    {
+                                        Order.status: "confirmed",
+                                        Order.payment_status: "paid",
+                                    },
+                                    synchronize_session=False,
+                                )
+                            )
+                            if claimed_order == 0:
+                                raise ConflictException(
+                                    f"Order #{order.order_number} status changed concurrently during payment verification"
+                                )
+                            order.status = "confirmed"
+                            order.payment_status = "paid"
+
+                self.db.flush()
+
             self.db.commit()
             self.db.refresh(result)
-
-        return result
+            return result
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 
     def create_payment_split(
         self,

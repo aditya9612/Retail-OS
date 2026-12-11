@@ -35,6 +35,7 @@ def verify_payment(
     tenant_id: int,
     payment_id: int,
     verify_data,
+    commit: bool = True,
 ):
     payment = (
         db.query(Payment)
@@ -52,8 +53,11 @@ def verify_payment(
     payment.status = verify_data.status
     payment.gateway_response = verify_data.gateway_response
 
-    db.commit()
-    db.refresh(payment)
+    if commit:
+        db.commit()
+        db.refresh(payment)
+    else:
+        db.flush()
 
     return payment
 

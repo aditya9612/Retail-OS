@@ -657,11 +657,17 @@ class InventoryService:
         reference_type: Optional[str] = None,
         created_by: Optional[int] = None,
         allow_historical_unbatched_return: bool = False,
+        quantity_override: Optional[Decimal] = None,
     ) -> StockMovement:
         product = self._get_product(tenant_id, data.product_id)
         self._get_store(tenant_id, data.store_id)
 
-        if data.quantity <= 0:
+        qty_dec = (
+            Decimal(str(quantity_override))
+            if quantity_override is not None
+            else Decimal(str(data.quantity))
+        )
+        if qty_dec <= Decimal("0"):
             raise AppException("quantity must be greater than 0")
 
         if data.unit_cost is not None and data.unit_cost < Decimal("1.00"):
@@ -732,7 +738,7 @@ class InventoryService:
                     effective_batch_number=cleaned_batch_number,
                     expiry_date=effective_expiry_date,
                     unit_cost=data.unit_cost,
-                    qty_dec=Decimal(str(data.quantity)),
+                    qty_dec=qty_dec,
                 )
             except OperationalError as exc:
                 self._raise_if_mysql_lock_conflict(exc)
@@ -756,8 +762,8 @@ class InventoryService:
                 existing_mirror.quantity = batch.remaining_quantity
                 self.db.flush()
 
-        previous_stock = inventory.quantity
-        inventory.quantity += data.quantity
+        previous_stock = Decimal(str(inventory.quantity or 0))
+        inventory.quantity = previous_stock + qty_dec
         new_stock = inventory.quantity
 
         if data.unit_cost is not None and data.unit_cost > Decimal("0.00"):
@@ -778,7 +784,7 @@ class InventoryService:
             product_id=data.product_id,
             batch_id=batch.id if batch else None,
             movement_type=movement_type or StockMovementType.STOCK_IN.value,
-            quantity=data.quantity,
+            quantity=qty_dec,
             previous_stock=previous_stock,
             new_stock=new_stock,
             reference_id=ref_id,

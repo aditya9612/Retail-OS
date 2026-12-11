@@ -138,10 +138,14 @@ class DeliveryRepository:
     def update(
         self,
         delivery: Delivery,
+        commit: bool = True,
     ) -> Delivery:
 
-        self.db.commit()
-        self.db.refresh(delivery)
+        if commit:
+            self.db.commit()
+            self.db.refresh(delivery)
+        else:
+            self.db.flush()
         return delivery
 
     def get_latest_tracking(

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -706,6 +706,7 @@ class StorefrontService:
                 .with_for_update()
                 .all()
             )
+            today = date.today()
             prod_map = {p.id: p for p in product_rows}
             for pid in sorted_product_ids:
                 prod = prod_map.get(pid)
@@ -713,6 +714,15 @@ class StorefrontService:
                     raise NotFoundException(
                         f"Product '{item_name_by_product.get(pid, pid)}' is no longer available"
                     )
+                if (
+                    bool(getattr(prod, "track_expiry", False))
+                    and not bool(getattr(prod, "track_batch", False))
+                ):
+                    prod_exp = inv_service._coerce_date(getattr(prod, "expiry_date", None))
+                    if prod_exp is not None and prod_exp < today:
+                        raise AppException(
+                            f"Product '{item_name_by_product.get(pid, pid)}' has expired"
+                        )
 
             # 2. Lock canonical Inventory rows (batch_id IS NULL) sorted consistently by (store_id, product_id, id)
             canonical_invs = (
@@ -732,7 +742,7 @@ class StorefrontService:
                 inv_map.setdefault(inv_row.product_id, inv_row)
 
             # 3. Lock eligible ProductBatch rows (for track_batch=True) in established service order
-            #    and revalidate all stock availability while holding locks before creating the Order.
+            #    and revalidate all stock availability & expiry while holding locks before creating the Order.
             tracked_product_ids = set()
             for pid in sorted_product_ids:
                 inv = inv_map.get(pid)
@@ -740,72 +750,52 @@ class StorefrontService:
                 req_qty = requested_qty_by_product[pid]
                 item_name = item_name_by_product.get(pid, str(pid))
                 is_batch = bool(prod is not None and getattr(prod, "track_batch", False))
+                is_expiry = bool(prod is not None and getattr(prod, "track_expiry", False))
 
-                if inv is not None:
+                if is_batch:
+                    if inv is not None and Decimal(str(inv.quantity)) < req_qty:
+                        raise InsufficientStockException(
+                            f"Product '{item_name}' has insufficient stock in {store.name} "
+                            f"(Available: {inv.quantity}, Requested: {req_qty:g})"
+                        )
+                    strategy = alloc_service._determine_strategy(prod, "AUTO")
+                    batch_stmt = alloc_service._get_eligible_batches_query(
+                        tenant_id=tenant_id,
+                        store_id=store.id,
+                        product_id=pid,
+                        variant_id=None,
+                        strategy=strategy,
+                        for_update=True,
+                    )
+                    eligible_batches = self.db.execute(batch_stmt).scalars().all()
+                    total_batch_avail = sum(
+                        (Decimal(str(b.remaining_quantity)) for b in eligible_batches),
+                        Decimal("0"),
+                    )
+                    if total_batch_avail < req_qty:
+                        raise InsufficientStockException(
+                            f"Product '{item_name}' has insufficient available batch stock in {store.name} "
+                            f"(Available: {total_batch_avail}, Requested: {req_qty:g})"
+                        )
                     tracked_product_ids.add(pid)
-                    if Decimal(str(inv.quantity)) < req_qty:
-                        if is_batch:
-                            raise InsufficientStockException(
-                                f"Product '{item_name}' has insufficient stock in {store.name} "
-                                f"(Available: {inv.quantity}, Requested: {req_qty:g})"
+                else:
+                    if inv is None:
+                        raise InsufficientStockException(
+                            f"Product '{item_name}' is out of stock in {store.name} "
+                            f"(Available: 0, Requested: {req_qty:g})"
+                        )
+                    if is_expiry:
+                        inv_exp = inv_service._coerce_date(getattr(inv, "expiry_date", None))
+                        if inv_exp is not None and inv_exp < today:
+                            raise AppException(
+                                f"Product '{item_name}' stock in {store.name} has expired"
                             )
+                    if Decimal(str(inv.quantity)) < req_qty:
                         raise AppException(
                             f"Product '{item_name}' has insufficient stock in {store.name} "
                             f"(Available: {inv.quantity}, Requested: {req_qty:g})"
                         )
-                    if is_batch:
-                        strategy = alloc_service._determine_strategy(prod, "AUTO")
-                        batch_stmt = alloc_service._get_eligible_batches_query(
-                            tenant_id=tenant_id,
-                            store_id=store.id,
-                            product_id=pid,
-                            variant_id=None,
-                            strategy=strategy,
-                            for_update=True,
-                        )
-                        eligible_batches = self.db.execute(batch_stmt).scalars().all()
-                        total_batch_avail = sum(
-                            (Decimal(str(b.remaining_quantity)) for b in eligible_batches),
-                            Decimal("0"),
-                        )
-                        if total_batch_avail < req_qty:
-                            raise InsufficientStockException(
-                                f"Product '{item_name}' has insufficient available batch stock in {store.name} "
-                                f"(Available: {total_batch_avail}, Requested: {req_qty:g})"
-                            )
-                elif is_batch:
-                    any_batch_exists = (
-                        self.db.query(ProductBatch.id)
-                        .filter(
-                            ProductBatch.tenant_id == tenant_id,
-                            ProductBatch.store_id == store.id,
-                            ProductBatch.product_id == pid,
-                            ProductBatch.is_active.is_(True),
-                            ProductBatch.remaining_quantity > 0,
-                        )
-                        .first()
-                    )
-                    if any_batch_exists is not None:
-                        tracked_product_ids.add(pid)
-                        strategy = alloc_service._determine_strategy(prod, "AUTO")
-                        batch_stmt = alloc_service._get_eligible_batches_query(
-                            tenant_id=tenant_id,
-                            store_id=store.id,
-                            product_id=pid,
-                            variant_id=None,
-                            strategy=strategy,
-                            for_update=True,
-                        )
-                        eligible_batches = self.db.execute(batch_stmt).scalars().all()
-                        total_batch_avail = sum(
-                            (Decimal(str(b.remaining_quantity)) for b in eligible_batches),
-                            Decimal("0"),
-                        )
-                        if total_batch_avail < req_qty:
-                            raise InsufficientStockException(
-                                f"Product '{item_name}' has insufficient available batch stock in {store.name} "
-                                f"(Available: {total_batch_avail}, Requested: {req_qty:g})"
-                            )
+                    tracked_product_ids.add(pid)
 
             # Resolve per-product intra-state GST taxes using locked Product records
             line_tax_map = {}
@@ -1423,9 +1413,19 @@ class StorefrontService:
             )
             self.db.add(tracking)
 
-            # 6. Cancel delivery record if present
-            if hasattr(order, "delivery") and order.delivery:
-                order.delivery.status = "cancelled"
+            # 6. Lock & cancel delivery record if present (Order -> Delivery lock order)
+            from app.models.delivery import Delivery
+            locked_delivery = (
+                self.db.query(Delivery)
+                .filter(
+                    Delivery.order_id == order.id,
+                    Delivery.tenant_id == tenant_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if locked_delivery:
+                locked_delivery.status = "cancelled"
 
             self.db.commit()
             self.db.refresh(order)
