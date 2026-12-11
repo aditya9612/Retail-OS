@@ -140,7 +140,12 @@ class ProductRepository:
             today = date.today()
             query_obj = query_obj.filter(
                 Product.is_active.is_(True),
-                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
+                or_(
+                    Product.track_expiry.is_(False),
+                    Product.track_batch.is_(True),
+                    Product.expiry_date.is_(None),
+                    Product.expiry_date >= today,
+                ),
             )
 
         return (
@@ -207,10 +212,17 @@ class ProductRepository:
     ) -> dict[str, int]:
         """Return product status and stock status counts (store-scoped when store_id is set)."""
         today = date.today()
-        not_expired_expr = or_(Product.expiry_date.is_(None), Product.expiry_date >= today)
+        not_expired_expr = or_(
+            Product.track_expiry.is_(False),
+            Product.track_batch.is_(True),
+            Product.expiry_date.is_(None),
+            Product.expiry_date >= today,
+        )
         active_non_expired_expr = Product.is_active.is_(True) & not_expired_expr
         expired_active_expr = (
             Product.is_active.is_(True)
+            & Product.track_expiry.is_(True)
+            & Product.track_batch.is_(False)
             & Product.expiry_date.isnot(None)
             & (Product.expiry_date < today)
         )
@@ -306,7 +318,12 @@ class ProductRepository:
             today = date.today()
             query = query.filter(
                 Product.is_active.is_(True),
-                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
+                or_(
+                    Product.track_expiry.is_(False),
+                    Product.track_batch.is_(True),
+                    Product.expiry_date.is_(None),
+                    Product.expiry_date >= today,
+                ),
             )
 
         if search and search.strip():
@@ -515,6 +532,7 @@ class ProductRepository:
             .filter(
                 Product.tenant_id == tenant_id,
                 Product.is_active.is_(True),
+                Product.track_expiry.is_(True),
                 Product.expiry_date.isnot(None),
                 Product.expiry_date >= today,
                 Product.expiry_date <= cutoff_date,
@@ -532,6 +550,9 @@ class ProductRepository:
             )
             .join(ProductBatch, Product.id == ProductBatch.product_id)
             .filter(
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                Product.track_batch.is_(True),
                 ProductBatch.tenant_id == tenant_id,
                 ProductBatch.store_id == store_id,
                 ProductBatch.is_active.is_(True),
@@ -646,6 +667,7 @@ class ProductRepository:
         cutoff_date = today + timedelta(days=30)
         expiring_soon_count = base_query.filter(
             Product.is_active.is_(True),
+            Product.track_expiry.is_(True),
             Product.expiry_date.isnot(None),
             Product.expiry_date >= today,
             Product.expiry_date <= cutoff_date,

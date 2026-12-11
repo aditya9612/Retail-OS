@@ -120,7 +120,8 @@ def validate_and_resolve_receiving_item(
         resolved_batch = None
 
     ref_date = max(receiving_date, date.today()) if receiving_date else date.today()
-    if getattr(product, "track_expiry", False):
+    is_expiry_tracked = bool(getattr(product, "track_expiry", False))
+    if is_expiry_tracked:
         if expiry_date is None:
             raise AppException(
                 f"Expiry date is required when receiving expiry-tracked product '{product.name}'.",
@@ -131,15 +132,18 @@ def validate_and_resolve_receiving_item(
                 f"Product expiry date ({expiry_date}) must be after receiving date ({ref_date}) for '{product.name}'.",
                 status_code=422,
             )
-    elif expiry_date is not None and expiry_date <= ref_date:
-        raise AppException(
-            f"Product expiry date ({expiry_date}) must be after receiving date ({ref_date}) for '{product.name}'.",
-            status_code=422,
-        )
+        resolved_expiry = expiry_date
+    else:
+        if expiry_date is not None and expiry_date <= ref_date:
+            raise AppException(
+                f"Product expiry date ({expiry_date}) must be after receiving date ({ref_date}) for '{product.name}'.",
+                status_code=422,
+            )
+        resolved_expiry = None
 
     return ValidatedReceivingItem(
         batch_number=resolved_batch,
-        expiry_date=expiry_date,
+        expiry_date=resolved_expiry,
         unit_cost=unit_cost,
     )
 

@@ -423,7 +423,12 @@ class BillingService:
                 raise NotFoundException(f"Product ID {item.product_id} not found")
             if hasattr(prod, "is_active") and not prod.is_active:
                 raise AppException(f"Product {prod.id} is inactive")
-            if getattr(prod, "expiry_date", None) and prod.expiry_date < date.today():
+            if (
+                getattr(prod, "track_expiry", False)
+                and not getattr(prod, "track_batch", False)
+                and getattr(prod, "expiry_date", None)
+                and prod.expiry_date < date.today()
+            ):
                 raise AppException(f"Product {prod.id} has expired")
 
             variant = None
@@ -606,7 +611,12 @@ class BillingService:
                     raise NotFoundException(f"Product ID {item.product_id} not found")
                 if hasattr(prod, "is_active") and not prod.is_active:
                     raise AppException(f"Product {prod.id} is inactive")
-                if getattr(prod, "expiry_date", None) and prod.expiry_date < date.today():
+                if (
+                    getattr(prod, "track_expiry", False)
+                    and not getattr(prod, "track_batch", False)
+                    and getattr(prod, "expiry_date", None)
+                    and prod.expiry_date < date.today()
+                ):
                     raise AppException(f"Product {prod.id} has expired")
 
                 variant = None

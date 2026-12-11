@@ -304,7 +304,7 @@ class ProductService:
                 stock_in_kwargs["batch_number"] = product.batch_number
             elif product.track_batch:
                 stock_in_kwargs["batch_number"] = f"OPEN-{product.sku[:20]}"
-            if product.expiry_date and product.expiry_date > date.today():
+            if product.track_expiry and product.expiry_date and product.expiry_date > date.today():
                 stock_in_kwargs["expiry_date"] = product.expiry_date
             if product.cost_price and product.cost_price >= Decimal("1.00"):
                 stock_in_kwargs["unit_cost"] = product.cost_price
@@ -746,7 +746,12 @@ class ProductService:
             and not product.is_active
             and update_data["is_active"] is True
         ):
-            if effective_expiry_date and effective_expiry_date < date.today():
+            if (
+                effective_track_expiry
+                and not effective_track_batch
+                and effective_expiry_date
+                and effective_expiry_date < date.today()
+            ):
                 raise ConflictException("Cannot activate an expired product")
             entitlement_svc = SaaSEntitlementService(
                 self.db
@@ -787,7 +792,12 @@ class ProductService:
         # Quota check only when toggling inactive -> active
         if not product.is_active:
             from datetime import date
-            if product.expiry_date and product.expiry_date < date.today():
+            if (
+                getattr(product, "track_expiry", False)
+                and not getattr(product, "track_batch", False)
+                and product.expiry_date
+                and product.expiry_date < date.today()
+            ):
                 raise ConflictException("Cannot activate an expired product")
             entitlement_svc = SaaSEntitlementService(self.db)
             entitlement_svc.require_limit(
@@ -1300,7 +1310,11 @@ class ProductService:
             sell_p = float(p.selling_price) if p.selling_price is not None else 0.0
             mrp_val = float(p.mrp) if p.mrp is not None else sell_p
             tax_rate_val = f"{p.tax_rate}%" if p.tax_rate is not None else "0%"
-            exp_date = p.expiry_date.strftime("%Y-%m-%d") if p.expiry_date else ""
+            exp_date = (
+                p.expiry_date.strftime("%Y-%m-%d")
+                if (getattr(p, "track_expiry", False) and p.expiry_date)
+                else ""
+            )
             created_str = p.created_at.strftime("%Y-%m-%d %H:%M:%S") if p.created_at else ""
 
             rows.append([

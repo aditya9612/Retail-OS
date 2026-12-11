@@ -511,6 +511,8 @@ class InventoryService:
             )
 
         today = date.today()
+        is_expiry_tracked = bool(getattr(product, "track_expiry", False))
+        effective_expiry_date = expiry_date if is_expiry_tracked else None
         if batch_id is not None:
             batch = (
                 self.db.query(ProductBatch)
@@ -547,9 +549,9 @@ class InventoryService:
                     f"Batch '{batch.batch_number}' is expired and cannot receive positive stock adjustment.",
                     status_code=422,
                 )
-            if expiry_date is not None and batch.expiry_date is not None and batch.expiry_date != expiry_date:
+            if effective_expiry_date is not None and batch.expiry_date is not None and batch.expiry_date != effective_expiry_date:
                 raise ConflictException(
-                    f"Conflicting expiry date for batch '{batch.batch_number}' (existing: {batch.expiry_date}, incoming: {expiry_date})"
+                    f"Conflicting expiry date for batch '{batch.batch_number}' (existing: {batch.expiry_date}, incoming: {effective_expiry_date})"
                 )
             if (
                 unit_cost is not None
@@ -563,8 +565,8 @@ class InventoryService:
                 )
             batch.quantity += qty_dec
             batch.remaining_quantity += qty_dec
-            if batch.expiry_date is None and expiry_date is not None:
-                batch.expiry_date = expiry_date
+            if is_expiry_tracked and batch.expiry_date is None and effective_expiry_date is not None:
+                batch.expiry_date = effective_expiry_date
             self.db.flush()
             self._sync_batch_mirror(
                 tenant_id=tenant_id,
@@ -602,12 +604,12 @@ class InventoryService:
                 store_id=store_id,
                 product=product,
                 effective_batch_number=cleaned_bn,
-                expiry_date=expiry_date,
+                expiry_date=effective_expiry_date,
                 unit_cost=unit_cost,
                 qty_dec=qty_dec,
             )
         else:
-            if getattr(product, "track_expiry", False) and expiry_date is None:
+            if is_expiry_tracked and effective_expiry_date is None:
                 raise AppException(
                     f"Expiry date is required when creating batch '{cleaned_bn}' for expiry-tracked product '{product.name}'.",
                     status_code=422,
@@ -632,7 +634,7 @@ class InventoryService:
                 store_id=store_id,
                 product=product,
                 effective_batch_number=cleaned_bn,
-                expiry_date=expiry_date,
+                expiry_date=effective_expiry_date,
                 unit_cost=Decimal(str(resolved_cost)),
                 qty_dec=qty_dec,
             )
@@ -669,6 +671,8 @@ class InventoryService:
             raise AppException("Expiry date cannot be in the past or today (must be a future date)")
 
         is_batch_tracked = bool(getattr(product, "track_batch", False))
+        is_expiry_tracked = bool(getattr(product, "track_expiry", False))
+        effective_expiry_date = data.expiry_date if is_expiry_tracked else None
         cleaned_batch_number = (
             data.batch_number.strip()
             if isinstance(data.batch_number, str) and data.batch_number.strip()
@@ -680,7 +684,7 @@ class InventoryService:
                 status_code=422,
             )
         if (
-            getattr(product, "track_expiry", False)
+            is_expiry_tracked
             and data.expiry_date is None
             and not allow_historical_unbatched_return
         ):
@@ -726,7 +730,7 @@ class InventoryService:
                     store_id=data.store_id,
                     product=product,
                     effective_batch_number=cleaned_batch_number,
-                    expiry_date=data.expiry_date,
+                    expiry_date=effective_expiry_date,
                     unit_cost=data.unit_cost,
                     qty_dec=Decimal(str(data.quantity)),
                 )
@@ -759,8 +763,8 @@ class InventoryService:
         if data.unit_cost is not None and data.unit_cost > Decimal("0.00"):
             product.cost_price = data.unit_cost
 
-        if data.expiry_date:
-            inventory.expiry_date = data.expiry_date
+        if is_expiry_tracked and effective_expiry_date:
+            inventory.expiry_date = effective_expiry_date
 
         if reference_id is not None or reference_type is not None:
             ref_id = reference_id
@@ -802,7 +806,7 @@ class InventoryService:
             self.db.flush()
 
         movement.batch_number = batch.batch_number if batch else None
-        movement.expiry_date = data.expiry_date
+        movement.expiry_date = effective_expiry_date
         movement.unit_cost = data.unit_cost
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
@@ -1014,6 +1018,7 @@ class InventoryService:
         previous_from_stock = from_inventory.quantity
         previous_to_stock = to_inventory.quantity
         is_batch_tracked = bool(getattr(product, "track_batch", False))
+        is_expiry_tracked = bool(getattr(product, "track_expiry", False))
         movements_to_add: list[StockMovement] = []
 
         try:
@@ -1098,7 +1103,7 @@ class InventoryService:
                 new_stock = from_inventory.quantity
                 to_inventory.quantity += qty_dec
 
-                if from_inventory.expiry_date and not to_inventory.expiry_date:
+                if is_expiry_tracked and from_inventory.expiry_date and not to_inventory.expiry_date:
                     to_inventory.expiry_date = from_inventory.expiry_date
 
                 ref_id, ref_str = self._generate_movement_reference(tenant_id, "TR")
@@ -1728,6 +1733,7 @@ class InventoryService:
                 Inventory.tenant_id == tenant_id,
                 Inventory.batch_id.is_(None),
                 Product.track_batch.is_(False),
+                Product.track_expiry.is_(True),
             )
         )
         if store_id is not None:
@@ -2017,7 +2023,12 @@ class InventoryService:
         active_non_expired_product_filter = (
             (Product.tenant_id == tenant_id)
             & Product.is_active.is_(True)
-            & or_(Product.expiry_date.is_(None), Product.expiry_date >= today)
+            & or_(
+                Product.track_expiry.is_(False),
+                Product.track_batch.is_(True),
+                Product.expiry_date.is_(None),
+                Product.expiry_date >= today,
+            )
         )
 
         inv_query = (
@@ -2096,14 +2107,15 @@ class InventoryService:
             if getattr(inv.product, "track_batch", False):
                 continue
 
-            prod_exp = self._coerce_date(getattr(inv.product, "expiry_date", None))
-            exp_date = self._coerce_date(inv.expiry_date)
-            is_expired = (exp_date is not None and exp_date < today) or (
-                prod_exp is not None and prod_exp < today
-            )
-            if is_expired:
-                expired_product_ids.add(inv.product_id)
-                continue
+            if getattr(inv.product, "track_expiry", False):
+                prod_exp = self._coerce_date(getattr(inv.product, "expiry_date", None))
+                exp_date = self._coerce_date(inv.expiry_date)
+                is_expired = (exp_date is not None and exp_date < today) or (
+                    prod_exp is not None and prod_exp < today
+                )
+                if is_expired:
+                    expired_product_ids.add(inv.product_id)
+                    continue
 
             unit_val = self._resolve_product_unit_value(inv.product)
             inventory_value += Decimal(str(inv.quantity)) * unit_val
@@ -2126,10 +2138,7 @@ class InventoryService:
 
         for batch, prod in tracked_batch_q.all():
             b_exp = self._coerce_date(batch.expiry_date)
-            prod_exp = self._coerce_date(getattr(prod, "expiry_date", None))
-            is_expired = (b_exp is not None and b_exp < today) or (
-                prod_exp is not None and prod_exp < today
-            )
+            is_expired = b_exp is not None and b_exp < today
             if is_expired:
                 expired_product_ids.add(batch.product_id)
                 continue
@@ -2197,6 +2206,7 @@ class InventoryService:
                 Inventory.tenant_id == tenant_id,
                 Inventory.batch_id.is_(None),
                 Product.track_batch.is_(False),
+                Product.track_expiry.is_(True),
                 Inventory.expiry_date.isnot(None),
                 Inventory.expiry_date >= today,
                 Inventory.expiry_date <= target_date,

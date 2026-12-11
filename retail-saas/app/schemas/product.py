@@ -1495,7 +1495,12 @@ class ProductResponse(BaseModel):
 
     @model_validator(mode="after")
     def adjust_expired_status(self) -> "ProductResponse":
-        if self.expiry_date and self.expiry_date < date.today():
+        if (
+            self.track_expiry
+            and not self.track_batch
+            and self.expiry_date
+            and self.expiry_date < date.today()
+        ):
             self.is_active = False
         return self
 
@@ -1508,7 +1513,12 @@ class ProductResponse(BaseModel):
         self,
         v: bool,
     ) -> bool:
-        if self.expiry_date and self.expiry_date < date.today():
+        if (
+            self.track_expiry
+            and not self.track_batch
+            and self.expiry_date
+            and self.expiry_date < date.today()
+        ):
             return False
         return bool(v)
 

@@ -521,7 +521,12 @@ class OrderService:
             if hasattr(product, "is_active") and not product.is_active:
                 raise AppException(f"Product {product.id} is inactive")
 
-            if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+            if (
+                getattr(product, "track_expiry", False)
+                and not getattr(product, "track_batch", False)
+                and getattr(product, "expiry_date", None)
+                and product.expiry_date < date.today()
+            ):
                 raise AppException(f"Product {product.id} has expired")
 
             variant_id = getattr(item_data, "variant_id", None)
@@ -1620,7 +1625,12 @@ class OrderService:
                     if hasattr(product, "is_active") and not product.is_active:
                         raise AppException(f"Product {product.id} is inactive")
 
-                    if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+                    if (
+                        getattr(product, "track_expiry", False)
+                        and not getattr(product, "track_batch", False)
+                        and getattr(product, "expiry_date", None)
+                        and product.expiry_date < date.today()
+                    ):
                         raise AppException(f"Product {product.id} has expired")
 
                     variant_id = getattr(item_data, "variant_id", None)
