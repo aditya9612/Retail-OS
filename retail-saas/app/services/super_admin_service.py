@@ -70,7 +70,6 @@ from app.schemas.super_admin import (
     SuperAdminPINSetup,
     SuperAdminPINSetupResponse,
     SuperAdminPlanSummary,
-    SuperAdminProfileUpdate,
     SuperAdminStoreOwnerCreate,
     SuperAdminStoreOwnerUpdate,
     SuperAdminSubscriptionDetailInfo,
@@ -832,49 +831,6 @@ class SuperAdminService:
 
         return super_admin
 
-    def update_profile(
-        self,
-        super_admin_id: int,
-        data: SuperAdminProfileUpdate,
-    ) -> SuperAdmin:
-        super_admin = self.get_by_id(super_admin_id)
-
-        if data.email is not None and data.email.strip():
-            clean_email = data.email.strip().lower()
-            existing = (
-                self.db.query(SuperAdmin)
-                .filter(
-                    func.lower(SuperAdmin.email) == clean_email,
-                    SuperAdmin.id != super_admin_id,
-                )
-                .first()
-            )
-            if existing:
-                raise ConflictException("Email already belongs to another Super Admin")
-            super_admin.email = clean_email
-
-        if data.full_name is not None and data.full_name.strip():
-            super_admin.full_name = data.full_name.strip()
-
-        if data.phone is not None and data.phone.strip():
-            super_admin.phone = data.phone.strip()
-
-        # Update password if provided
-        if data.password is not None and data.password.strip():
-            super_admin.hashed_password = get_password_hash(data.password.strip())
-
-        # Update security PIN if provided
-        if data.pin is not None and data.pin.strip():
-            clean_pin = data.pin.strip()
-            if not clean_pin.isdigit() or len(clean_pin) not in {4, 6}:
-                raise AppException("PIN must be 4 or 6 numeric digits")
-            super_admin.pin_hash = get_password_hash(clean_pin)
-            super_admin.pin_set_at = datetime.utcnow()
-
-        self.db.commit()
-        self.db.refresh(super_admin)
-        return super_admin
-
     def update_status(
         self,
         super_admin_id: int,
@@ -1555,165 +1511,6 @@ class SuperAdminService:
 
         return tenant
 
-    def list_tenant_users(
-        self,
-        tenant_id: int,
-        page: int = 1,
-        page_size: int = 20,
-        search: str | None = None,
-        role: str | None = None,
-        is_active: bool | None = None,
-    ) -> dict:
-        tenant = (
-            self.db.query(Tenant)
-            .filter(Tenant.id == tenant_id)
-            .first()
-        )
-
-        if not tenant:
-            raise NotFoundException("Tenant not found")
-
-        query = (
-            self.db.query(User)
-            .filter(
-                User.tenant_id == tenant_id,
-                User.is_deleted.is_(False),
-            )
-        )
-
-        if is_active is not None:
-            query = query.filter(User.is_active.is_(is_active))
-
-        if role:
-            clean_role = role.strip()
-            if clean_role:
-                query = query.join(Role, Role.id == User.role_id).filter(
-                    func.lower(Role.name) == clean_role.lower()
-                )
-
-        if search:
-            clean_search = search.strip()
-            if clean_search:
-                term = f"%{clean_search}%"
-                query = query.filter(
-                    or_(
-                        User.full_name.ilike(term),
-                        User.email.ilike(term),
-                        User.phone.ilike(term),
-                    )
-                )
-
-        total = query.count()
-        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
-
-        if total == 0:
-            return {
-                "items": [],
-                "page": page,
-                "page_size": page_size,
-                "total": 0,
-                "total_pages": 0,
-            }
-
-        skip = (page - 1) * page_size
-        items = (
-            query
-            .options(joinedload(User.role))
-            .order_by(User.created_at.desc(), User.id.desc())
-            .offset(skip)
-            .limit(page_size)
-            .all()
-        )
-
-        return {
-            "items": items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": total_pages,
-        }
-
-    def list_tenant_stores(
-        self,
-        tenant_id: int,
-        page: int = 1,
-        page_size: int = 20,
-        search: str | None = None,
-        is_active: bool | None = None,
-        is_main: bool | None = None,
-        city: str | None = None,
-        state: str | None = None,
-    ) -> dict:
-        tenant = (
-            self.db.query(Tenant)
-            .filter(Tenant.id == tenant_id)
-            .first()
-        )
-
-        if not tenant:
-            raise NotFoundException("Tenant not found")
-
-        query = self.db.query(Store).filter(Store.tenant_id == tenant_id)
-
-        if is_active is not None:
-            query = query.filter(Store.is_active.is_(is_active))
-
-        if is_main is not None:
-            query = query.filter(Store.is_main.is_(is_main))
-
-        if city:
-            clean_city = city.strip()
-            if clean_city:
-                query = query.filter(func.lower(Store.city) == clean_city.lower())
-
-        if state:
-            clean_state = state.strip()
-            if clean_state:
-                query = query.filter(func.lower(Store.state) == clean_state.lower())
-
-        if search:
-            clean_search = search.strip()
-            if clean_search:
-                term = f"%{clean_search}%"
-                query = query.filter(
-                    or_(
-                        Store.name.ilike(term),
-                        Store.code.ilike(term),
-                        Store.city.ilike(term),
-                        Store.phone.ilike(term),
-                        Store.email.ilike(term),
-                    )
-                )
-
-        total = query.count()
-        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
-
-        if total == 0:
-            return {
-                "items": [],
-                "page": page,
-                "page_size": page_size,
-                "total": 0,
-                "total_pages": 0,
-            }
-
-        skip = (page - 1) * page_size
-        items = (
-            query
-            .order_by(Store.created_at.desc(), Store.id.desc())
-            .offset(skip)
-            .limit(page_size)
-            .all()
-        )
-
-        return {
-            "items": items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": total_pages,
-        }
-
     def dashboard(self):
         total_super_admins = (
             self.db.query(SuperAdmin)
@@ -1926,6 +1723,7 @@ class SuperAdminService:
 
         items = (
             query
+            .options(selectinload(SaaSPlan.entitlements))
             .order_by(
                 SaaSPlan.created_at.desc(),
                 SaaSPlan.id.desc(),
@@ -1949,6 +1747,7 @@ class SuperAdminService:
     ) -> SaaSPlan:
         plan = (
             self.db.query(SaaSPlan)
+            .options(selectinload(SaaSPlan.entitlements))
             .filter(SaaSPlan.id == plan_id)
             .first()
         )

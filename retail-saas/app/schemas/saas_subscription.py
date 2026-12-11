@@ -68,6 +68,18 @@ class SaaSPlanChangeCancelResponse(BaseModel):
     cancelled_change_type: str
 
 
+class SaaSSubscriptionActivateResponse(BaseModel):
+    subscription_id: int
+    plan_id: int
+    plan_name: str
+    status: str
+    invoice_id: Optional[int] = None
+    invoice_number: Optional[str] = None
+    amount_due: Optional[Decimal] = None
+    currency: Optional[str] = None
+    message: str
+
+
 class SaaSSubscriptionLifecycleRunResponse(BaseModel):
     trials_expired_to_past_due: int
     active_subscriptions_moved_to_past_due: int

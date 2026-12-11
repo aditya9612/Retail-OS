@@ -38,11 +38,9 @@ from app.schemas.super_admin import (
     SuperAdminPINReset,
     SuperAdminPINSetupResponse,
     SuperAdminProfileResponse,
-    SuperAdminProfileUpdate,
     SuperAdminRefreshToken,
     SuperAdminResponse,
     SuperAdminStatusUpdate,
-    SuperAdminStoreListResponse,
     SuperAdminStoreOwnerCreate,
     SuperAdminStoreOwnerUpdate,
     SuperAdminSubscriptionListResponse,
@@ -51,8 +49,6 @@ from app.schemas.super_admin import (
     SuperAdminTenantListResponse,
     SuperAdminTenantResponse,
     SuperAdminTenantSubscriptionDetailResponse,
-    SuperAdminTenantUserListResponse,
-    SuperAdminTenantUserResponse,
     SuperAdminTokenResponse,
     SuperAdminTransferPrimaryResponse,
     SuperAdminUpdate,
@@ -257,28 +253,6 @@ def get_current_super_admin_profile(
     return current_super_admin
 
 
-@router.patch(
-    "/profile",
-    response_model=SuperAdminProfileResponse,
-    summary="Unified Super Admin Profile Update",
-    description="Single consolidated API to update all Super Admin profile information: full_name, phone, email, password, and security PIN.",
-)
-def update_current_super_admin_profile(
-    data: SuperAdminProfileUpdate,
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    """
-    Consolidated single API: updates Super Admin full_name, phone, email, password, and security PIN in one place.
-    """
-    return SuperAdminService(db).update_profile(
-        current_super_admin.id,
-        data,
-    )
-
-
 @router.get(
     "/dashboard",
     response_model=SuperAdminDashboardResponse,
@@ -408,64 +382,6 @@ def update_tenant_status(
     return SuperAdminService(db).update_tenant_status(
         tenant_id,
         data.is_active,
-    )
-
-
-@router.get(
-    "/tenants/{tenant_id}/users",
-    response_model=SuperAdminTenantUserListResponse,
-    summary="List Store Owner Users",
-)
-def list_tenant_users(
-    tenant_id: int,
-    page: int = Query(1, ge=1, description="Page number (1-indexed)"),
-    page_size: int = Query(20, ge=1, le=100, description="Items per page (1-100)"),
-    search: str | None = Query(None, description="Search by full name, email, or phone"),
-    role: str | None = Query(None, description="Filter by role name (e.g. admin, manager, staff)"),
-    is_active: bool | None = Query(None, description="Filter by active status"),
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).list_tenant_users(
-        tenant_id=tenant_id,
-        page=page,
-        page_size=page_size,
-        search=search,
-        role=role,
-        is_active=is_active,
-    )
-
-
-@router.get(
-    "/tenants/{tenant_id}/stores",
-    response_model=SuperAdminStoreListResponse,
-    summary="List Store Owner Stores",
-)
-def list_tenant_stores(
-    tenant_id: int,
-    page: int = Query(1, ge=1, description="Page number (1-indexed)"),
-    page_size: int = Query(20, ge=1, le=100, description="Items per page (1-100)"),
-    search: str | None = Query(None, description="Search by name, code, city, phone, or email"),
-    is_active: bool | None = Query(None, description="Filter by active status"),
-    is_main: bool | None = Query(None, description="Filter by main store flag"),
-    city: str | None = Query(None, description="Filter by city"),
-    state: str | None = Query(None, description="Filter by state"),
-    current_super_admin: SuperAdmin = Depends(
-        get_current_super_admin
-    ),
-    db: Session = Depends(get_db),
-):
-    return SuperAdminService(db).list_tenant_stores(
-        tenant_id=tenant_id,
-        page=page,
-        page_size=page_size,
-        search=search,
-        is_active=is_active,
-        is_main=is_main,
-        city=city,
-        state=state,
     )
 
 

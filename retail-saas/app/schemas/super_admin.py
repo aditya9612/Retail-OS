@@ -254,52 +254,6 @@ class SuperAdminChangePassword(BaseModel):
         return _validate_strong_password(value)
 
 
-class SuperAdminProfileUpdate(BaseModel):
-    full_name: Optional[str] = Field(None, min_length=2, max_length=255, description="Full name of Super Admin")
-    phone: Optional[str] = Field(None, min_length=10, max_length=15, description="10-digit Indian mobile number (accepts +91/91/0 prefix)")
-    email: Optional[EmailStr] = Field(None, description="Email address")
-    password: Optional[str] = Field(None, min_length=8, max_length=128, description="New password (min 8 chars, 1 uppercase, 1 lowercase, 1 digit, 1 special char)")
-    pin: Optional[str] = Field(None, min_length=4, max_length=6, description="4 or 6 digit security PIN")
-
-    @field_validator("full_name")
-    @classmethod
-    def validate_full_name(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return None
-        return _validate_super_admin_full_name(v)
-
-    @field_validator("email")
-    @classmethod
-    def validate_email(cls, v: Optional[EmailStr]) -> Optional[str]:
-        if v is None:
-            return None
-        return validate_email_address(str(v), field_name="Super admin email", required=False)
-
-    @field_validator("phone", mode="before")
-    @classmethod
-    def validate_phone(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return None
-        return normalize_phone_number(v)
-
-    @field_validator("password")
-    @classmethod
-    def validate_password(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            return None
-        return _validate_strong_password(v)
-
-    @field_validator("pin")
-    @classmethod
-    def validate_pin(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and v.strip():
-            clean = v.strip()
-            if not clean.isdigit() or len(clean) not in {4, 6}:
-                raise ValueError("PIN must be exactly 4 or 6 numeric digits")
-            return clean
-        return v
-
-
 class SuperAdminPINLogin(BaseModel):
     identifier: str = Field(..., description="Super Admin email or registered phone number")
     pin: str = Field(..., min_length=4, max_length=6, description="4 or 6 digit security PIN")
@@ -516,35 +470,6 @@ class SuperAdminStoreSummaryResponse(BaseModel):
     )
 
 
-class SuperAdminStoreResponse(BaseModel):
-    id: int
-    tenant_id: int
-    name: str
-    code: str | None = None
-    address: str | None = None
-    city: str | None = None
-    state: str | None = None
-    pincode: str | None = None
-    phone: str | None = None
-    email: str | None = None
-    is_main: bool
-    is_active: bool
-    created_at: datetime
-    updated_at: datetime
-
-    model_config = ConfigDict(
-        from_attributes=True
-    )
-
-
-class SuperAdminStoreListResponse(BaseModel):
-    items: list[SuperAdminStoreResponse]
-    page: int
-    page_size: int
-    total: int
-    total_pages: int
-
-
 class SuperAdminTenantDetailResponse(SuperAdminTenantResponse):
     owner: SuperAdminTenantOwnerResponse | None = None
     total_stores: int = 0
@@ -561,38 +486,6 @@ class TenantStatusUpdate(BaseModel):
 class SuperAdminTenantDeleteResponse(BaseModel):
     success: bool
     message: str
-
-
-class SuperAdminTenantUserResponse(BaseModel):
-    id: int
-    tenant_id: int
-    email: EmailStr
-    full_name: str
-    phone: str | None = None
-    role: str | None = None
-    is_active: bool
-    created_at: datetime | None = None
-
-    model_config = ConfigDict(
-        from_attributes=True
-    )
-
-    @field_validator("role", mode="before")
-    @classmethod
-    def extract_role_name(cls, value: Any) -> str | None:
-        if hasattr(value, "name"):
-            return value.name
-        if isinstance(value, str):
-            return value
-        return None
-
-
-class SuperAdminTenantUserListResponse(BaseModel):
-    items: list[SuperAdminTenantUserResponse]
-    page: int
-    page_size: int
-    total: int
-    total_pages: int
 
 
 class SuperAdminDashboardResponse(BaseModel):

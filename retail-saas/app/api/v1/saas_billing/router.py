@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import get_db
 from app.core.exceptions import AppException, ForbiddenException, NotFoundException
@@ -18,11 +18,13 @@ from app.schemas.saas_subscription import (
     SaaSPlanChangeCancelResponse,
     SaaSPlanChangeRequest,
     SaaSPlanChangeResponse,
+    SaaSSubscriptionActivateResponse,
     SaaSSubscriptionCancelRequest,
     SaaSSubscriptionResponse,
 )
 from app.schemas.saas_upi import (
     SaaSUPIInitiateRequest,
+    SaaSUPITransactionListResponse,
     UPICheckoutPreviewResponse,
     UPIInitiateResponse,
     UPIQRCodeResponse,
@@ -260,6 +262,38 @@ def submit_utr(
 
 
 @router.get(
+    "/upi/transactions",
+    response_model=SaaSUPITransactionListResponse,
+    summary="List Tenant UPI Transactions",
+)
+def list_tenant_upi_transactions(
+    page: int = Query(1, ge=1, description="Page number (1-indexed)"),
+    page_size: int = Query(20, ge=1, le=100, description="Items per page (1-100)"),
+    status: Optional[str] = Query(
+        None,
+        description="Filter by UPI transaction status: pending, submitted, verified, rejected",
+    ),
+    invoice_id: Optional[int] = Query(None, gt=0, description="Filter by SaaS invoice ID"),
+    current_user: User = Depends(require_roles("owner", "admin")),
+    db: Session = Depends(get_db),
+):
+    """
+    Retrieves paginated UPI payment attempts for the authenticated tenant,
+    including rejection reasons and verification timestamps.
+    """
+    if not current_user.tenant_id:
+        raise ForbiddenException("User is not associated with any tenant")
+
+    return SaaSUPIService(db).list_transactions_tenant(
+        tenant_id=current_user.tenant_id,
+        page=page,
+        page_size=page_size,
+        status=status,
+        invoice_id=invoice_id,
+    )
+
+
+@router.get(
     "/upi/transactions/{reference}",
     response_model=UPITransactionResponse,
     summary="Get UPI Transaction Status",
@@ -314,6 +348,52 @@ def cancel_subscription(
     return sub
 
 
+@router.post(
+    "/subscription/resume",
+    response_model=SaaSSubscriptionResponse,
+    summary="Resume Cancelled Tenant Subscription",
+)
+def resume_subscription(
+    current_user: User = Depends(require_roles("owner", "admin")),
+    db: Session = Depends(get_db),
+):
+    """
+    Clears a scheduled period-end cancellation so the tenant subscription
+    continues renewing normally.
+    """
+    if not current_user.tenant_id:
+        raise ForbiddenException("User is not associated with any tenant")
+
+    svc = SaaSSubscriptionService(db)
+    sub = svc.resume_subscription(tenant_id=current_user.tenant_id)
+    db.commit()
+    db.refresh(sub)
+    return sub
+
+
+@router.post(
+    "/subscription/activate",
+    response_model=SaaSSubscriptionActivateResponse,
+    summary="Activate / Pay Current Trial Plan Early",
+)
+def activate_current_subscription(
+    current_user: User = Depends(require_roles("owner", "admin")),
+    db: Session = Depends(get_db),
+):
+    """
+    Generates (or reuses) a trial_conversion invoice so a trialing or past_due
+    tenant can pay for their current plan immediately via UPI checkout.
+    """
+    if not current_user.tenant_id:
+        raise ForbiddenException("User is not associated with any tenant")
+
+    result = SaaSSubscriptionService(db).request_trial_activation(
+        tenant_id=current_user.tenant_id
+    )
+    db.commit()
+    return result
+
+
 @router.get(
     "/subscription",
     response_model=SaaSSubscriptionResponse,
@@ -357,6 +437,7 @@ def list_active_plans(
     from app.models.saas_billing import SaaSPlan
     plans = (
         db.query(SaaSPlan)
+        .options(selectinload(SaaSPlan.entitlements))
         .filter(SaaSPlan.is_active.is_(True))
         .order_by(SaaSPlan.price.asc(), SaaSPlan.id.asc())
         .all()
