@@ -473,7 +473,7 @@ class InventoryDashboardResponse(BaseModel):
 
 
 class NearExpiryItem(BaseModel):
-    inventory_id: int
+    inventory_id: Optional[int] = None
     store_id: int
     store_name: Optional[str] = None
     product_id: int

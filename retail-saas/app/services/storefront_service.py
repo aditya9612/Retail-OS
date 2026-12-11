@@ -5,6 +5,7 @@ from pathlib import Path
 import uuid
 from typing import Dict, List, Optional
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, NotFoundException
@@ -421,6 +422,7 @@ class StorefrontService:
                         Inventory.tenant_id == tenant_id,
                         Inventory.store_id == store_id,
                         Inventory.product_id.in_(all_ids),
+                        Inventory.batch_id.is_(None),
                         Inventory.quantity > 0,
                     )
                     .scalar()
@@ -668,105 +670,168 @@ class StorefrontService:
         if not store:
             raise NotFoundException("Store outlet not available for checkout")
 
-        # Resolve products up front so batch tracking & taxes share one lookup
-        product_rows = (
-            self.db.query(Product)
-            .filter(
-                Product.tenant_id == tenant_id,
-                Product.id.in_([item.product_id for item in cart.items]),
-            )
-            .all()
+        from app.services.batch_allocation_service import (
+            BatchAllocationService,
+            InsufficientStockException,
         )
-        prod_map = {p.id: p for p in product_rows}
+        from app.services.inventory_service import InventoryService
 
-        # Validate stock availability in the store before placing order
-        tracked_product_ids = set()
+        # Compute deterministic product list and requested totals
+        requested_qty_by_product: dict[int, Decimal] = {}
+        item_name_by_product: dict[int, str] = {}
         for item in cart.items:
-            inv = (
-                self.db.query(Inventory)
-                .filter(
-                    Inventory.tenant_id == tenant_id,
-                    Inventory.store_id == store.id,
-                    Inventory.product_id == item.product_id,
-                    Inventory.batch_id.is_(None),
-                )
-                .first()
-            )
-            prod = prod_map.get(item.product_id)
-            if inv is not None:
-                tracked_product_ids.add(item.product_id)
-                if inv.quantity < item.quantity:
-                    raise AppException(
-                        f"Product '{item.name}' has insufficient stock in {store.name} (Available: {inv.quantity}, Requested: {item.quantity})"
-                    )
-            elif prod and getattr(prod, "track_batch", False):
-                has_batches = (
-                    self.db.query(ProductBatch.id)
-                    .filter(
-                        ProductBatch.tenant_id == tenant_id,
-                        ProductBatch.store_id == store.id,
-                        ProductBatch.product_id == item.product_id,
-                        ProductBatch.is_active.is_(True),
-                        ProductBatch.remaining_quantity > 0,
-                    )
-                    .first()
-                )
-                if has_batches is not None:
-                    tracked_product_ids.add(item.product_id)
+            pid = int(item.product_id)
+            requested_qty_by_product[pid] = requested_qty_by_product.get(pid, Decimal("0")) + Decimal(str(item.quantity))
+            item_name_by_product.setdefault(pid, item.name)
+        sorted_product_ids = sorted(requested_qty_by_product.keys())
 
-        # Resolve delivery address
+        # Resolve delivery address and generate unique order number outside DB lock hold
         final_address = payload.delivery_address or customer.address or "Store Pickup Counter"
-
-        # Generate unique order number
         order_uid = uuid.uuid4().hex[:6].upper()
         timestamp_str = datetime.utcnow().strftime("%y%m%d%H%M")
         order_number = f"ORD-ONL-{timestamp_str}-{order_uid}"
 
-        # Resolve per-product intra-state GST taxes
-        line_tax_map = {}
-        order_cgst = Decimal("0.00")
-        order_sgst = Decimal("0.00")
-        order_igst = Decimal("0.00")
-        order_tax = Decimal("0.00")
-        for item in cart.items:
-            prod = prod_map.get(item.product_id)
-            gst_rate = resolve_gst_rate(self.db, tenant_id, prod) if prod else Decimal("0.00")
-            t_info = calculate_line_tax(
-                quantity=Decimal(item.quantity),
-                unit_price=item.unit_price,
-                discount=Decimal("0.00"),
-                gst_rate=gst_rate,
-                same_state=True,
-            )
-            line_tax_map[item.product_id] = t_info
-            order_cgst += t_info["cgst_amount"]
-            order_sgst += t_info["sgst_amount"]
-            order_igst += t_info["igst_amount"]
-            order_tax += t_info["gst_amount"]
-
-        order_total = (cart.subtotal - cart.discount_amount + order_tax).quantize(Decimal("0.01"))
+        inv_service = InventoryService(self.db)
+        alloc_service = BatchAllocationService(self.db, user=None)
 
         try:
-            # Check wallet balance if payment_method is wallet
-            wallet_obj = None
-            if payload.payment_method == "wallet":
-                from app.models.customer import CustomerWallet
-                wallet_obj = (
-                    self.db.query(CustomerWallet)
-                    .filter(CustomerWallet.customer_id == customer.id)
-                    .with_for_update()
-                    .first()
+            # 1. Lock Product rows sorted deterministically by Product.id ASC
+            product_rows = (
+                self.db.query(Product)
+                .filter(
+                    Product.tenant_id == tenant_id,
+                    Product.id.in_(sorted_product_ids),
                 )
-                wallet_bal = Decimal(str(getattr(wallet_obj, "current_balance", getattr(wallet_obj, "balance", 0)) or 0))
-                if wallet_bal < cart.total_amount:
-                    raise AppException(f"Insufficient wallet balance (Available: Rs.{wallet_bal}, Required: Rs.{cart.total_amount})")
-                new_bal = wallet_bal - cart.total_amount
-                if hasattr(wallet_obj, "current_balance"):
-                    wallet_obj.current_balance = new_bal
-                if hasattr(wallet_obj, "balance"):
-                    wallet_obj.balance = new_bal
+                .order_by(Product.id.asc())
+                .with_for_update()
+                .all()
+            )
+            prod_map = {p.id: p for p in product_rows}
+            for pid in sorted_product_ids:
+                prod = prod_map.get(pid)
+                if not prod or not prod.is_active:
+                    raise NotFoundException(
+                        f"Product '{item_name_by_product.get(pid, pid)}' is no longer available"
+                    )
 
-            # Create Order
+            # 2. Lock canonical Inventory rows (batch_id IS NULL) sorted consistently by (store_id, product_id, id)
+            canonical_invs = (
+                self.db.query(Inventory)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store.id,
+                    Inventory.product_id.in_(sorted_product_ids),
+                    Inventory.batch_id.is_(None),
+                )
+                .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                .with_for_update()
+                .all()
+            )
+            inv_map: dict[int, Inventory] = {}
+            for inv_row in canonical_invs:
+                inv_map.setdefault(inv_row.product_id, inv_row)
+
+            # 3. Lock eligible ProductBatch rows (for track_batch=True) in established service order
+            #    and revalidate all stock availability while holding locks before creating the Order.
+            tracked_product_ids = set()
+            for pid in sorted_product_ids:
+                inv = inv_map.get(pid)
+                prod = prod_map.get(pid)
+                req_qty = requested_qty_by_product[pid]
+                item_name = item_name_by_product.get(pid, str(pid))
+                is_batch = bool(prod is not None and getattr(prod, "track_batch", False))
+
+                if inv is not None:
+                    tracked_product_ids.add(pid)
+                    if Decimal(str(inv.quantity)) < req_qty:
+                        if is_batch:
+                            raise InsufficientStockException(
+                                f"Product '{item_name}' has insufficient stock in {store.name} "
+                                f"(Available: {inv.quantity}, Requested: {req_qty:g})"
+                            )
+                        raise AppException(
+                            f"Product '{item_name}' has insufficient stock in {store.name} "
+                            f"(Available: {inv.quantity}, Requested: {req_qty:g})"
+                        )
+                    if is_batch:
+                        strategy = alloc_service._determine_strategy(prod, "AUTO")
+                        batch_stmt = alloc_service._get_eligible_batches_query(
+                            tenant_id=tenant_id,
+                            store_id=store.id,
+                            product_id=pid,
+                            variant_id=None,
+                            strategy=strategy,
+                            for_update=True,
+                        )
+                        eligible_batches = self.db.execute(batch_stmt).scalars().all()
+                        total_batch_avail = sum(
+                            (Decimal(str(b.remaining_quantity)) for b in eligible_batches),
+                            Decimal("0"),
+                        )
+                        if total_batch_avail < req_qty:
+                            raise InsufficientStockException(
+                                f"Product '{item_name}' has insufficient available batch stock in {store.name} "
+                                f"(Available: {total_batch_avail}, Requested: {req_qty:g})"
+                            )
+                elif is_batch:
+                    any_batch_exists = (
+                        self.db.query(ProductBatch.id)
+                        .filter(
+                            ProductBatch.tenant_id == tenant_id,
+                            ProductBatch.store_id == store.id,
+                            ProductBatch.product_id == pid,
+                            ProductBatch.is_active.is_(True),
+                            ProductBatch.remaining_quantity > 0,
+                        )
+                        .first()
+                    )
+                    if any_batch_exists is not None:
+                        tracked_product_ids.add(pid)
+                        strategy = alloc_service._determine_strategy(prod, "AUTO")
+                        batch_stmt = alloc_service._get_eligible_batches_query(
+                            tenant_id=tenant_id,
+                            store_id=store.id,
+                            product_id=pid,
+                            variant_id=None,
+                            strategy=strategy,
+                            for_update=True,
+                        )
+                        eligible_batches = self.db.execute(batch_stmt).scalars().all()
+                        total_batch_avail = sum(
+                            (Decimal(str(b.remaining_quantity)) for b in eligible_batches),
+                            Decimal("0"),
+                        )
+                        if total_batch_avail < req_qty:
+                            raise InsufficientStockException(
+                                f"Product '{item_name}' has insufficient available batch stock in {store.name} "
+                                f"(Available: {total_batch_avail}, Requested: {req_qty:g})"
+                            )
+
+            # Resolve per-product intra-state GST taxes using locked Product records
+            line_tax_map = {}
+            order_cgst = Decimal("0.00")
+            order_sgst = Decimal("0.00")
+            order_igst = Decimal("0.00")
+            order_tax = Decimal("0.00")
+            for item in cart.items:
+                prod = prod_map.get(item.product_id)
+                gst_rate = resolve_gst_rate(self.db, tenant_id, prod) if prod else Decimal("0.00")
+                t_info = calculate_line_tax(
+                    quantity=Decimal(item.quantity),
+                    unit_price=item.unit_price,
+                    discount=Decimal("0.00"),
+                    gst_rate=gst_rate,
+                    same_state=True,
+                )
+                line_tax_map[item.product_id] = t_info
+                order_cgst += t_info["cgst_amount"]
+                order_sgst += t_info["sgst_amount"]
+                order_igst += t_info["igst_amount"]
+                order_tax += t_info["gst_amount"]
+
+            order_total = (cart.subtotal - cart.discount_amount + order_tax).quantize(Decimal("0.01"))
+
+            # 4. Create Order and OrderItems
             order = Order(
                 tenant_id=tenant_id,
                 store_id=store.id,
@@ -790,22 +855,6 @@ class StorefrontService:
             self.db.add(order)
             self.db.flush()
 
-            # Log debit transaction if wallet was used
-            if payload.payment_method == "wallet" and wallet_obj:
-                try:
-                    from app.models.customer import WalletTransaction
-                    wallet_tx = WalletTransaction(
-                        wallet_id=wallet_obj.id,
-                        transaction_type="DEBIT",
-                        amount=order_total,
-                        reference_no=order_number,
-                        remarks=f"Payment for online order #{order_number}",
-                    )
-                    self.db.add(wallet_tx)
-                except Exception as e:
-                    logger.warning(f"Wallet transaction logging failed: {e}")
-
-            # Create OrderItems and flush so order_item.id is available for batch allocations
             created_order_items = []
             for item in cart.items:
                 t_info = line_tax_map[item.product_id]
@@ -843,17 +892,15 @@ class StorefrontService:
                     remarks=f"Online order placed via Storefront ({payload.delivery_type.capitalize()})",
                 )
                 self.db.add(tracking)
+            except OperationalError:
+                raise
             except Exception as e:
                 logger.warning(f"Delivery/Tracking record creation skipped: {e}")
 
-            # Deduct inventory stock in deterministic (store_id, product_id, order_item_id) order
+            # 5. Deduct inventory stock in deterministic (store_id, product_id, order_item_id) order
             if tracked_product_ids:
                 from app.schemas.inventory import StockOutRequest
-                from app.services.batch_allocation_service import BatchAllocationService
-                from app.services.inventory_service import InventoryService
 
-                inv_service = InventoryService(self.db)
-                alloc_service = BatchAllocationService(self.db, user=None)
                 sorted_pairs = sorted(
                     (
                         (oi, ci)
@@ -898,8 +945,46 @@ class StorefrontService:
                             commit=False,
                         )
 
+            # 6. Acquire CustomerWallet lock ONLY AFTER all stock, batch, and allocation locks
+            if payload.payment_method == "wallet":
+                from app.models.customer import CustomerWallet
+                wallet_obj = (
+                    self.db.query(CustomerWallet)
+                    .filter(CustomerWallet.customer_id == customer.id)
+                    .with_for_update()
+                    .first()
+                )
+                wallet_bal = Decimal(str(getattr(wallet_obj, "current_balance", getattr(wallet_obj, "balance", 0)) or 0))
+                if wallet_bal < cart.total_amount:
+                    raise AppException(f"Insufficient wallet balance (Available: Rs.{wallet_bal}, Required: Rs.{cart.total_amount})")
+                new_bal = wallet_bal - cart.total_amount
+                if hasattr(wallet_obj, "current_balance"):
+                    wallet_obj.current_balance = new_bal
+                if hasattr(wallet_obj, "balance"):
+                    wallet_obj.balance = new_bal
+
+                if wallet_obj:
+                    try:
+                        from app.models.customer import WalletTransaction
+                        wallet_tx = WalletTransaction(
+                            wallet_id=wallet_obj.id,
+                            transaction_type="DEBIT",
+                            amount=order_total,
+                            reference_no=order_number,
+                            remarks=f"Payment for online order #{order_number}",
+                        )
+                        self.db.add(wallet_tx)
+                    except OperationalError:
+                        raise
+                    except Exception as e:
+                        logger.warning(f"Wallet transaction logging failed: {e}")
+
             self.db.commit()
             self.db.refresh(order)
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
         except Exception:
             self.db.rollback()
             raise
@@ -1177,12 +1262,40 @@ class StorefrontService:
 
             # 3. Restore inventory stock in deterministic (store_id, product_id, order_item_id) order
             from app.services.batch_allocation_service import BatchAllocationService
+            from app.services.inventory_service import InventoryService
 
             alloc_svc = BatchAllocationService(self.db, user=user)
             sorted_items = sorted(
                 order.items,
                 key=lambda it: (order.store_id or 0, it.product_id, it.id),
             )
+            sorted_cancel_pids = sorted({int(it.product_id) for it in sorted_items})
+            if sorted_cancel_pids:
+                # Lock Product -> Canonical Inventory BEFORE locking OrderItemBatchAllocation
+                # so MySQL gap/next-key locks on order_item_batch_allocations never invert Product locks.
+                (
+                    self.db.query(Product)
+                    .filter(
+                        Product.tenant_id == tenant_id,
+                        Product.id.in_(sorted_cancel_pids),
+                    )
+                    .order_by(Product.id.asc())
+                    .with_for_update()
+                    .all()
+                )
+                if order.store_id is not None:
+                    (
+                        self.db.query(Inventory)
+                        .filter(
+                            Inventory.tenant_id == tenant_id,
+                            Inventory.store_id == order.store_id,
+                            Inventory.product_id.in_(sorted_cancel_pids),
+                            Inventory.batch_id.is_(None),
+                        )
+                        .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
             for it in sorted_items:
                 allocations = (
                     self.db.query(OrderItemBatchAllocation)
@@ -1316,6 +1429,11 @@ class StorefrontService:
 
             self.db.commit()
             self.db.refresh(order)
+        except OperationalError as exc:
+            self.db.rollback()
+            from app.services.inventory_service import InventoryService
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
         except Exception:
             self.db.rollback()
             raise

@@ -371,6 +371,7 @@ class DashboardRepository:
             func.count(Inventory.id)
         ).filter(
             Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
             Inventory.quantity <= Inventory.min_stock_level,
         )
 
@@ -494,6 +495,7 @@ class DashboardRepository:
                 )
                 .filter(
                     Inventory.tenant_id == tenant_id,
+                    Inventory.batch_id.is_(None),
                     Inventory.quantity <= Inventory.min_stock_level,
                 )
                 .group_by(Inventory.store_id)

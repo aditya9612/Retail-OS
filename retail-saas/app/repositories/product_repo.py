@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from sqlalchemy import and_, case, exists, func, or_
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from app.models.inventory import Inventory
 from app.models.product import Product, ProductImage
@@ -188,12 +188,14 @@ class ProductRepository:
             Inventory.tenant_id == tenant_id,
             Inventory.product_id == Product.id,
             Inventory.store_id == store_id,
+            Inventory.batch_id.is_(None),
         )
         if in_store_only:
             return has_in_store
         has_any_inv = exists().where(
             Inventory.tenant_id == tenant_id,
             Inventory.product_id == Product.id,
+            Inventory.batch_id.is_(None),
         )
         return or_(has_in_store, ~has_any_inv)
 
@@ -220,7 +222,11 @@ class ProductRepository:
                     Inventory.product_id,
                     func.coalesce(func.sum(Inventory.quantity), 0).label("store_qty"),
                 )
-                .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.batch_id.is_(None),
+                )
                 .group_by(Inventory.product_id)
                 .subquery()
             )
@@ -329,7 +335,11 @@ class ProductRepository:
                         Inventory.product_id,
                         func.coalesce(func.sum(Inventory.quantity), 0).label("store_qty"),
                     )
-                    .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == store_id,
+                        Inventory.batch_id.is_(None),
+                    )
                     .group_by(Inventory.product_id)
                     .subquery()
                 )
@@ -441,6 +451,7 @@ class ProductRepository:
         threshold: int = 10,
     ) -> List[Tuple[Product, int]]:
         from sqlalchemy import cast, Integer as SqlInteger
+        inv_any = aliased(Inventory)
         # Outer join Inventory so that products with 0 quantity also appear in low-stock (excluding items stocked only elsewhere)
         rows = (
             self.db.query(Product, func.coalesce(Inventory.quantity, 0))
@@ -450,14 +461,20 @@ class ProductRepository:
             )
             .outerjoin(
                 Inventory,
-                (Product.id == Inventory.product_id) & (Inventory.store_id == store_id),
+                (Product.id == Inventory.product_id)
+                & (Inventory.store_id == store_id)
+                & Inventory.batch_id.is_(None),
             )
             .filter(
                 Product.tenant_id == tenant_id,
                 Product.is_active.is_(True),
                 or_(
                     Inventory.id.isnot(None),
-                    ~exists().where(Inventory.tenant_id == tenant_id, Inventory.product_id == Product.id),
+                    ~exists().where(
+                        inv_any.tenant_id == tenant_id,
+                        inv_any.product_id == Product.id,
+                        inv_any.batch_id.is_(None),
+                    ),
                 ),
                 or_(
                     Inventory.id.is_(None),
@@ -491,7 +508,9 @@ class ProductRepository:
             )
             .outerjoin(
                 Inventory,
-                (Product.id == Inventory.product_id) & (Inventory.store_id == store_id),
+                (Product.id == Inventory.product_id)
+                & (Inventory.store_id == store_id)
+                & Inventory.batch_id.is_(None),
             )
             .filter(
                 Product.tenant_id == tenant_id,
@@ -586,7 +605,7 @@ class ProductRepository:
                 func.coalesce(func.sum(Inventory.quantity * Product.selling_price), 0),
             )
             .join(Product, Inventory.product_id == Product.id)
-            .filter(Product.tenant_id == tenant_id)
+            .filter(Product.tenant_id == tenant_id, Inventory.batch_id.is_(None))
         )
         if store_id is not None:
             val_query = val_query.filter(Inventory.store_id == store_id)
@@ -596,7 +615,7 @@ class ProductRepository:
         inv_subquery = self.db.query(
             Inventory.product_id,
             func.coalesce(func.sum(Inventory.quantity), 0).label("tot_qty"),
-        ).filter(Inventory.tenant_id == tenant_id)
+        ).filter(Inventory.tenant_id == tenant_id, Inventory.batch_id.is_(None))
         if store_id is not None:
             inv_subquery = inv_subquery.filter(Inventory.store_id == store_id)
         inv_sub = inv_subquery.group_by(Inventory.product_id).subquery()

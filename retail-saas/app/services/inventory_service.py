@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import case, distinct, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -11,6 +11,7 @@ from app.models.category import Category
 from app.models.document_sequence import DocumentSequence
 from app.models.inventory import Inventory, StockMovement
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
 from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.store import Store
 from app.models.store_transfer import StoreTransfer
@@ -1655,6 +1656,59 @@ class InventoryService:
 
         return {"total_inventory_value": total_value}
 
+    @staticmethod
+    def _coerce_date(value: Any) -> Optional[date]:
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value)
+            except (ValueError, TypeError):
+                return None
+        return None
+
+    @staticmethod
+    def _resolve_product_unit_value(product: Optional[Product]) -> Decimal:
+        if product is None:
+            return Decimal("0.00")
+        cost = Decimal(str(getattr(product, "cost_price", None) or 0))
+        if cost > Decimal("0.00"):
+            return cost
+        mrp = Decimal(str(getattr(product, "mrp", None) or 0))
+        if mrp > Decimal("0.00"):
+            return mrp
+        return Decimal(str(getattr(product, "selling_price", None) or 0))
+
+    def _build_batch_inventory_maps(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        product_ids: set[int],
+    ) -> tuple[dict[tuple[int, int], Inventory], dict[tuple[int, int, int], Inventory]]:
+        if not product_ids:
+            return {}, {}
+        q = (
+            self.db.query(Inventory)
+            .options(joinedload(Inventory.supplier))
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.product_id.in_(product_ids),
+            )
+            .order_by(Inventory.id.asc())
+        )
+        if store_id is not None:
+            q = q.filter(Inventory.store_id == store_id)
+        canonical_map: dict[tuple[int, int], Inventory] = {}
+        mirror_map: dict[tuple[int, int, int], Inventory] = {}
+        for inv_row in q.all():
+            if inv_row.batch_id is None:
+                canonical_map.setdefault((inv_row.store_id, inv_row.product_id), inv_row)
+            else:
+                mirror_map.setdefault((inv_row.store_id, inv_row.product_id, inv_row.batch_id), inv_row)
+        return canonical_map, mirror_map
+
     def expiry_inventory(
         self,
         tenant_id: int,
@@ -1662,35 +1716,97 @@ class InventoryService:
     ):
         if store_id is not None:
             self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
-        query = self.db.query(Inventory).filter(
-            Inventory.tenant_id == tenant_id,
-            Inventory.batch_id.is_(None),
+
+        today = date.today()
+        results: list[tuple[date, int, int, str, InventoryResponse]] = []
+
+        # 1. Non-batch-tracked products: canonical Inventory (batch_id IS NULL) only
+        non_batch_q = (
+            self.db.query(Inventory)
+            .join(Product, Inventory.product_id == Product.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+                Product.track_batch.is_(False),
+            )
         )
         if store_id is not None:
-            query = query.filter(Inventory.store_id == store_id)
-        inventories = query.all()
-        today = date.today()
-        def _is_expired(inv):
-            exp = inv.expiry_date
-            if isinstance(exp, str):
-                try:
-                    exp = date.fromisoformat(exp)
-                except (ValueError, TypeError):
-                    return False
-            return exp is not None and exp < today
+            non_batch_q = non_batch_q.filter(Inventory.store_id == store_id)
 
-        expired = [
-            inv
-            for inv in inventories
-            if _is_expired(inv)
-        ]
-        if not expired:
+        for inv in non_batch_q.all():
+            exp = self._coerce_date(inv.expiry_date)
+            if exp is not None and exp < today:
+                dto = InventoryResponse.model_validate(inv)
+                results.append((exp, inv.store_id, inv.product_id, dto.batch_number or "", dto))
+
+        # 2. Batch-tracked products: active ProductBatch records with remaining_quantity > 0
+        batch_q = (
+            self.db.query(ProductBatch, Product, Store)
+            .join(Product, ProductBatch.product_id == Product.id)
+            .join(Store, ProductBatch.store_id == Store.id)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.track_batch.is_(True),
+                ProductBatch.is_active.is_(True),
+                ProductBatch.remaining_quantity > 0,
+                ProductBatch.expiry_date.isnot(None),
+                ProductBatch.expiry_date < today,
+            )
+        )
+        if store_id is not None:
+            batch_q = batch_q.filter(ProductBatch.store_id == store_id)
+
+        batch_rows = batch_q.all()
+        batch_pids = {int(b.product_id) for b, _p, _s in batch_rows}
+        canonical_map, mirror_map = self._build_batch_inventory_maps(tenant_id, store_id, batch_pids)
+
+        for batch, prod, store_obj in batch_rows:
+            exp = self._coerce_date(batch.expiry_date)
+            if exp is None or exp >= today:
+                continue
+            base_inv = (
+                canonical_map.get((batch.store_id, batch.product_id))
+                or mirror_map.get((batch.store_id, batch.product_id, batch.id))
+            )
+            if base_inv is None:
+                continue
+            unit_cost = (
+                Decimal(str(batch.unit_cost))
+                if batch.unit_cost is not None
+                else getattr(prod, "cost_price", None)
+            )
+            dto = InventoryResponse(
+                id=base_inv.id,
+                tenant_id=batch.tenant_id,
+                store_id=batch.store_id,
+                product_id=batch.product_id,
+                supplier_id=base_inv.supplier_id,
+                quantity=int(batch.remaining_quantity),
+                min_stock_level=base_inv.min_stock_level,
+                max_stock_level=base_inv.max_stock_level,
+                reorder_point=base_inv.reorder_point,
+                low_stock_threshold=base_inv.low_stock_threshold,
+                batch_number=batch.batch_number,
+                expiry_date=exp,
+                product_name=prod.name if prod else None,
+                product_sku=prod.sku if prod else None,
+                store_name=store_obj.name if store_obj else None,
+                supplier_name=base_inv.supplier_name,
+                cost_price=unit_cost,
+                selling_price=getattr(prod, "selling_price", None) if prod else None,
+                created_at=batch.created_at or base_inv.created_at,
+            )
+            results.append((exp, batch.store_id, batch.product_id, batch.batch_number or "", dto))
+
+        if not results:
             return {
                 "success": True,
                 "message": "No expired inventory found",
                 "data": [],
             }
-        return expired
+        results.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
+        return [row[4] for row in results]
 
     def list_movements(
         self,
@@ -1975,21 +2091,13 @@ class InventoryService:
         inventory_value = Decimal("0.00")
         expired_product_ids: set[int] = set()
 
+        # Non-batch-tracked products: canonical Inventory (batch_id IS NULL) only
         for inv in inventories:
-            prod_exp = getattr(inv.product, "expiry_date", None)
-            if isinstance(prod_exp, str):
-                try:
-                    prod_exp = date.fromisoformat(prod_exp)
-                except (ValueError, TypeError):
-                    prod_exp = None
+            if getattr(inv.product, "track_batch", False):
+                continue
 
-            exp_date = inv.expiry_date
-            if isinstance(exp_date, str):
-                try:
-                    exp_date = date.fromisoformat(exp_date)
-                except (ValueError, TypeError):
-                    exp_date = None
-
+            prod_exp = self._coerce_date(getattr(inv.product, "expiry_date", None))
+            exp_date = self._coerce_date(inv.expiry_date)
             is_expired = (exp_date is not None and exp_date < today) or (
                 prod_exp is not None and prod_exp < today
             )
@@ -1997,16 +2105,38 @@ class InventoryService:
                 expired_product_ids.add(inv.product_id)
                 continue
 
-            unit_val = (
-                inv.product.cost_price
-                if inv.product.cost_price > Decimal("0.00")
-                else (
-                    inv.product.mrp
-                    if inv.product.mrp > Decimal("0.00")
-                    else inv.product.selling_price
-                )
+            unit_val = self._resolve_product_unit_value(inv.product)
+            inventory_value += Decimal(str(inv.quantity)) * unit_val
+
+        # Batch-tracked products: active ProductBatch records with remaining_quantity > 0 & batch unit_cost
+        tracked_batch_q = (
+            self.db.query(ProductBatch, Product)
+            .join(Product, ProductBatch.product_id == Product.id)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                Product.track_batch.is_(True),
+                ProductBatch.is_active.is_(True),
+                ProductBatch.remaining_quantity > 0,
             )
-            inventory_value += inv.quantity * unit_val
+        )
+        if store_id is not None:
+            tracked_batch_q = tracked_batch_q.filter(ProductBatch.store_id == store_id)
+
+        for batch, prod in tracked_batch_q.all():
+            b_exp = self._coerce_date(batch.expiry_date)
+            prod_exp = self._coerce_date(getattr(prod, "expiry_date", None))
+            is_expired = (b_exp is not None and b_exp < today) or (
+                prod_exp is not None and prod_exp < today
+            )
+            if is_expired:
+                expired_product_ids.add(batch.product_id)
+                continue
+
+            batch_cost = Decimal(str(batch.unit_cost)) if batch.unit_cost is not None else Decimal("0.00")
+            unit_val = batch_cost if batch_cost > Decimal("0.00") else self._resolve_product_unit_value(prod)
+            inventory_value += Decimal(str(batch.remaining_quantity)) * unit_val
 
         expired_products = len(expired_product_ids)
 
@@ -2058,13 +2188,15 @@ class InventoryService:
         today = date.today()
         target_date = today + timedelta(days=days)
 
-        query = (
+        # 1. Non-batch-tracked products: canonical Inventory (batch_id IS NULL) only
+        non_batch_query = (
             self.db.query(Inventory)
             .join(Product, Inventory.product_id == Product.id)
             .join(Store, Inventory.store_id == Store.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
                 Inventory.batch_id.is_(None),
+                Product.track_batch.is_(False),
                 Inventory.expiry_date.isnot(None),
                 Inventory.expiry_date >= today,
                 Inventory.expiry_date <= target_date,
@@ -2072,20 +2204,14 @@ class InventoryService:
             )
         )
         if store_id is not None:
-            query = query.filter(Inventory.store_id == store_id)
+            non_batch_query = non_batch_query.filter(Inventory.store_id == store_id)
 
-        query = query.order_by(Inventory.expiry_date.asc())
-        items = query.all()
-
-        data = []
-        for inv in items:
-            exp = inv.expiry_date
-            if isinstance(exp, str):
-                try:
-                    exp = date.fromisoformat(exp)
-                except (ValueError, TypeError):
-                    continue
-            days_left = (exp - today).days if exp else 0
+        data: list[dict[str, Any]] = []
+        for inv in non_batch_query.order_by(Inventory.expiry_date.asc()).all():
+            exp = self._coerce_date(inv.expiry_date)
+            if exp is None:
+                continue
+            days_left = (exp - today).days
             data.append({
                 "inventory_id": inv.id,
                 "store_id": inv.store_id,
@@ -2099,6 +2225,60 @@ class InventoryService:
                 "quantity": int(inv.quantity),
                 "min_stock_level": inv.min_stock_level,
             })
+
+        # 2. Batch-tracked products: active ProductBatch records with remaining_quantity > 0
+        batch_query = (
+            self.db.query(ProductBatch, Product, Store)
+            .join(Product, ProductBatch.product_id == Product.id)
+            .join(Store, ProductBatch.store_id == Store.id)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.track_batch.is_(True),
+                ProductBatch.is_active.is_(True),
+                ProductBatch.remaining_quantity > 0,
+                ProductBatch.expiry_date.isnot(None),
+                ProductBatch.expiry_date >= today,
+                ProductBatch.expiry_date <= target_date,
+            )
+        )
+        if store_id is not None:
+            batch_query = batch_query.filter(ProductBatch.store_id == store_id)
+
+        batch_rows = batch_query.order_by(ProductBatch.expiry_date.asc(), ProductBatch.id.asc()).all()
+        batch_pids = {int(b.product_id) for b, _p, _s in batch_rows}
+        canonical_map, mirror_map = self._build_batch_inventory_maps(tenant_id, store_id, batch_pids)
+
+        for batch, prod, store_obj in batch_rows:
+            exp = self._coerce_date(batch.expiry_date)
+            if exp is None:
+                continue
+            inv_row = (
+                canonical_map.get((batch.store_id, batch.product_id))
+                or mirror_map.get((batch.store_id, batch.product_id, batch.id))
+            )
+            data.append({
+                "inventory_id": inv_row.id if inv_row else None,
+                "store_id": batch.store_id,
+                "store_name": store_obj.name if store_obj else None,
+                "product_id": batch.product_id,
+                "product_name": prod.name if prod else None,
+                "product_sku": prod.sku if prod else None,
+                "batch_number": batch.batch_number,
+                "expiry_date": exp,
+                "days_until_expiry": (exp - today).days,
+                "quantity": int(batch.remaining_quantity),
+                "min_stock_level": int(inv_row.min_stock_level or 0) if inv_row else 0,
+            })
+
+        data.sort(
+            key=lambda row: (
+                row["expiry_date"],
+                row["store_id"],
+                row["product_id"],
+                row["batch_number"] or "",
+            )
+        )
 
         return {
             "success": True,

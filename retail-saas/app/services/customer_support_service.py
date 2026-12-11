@@ -2581,6 +2581,7 @@ class CustomerSupportService:
                             Inventory.product_id == Product.id,
                             Inventory.store_id == store.id,
                             Inventory.tenant_id == self.tenant_id,
+                            Inventory.batch_id.is_(None),
                         ),
                     )
                     .filter(
@@ -2643,6 +2644,7 @@ class CustomerSupportService:
                     Inventory.tenant_id == self.tenant_id,
                     Inventory.store_id == store.id,
                     Inventory.product_id.in_(prod_ids),
+                    Inventory.batch_id.is_(None),
                 )
                 .group_by(Inventory.product_id)
                 .all()

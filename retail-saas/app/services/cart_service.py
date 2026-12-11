@@ -1046,6 +1046,7 @@ class CartService:
                     Inventory.tenant_id == tenant_id,
                     Inventory.store_id == effective_store_id,
                     Inventory.product_id == prod_id,
+                    Inventory.batch_id.is_(None),
                 )
                 .scalar()
             )

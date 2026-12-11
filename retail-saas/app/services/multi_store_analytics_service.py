@@ -489,6 +489,7 @@ class MultiStoreAnalyticsService:
             .filter(
                 Inventory.tenant_id == user.tenant_id,
                 Inventory.store_id.in_(target_sids),
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
             .group_by(Inventory.store_id)
