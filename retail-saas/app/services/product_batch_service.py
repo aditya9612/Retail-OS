@@ -10,7 +10,8 @@ from app.models.product import Product
 from app.models.product_variant import ProductVariant
 from app.models.product_batch import ProductBatch
 from app.repositories.product_batch_repo import ProductBatchRepository
-from app.core.security import has_permission, is_tenant_wide_authorized
+from app.core.exceptions import ForbiddenException
+from app.core.security import has_permission, is_tenant_wide_authorized, resolve_authorized_store_id
 from app.constants import permissions
 from app.schemas.inventory import StockInRequest
 from app.services.inventory_service import InventoryService
@@ -247,28 +248,62 @@ class ProductBatchService:
             notes=f"ProductBatchService.get_or_create_by_number ({batch_number})",
         )
 
-    def expired(self, *, tenant_id: int, store_id: int) -> List[ProductBatch]:
+    def _resolve_authorized_read_store(self, tenant_id: int, store_id: int) -> int:
         self._check_permission(permissions.BATCHES_READ)
-        today = datetime.date.today()
-        stmt = select(ProductBatch).where(
-            ProductBatch.tenant_id == tenant_id,
-            ProductBatch.store_id == store_id,
-            ProductBatch.expiry_date != None,
-            ProductBatch.expiry_date < today,
-            ProductBatch.is_active == True,
+        if not self.user or getattr(self.user, "tenant_id", None) is None:
+            raise ForbiddenException("Access denied: tenant context required")
+        if int(tenant_id) != int(self.user.tenant_id):
+            raise ForbiddenException("Access denied: tenant mismatch")
+        return int(
+            resolve_authorized_store_id(
+                self.db,
+                self.user,
+                store_id,
+                allow_tenant_default=False,
+                require_active=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot access batch expiry for another store",
+                not_found_msg=f"Store with ID {store_id} not found",
+                use_header_fallback=False,
+            )
+        )
+
+    def _query_expiry_batches(self, *, tenant_id: int, store_id: int, date_conditions: tuple):
+        resolved_store_id = self._resolve_authorized_read_store(tenant_id, store_id)
+        stmt = (
+            select(ProductBatch)
+            .join(Product, ProductBatch.product_id == Product.id)
+            .where(
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                Product.track_batch.is_(True),
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.store_id == resolved_store_id,
+                ProductBatch.is_active.is_(True),
+                ProductBatch.remaining_quantity > 0,
+                ProductBatch.expiry_date.is_not(None),
+                *date_conditions,
+            )
+            .order_by(ProductBatch.expiry_date.asc(), ProductBatch.id.asc())
         )
         return self.db.execute(stmt).scalars().all()
 
+    def expired(self, *, tenant_id: int, store_id: int) -> List[ProductBatch]:
+        today = datetime.date.today()
+        return self._query_expiry_batches(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            date_conditions=(ProductBatch.expiry_date < today,),
+        )
+
     def near_expiry(self, *, tenant_id: int, store_id: int, days: int = 30) -> List[ProductBatch]:
-        self._check_permission(permissions.BATCHES_READ)
         today = datetime.date.today()
         horizon = today + datetime.timedelta(days=days)
-        stmt = select(ProductBatch).where(
-            ProductBatch.tenant_id == tenant_id,
-            ProductBatch.store_id == store_id,
-            ProductBatch.expiry_date != None,
-            ProductBatch.expiry_date >= today,
-            ProductBatch.expiry_date <= horizon,
-            ProductBatch.is_active == True,
+        return self._query_expiry_batches(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            date_conditions=(
+                ProductBatch.expiry_date >= today,
+                ProductBatch.expiry_date <= horizon,
+            ),
         )
-        return self.db.execute(stmt).scalars().all()

@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
-from sqlalchemy import and_, case, exists, func, or_
+from sqlalchemy import and_, case, distinct, exists, func, or_
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from app.models.inventory import Inventory
@@ -532,6 +532,7 @@ class ProductRepository:
             .filter(
                 Product.tenant_id == tenant_id,
                 Product.is_active.is_(True),
+                Product.track_batch.is_(False),
                 Product.track_expiry.is_(True),
                 Product.expiry_date.isnot(None),
                 Product.expiry_date >= today,
@@ -663,15 +664,45 @@ class ProductRepository:
                 low_stock_count += 1
 
         # 4. Expiring soon (within 30 days, including expiring today)
+        from app.models.product_batch import ProductBatch
+
         today = date.today()
         cutoff_date = today + timedelta(days=30)
-        expiring_soon_count = base_query.filter(
-            Product.is_active.is_(True),
-            Product.track_expiry.is_(True),
-            Product.expiry_date.isnot(None),
-            Product.expiry_date >= today,
-            Product.expiry_date <= cutoff_date,
-        ).count()
+        batch_exp_conditions = [
+            ProductBatch.tenant_id == tenant_id,
+            ProductBatch.product_id == Product.id,
+            ProductBatch.is_active.is_(True),
+            ProductBatch.remaining_quantity > 0,
+            ProductBatch.expiry_date.isnot(None),
+            ProductBatch.expiry_date >= today,
+            ProductBatch.expiry_date <= cutoff_date,
+        ]
+        if store_id is not None:
+            batch_exp_conditions.append(ProductBatch.store_id == store_id)
+
+        expiring_soon_count = int(
+            self.db.query(func.count(distinct(Product.id)))
+            .filter(
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                self._store_product_scope_filter(tenant_id, store_id) if store_id is not None else True,
+                or_(
+                    and_(
+                        Product.track_batch.is_(False),
+                        Product.track_expiry.is_(True),
+                        Product.expiry_date.isnot(None),
+                        Product.expiry_date >= today,
+                        Product.expiry_date <= cutoff_date,
+                    ),
+                    and_(
+                        Product.track_batch.is_(True),
+                        exists().where(*batch_exp_conditions),
+                    ),
+                ),
+            )
+            .scalar()
+            or 0
+        )
 
         # 5. Category breakdown
         cat_query = (
