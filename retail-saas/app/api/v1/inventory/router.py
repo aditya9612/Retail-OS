@@ -1,6 +1,6 @@
 from typing import Literal, Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -128,6 +128,7 @@ def low_stock(
 @router.post("/stock-in", response_model=StockInResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def stock_in(
     data: StockInRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
@@ -139,12 +140,23 @@ def stock_in(
         missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot perform stock-in for another store",
     )
-    return InventoryService(db).stock_in(user.tenant_id, data, created_by=user.id)
+    svc = InventoryService(db)
+    return svc.execute_idempotent_write(
+        tenant_id=user.tenant_id,
+        store_id=data.store_id,
+        endpoint="POST:/api/v1/inventory/stock-in",
+        idempotency_key=idempotency_key,
+        payload_obj=data,
+        response_model=StockInResponse,
+        created_by=user.id,
+        operation_fn=lambda commit: svc.stock_in(user.tenant_id, data, commit=commit, created_by=user.id),
+    )
 
 
 @router.post("/stock-out", response_model=StockMovementResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def stock_out(
     data: StockOutRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
@@ -156,12 +168,23 @@ def stock_out(
         missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot perform stock-out for another store",
     )
-    return InventoryService(db).stock_out(user.tenant_id, data, created_by=user.id)
+    svc = InventoryService(db)
+    return svc.execute_idempotent_write(
+        tenant_id=user.tenant_id,
+        store_id=data.store_id,
+        endpoint="POST:/api/v1/inventory/stock-out",
+        idempotency_key=idempotency_key,
+        payload_obj=data,
+        response_model=StockMovementResponse,
+        created_by=user.id,
+        operation_fn=lambda commit: svc.stock_out(user.tenant_id, data, commit=commit, created_by=user.id),
+    )
 
 
 @router.post("/transfer", response_model=StockMovementResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def transfer_stock(
     data: StockTransferRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
@@ -182,12 +205,23 @@ def transfer_stock(
             alt_record_store_id=data.to_store_id,
             cross_store_msg="Access denied: transfer does not involve the selected store",
         )
-    return InventoryService(db).transfer_stock(user.tenant_id, data, created_by=user.id)
+    svc = InventoryService(db)
+    return svc.execute_idempotent_write(
+        tenant_id=user.tenant_id,
+        store_id=data.from_store_id,
+        endpoint="POST:/api/v1/inventory/transfer",
+        idempotency_key=idempotency_key,
+        payload_obj=data,
+        response_model=StockMovementResponse,
+        created_by=user.id,
+        operation_fn=lambda commit: svc.transfer_stock(user.tenant_id, data, commit=commit, created_by=user.id),
+    )
 
 
 @router.post("/bulk-adjust", response_model=BulkInventoryAdjustmentResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def bulk_adjust_inventory(
     data: BulkInventoryAdjustmentRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
@@ -199,10 +233,21 @@ def bulk_adjust_inventory(
         missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot adjust inventory for another store",
     )
-    return InventoryService(db).bulk_adjust_inventory(
+    svc = InventoryService(db)
+    return svc.execute_idempotent_write(
         tenant_id=user.tenant_id,
-        data=data,
+        store_id=data.store_id,
+        endpoint="POST:/api/v1/inventory/bulk-adjust",
+        idempotency_key=idempotency_key,
+        payload_obj=data,
+        response_model=BulkInventoryAdjustmentResponse,
         created_by=user.id,
+        operation_fn=lambda commit: svc.bulk_adjust_inventory(
+            tenant_id=user.tenant_id,
+            data=data,
+            commit=commit,
+            created_by=user.id,
+        ),
     )
 
 
@@ -294,6 +339,7 @@ def list_movements(
 @router.post("/adjustment", response_model=StockMovementResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def adjust_inventory(
     data: InventoryAdjustmentRequest,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
@@ -305,10 +351,21 @@ def adjust_inventory(
         missing_store_msg="Access denied: user has no assigned store",
         cross_store_msg="Access denied: cannot adjust inventory for another store",
     )
-    return InventoryService(db).adjust_inventory(
-        user.tenant_id,
-        data,
+    svc = InventoryService(db)
+    return svc.execute_idempotent_write(
+        tenant_id=user.tenant_id,
+        store_id=data.store_id,
+        endpoint="POST:/api/v1/inventory/adjustment",
+        idempotency_key=idempotency_key,
+        payload_obj=data,
+        response_model=StockMovementResponse,
         created_by=user.id,
+        operation_fn=lambda commit: svc.adjust_inventory(
+            user.tenant_id,
+            data,
+            commit=commit,
+            created_by=user.id,
+        ),
     )
 
 

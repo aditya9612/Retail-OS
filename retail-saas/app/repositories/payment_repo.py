@@ -15,9 +15,12 @@ def get_payment_by_transaction_id(
     db: Session,
     tenant_id: int,
     transaction_id: str,
+    *,
+    exclude_payment_id: int | None = None,
+    for_update: bool = False,
 ):
     from sqlalchemy import or_
-    return (
+    query = (
         db.query(Payment)
         .filter(
             Payment.tenant_id == tenant_id,
@@ -26,8 +29,12 @@ def get_payment_by_transaction_id(
                 Payment.gateway_transaction_id == transaction_id,
             ),
         )
-        .first()
     )
+    if exclude_payment_id is not None:
+        query = query.filter(Payment.id != exclude_payment_id)
+    if for_update:
+        query = query.with_for_update()
+    return query.first()
 
 
 def verify_payment(

@@ -1,7 +1,11 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import hashlib
+import json
 from typing import Any, Optional
 
+from fastapi import HTTPException
+from pydantic import BaseModel
 from sqlalchemy import case, distinct, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, joinedload
@@ -9,7 +13,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.models.category import Category
 from app.models.document_sequence import DocumentSequence
-from app.models.inventory import Inventory, StockMovement
+from app.models.inventory import Inventory, InventoryIdempotencyRecord, StockMovement
 from app.models.product import Product
 from app.models.product_batch import ProductBatch
 from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
@@ -815,7 +819,8 @@ class InventoryService:
         movement.expiry_date = effective_expiry_date
         movement.unit_cost = data.unit_cost
 
-        cache_delete_pattern(f"inventory:{tenant_id}:*")
+        if commit:
+            cache_delete_pattern(f"inventory:{tenant_id}:*")
 
         return movement
 
@@ -950,6 +955,7 @@ class InventoryService:
                 self.db.commit()
                 for mv in movements_to_add:
                     self.db.refresh(mv)
+                cache_delete_pattern(f"inventory:{tenant_id}:*")
             else:
                 self.db.flush()
         except OperationalError as exc:
@@ -962,14 +968,13 @@ class InventoryService:
                 self.db.rollback()
             raise
 
-        cache_delete_pattern(f"inventory:{tenant_id}:*")
-
         return movements_to_add[-1]
 
     def transfer_stock(
         self,
         tenant_id: int,
         data: StockTransferRequest,
+        commit: bool = True,
         created_by: Optional[int] = None,
     ) -> StockMovement:
         if data.from_store_id == data.to_store_id:
@@ -1146,17 +1151,21 @@ class InventoryService:
 
             for mv in movements_to_add:
                 self.db.add(mv)
-            self.db.commit()
-            self.db.refresh(primary_movement)
+            if commit:
+                self.db.commit()
+                self.db.refresh(primary_movement)
+                cache_delete_pattern(f"inventory:{tenant_id}:*")
+            else:
+                self.db.flush()
         except OperationalError as exc:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             self._raise_if_mysql_lock_conflict(exc)
             raise
         except Exception:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             raise
-
-        cache_delete_pattern(f"inventory:{tenant_id}:*")
 
         return primary_movement
 
@@ -1591,7 +1600,7 @@ class InventoryService:
         product_id: int,
         store_id: Optional[int] = None,
     ):
-        product = self._get_product(tenant_id, product_id)
+        self._get_product(tenant_id, product_id)
 
         query = self.db.query(Inventory).filter(
             Inventory.tenant_id == tenant_id,
@@ -1602,33 +1611,19 @@ class InventoryService:
             self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
             query = query.filter(Inventory.store_id == store_id)
 
-        inventory = query.first()
+        rows = query.order_by(Inventory.id.asc()).all()
 
-        if not inventory:
+        if not rows:
             raise NotFoundException(
                 f"Inventory record for product with ID {product_id} not found"
             )
+        if store_id is None and len(rows) > 1:
+            raise HTTPException(
+                status_code=422,
+                detail="Multiple stores hold inventory for this product; specify store_id or X-Store-Id",
+            )
 
-        updated = False
-        default_min = getattr(product, "min_stock_alert", None) or 5
-        if not inventory.min_stock_level:
-            inventory.min_stock_level = default_min
-            updated = True
-        if not inventory.reorder_point:
-            inventory.reorder_point = default_min
-            updated = True
-        if not inventory.max_stock_level:
-            inventory.max_stock_level = max(default_min * 20, 100)
-            updated = True
-
-        if updated:
-            try:
-                self.db.commit()
-                self.db.refresh(inventory)
-            except Exception:
-                self.db.rollback()
-
-        return inventory
+        return rows[0]
 
     def inventory_valuation(
         self,
@@ -1868,6 +1863,7 @@ class InventoryService:
         self,
         tenant_id: int,
         data: InventoryAdjustmentRequest,
+        commit: bool = True,
         created_by: Optional[int] = None,
     ):
         self._get_product(tenant_id, data.product_id)
@@ -2000,18 +1996,22 @@ class InventoryService:
 
             for mv in movements_to_add:
                 self.db.add(mv)
-            self.db.commit()
-            for mv in movements_to_add:
-                self.db.refresh(mv)
+            if commit:
+                self.db.commit()
+                for mv in movements_to_add:
+                    self.db.refresh(mv)
+                cache_delete_pattern(f"inventory:{tenant_id}:*")
+            else:
+                self.db.flush()
         except OperationalError as exc:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             self._raise_if_mysql_lock_conflict(exc)
             raise
         except Exception:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             raise
-
-        cache_delete_pattern(f"inventory:{tenant_id}:*")
 
         return movements_to_add[-1]
 
@@ -2482,6 +2482,7 @@ class InventoryService:
         self,
         tenant_id: int,
         data: BulkInventoryAdjustmentRequest,
+        commit: bool = True,
         created_by: Optional[int] = None,
     ) -> dict:
         from app.models.product_batch import ProductBatch
@@ -2863,16 +2864,20 @@ class InventoryService:
                         "movement_reference": ref_str,
                     })
 
-            self.db.commit()
+            if commit:
+                self.db.commit()
+                cache_delete_pattern(f"inventory:{tenant_id}:*")
+            else:
+                self.db.flush()
         except OperationalError as exc:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             self._raise_if_mysql_lock_conflict(exc)
             raise
         except Exception:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             raise
-
-        cache_delete_pattern(f"inventory:{tenant_id}:*")
 
         return {
             "success": True,
@@ -2886,4 +2891,93 @@ class InventoryService:
             "audit_reference": data.audit_reference,
             "adjustments": processed_items,
         }
+
+    def execute_idempotent_write(
+        self,
+        *,
+        tenant_id: int,
+        store_id: Optional[int],
+        endpoint: str,
+        idempotency_key: Optional[str],
+        payload_obj: BaseModel,
+        response_model: type[BaseModel],
+        created_by: Optional[int],
+        operation_fn,
+    ):
+        """
+        Execute a manual inventory write with crash-safe, single-transaction DB idempotency
+        when an Idempotency-Key header is supplied.
+        """
+        if idempotency_key is None:
+            return operation_fn(commit=True)
+
+        clean_key = str(idempotency_key).strip()
+        if not clean_key or len(clean_key) > 128:
+            raise HTTPException(
+                status_code=422,
+                detail="Idempotency-Key must be between 1 and 128 non-whitespace characters",
+            )
+
+        canonical_payload = {
+            "tenant_id": tenant_id,
+            "store_id": store_id,
+            "endpoint": endpoint,
+            "payload": payload_obj.model_dump(mode="json"),
+        }
+        request_hash = hashlib.sha256(
+            json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+        try:
+            claimed_record = InventoryIdempotencyRecord(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                endpoint=endpoint,
+                idempotency_key=clean_key,
+                request_hash=request_hash,
+                status="in_progress",
+                response_status_code=201,
+                created_by=created_by,
+            )
+            try:
+                self.db.add(claimed_record)
+                self.db.flush()
+            except IntegrityError:
+                self.db.rollback()
+                claimed_record = None
+                existing = (
+                    self.db.query(InventoryIdempotencyRecord)
+                    .filter(
+                        InventoryIdempotencyRecord.tenant_id == tenant_id,
+                        InventoryIdempotencyRecord.endpoint == endpoint,
+                        InventoryIdempotencyRecord.idempotency_key == clean_key,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if existing is None:
+                    raise ConflictException("Idempotency-Key conflict; retry request")
+                if existing.request_hash != request_hash:
+                    raise ConflictException(
+                        "Idempotency-Key has already been used with a different request payload"
+                    )
+                if existing.status == "completed" and existing.response_payload:
+                    return response_model.model_validate_json(existing.response_payload)
+                raise ConflictException("Request with this Idempotency-Key is currently in progress")
+
+            result = operation_fn(commit=False)
+            serialized = response_model.model_validate(result)
+            claimed_record.status = "completed"
+            claimed_record.response_payload = serialized.model_dump_json()
+            self.db.flush()
+            self.db.commit()
+            cache_delete_pattern(f"inventory:{tenant_id}:*")
+            return serialized
+        except OperationalError as exc:
+            self.db.rollback()
+            self._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 

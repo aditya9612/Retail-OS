@@ -6,7 +6,7 @@ from app.models.customer import Customer, CustomerLedgerEntry
 from app.models.document_sequence import DocumentSequence
 from app.models.document_setting import DocumentSetting
 from app.models.gst_rate import GstRate
-from app.models.inventory import Inventory, StockMovement
+from app.models.inventory import Inventory, InventoryIdempotencyRecord, StockMovement
 from app.models.supplier import Supplier
 from app.models.invoice import Invoice
 from app.models.invoice_item import InvoiceItem

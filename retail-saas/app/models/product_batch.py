@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import Column, Date, ForeignKey, Index, Integer, Numeric, String, Boolean, CheckConstraint
+from sqlalchemy import Column, Date, ForeignKey, Index, Integer, Numeric, String, Boolean, CheckConstraint, text
 from sqlalchemy.orm import relationship
 
 from app.core.database import Base, TimestampMixin
@@ -49,6 +49,7 @@ class ProductBatch(Base, TimestampMixin):
             "product_id",
             "batch_number",
             unique=True,
+            sqlite_where=text("variant_id IS NULL"),
         ),
         # Business constraints
         CheckConstraint("quantity >= 0", name="ck_batch_quantity_nonneg"),

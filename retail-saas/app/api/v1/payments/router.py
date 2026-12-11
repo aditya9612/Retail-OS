@@ -1,6 +1,6 @@
 from datetime import date
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -156,12 +156,23 @@ def generate_payment_qr(
     )
 
 
-@router.post("/webhook")
-def process_webhook(
+@router.post("/webhook", dependencies=[Depends(require_operational_write)])
+async def process_webhook(
+    request: Request,
     data: PaymentWebhookRequest,
+    user: User = Depends(require_permission("payments:create")),
+    x_webhook_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
+    x_razorpay_signature: str | None = Header(default=None, alias="X-Razorpay-Signature"),
     service: PaymentService = Depends(get_payment_service),
 ):
-    return service.webhook_handler(data)
+    raw_body = await request.body()
+    signature = x_webhook_signature or x_razorpay_signature
+    return service.webhook_handler(
+        data,
+        user=user,
+        signature=signature,
+        raw_body=raw_body,
+    )
 
 
 @router.post("/webhooks", response_model=PaymentWebhookLogResponse, status_code=status.HTTP_201_CREATED)
