@@ -2207,25 +2207,54 @@ class CustomerService:
             for customer in customers
         ]
         active_cnt = sum(1 for c in customers if (c.status or "").lower() == "active")
+        inactive_cnt = max(0, len(rows) - active_cnt)
         total_pts = sum(int(c.loyalty_points or 0) for c in customers)
+        avg_pts = round(total_pts / len(rows), 1) if rows else 0
         metadata = {
             "Status Filter": status.capitalize(),
             "Store ID": str(store_id) if store_id else "All Stores",
             "Total Customers": len(rows),
         }
         kpis = [
-            {"label": "Total Customers", "value": len(rows)},
-            {"label": "Active Customers", "value": active_cnt},
-            {"label": "Total Loyalty Points", "value": total_pts},
+            {"label": "Total Customers", "value": len(rows), "icon": "box", "tint": "blue"},
+            {"label": "Active Customers", "value": active_cnt, "icon": "layers", "tint": "green"},
+            {"label": "Inactive / Blocked", "value": inactive_cnt, "icon": "alert", "tint": "orange"},
+            {"label": "Total Loyalty Points", "value": total_pts, "icon": "chart", "tint": "purple"},
+        ]
+        chart_data = {
+            "title": "Customer Status Breakdown",
+            "type": "donut",
+            "center_label": "Customers",
+            "labels": ["Active", "Inactive"],
+            "values": [active_cnt, inactive_cnt],
+        }
+        top_custs = sorted(customers, key=lambda c: int(c.loyalty_points or 0), reverse=True)[:5]
+        secondary_chart_data = (
+            {
+                "title": "Top Customers by Loyalty Points",
+                "type": "col",
+                "labels": [str(c.name or "Cust")[:12] for c in top_custs],
+                "values": [int(c.loyalty_points or 0) for c in top_custs],
+            }
+            if top_custs
+            else None
+        )
+        key_takeaways = [
+            f"{active_cnt} active customer accounts out of {len(rows)} directory records.",
+            f"Cumulative loyalty balance is {total_pts:,} points (Avg {avg_pts} pts/customer).",
         ]
         pdf_bytes = DocumentRenderer().render_report_pdf(
             report_title="Customer Directory",
+            subtitle="Registered Store Customers, Contact Details & Loyalty Balances",
             metadata=metadata,
             kpis=kpis,
             headers=headers,
             rows=rows,
             branding=branding,
-            notes="No customers found for the selected filter." if not rows else None,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
+            notes=["Customer records scoped to selected store/tenant filter."] if rows else ["No customers found for the selected filter."],
+            key_takeaways=key_takeaways,
             report_type="customers_overview",
         )
         output = BytesIO(pdf_bytes)
@@ -2498,19 +2527,45 @@ class CustomerService:
             metadata["Customer GSTIN"] = customer.gstin
 
         kpis = [
-            {"label": "Credit Limit", "value": f"₹{statement.credit_limit:,.2f}"},
-            {"label": "Total Debit", "value": f"₹{statement.total_debit:,.2f}"},
-            {"label": "Total Credit", "value": f"₹{statement.total_credit:,.2f}"},
-            {"label": "Outstanding Balance", "value": f"₹{statement.outstanding_balance:,.2f}"},
+            {"label": "Credit Limit", "value": f"₹{statement.credit_limit:,.2f}", "icon": "box", "tint": "blue"},
+            {"label": "Total Debit", "value": f"₹{statement.total_debit:,.2f}", "icon": "layers", "tint": "green"},
+            {"label": "Total Credit", "value": f"₹{statement.total_credit:,.2f}", "icon": "currency", "tint": "orange"},
+            {"label": "Outstanding Balance", "value": f"₹{statement.outstanding_balance:,.2f}", "icon": "chart", "tint": "purple"},
+        ]
+        chart_data = {
+            "title": "Debit vs Credit Mix",
+            "type": "donut",
+            "center_label": "Ledger",
+            "labels": ["Total Debit", "Total Credit"],
+            "values": [float(statement.total_debit or 0), float(statement.total_credit or 0)],
+        }
+        secondary_chart_data = {
+            "title": "Account Credit Summary",
+            "type": "col",
+            "labels": ["Credit Limit", "Debit", "Credit", "Outstanding"],
+            "values": [
+                float(statement.credit_limit or 0),
+                float(statement.total_debit or 0),
+                float(statement.total_credit or 0),
+                float(statement.outstanding_balance or 0),
+            ],
+        }
+        key_takeaways = [
+            f"Customer {customer.name} has an outstanding khata balance of ₹{float(statement.outstanding_balance or 0):,.2f}.",
+            f"{len(rows)} ledger entries recorded against credit limit ₹{float(statement.credit_limit or 0):,.2f}.",
         ]
         pdf_bytes = DocumentRenderer().render_report_pdf(
             report_title="Customer Khata / Account Ledger",
+            subtitle="Detailed Credit Account Statement, Debits, Payments & Running Balance",
             metadata=metadata,
             kpis=kpis,
             headers=headers,
             rows=rows,
             branding=branding,
-            notes="No ledger transactions found." if not rows else None,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
+            notes=["Chronological customer khata statement."] if rows else ["No ledger transactions found."],
+            key_takeaways=key_takeaways,
             report_type="customer_ledger",
         )
         output = BytesIO(pdf_bytes)

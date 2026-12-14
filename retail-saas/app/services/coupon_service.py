@@ -1128,20 +1128,50 @@ class CouponService:
 
         # Unified A4 Branded PDF export via DocumentRenderer
         status_labels = [self._resolve_coupon_status_label(c, today) for c in coupons]
+        act_cnt = status_labels.count("Active")
+        sch_cnt = status_labels.count("Scheduled")
+        exp_cnt = status_labels.count("Expired")
+        inact_cnt = status_labels.count("Inactive")
         kpis = [
-            {"label": "Total Coupons", "value": len(coupons)},
-            {"label": "Active", "value": status_labels.count("Active")},
-            {"label": "Scheduled", "value": status_labels.count("Scheduled")},
-            {"label": "Expired / Inactive", "value": status_labels.count("Expired") + status_labels.count("Inactive")},
+            {"label": "Total Coupons", "value": len(coupons), "icon": "box", "tint": "blue"},
+            {"label": "Active", "value": act_cnt, "icon": "layers", "tint": "green"},
+            {"label": "Scheduled", "value": sch_cnt, "icon": "alert", "tint": "orange"},
+            {"label": "Expired / Inactive", "value": exp_cnt + inact_cnt, "icon": "chart", "tint": "purple"},
+        ]
+        chart_data = {
+            "title": "Coupon Status Distribution",
+            "type": "donut",
+            "center_label": "Coupons",
+            "labels": ["Active", "Scheduled", "Expired", "Inactive"],
+            "values": [act_cnt, sch_cnt, exp_cnt, inact_cnt],
+        }
+        top_used = sorted(coupons, key=lambda c: int(getattr(c, "used_count", 0) or 0), reverse=True)[:5]
+        secondary_chart_data = (
+            {
+                "title": "Top Redemptions by Code",
+                "type": "col",
+                "labels": [str(c.code)[:12] for c in top_used],
+                "values": [int(getattr(c, "used_count", 0) or 0) for c in top_used],
+            }
+            if top_used
+            else None
+        )
+        key_takeaways = [
+            f"{act_cnt} active and {sch_cnt} scheduled promotional coupons out of {len(coupons)} total.",
+            f"{exp_cnt + inact_cnt} coupons are currently expired or inactive.",
         ]
         pdf_bytes = DocumentRenderer().render_report_pdf(
             report_title="Coupons & Promotional Vouchers Report",
+            subtitle="Discount Campaigns, Validity Windows & Redemption Tracking",
             metadata=export_meta,
             kpis=kpis,
             headers=self._EXPORT_HEADERS,
             rows=rows,
             branding=branding,
-            notes="No coupon records found matching the selected filters." if not rows else None,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
+            notes=["Includes store-specific and tenant-wide promo codes."] if rows else ["No coupon records found matching the selected filters."],
+            key_takeaways=key_takeaways,
             report_type="coupons_export",
         )
         buffer = BytesIO(pdf_bytes)

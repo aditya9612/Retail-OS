@@ -1315,14 +1315,52 @@ class POSShiftService:
             except Exception:
                 branding = None
 
+            pm_labels = [str(m).upper() for m, a in (zrep.payment_method_breakdown or {}).items() if float(a or 0) > 0]
+            pm_vals = [float(a or 0) for m, a in (zrep.payment_method_breakdown or {}).items() if float(a or 0) > 0]
+            chart_data = (
+                {
+                    "title": "Sales by Payment Method",
+                    "type": "donut",
+                    "center_label": "Sales",
+                    "labels": pm_labels,
+                    "values": pm_vals,
+                }
+                if pm_labels
+                else None
+            )
+            secondary_chart_data = {
+                "title": "Cash Register Reconciliation",
+                "type": "col",
+                "labels": ["Opening", "Cash Sales", "Refunds", "Expected"],
+                "values": [
+                    float(zrep.opening_cash_float or 0),
+                    float(zrep.cash_sales or 0),
+                    float(zrep.cash_refunds or 0),
+                    float(zrep.expected_cash or 0),
+                ],
+            }
+            key_takeaways = [
+                f"Shift #{zrep.shift_id} ({zrep.status.upper()}) processed {zrep.total_transactions} transactions totaling ₹{float(zrep.total_sales_amount or 0):,.2f}.",
+                f"Expected register cash is ₹{float(zrep.expected_cash or 0):,.2f} (Variance status: {zrep.variance_status}).",
+            ]
+
             pdf_bytes = DocumentRenderer().render_report_pdf(
                 title=title,
+                subtitle="Cash Register Reconciliation, Tender Breakdown & Variance Audit",
                 metadata=metadata,
                 kpi_summary=kpis,
                 headers=headers,
                 rows=rows,
                 branding=branding,
                 report_type="pos_z_report",
+                generated_by=zrep.closed_by_name or zrep.cashier_name,
+                chart_data=chart_data,
+                secondary_chart_data=secondary_chart_data,
+                notes=[
+                    f"Register: {zrep.register_id or 'Default'} | Cashier: {zrep.cashier_name}",
+                    "Reconciles opening float, cash drops, payouts, refunds, and tender modes.",
+                ],
+                key_takeaways=key_takeaways,
             )
             from app.core.pdf_utils import render_pdf_or_preview
             return render_pdf_or_preview(

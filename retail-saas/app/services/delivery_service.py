@@ -1165,15 +1165,55 @@ class DeliveryService:
                 "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
             }
 
-            notes = "No delivery records found." if not rows else None
+            st_counts = {
+                k: sum(1 for d in deliveries if (d.status or "").lower() == k)
+                for k in ("pending", "assigned", "out_for_delivery", "delivered", "cancelled")
+            }
+            in_prog_cnt = st_counts["assigned"] + st_counts["out_for_delivery"]
+            kpis = [
+                {"label": "Total Deliveries", "value": len(deliveries), "icon": "box", "tint": "blue"},
+                {"label": "Delivered", "value": st_counts["delivered"], "icon": "layers", "tint": "green"},
+                {"label": "Pending / Assigned", "value": st_counts["pending"] + in_prog_cnt, "icon": "alert", "tint": "orange"},
+                {"label": "Cancelled", "value": st_counts["cancelled"], "icon": "chart", "tint": "purple"},
+            ]
+            chart_data = {
+                "title": "Delivery Fulfillment Status",
+                "type": "donut",
+                "center_label": "Deliveries",
+                "labels": ["Delivered", "In Transit", "Pending", "Cancelled"],
+                "values": [st_counts["delivered"], in_prog_cnt, st_counts["pending"], st_counts["cancelled"]],
+            }
+            secondary_chart_data = {
+                "title": "Shipments by Stage",
+                "type": "col",
+                "labels": ["Pending", "Assigned", "Out/Transit", "Delivered", "Cancelled"],
+                "values": [
+                    st_counts["pending"],
+                    st_counts["assigned"],
+                    st_counts["out_for_delivery"],
+                    st_counts["delivered"],
+                    st_counts["cancelled"],
+                ],
+            }
+            key_takeaways = [
+                f"{st_counts['delivered']} of {len(deliveries)} deliveries completed successfully.",
+                f"{st_counts['pending'] + in_prog_cnt} shipments are pending or actively in transit.",
+            ]
+
+            notes = ["Delivery dispatch records synchronized with store orders."] if rows else ["No delivery records found."]
 
             pdf_bytes = DocumentRenderer().render_report_pdf(
                 report_title="Deliveries Export",
+                subtitle="Dispatch Fulfillment Pipeline, Tracking & Courier Status",
                 metadata=metadata,
+                kpis=kpis,
                 headers=headers,
                 rows=rows,
                 branding=branding,
+                chart_data=chart_data,
+                secondary_chart_data=secondary_chart_data,
                 notes=notes,
+                key_takeaways=key_takeaways,
                 report_type="deliveries_export",
             )
             bytes_output = BytesIO(pdf_bytes)
