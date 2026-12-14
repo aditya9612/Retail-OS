@@ -178,16 +178,20 @@ class BillingService:
         items = []
 
         for item in invoice.items or []:
-            product = (
-                self.db.query(Product)
-                .filter(Product.id == item.product_id)
-                .first()
-            )
+            stored_name = getattr(item, "product_name", None)
+            stored_hsn = getattr(item, "hsn_code", None)
+            product = None
+            if not stored_name or not stored_hsn:
+                product = (
+                    self.db.query(Product)
+                    .filter(Product.id == item.product_id)
+                    .first()
+                )
 
             items.append(
                 {
-                    "product_name": product.name if product else "Item",
-                    "hsn_code": product.hsn_code if product else "",
+                    "product_name": stored_name or (product.name if product else "Item"),
+                    "hsn_code": stored_hsn or (product.hsn_code if product else ""),
                     "quantity": item.quantity,
                     "unit_price": item.unit_price,
                     "discount_amount": item.discount_amount,
@@ -199,21 +203,24 @@ class BillingService:
 
         if not items and order and getattr(order, "items", None):
             for oi in order.items:
+                stored_name = getattr(oi, "product_name", None)
                 product = (
                     self.db.query(Product)
                     .filter(Product.id == oi.product_id)
                     .first()
                 )
+                oi_discount = getattr(oi, "discount_amount", 0.0) or 0.0
+                fallback_total = (oi.unit_price * oi.quantity) - oi_discount
                 items.append(
                     {
-                        "product_name": product.name if product else "Item",
+                        "product_name": stored_name or (product.name if product else "Item"),
                         "hsn_code": product.hsn_code if product else "",
                         "quantity": oi.quantity,
                         "unit_price": oi.unit_price,
-                        "discount_amount": getattr(oi, "discount_amount", 0.0),
+                        "discount_amount": oi_discount,
                         "gst_rate": getattr(oi, "tax_rate", 0.0),
                         "gst_amount": getattr(oi, "tax_amount", 0.0),
-                        "total_amount": getattr(oi, "total_amount", oi.unit_price * oi.quantity),
+                        "total_amount": getattr(oi, "total_amount", fallback_total),
                     }
                 )
 
@@ -544,30 +551,12 @@ class BillingService:
             if wa_cfg and getattr(wa_cfg, "upi_vpa", None):
                 store_upi_id = wa_cfg.upi_vpa.strip() or None
 
-        from app.models.document_setting import DocumentSetting
-        doc_setting = (
-            self.db.query(DocumentSetting)
-            .filter(
-                DocumentSetting.tenant_id == tenant_id,
-                DocumentSetting.store_id == store_obj.id,
-            )
-            .first()
+        from app.services.document_settings_service import DocumentSettingsService
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_obj.id,
         )
-        if not doc_setting:
-            doc_setting = (
-                self.db.query(DocumentSetting)
-                .filter(
-                    DocumentSetting.tenant_id == tenant_id,
-                    DocumentSetting.store_id.is_(None),
-                )
-                .first()
-            )
-        tenant_row = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
-        effective_store_gstin = (
-            getattr(store_obj, "gstin", None)
-            or (doc_setting.gstin if doc_setting else None)
-            or (tenant_row.gstin if tenant_row else None)
-        )
+        effective_store_gstin = branding.gstin if branding.show_gstin else None
 
         return InvoicePreviewResponse(
             store_id=data.store_id,
@@ -583,13 +572,13 @@ class BillingService:
             grand_total=grand_total,
             all_items_in_stock=all_in_stock,
             items=preview_items,
-            store_name=store_obj.name,
-            store_address=", ".join(addr_parts) if addr_parts else None,
-            store_phone=store_obj.phone,
+            store_name=branding.business_name or store_obj.name,
+            store_address=branding.address or (", ".join(addr_parts) if addr_parts else None),
+            store_phone=branding.phone or store_obj.phone,
             store_gstin=effective_store_gstin,
             store_state=store_obj.state,
-            store_upi_id=store_upi_id,
-            store_upi_payee_name=store_payee,
+            store_upi_id=store_upi_id or branding.upi_id,
+            store_upi_payee_name=store_payee or branding.upi_payee_name,
             customer_name=cust_obj.name if cust_obj else None,
             customer_phone=cust_obj.phone if cust_obj else None,
             customer_gstin=getattr(cust_obj, "gstin", None) if cust_obj else None,
@@ -1790,11 +1779,12 @@ class BillingService:
             .first()
         )
 
+        store_id = getattr(invoice, "store_id", None) or (order.store_id if order else None)
         store = (
             self.db.query(Store)
-            .filter(Store.id == order.store_id)
+            .filter(Store.id == store_id)
             .first()
-            if order
+            if store_id
             else None
         )
 
@@ -1874,10 +1864,7 @@ class BillingService:
                 if customer
                 else None
             ),
-            gstin=(
-                (branding.gstin if branding.show_gstin else None)
-                or (store.gstin if store else (tenant.gstin if hasattr(tenant, "gstin") else None))
-            ),
+            gstin=(branding.gstin if branding.show_gstin else None),
             printer_type=printer_type,
             is_reprint=is_reprint,
         )
@@ -2143,12 +2130,12 @@ class BillingService:
         
         reprint_html = '<div class="reprint-badge">*** DUPLICATE / REPRINT ***</div>' if ctx.get("is_reprint") else ""
         
-        addr_html = f'<div class="store-meta">{ctx["store_address"]}</div>' if ctx.get("store_address") else ""
-        phone_html = f'<div class="store-meta">Tel: {ctx["store_phone"]}</div>' if ctx.get("store_phone") else ""
-        gstin_html = f'<div class="store-meta">GSTIN: {ctx["gstin"]}</div>' if ctx.get("gstin") else ""
-        cust_name_html = f'<div class="line-row"><span class="line-label">Customer</span><span class="line-val">{ctx["customer_name"]}</span></div>' if ctx.get("customer_name") else ""
-        cust_phone_html = f'<div class="line-row"><span class="line-label">Mobile</span><span class="line-val">{ctx["customer_mobile"]}</span></div>' if ctx.get("customer_mobile") else ""
-        cashier_html = f'<div class="line-row"><span class="line-label">Cashier</span><span class="line-val">{ctx["cashier_name"]}</span></div>' if ctx.get("cashier_name") else ""
+        addr_html = f'<div class="store-meta">{html.escape(str(ctx["store_address"]))}</div>' if ctx.get("store_address") else ""
+        phone_html = f'<div class="store-meta">Tel: {html.escape(str(ctx["store_phone"]))}</div>' if ctx.get("store_phone") else ""
+        gstin_html = f'<div class="store-meta">GSTIN: {html.escape(str(ctx["gstin"]))}</div>' if ctx.get("gstin") else ""
+        cust_name_html = f'<div class="line-row"><span class="line-label">Customer</span><span class="line-val">{html.escape(str(ctx["customer_name"]))}</span></div>' if ctx.get("customer_name") else ""
+        cust_phone_html = f'<div class="line-row"><span class="line-label">Mobile</span><span class="line-val">{html.escape(str(ctx["customer_mobile"]))}</span></div>' if ctx.get("customer_mobile") else ""
+        cashier_html = f'<div class="line-row"><span class="line-label">Cashier</span><span class="line-val">{html.escape(str(ctx["cashier_name"]))}</span></div>' if ctx.get("cashier_name") else ""
 
         logo_html = ""
         logo_url = ctx.get("logo_url")
@@ -2173,7 +2160,7 @@ class BillingService:
 
         items_html = ""
         for itm in ctx.get("items", []):
-            p_name = itm.get("product_name", "Item")
+            p_name = html.escape(str(itm.get("product_name", "Item")))
             qty = itm.get("quantity", 1)
             u_price = Decimal(str(itm.get("unit_price", 0)))
             t_amt = Decimal(str(itm.get("total_amount", 0)))
@@ -2245,7 +2232,7 @@ class BillingService:
 <div class="receipt-box">
   <div class="header">
     {logo_html}
-    <div class="store-title">{ctx.get("store_name", "RETAIL STORE")}</div>
+    <div class="store-title">{html.escape(str(ctx.get("store_name", "RETAIL STORE")))}</div>
     {addr_html}
     {phone_html}
     {gstin_html}
@@ -2253,7 +2240,7 @@ class BillingService:
     <div class="receipt-type">TAX INVOICE / CASH BILL</div>
   </div>
   
-  <div class="line-row"><span class="line-label">Invoice No</span><span class="line-val">{ctx.get("invoice_number", "")}</span></div>
+  <div class="line-row"><span class="line-label">Invoice No</span><span class="line-val">{html.escape(str(ctx.get("invoice_number", "")))}</span></div>
   <div class="line-row"><span class="line-label">Date & Time</span><span class="line-val">{dt_str}</span></div>
   {cashier_html}
   {cust_name_html}
@@ -2430,7 +2417,7 @@ class BillingService:
             "store_name": branding.business_name or (store.name if store else (tenant.name if tenant else "Retail Store")),
             "store_address": branding.address or (store.address if store and store.address else (tenant.address if tenant else None)),
             "store_phone": branding.phone or (store.phone if store and store.phone else (tenant.phone if tenant else None)),
-            "gstin": (branding.gstin if branding.show_gstin else None) or (store.gstin if store and store.gstin else (tenant.gstin if hasattr(tenant, "gstin") else None)),
+            "gstin": branding.gstin if branding.show_gstin else None,
             "logo_url": branding.logo_url,
             "footer_text": branding.footer_text,
             "terms_and_conditions": branding.terms_and_conditions,
@@ -2445,7 +2432,7 @@ class BillingService:
             "sgst_amount": invoice.sgst_amount or Decimal("0.00"),
             "igst_amount": invoice.igst_amount or Decimal("0.00"),
             "total_amount": invoice.total_amount,
-            "payment_modes": [p.payment_method for p in payments] if payments else ["CASH"],
+            "payment_modes": [p.payment_method for p in payments] if payments else ["UNPAID"],
             "is_reprint": is_reprint,
         }
 
@@ -2576,11 +2563,12 @@ class BillingService:
             .first()
         )
 
+        store_id = getattr(invoice, "store_id", None) or (order.store_id if order else None)
         store = (
             self.db.query(Store)
-            .filter(Store.id == order.store_id)
+            .filter(Store.id == store_id)
             .first()
-            if order
+            if store_id
             else None
         )
 
@@ -2603,13 +2591,17 @@ class BillingService:
         from app.services.document_renderer_service import DocumentRenderer
         from app.utils.pdf_generator import _build_qr_payload
 
-        store_id = getattr(invoice, "store_id", None) or (store.id if store else None)
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant.id,
             store_id=store_id,
         )
 
-        qr_data = _build_qr_payload(invoice, store, customer)
+        qr_data = _build_qr_payload(
+            invoice,
+            store,
+            customer,
+            seller_gstin=(branding.gstin if branding.show_gstin else ""),
+        )
 
         cashier_name = ""
         if order and order.user_id:
@@ -2697,9 +2689,13 @@ class BillingService:
             if invoice
             else None
         )
+        store_id = (
+            (order.store_id if order and order.store_id else None)
+            or (getattr(invoice, "store_id", None) if invoice else None)
+        )
         store = (
-            self.db.query(Store).filter(Store.id == order.store_id).first()
-            if order and order.store_id
+            self.db.query(Store).filter(Store.id == store_id).first()
+            if store_id
             else None
         )
         customer = (
@@ -2708,10 +2704,21 @@ class BillingService:
             else None
         )
 
-        store_id = store.id if store else (getattr(invoice, "store_id", None) if invoice else None)
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,
             store_id=store_id,
+        )
+        cn_items = self._invoice_pdf_items(invoice, order) if invoice else []
+        from app.utils.pdf_generator import _build_qr_payload
+        cn_qr_data = (
+            _build_qr_payload(
+                invoice,
+                store,
+                customer,
+                seller_gstin=(branding.gstin if branding.show_gstin else ""),
+            )
+            if (invoice and branding.show_qr)
+            else None
         )
 
         data = {
@@ -2723,6 +2730,8 @@ class BillingService:
             "sgst_amount": float(credit_note.sgst_amount) if credit_note.sgst_amount else 0.0,
             "igst_amount": float(credit_note.igst_amount) if credit_note.igst_amount else 0.0,
             "reason": getattr(credit_note.refund, "reason", None) or "Returned goods / adjustment",
+            "items": cn_items,
+            "qr_data": cn_qr_data,
             "customer": {
                 "name": customer.name if customer else "Customer",
                 "phone": customer.phone if customer else "",
@@ -3676,7 +3685,7 @@ class BillingService:
         store_name = ref_branding.business_name or (store.name if store else "Retail Store")
         store_address = ref_branding.address or (store.address if store and store.address else (tenant.address if tenant else None))
         store_phone = ref_branding.phone or (store.phone if store and store.phone else (tenant.phone if tenant else None))
-        gstin = (ref_branding.gstin if ref_branding.show_gstin else None) or (store.gstin if store and store.gstin else (tenant.gstin if hasattr(tenant, "gstin") else None))
+        gstin = ref_branding.gstin if ref_branding.show_gstin else None
 
         cust_name = customer.name if customer else "Walk-in Customer"
         cust_phone = customer.phone if customer else "N/A"
@@ -3979,10 +3988,10 @@ class BillingService:
         amt_str = f"{Decimal(str(ctx.get('refund_amount', 0))):.2f}"
         auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
 
-        store_addr_html = f'<div class="store-sub">{ctx["store_address"]}</div>' if ctx.get("store_address") else ""
-        store_phone_html = f'<div class="store-sub">Tel: {ctx["store_phone"]}</div>' if ctx.get("store_phone") else ""
-        gstin_html = f'<div class="store-sub">GSTIN: {ctx["gstin"]}</div>' if ctx.get("gstin") else ""
-        cn_html = f'<div class="row"><span class="lbl">Credit Note</span><span class="val">{ctx["credit_note_no"]}</span></div>' if ctx.get("credit_note_no") else ""
+        store_addr_html = f'<div class="store-sub">{html.escape(str(ctx["store_address"]))}</div>' if ctx.get("store_address") else ""
+        store_phone_html = f'<div class="store-sub">Tel: {html.escape(str(ctx["store_phone"]))}</div>' if ctx.get("store_phone") else ""
+        gstin_html = f'<div class="store-sub">GSTIN: {html.escape(str(ctx["gstin"]))}</div>' if ctx.get("gstin") else ""
+        cn_html = f'<div class="row"><span class="lbl">Credit Note</span><span class="val">{html.escape(str(ctx["credit_note_no"]))}</span></div>' if ctx.get("credit_note_no") else ""
 
         logo_html = ""
         logo_url = ctx.get("logo_url")
@@ -4129,30 +4138,30 @@ class BillingService:
 <body>
 <div class="ticket">
   {logo_html}
-  <div class="store-name">{ctx.get('store_name', 'Retail Store')}</div>
+  <div class="store-name">{html.escape(str(ctx.get('store_name', 'Retail Store')))}</div>
   {store_addr_html}
   {store_phone_html}
   {gstin_html}
   <div class="voucher-title">REFUND PAYMENT VOUCHER</div>
   <div class="voucher-subtitle">OFFICIAL REFUND SETTLEMENT SLIP</div>
   <div class="divider"></div>
-  <div class="row"><span class="lbl">Voucher No</span><span class="val">REF-{ctx.get('refund_id')}</span></div>
-  <div class="row"><span class="lbl">Invoice No</span><span class="val">{ctx.get('invoice_number')}</span></div>
+  <div class="row"><span class="lbl">Voucher No</span><span class="val">REF-{html.escape(str(ctx.get('refund_id')))}</span></div>
+  <div class="row"><span class="lbl">Invoice No</span><span class="val">{html.escape(str(ctx.get('invoice_number')))}</span></div>
   {cn_html}
-  <div class="row"><span class="lbl">Date & Time</span><span class="val">{dt_str}</span></div>
-  <div class="row"><span class="lbl">Status</span><span class="status-badge">{status_str}</span></div>
+  <div class="row"><span class="lbl">Date & Time</span><span class="val">{html.escape(dt_str)}</span></div>
+  <div class="row"><span class="lbl">Status</span><span class="status-badge">{html.escape(status_str)}</span></div>
   <div class="divider"></div>
-  <div class="row"><span class="lbl">Customer</span><span class="val">{ctx.get('customer_name', 'Walk-in Customer')}</span></div>
-  <div class="row"><span class="lbl">Phone</span><span class="val">{ctx.get('customer_phone', 'N/A')}</span></div>
+  <div class="row"><span class="lbl">Customer</span><span class="val">{html.escape(str(ctx.get('customer_name', 'Walk-in Customer')))}</span></div>
+  <div class="row"><span class="lbl">Phone</span><span class="val">{html.escape(str(ctx.get('customer_phone', 'N/A')))}</span></div>
   <div class="divider"></div>
-  <div class="row"><span class="lbl">Refund Mode</span><span class="val">{str(ctx.get('refund_method', 'CASH')).upper()}</span></div>
+  <div class="row"><span class="lbl">Refund Mode</span><span class="val">{html.escape(str(ctx.get('refund_method', 'CASH')).upper())}</span></div>
   <div class="amount-card">
     <span class="amount-lbl">REFUND TOTAL</span>
     <span class="amount-val">Rs. {amt_str}</span>
   </div>
   <div class="divider"></div>
-  <div class="row"><span class="lbl">Reason</span><span class="val">{ctx.get('reason') or 'Customer return'}</span></div>
-  <div class="row"><span class="lbl">Approved By</span><span class="val">{ctx.get('approved_by_name', 'System')}</span></div>
+  <div class="row"><span class="lbl">Reason</span><span class="val">{html.escape(str(ctx.get('reason') or 'Customer return'))}</span></div>
+  <div class="row"><span class="lbl">Approved By</span><span class="val">{html.escape(str(ctx.get('approved_by_name', 'System')))}</span></div>
   <div class="divider"></div>
   <div class="signature-box">Customer Signature: __________________</div>
   <div class="footer-msg">Thank You! Please visit again.</div>
@@ -4710,7 +4719,7 @@ class BillingService:
         store_name = cn_branding.business_name or (store.name if store else "Retail Store")
         store_address = cn_branding.address or (store.address if store and store.address else (tenant.address if tenant else None))
         store_phone = cn_branding.phone or (store.phone if store and store.phone else (tenant.phone if tenant else None))
-        gstin = (cn_branding.gstin if cn_branding.show_gstin else None) or (store.gstin if store and store.gstin else (tenant.gstin if hasattr(tenant, "gstin") else None))
+        gstin = cn_branding.gstin if cn_branding.show_gstin else None
 
         cust_name = customer.name if customer else "Walk-in Customer"
         cust_phone = customer.phone if customer else "N/A"
@@ -4953,9 +4962,9 @@ class BillingService:
         bal_str = f"{Decimal(str(ctx.get('balance_amount', ctx.get('refund_amount', 0)))):.2f}"
         auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
 
-        store_addr_html = f'<div class="store-sub">{ctx["store_address"]}</div>' if ctx.get("store_address") else ""
-        store_phone_html = f'<div class="store-sub">Tel: {ctx["store_phone"]}</div>' if ctx.get("store_phone") else ""
-        gstin_html = f'<div class="store-sub">GSTIN: {ctx["gstin"]}</div>' if ctx.get("gstin") else ""
+        store_addr_html = f'<div class="store-sub">{html.escape(str(ctx["store_address"]))}</div>' if ctx.get("store_address") else ""
+        store_phone_html = f'<div class="store-sub">Tel: {html.escape(str(ctx["store_phone"]))}</div>' if ctx.get("store_phone") else ""
+        gstin_html = f'<div class="store-sub">GSTIN: {html.escape(str(ctx["gstin"]))}</div>' if ctx.get("gstin") else ""
 
         status_color = '#166534' if status_str in ('ISSUED', 'ACTIVE') else '#b91c1c'
 
@@ -5059,7 +5068,7 @@ class BillingService:
 <div class="ticket">
   <div class="center">
     {logo_html}
-    <div class="store-title">{ctx.get('store_name', 'Retail Store')}</div>
+    <div class="store-title">{html.escape(str(ctx.get('store_name', 'Retail Store')))}</div>
     {store_addr_html}
     {store_phone_html}
     {gstin_html}
@@ -5069,16 +5078,16 @@ class BillingService:
 
   <div class="divider"></div>
 
-  <div class="row"><span class="lbl">Credit Note No</span><span class="val">{ctx.get('credit_note_no')}</span></div>
-  <div class="row"><span class="lbl">Ref Invoice</span><span class="val">{ctx.get('invoice_number')}</span></div>
-  <div class="row"><span class="lbl">Date Issued</span><span class="val">{dt_str}</span></div>
-  <div class="row"><span class="lbl">Valid Until</span><span class="val">{ctx.get('valid_until', 'No Expiry')}</span></div>
-  <div class="row"><span class="lbl">Status</span><span class="val val-status">{status_str}</span></div>
+  <div class="row"><span class="lbl">Credit Note No</span><span class="val">{html.escape(str(ctx.get('credit_note_no')))}</span></div>
+  <div class="row"><span class="lbl">Ref Invoice</span><span class="val">{html.escape(str(ctx.get('invoice_number')))}</span></div>
+  <div class="row"><span class="lbl">Date Issued</span><span class="val">{html.escape(dt_str)}</span></div>
+  <div class="row"><span class="lbl">Valid Until</span><span class="val">{html.escape(str(ctx.get('valid_until', 'No Expiry')))}</span></div>
+  <div class="row"><span class="lbl">Status</span><span class="val val-status">{html.escape(status_str)}</span></div>
 
   <div class="divider"></div>
 
-  <div class="row"><span class="lbl">Customer</span><span class="val">{ctx.get('customer_name', 'Walk-in Customer')}</span></div>
-  <div class="row"><span class="lbl">Phone</span><span class="val">{ctx.get('customer_phone', 'N/A')}</span></div>
+  <div class="row"><span class="lbl">Customer</span><span class="val">{html.escape(str(ctx.get('customer_name', 'Walk-in Customer')))}</span></div>
+  <div class="row"><span class="lbl">Phone</span><span class="val">{html.escape(str(ctx.get('customer_phone', 'N/A')))}</span></div>
 
   <div class="divider"></div>
 

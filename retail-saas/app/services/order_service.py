@@ -1,3 +1,4 @@
+import html
 import uuid
 from typing import Any, Dict, List, Optional, Union
 from datetime import date, datetime
@@ -7,6 +8,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from sqlalchemy import extract, func
 
+from app.core.export_utils import build_csv_bytes, sanitize_csv_cell
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.excel_export_service import ExcelExportService
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -2006,9 +2009,18 @@ class OrderService:
     ) -> dict:
         order = self.get_order(tenant_id, order_id, user=user)
         store = self.db.query(Store).filter(Store.id == order.store_id, Store.tenant_id == tenant_id).first()
-        store_name = store.name if store else "Retail Store"
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=order.store_id,
+        )
+        store_name = branding.business_name or (store.name if store else "Retail Store")
         store_code = store.code if store else None
-        store_address = f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        store_address = branding.address or (
+            f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        )
+        store_phone = branding.phone or (store.phone if store else None)
+        gstin = branding.gstin if branding.show_gstin else None
+        footer_text = branding.footer_text or "Thank you for shopping with us!"
 
         customer_name = None
         customer_phone = None
@@ -2034,7 +2046,11 @@ class OrderService:
         if store_code:
             lines.append(f"Store Code: {store_code}".center(40))
         if store_address:
-            lines.append(store_address.center(40))
+            lines.append(store_address[:40].center(40))
+        if store_phone:
+            lines.append(f"Tel: {store_phone}".center(40))
+        if gstin:
+            lines.append(f"GSTIN: {gstin}".center(40))
         lines.append("-" * 40)
         lines.append(f"Order #: {order.order_number}")
         created_str = order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else ""
@@ -2065,8 +2081,9 @@ class OrderService:
         if order.payment_method:
             lines.append(f"Payment Method: {order.payment_method.upper()}")
         lines.append("=" * 40)
-        lines.append("Thank you for shopping with us!".center(40))
+        lines.append(footer_text[:40].center(40))
         lines.append("=" * 40)
+        lines.append("\n\n\n\x1b\x69")  # ESC/POS cut paper command
 
         formatted_receipt = "\n".join(lines)
 
@@ -2076,6 +2093,9 @@ class OrderService:
             "store_name": store_name,
             "store_code": store_code,
             "store_address": store_address,
+            "store_phone": store_phone,
+            "gstin": gstin,
+            "footer_text": footer_text,
             "customer_name": customer_name,
             "customer_phone": customer_phone,
             "items": items_receipt,
@@ -2251,19 +2271,21 @@ class OrderService:
         for it in items:
             items_rows += f'''
             <div class="row">
-                <span class="lbl">{it.get("name", "Item")} x{it.get("quantity", 1)}</span>
+                <span class="lbl">{html.escape(str(it.get("name", "Item")))} x{it.get("quantity", 1)}</span>
                 <span class="val">Rs. {Decimal(str(it.get("total_amount", 0))):.2f}</span>
             </div>'''
 
-        store_addr_html = f'<div class="store-sub">{ctx["store_address"]}</div>' if ctx.get("store_address") else ""
-        store_code_html = f'<div class="store-sub">Store: {ctx["store_code"]}</div>' if ctx.get("store_code") else ""
+        store_addr_html = f'<div class="store-sub">{html.escape(str(ctx["store_address"]))}</div>' if ctx.get("store_address") else ""
+        store_code_html = f'<div class="store-sub">Store: {html.escape(str(ctx["store_code"]))}</div>' if ctx.get("store_code") else ""
+        store_phone_html = f'<div class="store-sub">Tel: {html.escape(str(ctx["store_phone"]))}</div>' if ctx.get("store_phone") else ""
+        gstin_html = f'<div class="store-sub">GSTIN: {html.escape(str(ctx["gstin"]))}</div>' if ctx.get("gstin") else ""
 
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Order Receipt {ctx.get('order_number')}</title>
+<title>Order Receipt {html.escape(str(ctx.get('order_number', '')))}</title>
 <style>
   body {{
     font-family: 'Courier New', Courier, monospace, system-ui;
@@ -2325,17 +2347,19 @@ class OrderService:
 <body>
 <div class="ticket">
   <div class="center">
-    <div class="store-title">{ctx.get('store_name', 'Retail Store')}</div>
+    <div class="store-title">{html.escape(str(ctx.get('store_name', 'Retail Store')))}</div>
     {store_addr_html}
     {store_code_html}
+    {store_phone_html}
+    {gstin_html}
     <div class="doc-title">SALES ORDER RECEIPT</div>
   </div>
 
   <div class="divider"></div>
 
-  <div class="row"><span class="lbl">Order Number</span><span class="val">{ctx.get('order_number')}</span></div>
-  <div class="row"><span class="lbl">Date</span><span class="val">{dt_str}</span></div>
-  {f'<div class="row"><span class="lbl">Customer</span><span class="val">{ctx.get("customer_name")}</span></div>' if ctx.get("customer_name") else ''}
+  <div class="row"><span class="lbl">Order Number</span><span class="val">{html.escape(str(ctx.get('order_number', '')))}</span></div>
+  <div class="row"><span class="lbl">Date</span><span class="val">{html.escape(dt_str)}</span></div>
+  {f'<div class="row"><span class="lbl">Customer</span><span class="val">{html.escape(str(ctx.get("customer_name")))}</span></div>' if ctx.get("customer_name") else ''}
 
   <div class="divider"></div>
 
@@ -2360,7 +2384,7 @@ class OrderService:
   <div class="divider"></div>
 
   <div class="center store-sub" style="margin-top: 10px;">
-    Thank you for shopping with us!
+    {html.escape(str(ctx.get('footer_text') or 'Thank you for shopping with us!'))}
   </div>
 </div>
 </body>
@@ -2407,6 +2431,7 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"inline; filename=order_{ord_num}_thermal.png",
                     "X-Order-Print-Type": "80mm-PNG-Preview",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -2428,6 +2453,7 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"attachment; filename=order_{ord_num}_thermal.txt",
                     "X-Order-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -2440,6 +2466,7 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"attachment; filename=order_{ord_num}_thermal.pdf",
                     "X-Order-Print-Type": "80mm-PDF",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -2464,6 +2491,7 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"inline; filename=order_{ord_num}_thermal.txt",
                     "X-Order-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -2472,14 +2500,9 @@ class OrderService:
     @staticmethod
     def _sanitize_csv_cell(value: Any) -> Any:
         """Neutralize CSV formula injection and strip null bytes."""
-        if value is None:
-            return ""
         if isinstance(value, str):
-            cleaned = value.replace("\x00", "")
-            if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r") and cleaned != "-":
-                return f"'{cleaned}"
-            return cleaned
-        return value
+            value = value.replace("\x00", "")
+        return sanitize_csv_cell(value)
 
     def export_orders(
         self,
@@ -2566,11 +2589,24 @@ class OrderService:
                 o.created_at.strftime("%Y-%m-%d %H:%M:%S") if o.created_at else "-",
             ])
 
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        export_meta = {
+            "Store": store_names.get(store_id) if store_id else "All Stores",
+            "Status": status or "All",
+            "Order Type": order_type or "All",
+            "Total Records": len(rows),
+        }
+
         if f_clean == "excel":
             output = ExcelExportService().export_to_stream(
                 sheet_title="Orders",
                 headers=headers,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -2578,14 +2614,18 @@ class OrderService:
                 "orders.xlsx",
             )
 
-        import csv
-        from io import StringIO
-        str_output = StringIO()
-        writer = csv.writer(str_output)
-        writer.writerow(headers)
-        for row in rows:
-            writer.writerow([self._sanitize_csv_cell(cell) for cell in row])
-        bytes_output = BytesIO(str_output.getvalue().encode("utf-8-sig"))
+        clean_rows = [
+            [c.replace("\x00", "") if isinstance(c, str) else c for c in r]
+            for r in rows
+        ]
+        csv_bytes = build_csv_bytes(
+            headers=headers,
+            rows=clean_rows,
+            branding=branding,
+            title="Orders Export",
+            metadata=export_meta,
+        )
+        bytes_output = BytesIO(csv_bytes)
         bytes_output.seek(0)
         return (
             bytes_output,

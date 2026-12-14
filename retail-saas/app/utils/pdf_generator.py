@@ -26,11 +26,13 @@ def _build_qr_payload(
     invoice: Invoice,
     store: Store | None,
     customer: Customer | None,
+    seller_gstin: str | None = None,
 ) -> str:
+    resolved_seller_gstin = seller_gstin if seller_gstin is not None else (store.gstin if store and store.gstin else "")
     payload = {
         "invoice_no": invoice.invoice_number,
         "date": invoice.created_at.strftime("%Y-%m-%d") if invoice.created_at else "",
-        "seller_gstin": store.gstin if store and store.gstin else "",
+        "seller_gstin": resolved_seller_gstin or "",
         "buyer_gstin": customer.gstin if customer and customer.gstin else "",
         "total": _fmt(invoice.total_amount),
         "cgst": _fmt(invoice.cgst_amount),
@@ -253,14 +255,16 @@ def generate_saas_invoice_pdf(
         c.drawString(25 * mm, y, f"Email: {tenant.email}")
         y -= 4 * mm
 
+    currency = (getattr(invoice, "currency", None) or "INR").upper()
+
     # Table Header
     y -= 8 * mm
     c.setFont("Helvetica-Bold", 9)
     c.drawString(25 * mm, y, "Description / Plan")
     c.drawString(100 * mm, y, "SAC")
     c.drawString(120 * mm, y, "Interval")
-    c.drawString(145 * mm, y, "Rate (INR)")
-    c.drawString(175 * mm, y, "Total (INR)")
+    c.drawString(145 * mm, y, f"Rate ({currency})")
+    c.drawString(175 * mm, y, f"Total ({currency})")
     y -= 3 * mm
     c.setLineWidth(0.5)
     c.line(25 * mm, y, width - 25 * mm, y)
@@ -281,20 +285,20 @@ def generate_saas_invoice_pdf(
 
     # Totals & Tax Summary
     c.setFont("Helvetica", 9)
-    c.drawString(125 * mm, y, f"Subtotal (Taxable): INR {_fmt(invoice.subtotal)}")
+    c.drawString(125 * mm, y, f"Subtotal (Taxable): {currency} {_fmt(invoice.subtotal)}")
     y -= 5 * mm
     if getattr(invoice, "tax_amount", 0) and invoice.tax_amount > 0:
         half_tax = (invoice.tax_amount / 2).quantize(Decimal("0.01"))
-        c.drawString(125 * mm, y, f"CGST (9.0%): INR {_fmt(half_tax)}")
+        c.drawString(125 * mm, y, f"CGST (9.0%): {currency} {_fmt(half_tax)}")
         y -= 5 * mm
-        c.drawString(125 * mm, y, f"SGST (9.0%): INR {_fmt(half_tax)}")
+        c.drawString(125 * mm, y, f"SGST (9.0%): {currency} {_fmt(half_tax)}")
         y -= 5 * mm
     else:
-        c.drawString(125 * mm, y, "GST (18%): INR 0.00 (Inclusive/Nil)")
+        c.drawString(125 * mm, y, f"GST (18%): {currency} 0.00 (Inclusive/Nil)")
         y -= 5 * mm
 
     c.setFont("Helvetica-Bold", 11)
-    c.drawString(125 * mm, y, f"Grand Total: INR {_fmt(invoice.total_amount)}")
+    c.drawString(125 * mm, y, f"Grand Total: {currency} {_fmt(invoice.total_amount)}")
     y -= 10 * mm
 
     # Footer note

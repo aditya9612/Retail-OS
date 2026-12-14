@@ -458,7 +458,7 @@ def export_report_get(
     month: Optional[int] = Query(default=None, ge=1, le=12, description="Month (1-12) for monthly reports"),
     store_id: Optional[int] = Query(default=None, description="Optional store filter for store-scoped reports"),
     threshold: Optional[int] = Query(default=None, ge=0, le=100000, description="Quantity threshold for slow-moving products (0-100000)"),
-    limit: Optional[int] = Query(default=None, ge=1, le=100, description="Max record count for ranked reports"),
+    limit: Optional[int] = Query(default=None, ge=1, le=500, description="Max record count for ranked reports"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):

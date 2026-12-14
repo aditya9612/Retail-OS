@@ -1,3 +1,4 @@
+import html
 import io
 from collections import defaultdict
 from datetime import datetime
@@ -780,10 +781,21 @@ class POSShiftService:
             "cash_refunds": cash_refunds,
         }
 
-    def _generate_thermal_text(self, zrep: POSZReportResponse) -> str:
+    def _generate_thermal_text(self, zrep: POSZReportResponse, branding: Any = None) -> str:
+        store_title = (getattr(branding, "business_name", None) or zrep.store_name).strip()
+        store_addr = getattr(branding, "address", None)
+        store_phone = getattr(branding, "phone", None)
+        gstin = getattr(branding, "gstin", None) if getattr(branding, "show_gstin", True) else None
+        footer_text = getattr(branding, "footer_text", None) or "Retain for accounting & tax audit"
         lines = []
         lines.append("=" * 42)
-        lines.append(f"{zrep.store_name.center(42)}")
+        lines.append(f"{store_title[:42].center(42)}")
+        if store_addr:
+            lines.append(f"{str(store_addr)[:42].center(42)}")
+        if store_phone:
+            lines.append(f"Tel: {store_phone}"[:42].center(42))
+        if gstin:
+            lines.append(f"GSTIN: {gstin}"[:42].center(42))
         lines.append("POS SHIFT Z-REPORT".center(42))
         lines.append("=" * 42)
         lines.append(f"Shift ID    : #{zrep.shift_id}")
@@ -830,33 +842,46 @@ class POSShiftService:
                 lines.append(f"  Rs. {note:>4} x {cnt:>3} = Rs. {subtot:>8.2f}")
         lines.append("=" * 42)
         lines.append("END OF Z-REPORT".center(42))
+        lines.append(footer_text[:42].center(42))
         lines.append("=" * 42)
         lines.append("\n\n\n\x1b\x69")  # ESC/POS cut paper command
         return "\n".join(lines)
 
-    def _generate_thermal_html(self, zrep: POSZReportResponse, auto_print: bool = False) -> str:
+    def _generate_thermal_html(self, zrep: POSZReportResponse, auto_print: bool = False, branding: Any = None) -> str:
         closed_str = zrep.closed_at.strftime("%Y-%m-%d %H:%M:%S") if zrep.closed_at else "In Progress"
         opened_str = zrep.opened_at.strftime("%Y-%m-%d %H:%M:%S")
         counted_str = f"Rs. {zrep.closing_cash_counted:.2f}" if zrep.closing_cash_counted is not None else "PENDING"
         variance_str = f"Rs. {zrep.cash_variance:.2f}" if zrep.cash_variance is not None else "PENDING"
+        store_title = html.escape(str(getattr(branding, "business_name", None) or zrep.store_name))
+        store_addr = getattr(branding, "address", None)
+        store_phone = getattr(branding, "phone", None)
+        gstin = getattr(branding, "gstin", None) if getattr(branding, "show_gstin", True) else None
+        footer_text = html.escape(str(getattr(branding, "footer_text", None) or "Retain for accounting & tax audit"))
+        meta_sub_html = ""
+        if store_addr:
+            meta_sub_html += f'<div style="font-size: 11px; color: #555;">{html.escape(str(store_addr))}</div>'
+        if store_phone:
+            meta_sub_html += f'<div style="font-size: 11px; color: #555;">Tel: {html.escape(str(store_phone))}</div>'
+        if gstin:
+            meta_sub_html += f'<div style="font-size: 11px; color: #555;">GSTIN: {html.escape(str(gstin))}</div>'
 
-        status_color = "#16a34a" if zrep.variance_status == "balanced" else ("#dc2626" if zrep.variance_status == "shortage" else "#2563eb")
+        status_color = "#16a34a" if zrep.variance_status in ("exact", "balanced") else ("#dc2626" if zrep.variance_status in ("short", "shortage") else "#2563eb")
 
         pm_rows = ""
         if zrep.payment_method_breakdown:
             pm_rows = '<div class="divider"></div><div class="section-title">PAYMENT BREAKDOWN</div><div class="divider"></div>'
             for m, a in zrep.payment_method_breakdown.items():
-                pm_rows += f'<div class="line-row"><span class="line-label">{m.upper()}</span><span class="line-val">Rs. {a:.2f}</span></div>'
+                pm_rows += f'<div class="line-row"><span class="line-label">{html.escape(str(m).upper())}</span><span class="line-val">Rs. {a:.2f}</span></div>'
 
         denom_rows = ""
         if zrep.closing_denominations:
             denom_rows = '<div class="divider"></div><div class="section-title">CLOSING DENOMINATIONS</div><div class="divider"></div>'
             for note, cnt in sorted(zrep.closing_denominations.items(), key=lambda x: Decimal(x[0]), reverse=True):
                 subtot = Decimal(note) * Decimal(cnt)
-                denom_rows += f'<div class="line-row"><span class="line-label">Rs. {note} x {cnt}</span><span class="line-val">Rs. {subtot:.2f}</span></div>'
+                denom_rows += f'<div class="line-row"><span class="line-label">Rs. {html.escape(str(note))} x {html.escape(str(cnt))}</span><span class="line-val">Rs. {subtot:.2f}</span></div>'
 
-        register_html = f'<div class="line-row"><span class="line-label">Register</span><span class="line-val">{zrep.register_id}</span></div>' if zrep.register_id else ""
-        closed_by_html = f'<div class="line-row"><span class="line-label">Closed By</span><span class="line-val">{zrep.closed_by_name}</span></div>' if zrep.closed_by_name else ""
+        register_html = f'<div class="line-row"><span class="line-label">Register</span><span class="line-val">{html.escape(str(zrep.register_id))}</span></div>' if zrep.register_id else ""
+        closed_by_html = f'<div class="line-row"><span class="line-label">Closed By</span><span class="line-val">{html.escape(str(zrep.closed_by_name))}</span></div>' if zrep.closed_by_name else ""
         auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
 
         return f"""<!DOCTYPE html>
@@ -896,14 +921,15 @@ class POSShiftService:
 </div>
 <div class="receipt-box">
   <div class="header">
-    <div class="store-title">{zrep.store_name}</div>
+    <div class="store-title">{store_title}</div>
+    {meta_sub_html}
     <div class="report-title">POS SHIFT Z-REPORT</div>
     <div style="font-size: 11px; color: #666; margin-top: 2px;">Official Drawer Settlement Slip</div>
   </div>
   <div class="line-row"><span class="line-label">Shift ID</span><span class="line-val">#{zrep.shift_id}</span></div>
   {register_html}
-  <div class="line-row"><span class="line-label">Cashier</span><span class="line-val">{zrep.cashier_name} (#{zrep.cashier_id})</span></div>
-  <div class="line-row"><span class="line-label">Status</span><span class="line-val">{zrep.status.upper()}</span></div>
+  <div class="line-row"><span class="line-label">Cashier</span><span class="line-val">{html.escape(str(zrep.cashier_name))} (#{zrep.cashier_id})</span></div>
+  <div class="line-row"><span class="line-label">Status</span><span class="line-val">{html.escape(str(zrep.status).upper())}</span></div>
   <div class="line-row"><span class="line-label">Opened At</span><span class="line-val">{opened_str}</span></div>
   <div class="line-row"><span class="line-label">Closed At</span><span class="line-val">{closed_str}</span></div>
   {closed_by_html}
@@ -934,7 +960,7 @@ class POSShiftService:
   
   <div class="footer">
     *** END OF Z-REPORT ***<br>
-    Retain for accounting & tax audit
+    {footer_text}
   </div>
 </div>
 </body>
@@ -1044,7 +1070,7 @@ class POSShiftService:
         draw_kv("CASH VARIANCE", variance_str, font_l=font_bold)
 
         # Variance status badge
-        v_color = (22, 101, 52) if zrep.variance_status == "balanced" else ((153, 27, 27) if zrep.variance_status == "shortage" else (30, 64, 175))
+        v_color = (22, 101, 52) if zrep.variance_status in ("exact", "balanced") else ((153, 27, 27) if zrep.variance_status in ("short", "shortage") else (30, 64, 175))
         draw_kv("Variance Status", zrep.variance_status.upper(), font_l=font_bold, fill_r=v_color)
 
         y += 6
@@ -1128,6 +1154,14 @@ class POSShiftService:
         mode: Any = "preview",
     ) -> Response:
         zrep = self.get_z_report(user, shift_id)
+        from app.services.document_settings_service import DocumentSettingsService
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=user.tenant_id,
+                store_id=zrep.store_id,
+            )
+        except Exception:
+            branding = None
 
         mode_val = str(getattr(mode, "value", mode) or "preview").lower().strip()
 
@@ -1140,12 +1174,13 @@ class POSShiftService:
                 headers={
                     "Content-Disposition": f"inline; filename=z_report_{shift_id}_thermal.png",
                     "X-POS-Print-Type": "80mm-PNG-Preview",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
         # 2. View mode -> Inline styled HTML page with auto-print dialog
         if mode_val == POSShiftThermalMode.view.value:
-            html_content = self._generate_thermal_html(zrep, auto_print=True)
+            html_content = self._generate_thermal_html(zrep, auto_print=True, branding=branding)
             return HTMLResponse(
                 content=html_content,
                 status_code=200,
@@ -1154,13 +1189,14 @@ class POSShiftService:
 
         # 3. Download mode -> ESC/POS text file attachment download
         if mode_val == POSShiftThermalMode.download.value:
-            text_payload = self._generate_thermal_text(zrep)
+            text_payload = self._generate_thermal_text(zrep, branding=branding)
             return Response(
                 content=text_payload.encode("utf-8"),
                 media_type="text/plain; charset=utf-8",
                 headers={
                     "Content-Disposition": f"attachment; filename=z_report_{shift_id}_thermal.txt",
                     "X-POS-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1173,12 +1209,13 @@ class POSShiftService:
                 headers={
                     "Content-Disposition": f"attachment; filename=z_report_{shift_id}_thermal.pdf",
                     "X-POS-Print-Type": "80mm-PDF",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
         # 5. HTML mode -> Styled raw HTML layout
         if mode_val == POSShiftThermalMode.html.value:
-            html_content = self._generate_thermal_html(zrep, auto_print=False)
+            html_content = self._generate_thermal_html(zrep, auto_print=False, branding=branding)
             return HTMLResponse(
                 content=html_content,
                 status_code=200,
@@ -1187,13 +1224,13 @@ class POSShiftService:
 
         # 6. JSON mode -> Structured JSON payload
         if mode_val == POSShiftThermalMode.json.value:
-            text_payload = self._generate_thermal_text(zrep)
-            html_content = self._generate_thermal_html(zrep, auto_print=False)
+            text_payload = self._generate_thermal_text(zrep, branding=branding)
+            html_content = self._generate_thermal_html(zrep, auto_print=False, branding=branding)
             response_data = POSShiftThermalResponse(
                 success=True,
                 message="POS Shift Z-Report thermal slip generated successfully",
                 shift_id=zrep.shift_id,
-                store_name=zrep.store_name,
+                store_name=getattr(branding, "business_name", None) or zrep.store_name,
                 cashier_name=zrep.cashier_name,
                 text_payload=text_payload,
                 html=html_content,
@@ -1201,13 +1238,14 @@ class POSShiftService:
             return JSONResponse(content=response_data.model_dump())
 
         # 7. Text mode -> Raw ESC/POS text printer stream
-        text_payload = self._generate_thermal_text(zrep)
+        text_payload = self._generate_thermal_text(zrep, branding=branding)
         return Response(
             content=text_payload.encode("utf-8"),
             media_type="text/plain; charset=utf-8",
             headers={
                 "Content-Disposition": f"inline; filename=z_report_{shift_id}_thermal.txt",
                 "X-POS-Print-Type": "ESC/POS",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -1318,36 +1356,25 @@ class POSShiftService:
             )
 
         elif fmt == "csv":
-            import csv
-            output = io.StringIO()
-            writer = csv.writer(output)
-            writer.writerow(["POS SHIFT Z-REPORT"])
-            writer.writerow(["Shift ID", str(zrep.shift_id)])
-            writer.writerow(["Store", zrep.store_name])
-            writer.writerow(["Cashier", zrep.cashier_name])
-            if zrep.register_id:
-                writer.writerow(["Register", zrep.register_id])
-            writer.writerow(["Status", zrep.status.upper()])
-            writer.writerow(["Opened At", zrep.opened_at.strftime("%Y-%m-%d %H:%M:%S") if zrep.opened_at else "N/A"])
-            writer.writerow(["Closed At", zrep.closed_at.strftime("%Y-%m-%d %H:%M:%S") if zrep.closed_at else "N/A"])
-            if zrep.closed_by_name:
-                writer.writerow(["Closed By", zrep.closed_by_name])
-            writer.writerow([])
-            writer.writerow(["KEY PERFORMANCE INDICATORS"])
-            writer.writerow(["Opening Float", str(zrep.opening_cash_float)])
-            writer.writerow(["Total Sales", str(zrep.total_sales_amount)])
-            writer.writerow(["Expected Cash", str(zrep.expected_cash)])
-            writer.writerow(["Cash Variance", str(zrep.cash_variance if zrep.cash_variance is not None else "Pending")])
-            writer.writerow(["Variance Status", zrep.variance_status])
-            writer.writerow([])
-            writer.writerow(["Financial Component", "Amount"])
-            for row in rows:
-                writer.writerow(row)
+            from app.core.export_utils import build_csv_response
+            from app.services.document_settings_service import DocumentSettingsService
 
-            return Response(
-                content=output.getvalue().encode("utf-8"),
-                media_type="text/csv",
-                headers={"Content-Disposition": f"attachment; filename=z_report_shift_{shift_id}.csv"},
+            branding = None
+            try:
+                branding = DocumentSettingsService(self.db).resolve_branding(
+                    tenant_id=user.tenant_id,
+                    store_id=zrep.store_id,
+                )
+            except Exception:
+                branding = None
+
+            return build_csv_response(
+                headers=headers,
+                rows=rows,
+                filename=f"z_report_shift_{shift_id}.csv",
+                branding=branding,
+                title="POS SHIFT Z-REPORT",
+                metadata=metadata,
             )
         else:
             raise AppException(f"Unsupported export format '{format}'. Choose from: pdf, excel, csv")

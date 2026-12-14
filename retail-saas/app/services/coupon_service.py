@@ -965,14 +965,10 @@ class CouponService:
     @staticmethod
     def _sanitize_csv_cell(value: Any) -> Any:
         """Neutralize CSV formula injection and strip null bytes."""
-        if value is None:
-            return ""
+        from app.core.export_utils import sanitize_csv_cell
         if isinstance(value, str):
-            cleaned = value.replace("\x00", "")
-            if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r") and cleaned != "-":
-                return f"'{cleaned}"
-            return cleaned
-        return value
+            value = value.replace("\x00", "")
+        return sanitize_csv_cell(value)
 
     @classmethod
     def _validate_export_params(
@@ -1059,14 +1055,29 @@ class CouponService:
         now_ist = self._ist_now()
         today = now_ist.date()
 
+        from app.services.document_settings_service import DocumentSettingsService
+        from app.services.document_renderer_service import DocumentRenderer
+
         coupons = self.repo.get_for_export(tenant_id, status=normalized_status, store_id=store_id)
         rows = self._build_export_rows(coupons, today)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        export_meta = {
+            "Status Filter": normalized_status.upper() if normalized_status else "ALL",
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Total Coupons": len(coupons),
+            "Exported At": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+        }
 
         if f_clean == "excel":
             output = ExcelExportService().export_to_stream(
                 sheet_title="Coupons",
                 headers=self._EXPORT_HEADERS,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -1077,6 +1088,17 @@ class CouponService:
         if f_clean == "csv":
             str_output = StringIO()
             writer = csv.writer(str_output)
+            if getattr(branding, "business_name", None):
+                writer.writerow([f"# Business: {branding.business_name}"])
+                contact_parts = []
+                if getattr(branding, "address", None):
+                    contact_parts.append(f"Address: {branding.address}")
+                if getattr(branding, "phone", None):
+                    contact_parts.append(f"Phone: {branding.phone}")
+                if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+                    contact_parts.append(f"GSTIN: {branding.gstin}")
+                if contact_parts:
+                    writer.writerow([f"# {' | '.join(contact_parts)}"])
             writer.writerow(["COUPONS EXPORT REPORT"])
             writer.writerow(["Status Filter", normalized_status.upper() if normalized_status else "ALL"])
             writer.writerow(["Total Records", str(len(coupons))])
@@ -1104,112 +1126,25 @@ class CouponService:
                 "coupons.csv",
             )
 
-        # PDF export
-        buffer = BytesIO()
-        doc = SimpleDocTemplate(
-            buffer,
-            pagesize=letter,
-            rightMargin=28,
-            leftMargin=28,
-            topMargin=28,
-            bottomMargin=28,
+        # Unified A4 Branded PDF export via DocumentRenderer
+        status_labels = [self._resolve_coupon_status_label(c, today) for c in coupons]
+        kpis = [
+            {"label": "Total Coupons", "value": len(coupons)},
+            {"label": "Active", "value": status_labels.count("Active")},
+            {"label": "Scheduled", "value": status_labels.count("Scheduled")},
+            {"label": "Expired / Inactive", "value": status_labels.count("Expired") + status_labels.count("Inactive")},
+        ]
+        pdf_bytes = DocumentRenderer().render_report_pdf(
+            report_title="Coupons & Promotional Vouchers Report",
+            metadata=export_meta,
+            kpis=kpis,
+            headers=self._EXPORT_HEADERS,
+            rows=rows,
+            branding=branding,
+            notes="No coupon records found matching the selected filters." if not rows else None,
+            report_type="coupons_export",
         )
-        elements = []
-        styles = getSampleStyleSheet()
-
-        title_style = ParagraphStyle(
-            name="CouponTitle",
-            parent=styles["Heading1"],
-            fontSize=16,
-            leading=20,
-            textColor=colors.HexColor("#1F497D"),
-            alignment=1,
-        )
-        meta_style = ParagraphStyle(
-            name="CouponMeta",
-            parent=styles["Normal"],
-            fontSize=8.5,
-            leading=12,
-            textColor=colors.HexColor("#4B5563"),
-            alignment=1,
-        )
-        cell_style = ParagraphStyle(
-            name="CouponCell",
-            parent=styles["Normal"],
-            fontSize=7.5,
-            leading=9.5,
-            textColor=colors.HexColor("#111827"),
-            wordWrap="CJK",
-        )
-        cell_center_style = ParagraphStyle(
-            name="CouponCellCenter",
-            parent=cell_style,
-            alignment=1,
-        )
-
-        elements.append(Paragraph("Coupons & Promotional Vouchers Report", title_style))
-        elements.append(Spacer(1, 4))
-        filter_text = normalized_status.title() if normalized_status else "All"
-        elements.append(
-            Paragraph(
-                f"Status Filter: {escape(filter_text)} &nbsp;|&nbsp; Total Coupons: {len(coupons)} &nbsp;|&nbsp; Exported: {now_ist.strftime('%Y-%m-%d %H:%M IST')}",
-                meta_style,
-            )
-        )
-        elements.append(Spacer(1, 12))
-
-        if not coupons:
-            elements.append(Paragraph("No coupon records found matching the selected filters.", meta_style))
-        else:
-            table_data = [[
-                "Code",
-                "Type",
-                "Value",
-                "Min Order",
-                "Limit",
-                "Used",
-                "Per Cust",
-                "Start Date",
-                "End Date",
-                "Status",
-            ]]
-            for c in coupons:
-                cpn_status = self._resolve_coupon_status_label(c, today)
-                val_str = f"{c.discount_value}%" if c.discount_type == "percentage" else f"Rs. {c.discount_value}"
-                per_cust = str(c.usage_limit_per_customer) if c.usage_limit_per_customer is not None else "Unlim."
-                table_data.append([
-                    Paragraph(escape(c.code), cell_style),
-                    c.discount_type[:4].title(),
-                    val_str,
-                    f"Rs. {c.minimum_order_amount}",
-                    str(c.usage_limit),
-                    str(c.used_count),
-                    per_cust,
-                    c.start_date.isoformat(),
-                    c.end_date.isoformat(),
-                    Paragraph(escape(cpn_status), cell_center_style),
-                ])
-
-            t = Table(
-                table_data,
-                colWidths=[88, 38, 52, 58, 38, 36, 42, 62, 62, 52],
-                repeatRows=1,
-            )
-            t.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F497D")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9FAFB")]),
-            ]))
-            elements.append(t)
-
-        doc.build(elements)
+        buffer = BytesIO(pdf_bytes)
         buffer.seek(0)
         return (
             buffer,

@@ -1,5 +1,6 @@
 from enum import Enum
 from datetime import datetime
+import re
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, File, Path, Query, Response, UploadFile, status
@@ -1260,7 +1261,10 @@ def get_thermal_delivery_label(
             return Response(
                 content=image_bytes,
                 media_type="image/png",
-                headers={"Content-Disposition": "inline"},
+                headers={
+                    "Content-Disposition": "inline",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
 
         delivery = service.get_delivery(user.tenant_id, delivery_id, user=user)
@@ -1278,6 +1282,7 @@ def get_thermal_delivery_label(
             if order and order.order_number
             else f"ORD-{delivery.order_id}"
         )
+        safe_order_no = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(order_number)).strip("_") or f"ORD-{delivery.order_id}"
 
         # Mode 'text': Raw ESC/POS ASCII label text stream
         if mode == ThermalLabelMode.text:
@@ -1290,8 +1295,9 @@ def get_thermal_delivery_label(
                 content=text_payload.encode("utf-8"),
                 media_type="text/plain; charset=utf-8",
                 headers={
-                    "Content-Disposition": f'inline; filename="shipping_label_{order_number}.txt"',
+                    "Content-Disposition": f'inline; filename="shipping_label_{safe_order_no}.txt"',
                     "X-Delivery-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1302,11 +1308,14 @@ def get_thermal_delivery_label(
                 delivery_id=delivery_id,
                 user=user,
             )
-            filename = f"shipping_label_{order_number}.pdf"
+            filename = f"shipping_label_{safe_order_no}.pdf"
             return Response(
                 content=pdf_bytes,
                 media_type="application/pdf",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
 
         html_content = service.get_thermal_label_html(

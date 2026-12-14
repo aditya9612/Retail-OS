@@ -865,8 +865,21 @@ class PurchaseOrderReturnService:
 
     def generate_csv(self, tenant_id: int, return_id: int, user=None) -> bytes:
         """Exports a single Debit Note / Return Slip to structured CSV format."""
+        from app.core.export_utils import sanitize_csv_cell
+        from app.services.document_settings_service import DocumentSettingsService
+
         por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
+        store_id = (
+            por.store_id
+            or (po.store_id if po else None)
+            or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
+            or (po.warehouse.store_id if po and getattr(po, "warehouse", None) else None)
+        )
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
         origin = por.store_name or por.warehouse_name or "N/A"
         dn_ref = por.debit_note_number or por.return_number
@@ -874,8 +887,19 @@ class PurchaseOrderReturnService:
 
         output = io.StringIO()
         writer = csv.writer(output)
+        if getattr(branding, "business_name", None):
+            writer.writerow([f"# Business: {branding.business_name}"])
+            contact_parts = []
+            if getattr(branding, "address", None):
+                contact_parts.append(f"Address: {branding.address}")
+            if getattr(branding, "phone", None):
+                contact_parts.append(f"Phone: {branding.phone}")
+            if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+                contact_parts.append(f"GSTIN: {branding.gstin}")
+            if contact_parts:
+                writer.writerow([f"# {' | '.join(contact_parts)}"])
         writer.writerow(["DEBIT NOTE / VENDOR RETURN SLIP"])
-        writer.writerow(["Return Number", self._sanitize_csv_cell(por.return_number)])
+        writer.writerow(["Return Number", sanitize_csv_cell(por.return_number)])
         writer.writerow(["Debit Note Ref", self._sanitize_csv_cell(dn_ref)])
         writer.writerow(["Original PO", self._sanitize_csv_cell(po_ref)])
         writer.writerow(["Origin", self._sanitize_csv_cell(origin)])
@@ -929,9 +953,20 @@ class PurchaseOrderReturnService:
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
+        from app.services.document_settings_service import DocumentSettingsService
 
         por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
+        store_id = (
+            por.store_id
+            or (po.store_id if po else None)
+            or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
+            or (po.warehouse.store_id if po and getattr(po, "warehouse", None) else None)
+        )
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
         origin = por.store_name or por.warehouse_name or "N/A"
         dn_ref = por.debit_note_number or por.return_number
@@ -974,7 +1009,8 @@ class PurchaseOrderReturnService:
 
         # 1. Title & Sub-banner
         ws.merge_cells("A1:H1")
-        c_title = ws.cell(row=1, column=1, value="DEBIT NOTE / VENDOR RETURN SLIP")
+        dn_title = f"{branding.business_name} - DEBIT NOTE / VENDOR RETURN SLIP" if getattr(branding, "business_name", None) else "DEBIT NOTE / VENDOR RETURN SLIP"
+        c_title = ws.cell(row=1, column=1, value=dn_title)
         c_title.font = title_font
         c_title.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[1].height = 28
@@ -983,10 +1019,13 @@ class PurchaseOrderReturnService:
         merged_full_rows.add(1)
 
         ws.merge_cells("A2:H2")
+        sub_parts = [f"Debit Note Ref: {dn_ref}", f"Return No: {por.return_number}", f"Status: {status_text}"]
+        if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+            sub_parts.append(f"GSTIN: {branding.gstin}")
         c_sub = ws.cell(
             row=2,
             column=1,
-            value=f"Debit Note Ref: {dn_ref}   |   Return No: {por.return_number}   |   Status: {status_text}",
+            value="   |   ".join(sub_parts),
         )
         c_sub.font = sub_banner_font
         c_sub.alignment = Alignment(horizontal="center", vertical="center")
@@ -1175,7 +1214,12 @@ class PurchaseOrderReturnService:
         por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
         supplier = por.supplier or (po.supplier if po else None)
-        store_id = por.store_id or (po.store_id if po else None)
+        store_id = (
+            por.store_id
+            or (po.store_id if po else None)
+            or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
+            or (po.warehouse.store_id if po and getattr(po, "warehouse", None) else None)
+        )
 
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,

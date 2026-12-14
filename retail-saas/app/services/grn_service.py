@@ -5,9 +5,6 @@ import io
 import secrets
 from typing import Optional
 
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.units import mm
-from reportlab.pdfgen import canvas
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
@@ -23,51 +20,6 @@ from app.schemas.grn import GRNCreate, GRNQualityCheckRequest, GRNUpdate
 from app.schemas.inventory import StockInRequest
 from app.services.inventory_service import InventoryService
 from app.utils.constants import StockMovementType
-
-
-class GRNNumberedCanvas(canvas.Canvas):
-    """
-    Two-pass ReportLab canvas that dynamically counts total pages
-    and renders a standardized, professional fixed footer across every page.
-    """
-    def __init__(self, *args, **kwargs):
-        kwargs["pageCompression"] = 0
-        super().__init__(*args, **kwargs)
-        self._saved_page_states = []
-        self.footer_left = "This is a computer-generated Goods Receipt Note (GRN) | Retail-OS Inward Logistics"
-        self.printed_at = ""
-
-    def showPage(self):
-        self._saved_page_states.append(dict(self.__dict__))
-        self._startPage()
-
-    def save(self):
-        num_pages = len(self._saved_page_states)
-        for state in self._saved_page_states:
-            self.__dict__.update(state)
-            self._draw_page_footer(num_pages)
-            super().showPage()
-        super().save()
-
-    def _draw_page_footer(self, page_count: int):
-        self.saveState()
-        margin_left = 15 * mm
-        margin_right = A4[0] - 15 * mm
-
-        # Bottom divider rule above footer
-        self.setStrokeColorRGB(0.8, 0.84, 0.88)
-        self.setLineWidth(0.6)
-        self.line(margin_left, 14 * mm, margin_right, 14 * mm)
-
-        # Footer text
-        self.setFont("Helvetica", 7.5)
-        self.setFillColorRGB(0.4, 0.45, 0.55)
-        self.drawString(margin_left, 9 * mm, self.footer_left)
-        page_info = f"Page {self._pageNumber} of {page_count}"
-        if self.printed_at:
-            page_info += f" | Printed: {self.printed_at}"
-        self.drawRightString(margin_right, 9 * mm, page_info)
-        self.restoreState()
 
 
 class GRNService:
@@ -1232,6 +1184,13 @@ class GRNService:
 """
         return html
 
+    def _resolve_grn_store_id(self, grn: GRN) -> Optional[int]:
+        return (
+            grn.store_id
+            or (grn.warehouse.store_id if getattr(grn, "warehouse", None) else None)
+            or (grn.purchase_order.store_id if getattr(grn, "purchase_order", None) else None)
+        )
+
     def generate_pdf(
         self,
         tenant_id: int,
@@ -1241,246 +1200,50 @@ class GRNService:
         grn = self.get(tenant_id, grn_id, user=user)
 
         from app.services.document_settings_service import DocumentSettingsService
+        from app.services.document_renderer_service import DocumentRenderer
         branding = None
         try:
             branding = DocumentSettingsService(self.db).resolve_branding(
                 tenant_id=tenant_id,
-                store_id=grn.store_id,
+                store_id=self._resolve_grn_store_id(grn),
             )
         except Exception:
             branding = None
 
-        buffer = io.BytesIO()
-        c = GRNNumberedCanvas(buffer, pagesize=A4)
-        if branding and branding.footer_text:
-            c.footer_left = f"{branding.footer_text} | Retail-OS Inward Logistics"
-        c.printed_at = datetime.now().strftime("%d-%m-%Y %H:%M")
-
-        width, height = A4
-        margin_left = 15 * mm
-        margin_right = width - 15 * mm
-        y = height - 15 * mm
-
-        # ---------------------------------------------------------
-        # 1. Organization / Company Header
-        # ---------------------------------------------------------
-        biz_name = (
-            (branding.business_name if branding and branding.business_name else None)
-            or grn.store_name
-            or "Retail-OS Store"
-        )
-        c.setFont("Helvetica-Bold", 14)
-        c.setFillColorRGB(0.06, 0.46, 0.43)  # #0F766E
-        c.drawString(margin_left, y, str(biz_name)[:50])
-
-        c.setFont("Helvetica-Bold", 8.5)
-        c.setFillColorRGB(0.38, 0.44, 0.52)
-        c.drawRightString(margin_right, y, "INWARD LOGISTICS & RECEIVING")
-        y -= 4.5 * mm
-
-        if branding and branding.address:
-            c.setFont("Helvetica", 8)
-            c.setFillColorRGB(0.25, 0.3, 0.35)
-            c.drawString(margin_left, y, str(branding.address)[:90])
-            y -= 3.8 * mm
-
-        contact_parts = []
-        if branding and branding.phone:
-            contact_parts.append(f"Phone: {branding.phone}")
-        if branding and branding.email:
-            contact_parts.append(f"Email: {branding.email}")
-        if branding and getattr(branding, "website", None):
-            contact_parts.append(f"Web: {branding.website}")
-
-        if contact_parts:
-            c.setFont("Helvetica", 7.5)
-            c.setFillColorRGB(0.4, 0.45, 0.5)
-            c.drawString(margin_left, y, " | ".join(contact_parts)[:95])
-            y -= 3.8 * mm
-
-        if branding and branding.show_gstin and branding.gstin:
-            c.setFont("Helvetica-Bold", 8)
-            c.setFillColorRGB(0.06, 0.46, 0.43)
-            c.drawString(margin_left, y, f"GSTIN: {branding.gstin}")
-            y -= 3.8 * mm
-
-        # Divider line under company header
-        y -= 1.5 * mm
-        c.setStrokeColorRGB(0.8, 0.84, 0.88)
-        c.setLineWidth(1)
-        c.line(margin_left, y, margin_right, y)
-        y -= 5 * mm
-
-        # ---------------------------------------------------------
-        # 2. Document Title & Status Section
-        # ---------------------------------------------------------
-        c.setFont("Helvetica-Bold", 14)
-        c.setFillColorRGB(0.0, 0.34, 0.7)  # #0056B3
-        c.drawString(margin_left, y, "GOODS RECEIVED NOTE (GRN)")
-
-        # Status badge
-        c.setFont("Helvetica-Bold", 9.5)
-        status_text = (grn.status or "PENDING").upper()
-        if grn.status == "received":
-            c.setFillColorRGB(0.09, 0.64, 0.29)  # Green #16A34A
-        elif grn.status == "rejected":
-            c.setFillColorRGB(0.86, 0.15, 0.15)  # Red #DC2626
-        else:
-            c.setFillColorRGB(0.85, 0.47, 0.02)  # Amber #D97706
-        c.drawRightString(margin_right, y, f"STATUS: {status_text}")
-
-        # Subheader: GRN Number & Date
-        y -= 5 * mm
-        c.setFillColorRGB(0.2, 0.25, 0.3)
-        c.setFont("Helvetica-Bold", 8.5)
-        c.drawString(margin_left, y, f"GRN Number: {grn.grn_number}")
-        date_str = grn.created_at.strftime("%d-%m-%Y %H:%M") if grn.created_at else ""
-        c.setFont("Helvetica", 8.5)
-        c.drawRightString(margin_right, y, f"Date: {date_str}")
-
-        # Horizontal separator line
-        y -= 3.5 * mm
-        c.setStrokeColorRGB(0.88, 0.9, 0.93)
-        c.setLineWidth(0.75)
-        c.line(margin_left, y, margin_right, y)
-
-        # ---------------------------------------------------------
-        # 3. Meta Grid
-        # ---------------------------------------------------------
-        y -= 5.5 * mm
-        c.setFont("Helvetica-Bold", 8.5)
-        c.setFillColorRGB(0.15, 0.2, 0.25)
-        c.drawString(margin_left, y, "Supplier / Vendor:")
-        c.drawString(margin_left + 95 * mm, y, "Destination Location:")
-
-        y -= 3.8 * mm
-        c.setFont("Helvetica", 8)
-        c.setFillColorRGB(0.3, 0.35, 0.4)
-        c.drawString(margin_left, y, str(grn.supplier_name or "Direct Inward")[:45])
-        dest = grn.warehouse_name or grn.store_name or "Main Storage"
-        c.drawString(margin_left + 95 * mm, y, str(dest)[:45])
-
-        y -= 4.5 * mm
-        c.setFont("Helvetica-Bold", 8.5)
-        c.setFillColorRGB(0.15, 0.2, 0.25)
-        c.drawString(margin_left, y, "PO Number / Invoice:")
-        c.drawString(margin_left + 95 * mm, y, "Transporter / Vehicle:")
-
-        y -= 3.8 * mm
-        c.setFont("Helvetica", 8)
-        c.setFillColorRGB(0.3, 0.35, 0.4)
-        po_info = f"PO: {grn.purchase_order_number or 'N/A'}"
-        if grn.invoice_number:
-            po_info += f" | Inv: {grn.invoice_number}"
-        c.drawString(margin_left, y, po_info[:48])
-        trans_info = f"{grn.transporter_name or 'N/A'}"
-        if grn.vehicle_number:
-            trans_info += f" [{grn.vehicle_number}]"
-        c.drawString(margin_left + 95 * mm, y, trans_info[:48])
-
-        y -= 4.5 * mm
-        c.setFont("Helvetica-Bold", 8.5)
-        c.setFillColorRGB(0.15, 0.2, 0.25)
-        c.drawString(margin_left, y, "Received By:")
-        c.drawString(margin_left + 95 * mm, y, "Receipt Time:")
-
-        y -= 3.8 * mm
-        c.setFont("Helvetica", 8)
-        c.setFillColorRGB(0.3, 0.35, 0.4)
-        c.drawString(margin_left, y, str(grn.received_by_name or "Pending Verification"))
-        rcv_str = grn.received_at.strftime("%d-%m-%Y %H:%M") if grn.received_at else (date_str or "Pending")
-        c.drawString(margin_left + 95 * mm, y, rcv_str)
-
-        # Separator line before table
-        y -= 5 * mm
-        c.setStrokeColorRGB(0.85, 0.88, 0.92)
-        c.line(margin_left, y, margin_right, y)
-
-        # ---------------------------------------------------------
-        # 4. Table Header & Items
-        # ---------------------------------------------------------
-        def draw_table_header(curr_y: float) -> float:
-            c.setFillColorRGB(0.95, 0.96, 0.98)
-            c.rect(margin_left, curr_y - 2 * mm, margin_right - margin_left, 7 * mm, fill=1, stroke=0)
-            c.setFont("Helvetica-Bold", 8)
-            c.setFillColorRGB(0.15, 0.2, 0.25)
-            c.drawString(margin_left + 2 * mm, curr_y, "#")
-            c.drawString(margin_left + 8 * mm, curr_y, "Product / SKU")
-            c.drawString(margin_left + 65 * mm, curr_y, "Batch")
-            c.drawString(margin_left + 95 * mm, curr_y, "Expiry")
-            c.drawRightString(margin_left + 120 * mm, curr_y, "Ordered")
-            c.drawRightString(margin_left + 138 * mm, curr_y, "Accepted")
-            c.drawRightString(margin_left + 155 * mm, curr_y, "Rejected")
-            c.drawRightString(margin_right - 2 * mm, curr_y, "Cost (INR)")
-            return curr_y - 6 * mm
-
-        y -= 6 * mm
-        y = draw_table_header(y)
-
-        c.setFont("Helvetica", 8)
-        c.setFillColorRGB(0.2, 0.25, 0.3)
-
-        for idx, item in enumerate(grn.items, start=1):
-            if y < 45 * mm:
-                c.showPage()
-                y = height - 20 * mm
-                y = draw_table_header(y)
-                c.setFont("Helvetica", 8)
-                c.setFillColorRGB(0.2, 0.25, 0.3)
-
-            c.drawString(margin_left + 2 * mm, y, str(idx))
-            p_desc = f"{item.product_name or 'Product'} ({item.product_sku or ''})"[:32]
-            c.drawString(margin_left + 8 * mm, y, p_desc)
-            c.drawString(margin_left + 65 * mm, y, str(item.batch_number or "-")[:15])
-            exp_str = item.expiry_date.strftime("%d-%m-%Y") if item.expiry_date else "-"
-            c.drawString(margin_left + 95 * mm, y, exp_str)
-            c.drawRightString(margin_left + 120 * mm, y, str(item.ordered_quantity))
+        items_data = []
+        for item in grn.items:
             accepted = item.accepted_quantity if item.accepted_quantity is not None else item.received_quantity
-            c.drawRightString(margin_left + 138 * mm, y, str(accepted))
-            c.drawRightString(margin_left + 155 * mm, y, str(item.rejected_quantity or 0))
-            cost_str = f"{item.unit_cost:.2f}" if item.unit_cost is not None else "-"
-            c.drawRightString(margin_right - 2 * mm, y, cost_str)
-            y -= 5 * mm
+            items_data.append({
+                "product_name": item.product_name or (item.product.name if getattr(item, "product", None) else "Product"),
+                "product_sku": item.product_sku or (item.product.sku if getattr(item, "product", None) else ""),
+                "batch_number": item.batch_number or "-",
+                "expiry_date": item.expiry_date.strftime("%d-%m-%Y") if item.expiry_date else "-",
+                "ordered_quantity": item.ordered_quantity or 0,
+                "accepted_quantity": accepted or 0,
+                "rejected_quantity": item.rejected_quantity or 0,
+                "unit_cost": float(item.unit_cost) if item.unit_cost is not None else None,
+            })
 
-        # Summary line
-        y -= 2 * mm
-        c.setStrokeColorRGB(0.7, 0.7, 0.7)
-        c.line(margin_left, y, margin_right, y)
-        y -= 5 * mm
-        c.setFont("Helvetica-Bold", 8.5)
-        c.setFillColorRGB(0.1, 0.15, 0.2)
-        c.drawString(margin_left + 8 * mm, y, "TOTALS:")
-        c.drawRightString(margin_left + 120 * mm, y, str(grn.total_ordered_quantity))
-        c.drawRightString(margin_left + 138 * mm, y, str(grn.total_accepted_quantity))
-        c.drawRightString(margin_left + 155 * mm, y, str(grn.total_rejected_quantity))
-        c.drawRightString(margin_right - 2 * mm, y, f"INR {grn.total_cost_value:.2f}")
-
-        # ---------------------------------------------------------
-        # 5. Signatures Block
-        # ---------------------------------------------------------
-        if y < 40 * mm:
-            c.showPage()
-            y = height - 30 * mm
-
-        sig_y = max(y - 20 * mm, 28 * mm)
-        c.setStrokeColorRGB(0.35, 0.4, 0.45)
-        c.setLineWidth(0.5)
-
-        box_width = 45 * mm
-        c.line(margin_left, sig_y, margin_left + box_width, sig_y)
-        c.line(margin_left + 65 * mm, sig_y, margin_left + 65 * mm + box_width, sig_y)
-        c.line(margin_right - box_width, sig_y, margin_right, sig_y)
-
-        c.setFont("Helvetica", 7.5)
-        c.setFillColorRGB(0.25, 0.3, 0.35)
-        c.drawCentredString(margin_left + box_width / 2, sig_y - 4 * mm, "Driver / Carrier Signature")
-        c.drawCentredString(margin_left + 65 * mm + box_width / 2, sig_y - 4 * mm, "QC Inspector Signature")
-        c.drawCentredString(margin_right - box_width / 2, sig_y - 4 * mm, "Warehouse Incharge Signature")
-
-        c.showPage()
-        c.save()
-        buffer.seek(0)
-        return buffer.getvalue()
+        data = {
+            "grn_number": grn.grn_number,
+            "status": grn.status or "pending",
+            "created_at": grn.created_at,
+            "received_at": grn.received_at,
+            "purchase_order_number": grn.purchase_order_number,
+            "invoice_number": grn.invoice_number,
+            "transporter_name": grn.transporter_name,
+            "vehicle_number": grn.vehicle_number,
+            "supplier_name": grn.supplier_name,
+            "destination": grn.warehouse_name or grn.store_name or "Main Storage",
+            "store_name": grn.store_name,
+            "received_by_name": grn.received_by_name,
+            "total_ordered_quantity": grn.total_ordered_quantity,
+            "total_accepted_quantity": grn.total_accepted_quantity,
+            "total_rejected_quantity": grn.total_rejected_quantity,
+            "total_cost_value": float(grn.total_cost_value or 0),
+            "items": items_data,
+        }
+        return DocumentRenderer().render("grn", data, branding)
 
     def export_csv(
         self,
@@ -1490,7 +1253,19 @@ class GRNService:
         status: Optional[str] = None,
         store_id: Optional[int] = None,
         user=None,
-    ) -> str:
+    ) -> bytes:
+        from app.core.export_utils import build_csv_bytes
+        from app.services.document_settings_service import DocumentSettingsService
+
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export GRNs for another store",
+                not_found_msg="Store not found",
+            )
+
         grns = self.list(
             tenant_id=tenant_id,
             from_date=from_date,
@@ -1500,9 +1275,16 @@ class GRNService:
             user=user,
         )
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow([
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=store_id,
+            )
+        except Exception:
+            branding = None
+
+        headers = [
             "GRN Number",
             "Date",
             "Status",
@@ -1521,11 +1303,12 @@ class GRNService:
             "Total Cost Value (INR)",
             "Created By",
             "Received By",
-        ])
+        ]
 
+        rows = []
         for g in grns:
             dest = g.warehouse_name or g.store_name or "Main"
-            writer.writerow([
+            rows.append([
                 g.grn_number,
                 g.created_at.strftime("%Y-%m-%d %H:%M"),
                 g.status,
@@ -1546,12 +1329,32 @@ class GRNService:
                 g.received_by_name or "",
             ])
 
-        return output.getvalue()
+        metadata = {
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Status": status or "All",
+            "Total GRNs": len(rows),
+        }
+        return build_csv_bytes(
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            title="GRN Export",
+            metadata=metadata,
+        )
 
     def generate_excel(self, tenant_id: int, grn_id: int, user=None) -> bytes:
+        from app.services.document_settings_service import DocumentSettingsService
         from app.services.excel_export_service import ExcelExportService
 
         grn = self.get(tenant_id, grn_id, user=user)
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=self._resolve_grn_store_id(grn),
+            )
+        except Exception:
+            branding = None
         supplier_name = grn.purchase_order.supplier.name if grn.purchase_order and grn.purchase_order.supplier else "N/A"
         destination = grn.warehouse.name if grn.warehouse else (grn.store.name if grn.store else "N/A")
 
@@ -1609,6 +1412,7 @@ class GRNService:
             rows=rows,
             metadata=metadata,
             kpis=kpis,
+            branding=branding,
             report_type="blue",
         )
         stream = io.BytesIO()
@@ -1616,22 +1420,43 @@ class GRNService:
         return stream.getvalue()
 
     def generate_single_csv(self, tenant_id: int, grn_id: int, user=None) -> bytes:
-        import csv
+        from app.core.export_utils import sanitize_csv_cell
+        from app.services.document_settings_service import DocumentSettingsService
+
         grn = self.get(tenant_id, grn_id, user=user)
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=self._resolve_grn_store_id(grn),
+            )
+        except Exception:
+            branding = None
         supplier_name = grn.purchase_order.supplier.name if grn.purchase_order and grn.purchase_order.supplier else "N/A"
         destination = grn.warehouse.name if grn.warehouse else (grn.store.name if grn.store else "N/A")
 
         output = io.StringIO()
         writer = csv.writer(output)
+        if branding and getattr(branding, "business_name", None):
+            writer.writerow([f"# Business: {branding.business_name}"])
+            contact_parts = []
+            if getattr(branding, "address", None):
+                contact_parts.append(f"Address: {branding.address}")
+            if getattr(branding, "phone", None):
+                contact_parts.append(f"Phone: {branding.phone}")
+            if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+                contact_parts.append(f"GSTIN: {branding.gstin}")
+            if contact_parts:
+                writer.writerow([f"# {' | '.join(contact_parts)}"])
         writer.writerow(["GOODS RECEIVED NOTE (GRN)"])
-        writer.writerow(["GRN Number", grn.grn_number])
-        writer.writerow(["PO Number", grn.purchase_order.order_number if grn.purchase_order else "N/A"])
-        writer.writerow(["Supplier", supplier_name])
-        writer.writerow(["Destination", destination])
-        writer.writerow(["Status", grn.status.upper()])
+        writer.writerow(["GRN Number", sanitize_csv_cell(grn.grn_number)])
+        writer.writerow(["PO Number", sanitize_csv_cell(grn.purchase_order.order_number if grn.purchase_order else "N/A")])
+        writer.writerow(["Supplier", sanitize_csv_cell(supplier_name)])
+        writer.writerow(["Destination", sanitize_csv_cell(destination)])
+        writer.writerow(["Status", sanitize_csv_cell(grn.status.upper())])
         writer.writerow(["Date", grn.created_at.strftime("%Y-%m-%d %H:%M:%S") if grn.created_at else ""])
-        writer.writerow(["Invoice Number", grn.invoice_number or ""])
-        writer.writerow(["Vehicle Number", grn.vehicle_number or ""])
+        writer.writerow(["Invoice Number", sanitize_csv_cell(grn.invoice_number or "")])
+        writer.writerow(["Vehicle Number", sanitize_csv_cell(grn.vehicle_number or "")])
         writer.writerow([])
         writer.writerow([
             "S.No",
@@ -1651,14 +1476,14 @@ class GRNService:
             total_cost = unit_cost * float(item.received_quantity or 0)
             writer.writerow([
                 idx,
-                p_name,
-                sku,
-                item.batch_number or "-",
+                sanitize_csv_cell(p_name),
+                sanitize_csv_cell(sku),
+                sanitize_csv_cell(item.batch_number or "-"),
                 item.ordered_quantity or 0,
                 item.received_quantity or 0,
                 item.rejected_quantity or 0,
                 f"{unit_cost:.2f}",
                 f"{total_cost:.2f}",
             ])
-        return output.getvalue().encode("utf-8")
+        return output.getvalue().encode("utf-8-sig")
 

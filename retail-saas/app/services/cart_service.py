@@ -517,40 +517,20 @@ class CartService:
                             effective_payee = wa_cfg.upi_payee_name.strip() or effective_payee
 
                 addr_parts = [p for p in [store.address, store.city, store.state, store.pincode] if p]
-                from app.models.document_setting import DocumentSetting
-                from app.models.tenant import Tenant
-
-                doc_setting = (
-                    self.db.query(DocumentSetting)
-                    .filter(
-                        DocumentSetting.tenant_id == tenant_id,
-                        DocumentSetting.store_id == store.id,
-                    )
-                    .first()
+                from app.services.document_settings_service import DocumentSettingsService
+                branding = DocumentSettingsService(self.db).resolve_branding(
+                    tenant_id=tenant_id,
+                    store_id=store.id,
                 )
-                if not doc_setting:
-                    doc_setting = (
-                        self.db.query(DocumentSetting)
-                        .filter(
-                            DocumentSetting.tenant_id == tenant_id,
-                            DocumentSetting.store_id.is_(None),
-                        )
-                        .first()
-                    )
-                tenant_row = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
-                effective_gstin = (
-                    getattr(store, "gstin", None)
-                    or (doc_setting.gstin if doc_setting else None)
-                    or (tenant_row.gstin if tenant_row else None)
-                )
+                effective_gstin = branding.gstin if branding.show_gstin else None
                 store_info = {
-                    "store_name": store.name,
-                    "store_address": ", ".join(addr_parts) if addr_parts else None,
-                    "store_phone": store.phone,
+                    "store_name": branding.business_name or store.name,
+                    "store_address": branding.address or (", ".join(addr_parts) if addr_parts else None),
+                    "store_phone": branding.phone or store.phone,
                     "store_gstin": effective_gstin,
                     "store_state": store.state,
-                    "store_upi_id": effective_upi,
-                    "store_upi_payee_name": effective_payee,
+                    "store_upi_id": effective_upi or branding.upi_id,
+                    "store_upi_payee_name": effective_payee or branding.upi_payee_name,
                 }
 
         cust_info = {

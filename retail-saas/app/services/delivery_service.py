@@ -2,11 +2,14 @@ from typing import Any, Optional
 import csv
 from datetime import datetime
 from decimal import Decimal
+import html as html_lib
 from io import BytesIO, StringIO
 
 from openpyxl import load_workbook
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.export_utils import sanitize_csv_cell
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.excel_export_service import ExcelExportService
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
@@ -467,12 +470,38 @@ class DeliveryService:
         date_str = delivery.created_at.strftime("%d-%b-%Y")
         cod_badge = f'<div class="badge cod">COD: ₹{delivery.cod_amount:.2f}</div>' if delivery.is_cod else '<div class="badge prepaid">PREPAID</div>'
 
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=getattr(order, "store_id", None),
+            )
+        except Exception:
+            branding = None
+
+        sender_name = (getattr(branding, "business_name", None) or "").strip()
+        sender_addr = (getattr(branding, "address", None) or "").strip()
+        sender_phone = (getattr(branding, "phone", None) or "").strip()
+        sender_html = ""
+        if sender_name or sender_addr or sender_phone:
+            sender_parts = [html_lib.escape(sender_name)] if sender_name else []
+            if sender_addr:
+                sender_parts.append(html_lib.escape(sender_addr))
+            if sender_phone:
+                sender_parts.append(f"Tel: {html_lib.escape(sender_phone)}")
+            sender_html = (
+                '<div class="address-section" style="padding: 4px 0;">'
+                '<div class="sec-title">SHIP FROM:</div>'
+                f'<div style="font-size: 10px; line-height: 1.25;">{" | ".join(sender_parts)}</div>'
+                '</div>'
+            )
+
         body_tag = '<body onload="window.print()">' if auto_print else '<body>'
         html = f"""<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Shipping Label - {order.order_number}</title>
+<title>Shipping Label - {html_lib.escape(str(order.order_number))}</title>
 <style>
   @page {{ size: 4in 6in; margin: 0; }}
   body {{
@@ -572,30 +601,32 @@ class DeliveryService:
 {body_tag}
   <div class="label-container">
     <div class="header">
-      <div class="carrier-title">{carrier_name}</div>
+      <div class="carrier-title">{html_lib.escape(str(carrier_name))}</div>
       {cod_badge}
     </div>
 
     <div class="barcode-section">
       <img class="barcode-img" src="data:image/png;base64,{barcode}" alt="AWB Barcode" />
-      <div class="awb-text">{awb_no}</div>
+      <div class="awb-text">{html_lib.escape(str(awb_no))}</div>
     </div>
+
+    {sender_html}
 
     <div class="address-section">
       <div class="sec-title">SHIP TO / DELIVER TO:</div>
-      <div class="recipient-name">{recipient_name}</div>
-      <div class="address-text">{delivery_address}</div>
-      <div class="phone-text">Contact: {recipient_phone}</div>
+      <div class="recipient-name">{html_lib.escape(str(recipient_name))}</div>
+      <div class="address-text">{html_lib.escape(str(delivery_address))}</div>
+      <div class="phone-text">Contact: {html_lib.escape(str(recipient_phone))}</div>
     </div>
 
     <div class="footer-grid">
       <div class="footer-cell">
         <span class="sec-title">ORDER #</span>
-        <strong>{order.order_number}</strong>
+        <strong>{html_lib.escape(str(order.order_number))}</strong>
       </div>
       <div class="footer-cell">
         <span class="sec-title">DISPATCH DATE</span>
-        <span>{date_str}</span>
+        <span>{html_lib.escape(str(date_str))}</span>
       </div>
       <div class="footer-cell">
         <span class="sec-title">DELIVERY ID</span>
@@ -603,7 +634,7 @@ class DeliveryService:
       </div>
       <div class="footer-cell">
         <span class="sec-title">STATUS</span>
-        <span>{delivery.status.upper()}</span>
+        <span>{html_lib.escape(str(delivery.status).upper())}</span>
       </div>
     </div>
   </div>
@@ -1047,6 +1078,21 @@ class DeliveryService:
                 raise NotFoundException(f"Store with ID {store_id} not found for this tenant")
 
         deliveries = self.repo.get_for_export(tenant_id, status=status, store_id=store_id)
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=store_id,
+            )
+        except Exception:
+            branding = None
+
+        export_meta = {
+            "Status Filter": status.capitalize() if status else "All",
+            "Store ID": str(store_id) if store_id is not None else "All Stores",
+            "Total Records": str(len(deliveries)),
+            "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        }
 
         if format == "excel":
             headers, rows = self._build_export_table(deliveries, empty_placeholder="")
@@ -1054,6 +1100,8 @@ class DeliveryService:
                 sheet_title="Deliveries",
                 headers=headers,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -1065,6 +1113,17 @@ class DeliveryService:
             headers, rows = self._build_export_table(deliveries, empty_placeholder="-")
             str_output = StringIO()
             writer = csv.writer(str_output)
+            if branding and getattr(branding, "business_name", None):
+                writer.writerow([f"# Business: {branding.business_name}"])
+                contact_parts = []
+                if getattr(branding, "address", None):
+                    contact_parts.append(f"Address: {branding.address}")
+                if getattr(branding, "phone", None):
+                    contact_parts.append(f"Phone: {branding.phone}")
+                if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+                    contact_parts.append(f"GSTIN: {branding.gstin}")
+                if contact_parts:
+                    writer.writerow([f"# {' | '.join(contact_parts)}"])
             writer.writerow(["DELIVERIES EXPORT REPORT"])
             writer.writerow(["Status Filter", status.replace("_", " ").upper() if status else "ALL"])
             writer.writerow(["Store ID", str(store_id) if store_id is not None else "ALL STORES"])
@@ -1075,7 +1134,7 @@ class DeliveryService:
             writer.writerow(headers)
             if rows:
                 for row in rows:
-                    writer.writerow([self._sanitize_csv_cell(cell) for cell in row])
+                    writer.writerow([sanitize_csv_cell(cell) for cell in row])
             else:
                 writer.writerow(["No delivery records found matching the selected filters."])
             writer.writerow([])
@@ -1094,23 +1153,14 @@ class DeliveryService:
             )
 
         elif format == "pdf":
-            from app.services.document_settings_service import DocumentSettingsService
             from app.services.document_renderer_service import DocumentRenderer
-
-            branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=tenant_id,
-                    store_id=store_id,
-                )
-            except Exception:
-                branding = None
 
             headers, rows = self._build_export_table(deliveries, empty_placeholder="")
 
             metadata = {
                 "Tenant ID": str(tenant_id),
                 "Status Filter": (status.capitalize() if status else "All"),
+                "Store ID": (str(store_id) if store_id is not None else "All Stores"),
                 "Total Records": str(len(deliveries)),
                 "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
             }

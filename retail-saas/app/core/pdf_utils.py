@@ -62,12 +62,23 @@ def render_pdf_or_preview(
                 },
             )
 
+    if mode_str == "view":
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"inline; filename={clean_base}.pdf",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     # mode="download" (default): Download PDF attachment
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f"attachment; filename={clean_base}.pdf"
+            "Content-Disposition": f"attachment; filename={clean_base}.pdf",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 

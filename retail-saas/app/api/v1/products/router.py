@@ -1073,6 +1073,7 @@ def export_products(
     brand: Optional[str] = Query(None, description="Optional brand filter"),
     is_active: Optional[str] = Query(None, description="Filter by active status ('all', 'true', 'false', 'active', 'inactive')"),
     store_id: Optional[Union[int, str]] = Query(None, description="Store filter for stock"),
+    in_store_only: bool = Query(False, description="When true with a selected store, export only products stocked in that store"),
     user: User = Depends(require_permission("products:read")),
     db: Session = Depends(get_db),
 ):
@@ -1109,7 +1110,10 @@ def export_products(
 
     fmt_clean = str(format).strip().lower() if format else "csv"
     if fmt_clean not in ["csv", "excel", "xlsx"]:
-        fmt_clean = "csv"
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported export format: '{format}'. Choose from: csv, excel",
+        )
     if fmt_clean == "xlsx":
         fmt_clean = "excel"
 
@@ -1121,12 +1125,16 @@ def export_products(
         brand=brand,
         is_active=is_active_val,
         store_id=effective_store_id,
+        in_store_only=in_store_only,
         format=fmt_clean,
     )
     return StreamingResponse(
         buffer,
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

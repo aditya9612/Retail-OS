@@ -7,7 +7,7 @@ import io
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -2271,30 +2271,22 @@ class ReportService:
         # CSV FORMAT
         # -------------------------------------------------------------
         if fmt == "csv":
-            stream = io.StringIO()
-            writer = csv.writer(stream)
-            # Add branding metadata header rows
-            if branding:
-                if branding.business_name:
-                    writer.writerow([f"# Business: {branding.business_name}"])
-                _csv_meta = []
-                if branding.address:
-                    _csv_meta.append(f"Address: {branding.address}")
-                if branding.phone:
-                    _csv_meta.append(f"Phone: {branding.phone}")
-                if branding.gstin and branding.show_gstin:
-                    _csv_meta.append(f"GSTIN: {branding.gstin}")
-                if _csv_meta:
-                    writer.writerow([f"# {' | '.join(_csv_meta)}"])
-                writer.writerow([])  # Blank separator
-            writer.writerow(headers)
-            for r in rows:
-                writer.writerow(r)
-            stream.seek(0)
-            return StreamingResponse(
-                iter([stream.getvalue()]),
-                media_type="text/csv",
-                headers={"Content-Disposition": f"attachment; filename={filename}.csv"},
+            from app.core.export_utils import build_csv_bytes
+
+            csv_bytes = build_csv_bytes(
+                headers=headers,
+                rows=rows,
+                branding=branding,
+                title=title,
+                metadata=metadata,
+            )
+            return Response(
+                content=csv_bytes,
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}.csv",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
 
         # -------------------------------------------------------------

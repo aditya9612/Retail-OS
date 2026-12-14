@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import re
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Response, status
@@ -124,8 +125,11 @@ def export_grn(
     filename = f"grn_export_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
     return Response(
         content=csv_content,
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -331,17 +335,22 @@ def download_grn_pdf(
         file_bytes = GRNService(db).generate_excel(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
+        disposition = "attachment"
     elif format == "csv":
         file_bytes = GRNService(db).generate_single_csv(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
-        media_type = "text/csv"
+        media_type = "text/csv; charset=utf-8"
         ext = "csv"
     else:
         raise AppException(f"Unsupported export format '{format}'. Choose from: pdf, excel, csv")
 
-    filename = f"{grn.grn_number}.{ext}"
+    safe_base = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(grn.grn_number or f"GRN-{grn_id}")).strip("_") or f"GRN-{grn_id}"
+    filename = f"{safe_base}.{ext}"
     return Response(
         content=file_bytes,
         media_type=media_type,
-        headers={"Content-Disposition": f"{disposition}; filename={filename}"},
+        headers={
+            "Content-Disposition": f"{disposition}; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 

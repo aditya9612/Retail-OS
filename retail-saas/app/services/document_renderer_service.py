@@ -53,6 +53,26 @@ def _xml_escape(text: Any) -> str:
     return html.escape(str(text), quote=False)
 
 
+def _format_statutory_parts(branding: Any) -> list[str]:
+    """Collect configured tax and statutory registration details (GSTIN, PAN, CIN, FSSAI)."""
+    if branding is None:
+        return []
+    parts: list[str] = []
+    gstin = getattr(branding, "gstin", None)
+    if getattr(branding, "show_gstin", True) and gstin:
+        parts.append(f"GSTIN: {gstin}")
+    pan = getattr(branding, "pan_number", None)
+    if pan:
+        parts.append(f"PAN: {pan}")
+    cin = getattr(branding, "cin_number", None)
+    if cin:
+        parts.append(f"CIN: {cin}")
+    fssai = getattr(branding, "fssai_license", None)
+    if fssai:
+        parts.append(f"FSSAI: {fssai}")
+    return parts
+
+
 def format_document_number(raw_number: Any, prefix: Optional[str] = None, doc_type: str = "invoice") -> str:
     """
     Safely composes or adapts document numbers to prevent duplicate prefix composition
@@ -289,12 +309,11 @@ class BrandedReportHeader(Flowable):
             parts.append(email)
         if website:
             parts.append(website)
-        if show_gstin and gstin:
-            parts.append(f"GSTIN: {gstin}")
+        parts.extend(_format_statutory_parts(self.branding))
         if parts:
             canv.setFont(self.unicode_font, 7.0)
             canv.setFillColor(colors.HexColor("#64748B"))
-            canv.drawCentredString(w / 2.0, curr_y - 6, "  |  ".join(parts)[:100])
+            canv.drawCentredString(w / 2.0, curr_y - 6, "  |  ".join(parts)[:115])
 
         # Bottom Dividing Rule
         canv.setStrokeColor(primary_col)
@@ -487,6 +506,8 @@ class DocumentRenderer:
                 return self._render_purchase_order(data, branding)
             elif clean_type in ("purchase_order_return", "purchase-order-return", "debit_note", "debit-note"):
                 return self._render_debit_note(data, branding)
+            elif clean_type in ("grn", "goods_received_note", "goods-received-note"):
+                return self._render_grn(data, branding)
             else:
                 raise RendererError(f"Unsupported template type: {template_type}")
         except RendererError:
@@ -553,11 +574,12 @@ class DocumentRenderer:
             c.drawString(margin, y, " | ".join(contact_info))
             y -= 14
 
-        if branding.show_gstin and branding.gstin:
-            c.setFont(self.bold_font, 9)
+        statutory_parts = _format_statutory_parts(branding)
+        if statutory_parts:
+            c.setFont(self.bold_font, 8.5)
             c.setFillColor(primary_color)
-            c.drawString(margin, y, f"GSTIN: {branding.gstin}")
-            y -= 16
+            c.drawString(margin, y, "  |  ".join(statutory_parts)[:95])
+            y -= 15
 
         y -= 6
 
@@ -787,14 +809,31 @@ class DocumentRenderer:
                 c.drawString(margin + 80, y, " | ".join(pay_strs))
                 y -= 16
 
-        # 10. Terms and Signature
+        # 10. Bank Details, Terms, and Signature
+        bank_details = getattr(branding, "bank_account_details", None)
+        if bank_details:
+            c.setFont(self.default_font, 7.5)
+            c.setFillColor(text_muted)
+            c.drawString(margin, y, f"Bank: {str(bank_details)[:95]}")
+            y -= 11
+
         terms_display = getattr(branding, "terms_and_conditions", None) or branding.footer_text
         if terms_display:
-            c.setFont(self.default_font, 8)
+            t_font = self._get_font(str(terms_display), False)
+            c.setFont(t_font, 8)
             c.setFillColor(text_muted)
-            c.drawString(margin, y, f"Terms: {terms_display[:90]}")
+            max_terms_w = (width - 2 * margin - 135) if branding.show_signature else (width - 2 * margin)
+            wrapped_terms = simpleSplit(f"Terms: {terms_display}", t_font, 8, max(180.0, max_terms_w)) or []
+            for t_idx, t_line in enumerate(wrapped_terms[:3]):
+                c.drawString(margin, y - (t_idx * 10), t_line)
 
         if branding.show_signature:
+            sig_path = self._validate_logo_path(getattr(branding, "signature_image_url", None))
+            if sig_path:
+                try:
+                    self._prepare_and_draw_logo(c, getattr(branding, "signature_image_url", None), width - margin, y + 18, max_w=90.0, max_h=24.0)
+                except Exception:
+                    pass
             c.setFont(self.bold_font, 9)
             c.setFillColor(primary_color)
             c.drawRightString(width - margin, y - 10, "Authorized Signatory")
@@ -835,23 +874,26 @@ class DocumentRenderer:
             contact_info.append(f"Tel: {branding.phone}")
         if branding.email:
             contact_info.append(f"Email: {branding.email}")
+        if branding.website:
+            contact_info.append(f"Web: {branding.website}")
         if contact_info:
             c.setFont(self.default_font, 8.5)
             c.setFillColor(text_muted)
             c.drawString(margin, y, " | ".join(contact_info))
             y -= 14
 
-        if branding.show_gstin and branding.gstin:
+        statutory_parts = _format_statutory_parts(branding)
+        if statutory_parts:
             c.setFont(self.bold_font, 8.5)
             c.setFillColor(primary_green)
-            c.drawString(margin, y, f"GSTIN: {branding.gstin}")
+            c.drawString(margin, y, "  |  ".join(statutory_parts)[:95])
             y -= 15
 
         y -= 6
 
         # 2. Title Banner: BILL / RECEIPT
         banner_height = 20
-        c.setFillColor(accent_green)
+        c.setFillColor(primary_green)
         c.rect(margin, y - banner_height, width - 2 * margin, banner_height, fill=1, stroke=0)
         c.setFont(self.bold_font, 11)
         c.setFillColor(colors.white)
@@ -1006,6 +1048,22 @@ class DocumentRenderer:
                 c.drawString(margin + 55, y, " | ".join(pay_strs))
                 y -= 16
 
+        terms_display = getattr(branding, "terms_and_conditions", None)
+        if terms_display:
+            t_font = self._get_font(str(terms_display), False)
+            c.setFont(t_font, 7.5)
+            c.setFillColor(text_muted)
+            max_w = (width - 2 * margin - 135) if branding.show_signature else (width - 2 * margin)
+            for idx, line_s in enumerate((simpleSplit(f"Terms: {terms_display}", t_font, 7.5, max(180.0, max_w)) or [])[:2]):
+                c.drawString(margin, y - (idx * 9), line_s)
+
+        if branding.show_signature:
+            c.setFont(self.bold_font, 8.5)
+            c.setFillColor(primary_green)
+            c.drawRightString(width - margin, y - 6, "Authorized Signatory")
+            c.setStrokeColor(primary_green)
+            c.line(width - margin - 115, y - 9, width - margin, y - 9)
+
         retail_note = branding.footer_text or "Thank you for shopping with us! Please visit again."
         c.setFont(self._get_font(retail_note, False), 8)
         c.setFillColor(text_muted)
@@ -1033,45 +1091,7 @@ class DocumentRenderer:
             bottomMargin=36,
         )
 
-        # Register TrueType Unicode font supporting currency symbols (₹)
-        unicode_font = "Helvetica"
-        try:
-            import pathlib
-            from reportlab.pdfbase import pdfmetrics
-            from reportlab.pdfbase.ttfonts import TTFont
-
-            font_reg, font_bold = None, None
-            # 1. System fonts (Windows / Linux)
-            system_candidates = [
-                (pathlib.Path("C:/Windows/Fonts/segoeui.ttf"), pathlib.Path("C:/Windows/Fonts/segoeuib.ttf")),
-                (pathlib.Path("C:/Windows/Fonts/calibri.ttf"), pathlib.Path("C:/Windows/Fonts/calibrib.ttf")),
-                (pathlib.Path("C:/Windows/Fonts/arial.ttf"), pathlib.Path("C:/Windows/Fonts/arialbd.ttf")),
-                (pathlib.Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), pathlib.Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")),
-            ]
-            for reg_p, bold_p in system_candidates:
-                if reg_p.is_file() and bold_p.is_file():
-                    font_reg, font_bold = reg_p, bold_p
-                    break
-
-            # 2. Check matplotlib fonts if available
-            if not font_reg and HAS_MATPLOTLIB and matplotlib is not None:
-                try:
-                    mpl_font_dir = pathlib.Path(matplotlib.get_data_path()) / "fonts" / "ttf"
-                    dejavu_reg = mpl_font_dir / "DejaVuSans.ttf"
-                    dejavu_bold = mpl_font_dir / "DejaVuSans-Bold.ttf"
-                    if dejavu_reg.is_file() and dejavu_bold.is_file():
-                        font_reg, font_bold = dejavu_reg, dejavu_bold
-                except Exception:
-                    pass
-
-            if font_reg and font_bold:
-                if "ReportUnicode" not in pdfmetrics.getRegisteredFontNames():
-                    pdfmetrics.registerFont(TTFont("ReportUnicode", str(font_reg)))
-                    pdfmetrics.registerFont(TTFont("ReportUnicode-Bold", str(font_bold)))
-                    pdfmetrics.registerFontFamily("ReportUnicode", normal="ReportUnicode", bold="ReportUnicode-Bold")
-                unicode_font = "ReportUnicode"
-        except Exception as e:
-            logger.debug(f"Could not register unicode font: {e}")
+        unicode_font = self._ensure_report_unicode_font()
 
         styles = getSampleStyleSheet()
         normal = styles["Normal"]
@@ -1601,6 +1621,48 @@ class DocumentRenderer:
         buffer.seek(0)
         return buffer.getvalue()
 
+    def _ensure_report_unicode_font(self) -> str:
+        """Register and return a TrueType Unicode font supporting ₹ and international symbols."""
+        unicode_font = "Helvetica"
+        try:
+            import pathlib
+            from reportlab.pdfbase import pdfmetrics
+            from reportlab.pdfbase.ttfonts import TTFont
+
+            if "ReportUnicode" in pdfmetrics.getRegisteredFontNames():
+                return "ReportUnicode"
+
+            font_reg, font_bold = None, None
+            system_candidates = [
+                (pathlib.Path("C:/Windows/Fonts/segoeui.ttf"), pathlib.Path("C:/Windows/Fonts/segoeuib.ttf")),
+                (pathlib.Path("C:/Windows/Fonts/calibri.ttf"), pathlib.Path("C:/Windows/Fonts/calibrib.ttf")),
+                (pathlib.Path("C:/Windows/Fonts/arial.ttf"), pathlib.Path("C:/Windows/Fonts/arialbd.ttf")),
+                (pathlib.Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), pathlib.Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")),
+            ]
+            for reg_p, bold_p in system_candidates:
+                if reg_p.is_file() and bold_p.is_file():
+                    font_reg, font_bold = reg_p, bold_p
+                    break
+
+            if not font_reg and HAS_MATPLOTLIB and matplotlib is not None:
+                try:
+                    mpl_font_dir = pathlib.Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+                    dejavu_reg = mpl_font_dir / "DejaVuSans.ttf"
+                    dejavu_bold = mpl_font_dir / "DejaVuSans-Bold.ttf"
+                    if dejavu_reg.is_file() and dejavu_bold.is_file():
+                        font_reg, font_bold = dejavu_reg, dejavu_bold
+                except Exception:
+                    pass
+
+            if font_reg and font_bold:
+                pdfmetrics.registerFont(TTFont("ReportUnicode", str(font_reg)))
+                pdfmetrics.registerFont(TTFont("ReportUnicode-Bold", str(font_bold)))
+                pdfmetrics.registerFontFamily("ReportUnicode", normal="ReportUnicode", bold="ReportUnicode-Bold")
+                unicode_font = "ReportUnicode"
+        except Exception as e:
+            logger.debug(f"Could not register unicode font: {e}")
+        return unicode_font
+
     def render_report_pdf(
         self,
         report_title: str = "",
@@ -1615,12 +1677,8 @@ class DocumentRenderer:
     ) -> bytes:
         """
         Renders a production-grade branded Report PDF using ReportLab Platypus.
-        Includes:
-        - Corporate branded header (logo, business name, address, contact, GSTIN)
-        - Dynamic report title and metadata parameters
-        - KPI cards summary block (if kpis provided)
-        - Professional styled data table with zebra striping and repeated headers
-        - Clean running footer with page numbering
+        Includes corporate branded header, Unicode ₹ support, XML-safe cells,
+        KPI cards, zebra-striped data tables, and Page X of Y footer.
         """
         presentation = kwargs.get("presentation")
         if presentation is not None:
@@ -1634,6 +1692,7 @@ class DocumentRenderer:
         resolved_report_type = kwargs.get("report_type") or report_type
 
         theme = get_theme_for_report(resolved_report_type or resolved_title)
+        unicode_font = self._ensure_report_unicode_font()
 
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(
@@ -1647,6 +1706,7 @@ class DocumentRenderer:
 
         styles = getSampleStyleSheet()
         normal_style = styles["Normal"]
+        normal_style.fontName = unicode_font
 
         elements = []
 
@@ -1672,10 +1732,11 @@ class DocumentRenderer:
         if contact_parts:
             header_text.append(f"<font size='8' color='#475569'>{' &nbsp;|&nbsp; '.join(contact_parts)}</font>")
 
-        gstin = getattr(branding, "gstin", None)
-        show_gstin = getattr(branding, "show_gstin", True)
-        if show_gstin and gstin:
-            header_text.append(f"<font size='8' color='#475569'><b>GSTIN:</b> {_xml_escape(gstin)}</font>")
+        statutory_parts = _format_statutory_parts(branding)
+        if statutory_parts:
+            header_text.append(
+                f"<font size='8' color='#475569'><b>{'  |  '.join(_xml_escape(sp) for sp in statutory_parts)}</b></font>"
+            )
 
         company_p = Paragraph("<br/>".join(header_text), normal_style)
 
@@ -1738,15 +1799,15 @@ class DocumentRenderer:
         if resolved_kpis:
             kpi_cells = []
             for item in resolved_kpis[:4]:
-                lbl = item.get("label") or item.get("metric") or "Metric"
+                lbl = str(item.get("label") or item.get("metric") or "Metric")
                 val = item.get("value")
                 if isinstance(val, (int, float, Decimal)):
                     val_str = f"{float(val):,.2f}" if isinstance(val, (float, Decimal)) else f"{val:,}"
                 else:
                     val_str = str(val if val is not None else "")
                 cell_p = Paragraph(
-                    f"<para align='center'><font size='7.5' color='#64748B'>{lbl.upper()}</font><br/>"
-                    f"<font size='11' color='{theme.primary_hex}'><b>{val_str}</b></font></para>",
+                    f"<para align='center'><font size='7.5' color='#64748B'>{_xml_escape(lbl.upper())}</font><br/>"
+                    f"<font size='11' color='{theme.primary_hex}'><b>{_xml_escape(val_str)}</b></font></para>",
                     normal_style,
                 )
                 kpi_cells.append(cell_p)
@@ -1769,7 +1830,7 @@ class DocumentRenderer:
         # 4. Report Data Table
         if resolved_headers and resolved_rows:
             h_cells = [
-                Paragraph(f"<font size='8.5' color='white'><b>{h}</b></font>", normal_style)
+                Paragraph(f"<font size='8.5' color='white'><b>{_xml_escape(h)}</b></font>", normal_style)
                 for h in resolved_headers
             ]
             t_data = [h_cells]
@@ -1782,15 +1843,18 @@ class DocumentRenderer:
             for r in resolved_rows:
                 r_cells = []
                 for idx, c in enumerate(r):
-                    val_s = str(c if c is not None else "")
                     if isinstance(c, (int, float, Decimal)):
-                        if isinstance(c, (float, Decimal)):
-                            formatted_val = f"{float(c):,.2f}"
-                        else:
-                            formatted_val = f"{c:,}"
-                        p_cell = Paragraph(f"<para align='right'><font size='8' color='#1E293B'>{formatted_val}</font></para>", normal_style)
+                        formatted_val = f"{float(c):,.2f}" if isinstance(c, (float, Decimal)) else f"{c:,}"
+                        p_cell = Paragraph(
+                            f"<para align='right'><font size='8' color='#1E293B'>{_xml_escape(formatted_val)}</font></para>",
+                            normal_style,
+                        )
                     else:
-                        p_cell = Paragraph(f"<font size='8' color='#1E293B'>{val_s}</font>", normal_style)
+                        val_s = str(c if c is not None else "")
+                        p_cell = Paragraph(
+                            f"<font size='8' color='#1E293B'>{_xml_escape(val_s)}</font>",
+                            normal_style,
+                        )
                     r_cells.append(p_cell)
                 t_data.append(r_cells)
 
@@ -1808,26 +1872,13 @@ class DocumentRenderer:
 
         if notes:
             elements.append(Spacer(1, 10))
-            elements.append(Paragraph(f"<font size='7.5' color='#64748B'><i>Note: {notes}</i></font>", normal_style))
+            elements.append(Paragraph(f"<font size='7.5' color='#64748B'><i>Note: {_xml_escape(notes)}</i></font>", normal_style))
 
-        def _add_footer(canvas_obj, document):
-            canvas_obj.saveState()
-            canvas_obj.setFont("Helvetica", 7.5)
-            canvas_obj.setFillColor(colors.HexColor("#64748B"))
-            canvas_obj.drawString(36, 20, "Generated by Retail-OS | Confidential")
-            footer_text = getattr(branding, "footer_text", None)
-            if footer_text:
-                canvas_obj.drawCentredString(A4[0] / 2.0, 20, str(footer_text)[:60])
-            page_str = f"Page {document.page}"
-            canvas_obj.drawRightString(A4[0] - 36, 20, page_str)
-            canvas_obj.restoreState()
+        footer_center = str(getattr(branding, "footer_text", "") or "")[:75]
+        footer_left = f"{biz_name} | Generated by Retail-OS"
+        canvas_maker = make_numbered_canvas(footer_center=footer_center, footer_left=footer_left)
 
-        class UncompressedCanvas(canvas.Canvas):
-            def __init__(self, *args, **kwargs):
-                kwargs["pageCompression"] = 0
-                super().__init__(*args, **kwargs)
-
-        doc.build(elements, canvasmaker=UncompressedCanvas, onFirstPage=_add_footer, onLaterPages=_add_footer)
+        doc.build(elements, canvasmaker=canvas_maker)
         buffer.seek(0)
         return buffer.getvalue()
 
@@ -1901,10 +1952,11 @@ class DocumentRenderer:
             c.drawString(margin, y, " | ".join(contact_info))
             y -= 13
 
-        if branding.show_gstin and branding.gstin:
-            c.setFont(self.bold_font, 9)
+        statutory_parts = _format_statutory_parts(branding)
+        if statutory_parts:
+            c.setFont(self.bold_font, 8.5)
             c.setFillColor(text_dark)
-            c.drawString(margin, y, f"GSTIN: {branding.gstin}")
+            c.drawString(margin, y, "  |  ".join(statutory_parts)[:95])
             y -= 15
 
         y -= 6
@@ -1920,7 +1972,7 @@ class DocumentRenderer:
 
         # 3. Document Metadata Bar (Single pass, 2 cleanly separated wrapped columns — zero overlap)
         cn_raw = data.get("credit_note_no") or data.get("credit_note_number", "")
-        cn_number = format_document_number(cn_raw, branding.invoice_prefix, "credit_note")
+        cn_number = format_document_number(cn_raw, "CN", "credit_note")
         orig_inv = str(data.get("original_invoice_number") or data.get("invoice_number") or "N/A")
 
         created_at_val = data.get("created_at")
@@ -2197,10 +2249,11 @@ class DocumentRenderer:
         y -= 16
 
         # 9. Terms and Signatory
-        if branding.footer_text:
+        cn_terms = getattr(branding, "terms_and_conditions", None) or branding.footer_text
+        if cn_terms:
             c.setFont(self.default_font, 8)
             c.setFillColor(text_subtle)
-            c.drawString(margin, y, f"Remarks: {branding.footer_text[:90]}")
+            c.drawString(margin, y, f"Remarks / Terms: {str(cn_terms)[:90]}")
 
         if branding.show_signature:
             c.setFont(self.bold_font, 8.5)
@@ -2276,10 +2329,11 @@ class DocumentRenderer:
             c.drawString(margin, y, " | ".join(contact_info))
             y -= 12
 
-        if branding.show_gstin and branding.gstin:
+        statutory_parts = _format_statutory_parts(branding)
+        if statutory_parts:
             c.setFont(self.bold_font, 8.5)
             c.setFillColor(primary_color)
-            c.drawString(margin, y, f"GSTIN: {branding.gstin}")
+            c.drawString(margin, y, "  |  ".join(statutory_parts)[:95])
             y -= 14
 
         y -= 2
@@ -2611,10 +2665,11 @@ class DocumentRenderer:
             c.drawString(margin, y, " | ".join(contact_info)[:95])
             y -= 12
 
-        if show_gstin and biz_gstin:
+        statutory_parts = _format_statutory_parts(branding)
+        if statutory_parts:
             c.setFont(self.bold_font, 8.5)
             c.setFillColor(primary_color)
-            c.drawString(margin, y, f"GSTIN: {biz_gstin}")
+            c.drawString(margin, y, "  |  ".join(statutory_parts)[:95])
             y -= 14
 
         # Ensure header clears logo area cleanly before divider rule
@@ -2849,6 +2904,289 @@ class DocumentRenderer:
         c.drawString(margin, sig_y, "Prepared By")
         c.drawString(margin + sig_w + 15, sig_y, "Carrier / Transporter Sign")
         c.drawString(margin + (sig_w + 15) * 2, sig_y, "Authorized Signatory")
+
+        c.setStrokeColor(border_color)
+        c.line(margin, sig_y - 20, margin + sig_w, sig_y - 20)
+        c.line(margin + sig_w + 15, sig_y - 20, margin + sig_w * 2 + 15, sig_y - 20)
+        c.line(margin + (sig_w + 15) * 2, sig_y - 20, width - margin, sig_y - 20)
+
+    def _render_grn(self, data: Dict[str, Any], branding: Optional[BrandingContext]) -> bytes:
+        """Renders an A4 Goods Received Note (GRN) PDF using unified NumberedReportCanvas."""
+        buffer = io.BytesIO()
+        c = NumberedReportCanvas(buffer, pagesize=A4, pageCompression=0)
+        biz_name = branding.business_name if branding and branding.business_name else "Retail Store"
+        c._footer_left = f"{biz_name} | Goods Received Note (GRN)"
+        if branding and branding.footer_text:
+            c._footer_center = str(branding.footer_text)[:75]
+        else:
+            c._footer_center = "Retail-OS Inward Logistics & Inventory"
+        c.printed_at = datetime.now().strftime("%d-%m-%Y %H:%M")
+        self._draw_grn(c, data, branding)
+        c.showPage()
+        c.save()
+        buffer.seek(0)
+        return buffer.getvalue()
+
+    def _draw_grn(self, c: canvas.Canvas, data: Dict[str, Any], branding: Optional[BrandingContext]):
+        """Draws a branded Goods Received Note (GRN) matching the unified A4 document architecture."""
+        width, height = A4
+        margin = 36
+        y = height - margin
+
+        theme = get_theme_for_report("grn")
+        custom_primary = getattr(branding, "primary_color", None) if branding else None
+        primary_color = colors.HexColor(custom_primary) if custom_primary else theme.primary_color
+        box_bg = theme.bg_light_color
+        border_color = theme.border_color
+        text_dark = colors.HexColor("#1E293B")
+        text_muted = colors.HexColor("#64748B")
+
+        biz_name = (getattr(branding, "business_name", None) or data.get("store_name") or "Retail Store").strip() or "Retail Store"
+        biz_addr = (getattr(branding, "address", None) or "") if branding else ""
+        biz_phone = (getattr(branding, "phone", None) or "") if branding else ""
+        biz_email = (getattr(branding, "email", None) or "") if branding else ""
+        biz_web = (getattr(branding, "website", None) or "") if branding else ""
+        logo_url = getattr(branding, "logo_url", None) if branding else None
+
+        # 1. Header
+        header_top_y = y
+        self._prepare_and_draw_logo(c, logo_url, width - margin, y + 10, max_w=135.0, max_h=48.0)
+
+        c.setFont(self._get_font(biz_name, True), 16)
+        c.setFillColor(primary_color)
+        c.drawString(margin, y, biz_name[:55])
+        y -= 17
+
+        if biz_addr:
+            c.setFont(self._get_font(biz_addr, False), 8.5)
+            c.setFillColor(text_dark)
+            for addr_line in (simpleSplit(biz_addr, self.default_font, 8.5, 355.0) or [biz_addr])[:2]:
+                c.drawString(margin, y, addr_line)
+                y -= 12
+
+        contact_info = []
+        if biz_phone:
+            contact_info.append(f"Tel: {biz_phone}")
+        if biz_email:
+            contact_info.append(f"Email: {biz_email}")
+        if biz_web:
+            contact_info.append(f"Web: {biz_web}")
+        if contact_info:
+            c.setFont(self.default_font, 8)
+            c.setFillColor(text_muted)
+            c.drawString(margin, y, " | ".join(contact_info)[:95])
+            y -= 12
+
+        statutory_parts = _format_statutory_parts(branding)
+        if statutory_parts:
+            c.setFont(self.bold_font, 8.5)
+            c.setFillColor(primary_color)
+            c.drawString(margin, y, "  |  ".join(statutory_parts)[:95])
+            y -= 14
+
+        if logo_url:
+            y = min(y, header_top_y - 46)
+
+        y -= 2
+        c.setStrokeColor(colors.HexColor("#E2E8F0"))
+        c.setLineWidth(0.75)
+        c.line(margin, y, width - margin, y)
+        y -= 8
+
+        # 2. Title Banner
+        banner_height = 22
+        c.setFillColor(primary_color)
+        c.rect(margin, y - banner_height, width - 2 * margin, banner_height, fill=1, stroke=0)
+        c.setFont(self.bold_font, 11.5)
+        c.setFillColor(colors.white)
+        c.drawCentredString(width / 2.0, y - banner_height + 6, "GOODS RECEIVED NOTE (GRN)")
+        y -= (banner_height + 10)
+
+        # 3. Document Details Box
+        grn_number = str(data.get("grn_number") or "GRN")
+        status_text = str(data.get("status") or "PENDING").upper()
+        created_val = data.get("created_at")
+        date_str = created_val.strftime("%d-%m-%Y %H:%M") if hasattr(created_val, "strftime") else str(created_val or "")[:16]
+        po_info = f"PO: {data.get('purchase_order_number') or 'N/A'}"
+        if data.get("invoice_number"):
+            po_info += f" | Inv: {data.get('invoice_number')}"
+
+        meta_box_h = 44
+        c.setFillColor(box_bg)
+        c.setStrokeColor(border_color)
+        c.setLineWidth(0.75)
+        c.rect(margin, y - meta_box_h, width - 2 * margin, meta_box_h, fill=1, stroke=1)
+
+        c.setFillColor(text_dark)
+        c.setFont(self.bold_font, 9)
+        c.drawString(margin + 10, y - 14, f"GRN Number: {grn_number}")
+        c.drawString(margin + 275, y - 14, f"Date: {date_str}")
+        c.setFillColor(primary_color)
+        c.drawRightString(width - margin - 10, y - 14, f"STATUS: {status_text}")
+
+        c.setFillColor(text_muted)
+        c.setFont(self.default_font, 8.5)
+        c.drawString(margin + 10, y - 32, po_info[:52])
+        trans_info = f"Transporter: {data.get('transporter_name') or 'N/A'}"
+        if data.get("vehicle_number"):
+            trans_info += f" [{data.get('vehicle_number')}]"
+        c.drawString(margin + 275, y - 32, trans_info[:48])
+        y -= (meta_box_h + 10)
+
+        # 4. Supplier & Destination Cards
+        card_w = (width - 2 * margin - 15) / 2.0
+        card_h = 52
+        # Supplier Card (Left)
+        c.setFillColor(colors.white)
+        c.setStrokeColor(border_color)
+        c.rect(margin, y - card_h, card_w, card_h, fill=1, stroke=1)
+        c.setFillColor(primary_color)
+        c.setFont(self.bold_font, 8.5)
+        c.drawString(margin + 8, y - 13, "SUPPLIER / VENDOR")
+        c.setFillColor(text_dark)
+        c.setFont(self.bold_font, 8.5)
+        c.drawString(margin + 8, y - 27, str(data.get("supplier_name") or "Direct Inward")[:42])
+        c.setFont(self.default_font, 8)
+        c.setFillColor(text_muted)
+        c.drawString(margin + 8, y - 40, f"Received By: {data.get('received_by_name') or 'Pending Verification'}"[:44])
+
+        # Destination Card (Right)
+        dest_x = margin + card_w + 15
+        c.setFillColor(colors.white)
+        c.setStrokeColor(border_color)
+        c.rect(dest_x, y - card_h, card_w, card_h, fill=1, stroke=1)
+        c.setFillColor(primary_color)
+        c.setFont(self.bold_font, 8.5)
+        c.drawString(dest_x + 8, y - 13, "DESTINATION & RECEIPT")
+        c.setFillColor(text_dark)
+        c.setFont(self.bold_font, 8.5)
+        c.drawString(dest_x + 8, y - 27, str(data.get("destination") or "Main Storage")[:42])
+        rcv_val = data.get("received_at")
+        rcv_str = rcv_val.strftime("%d-%m-%Y %H:%M") if hasattr(rcv_val, "strftime") else (date_str or "Pending")
+        c.setFont(self.default_font, 8)
+        c.setFillColor(text_muted)
+        c.drawString(dest_x + 8, y - 40, f"Receipt Time: {rcv_str}"[:44])
+        y -= (card_h + 12)
+
+        def _draw_running_header(curr_y: float) -> float:
+            c.setFont(self.bold_font, 9)
+            c.setFillColor(primary_color)
+            c.drawString(margin, curr_y, f"{biz_name[:40]} - GRN {grn_number} (Continued)")
+            curr_y -= 6
+            c.setStrokeColor(border_color)
+            c.line(margin, curr_y, width - margin, curr_y)
+            return curr_y - 12
+
+        def _draw_grn_table_header(curr_y: float) -> float:
+            c.setFillColor(primary_color)
+            c.rect(margin, curr_y - 15, width - 2 * margin, 16, fill=1, stroke=0)
+            c.setFillColor(colors.white)
+            c.setFont(self.bold_font, 8)
+            c.drawString(margin + 5, curr_y - 11, "#")
+            c.drawString(margin + 24, curr_y - 11, "Product / SKU")
+            c.drawString(margin + 195, curr_y - 11, "Batch")
+            c.drawString(margin + 275, curr_y - 11, "Expiry")
+            c.drawRightString(margin + 365, curr_y - 11, "Ordered")
+            c.drawRightString(margin + 415, curr_y - 11, "Accepted")
+            c.drawRightString(margin + 462, curr_y - 11, "Rejected")
+            c.drawRightString(width - margin - 5, curr_y - 11, "Cost (INR)")
+            return curr_y - 21
+
+        y = _draw_grn_table_header(y)
+
+        items = data.get("items") or []
+        row_h = 17
+        for idx, item in enumerate(items, 1):
+            if y < 140:
+                c.showPage()
+                y = height - margin
+                y = _draw_running_header(y)
+                y = _draw_grn_table_header(y)
+
+            if idx % 2 == 0:
+                c.setFillColor(box_bg)
+                c.rect(margin, y - row_h, width - 2 * margin, row_h, fill=1, stroke=0)
+
+            c.setFillColor(text_dark)
+            c.setFont(self.default_font, 8)
+            c.drawString(margin + 5, y - 12, str(idx))
+
+            p_name = item.get("product_name") or "Product"
+            sku = item.get("product_sku") or ""
+            desc = f"{p_name} ({sku})" if sku else str(p_name)
+            c.setFont(self._get_font(desc, False), 8)
+            c.drawString(margin + 24, y - 12, desc[:31])
+
+            c.setFont(self.default_font, 8)
+            c.drawString(margin + 195, y - 12, str(item.get("batch_number") or "-")[:14])
+            c.drawString(margin + 275, y - 12, str(item.get("expiry_date") or "-"))
+            c.drawRightString(margin + 365, y - 12, str(item.get("ordered_quantity") or 0))
+            c.drawRightString(margin + 415, y - 12, str(item.get("accepted_quantity") or 0))
+            c.drawRightString(margin + 462, y - 12, str(item.get("rejected_quantity") or 0))
+            unit_cost = item.get("unit_cost")
+            c.drawRightString(width - margin - 5, y - 12, f"{float(unit_cost):.2f}" if unit_cost is not None else "-")
+            y -= row_h
+
+        c.setStrokeColor(border_color)
+        c.line(margin, y, width - margin, y)
+        y -= 12
+
+        if y < 160:
+            c.showPage()
+            y = height - margin
+            y = _draw_running_header(y)
+
+        # 5. Summary Box
+        totals_x = margin + 290
+        total_cost = float(data.get("total_cost_value") or 0)
+        c.setFont(self.bold_font, 8.5)
+        c.setFillColor(text_dark)
+        c.drawString(totals_x, y, "Ordered / Accepted / Rejected:")
+        c.drawRightString(
+            width - margin - 5,
+            y,
+            f"{data.get('total_ordered_quantity', 0)} / {data.get('total_accepted_quantity', 0)} / {data.get('total_rejected_quantity', 0)}",
+        )
+        y -= 14
+
+        c.setFillColor(primary_color)
+        c.rect(totals_x - 5, y - 16, (width - margin) - (totals_x - 5), 18, fill=1, stroke=0)
+        c.setFillColor(colors.white)
+        c.setFont(self.bold_font, 9.5)
+        c.drawString(totals_x, y - 12, "Total Inward Value:")
+        c.drawRightString(width - margin - 5, y - 12, f"INR {total_cost:.2f}")
+        y -= 26
+
+        # 6. Amount in Words & Terms
+        c.setFillColor(text_dark)
+        words = amount_to_indian_words(Decimal(str(total_cost)))
+        c.setFont(self.bold_font, 8.5)
+        c.drawString(margin, y, "Amount in Words:")
+        c.setFont(self.default_font, 8.5)
+        c.drawString(margin + 90, y, words[:75])
+        y -= 14
+
+        terms_text = (getattr(branding, "terms_and_conditions", None) or getattr(branding, "footer_text", None)) if branding else None
+        if terms_text:
+            t_font = self._get_font(str(terms_text), False)
+            c.setFont(t_font, 7.5)
+            c.setFillColor(text_muted)
+            for t_line in (simpleSplit(f"Terms: {terms_text}", t_font, 7.5, width - 2 * margin) or [])[:2]:
+                c.drawString(margin, y, t_line)
+                y -= 10
+
+        # 7. Signatory Handover Block
+        y -= 8
+        sig_w = (width - 2 * margin - 30) / 3.0
+        sig_y = max(y - 10, 42)
+        if branding and getattr(branding, "show_signature", False) and getattr(branding, "signature_image_url", None):
+            self._prepare_and_draw_logo(c, branding.signature_image_url, width - margin, sig_y + 16, max_w=90.0, max_h=20.0)
+
+        c.setFont(self.bold_font, 8)
+        c.setFillColor(text_dark)
+        c.drawString(margin, sig_y, "Driver / Carrier Signature")
+        c.drawString(margin + sig_w + 15, sig_y, "QC Inspector Signature")
+        c.drawString(margin + (sig_w + 15) * 2, sig_y, "Warehouse Incharge Sign")
 
         c.setStrokeColor(border_color)
         c.line(margin, sig_y - 20, margin + sig_w, sig_y - 20)

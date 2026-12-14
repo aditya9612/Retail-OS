@@ -1583,14 +1583,16 @@ class ProductService:
         brand: Optional[str] = None,
         is_active: Optional[bool] = None,
         store_id: Optional[int] = None,
+        in_store_only: bool = False,
         format: str = "csv",
     ) -> tuple[Any, str, str]:
-        import csv
         from datetime import datetime
-        from io import BytesIO, StringIO
+        from io import BytesIO
         from sqlalchemy import func, or_
         from sqlalchemy.orm import joinedload, selectinload
+        from app.core.export_utils import build_csv_bytes
         from app.models.inventory import Inventory
+        from app.services.document_settings_service import DocumentSettingsService
         from app.services.excel_export_service import ExcelExportService
 
         f_clean = format.value if hasattr(format, "value") else str(format).strip().lower()
@@ -1636,7 +1638,11 @@ class ProductService:
                 query = query.filter(or_(*conditions))
 
         if store_id is not None:
-            query = query.filter(self.repo._store_product_scope_filter(tenant_id, store_id))
+            query = query.filter(
+                self.repo._store_product_scope_filter(
+                    tenant_id, store_id, in_store_only=in_store_only
+                )
+            )
 
         products = query.order_by(Product.name.asc()).all()
 
@@ -1708,12 +1714,23 @@ class ProductService:
             ])
 
         timestamp_str = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        export_meta = {
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Search": search or "None",
+            "Total Products": len(rows),
+        }
 
         if f_clean == "excel":
             output = ExcelExportService().export_to_stream(
                 sheet_title="Products",
                 headers=headers,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -1721,15 +1738,17 @@ class ProductService:
                 f"products_{timestamp_str}.xlsx",
             )
         else:
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow(headers)
-            for r in rows:
-                writer.writerow(r)
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            csv_bytes = build_csv_bytes(
+                headers=headers,
+                rows=rows,
+                branding=branding,
+                title="Product Catalog Export",
+                metadata=export_meta,
+            )
+            bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
             return (
                 bytes_output,
-                "text/csv",
+                "text/csv; charset=utf-8",
                 f"products_{timestamp_str}.csv",
             )

@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+import html
 from typing import Any, Dict, List, Optional, Union
 from fastapi import HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -21,6 +22,7 @@ from app.models.product import Product
 from app.models.store import Store
 from app.repositories.sale_repo import SaleRepository
 from app.schemas.sale import SaleCreate, SaleUpdate, SaleResponse, SaleThermalMode, SaleSummaryResponse
+from app.services.document_settings_service import DocumentSettingsService
 from app.utils.constants import StockMovementType
 
 
@@ -786,15 +788,28 @@ class SaleService:
     @staticmethod
     def get_sale_receipt_data(db: Session, sale_id: int, tenant_id: int, user: Optional[Any] = None) -> dict:
         sale = SaleService.get_sale(db, sale_id, tenant_id=tenant_id, user=user)
-        store = db.query(Store).filter(Store.id == sale.store_id).first()
-        store_name = store.name if store else "Retail Store"
-        store_address = f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        store = db.query(Store).filter(Store.id == sale.store_id, Store.tenant_id == tenant_id).first()
+        branding = DocumentSettingsService(db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=sale.store_id,
+        )
+        store_name = branding.business_name or (store.name if store else "Retail Store")
+        store_address = branding.address or (
+            f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        )
+        store_phone = branding.phone or (store.phone if store else None)
+        gstin = branding.gstin if branding.show_gstin else None
+        footer_text = branding.footer_text or "Thank you for your purchase!"
 
         items_data = []
         for it in (sale.items or []):
             prod = db.query(Product).filter(Product.id == it.product_id).first()
             p_name = prod.name if prod else f"Product #{it.product_id}"
-            line_tot = Decimal(str(it.unit_price)) * Decimal(str(it.quantity))
+            line_tot = (
+                Decimal(str(it.total_price))
+                if getattr(it, "total_price", None) is not None
+                else (Decimal(str(it.unit_price)) * Decimal(str(it.quantity)))
+            )
             items_data.append({
                 "name": p_name,
                 "quantity": it.quantity,
@@ -807,7 +822,11 @@ class SaleService:
             store_name.center(36),
         ]
         if store_address:
-            lines.append(store_address.center(36))
+            lines.append(store_address[:36].center(36))
+        if store_phone:
+            lines.append(f"Tel: {store_phone}".center(36))
+        if gstin:
+            lines.append(f"GSTIN: {gstin}".center(36))
         lines.extend([
             "-" * 36,
             f"Sale #: {sale.sale_number or sale.id}",
@@ -827,8 +846,9 @@ class SaleService:
             f"Payment Status: {str(sale.payment_status).upper()}",
             f"Payment Method: {str(sale.payment_method).upper()}",
             "=" * 36,
-            "Thank you for your purchase!".center(36),
+            footer_text[:36].center(36),
             "=" * 36,
+            "\n\n\n\x1b\x69",
         ])
 
         formatted_receipt = "\n".join(lines)
@@ -837,6 +857,9 @@ class SaleService:
             "sale_number": sale.sale_number or f"SALE-{sale.id}",
             "store_name": store_name,
             "store_address": store_address,
+            "store_phone": store_phone,
+            "gstin": gstin,
+            "footer_text": footer_text,
             "items": items_data,
             "subtotal": Decimal(str(sale.subtotal)),
             "tax_amount": Decimal(str(sale.tax_amount or 0)),
@@ -991,18 +1014,20 @@ class SaleService:
         for it in items:
             items_rows += f"""
             <div class="row">
-                <span class="lbl">{it.get("name", "Item")} x{it.get("quantity", 1)}</span>
+                <span class="lbl">{html.escape(str(it.get("name", "Item")))} x{it.get("quantity", 1)}</span>
                 <span class="val">Rs. {Decimal(str(it.get("total_amount", 0))):.2f}</span>
             </div>"""
 
-        store_addr_html = f'<div class="store-sub">{ctx["store_address"]}</div>' if ctx.get("store_address") else ""
+        store_addr_html = f'<div class="store-sub">{html.escape(str(ctx["store_address"]))}</div>' if ctx.get("store_address") else ""
+        store_phone_html = f'<div class="store-sub">Tel: {html.escape(str(ctx["store_phone"]))}</div>' if ctx.get("store_phone") else ""
+        gstin_html = f'<div class="store-sub">GSTIN: {html.escape(str(ctx["gstin"]))}</div>' if ctx.get("gstin") else ""
 
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sale Receipt {ctx.get('sale_number')}</title>
+<title>Sale Receipt {html.escape(str(ctx.get('sale_number', '')))}</title>
 <style>
   body {{
     font-family: 'Courier New', Courier, monospace, system-ui;
@@ -1064,15 +1089,17 @@ class SaleService:
 <body>
 <div class="ticket">
   <div class="center">
-    <div class="store-title">{ctx.get('store_name', 'Retail Store')}</div>
+    <div class="store-title">{html.escape(str(ctx.get('store_name', 'Retail Store')))}</div>
     {store_addr_html}
+    {store_phone_html}
+    {gstin_html}
     <div class="doc-title">SALES RECEIPT</div>
   </div>
 
   <div class="divider"></div>
 
-  <div class="row"><span class="lbl">Sale Number</span><span class="val">{ctx.get('sale_number')}</span></div>
-  <div class="row"><span class="lbl">Date</span><span class="val">{dt_str}</span></div>
+  <div class="row"><span class="lbl">Sale Number</span><span class="val">{html.escape(str(ctx.get('sale_number', '')))}</span></div>
+  <div class="row"><span class="lbl">Date</span><span class="val">{html.escape(dt_str)}</span></div>
 
   <div class="divider"></div>
 
@@ -1094,7 +1121,7 @@ class SaleService:
   <div class="divider"></div>
 
   <div class="center store-sub" style="margin-top: 10px;">
-    Thank you for your purchase!
+    {html.escape(str(ctx.get('footer_text') or 'Thank you for your purchase!'))}
   </div>
 </div>
 </body>
@@ -1143,6 +1170,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"inline; filename=sale_{sale_num}_thermal.png",
                     "X-Sale-Print-Type": "80mm-PNG-Preview",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1164,6 +1192,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"attachment; filename=sale_{sale_num}_thermal.txt",
                     "X-Sale-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1176,6 +1205,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"attachment; filename=sale_{sale_num}_thermal.pdf",
                     "X-Sale-Print-Type": "80mm-PDF",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1200,6 +1230,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"inline; filename=sale_{sale_num}_thermal.txt",
                     "X-Sale-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 

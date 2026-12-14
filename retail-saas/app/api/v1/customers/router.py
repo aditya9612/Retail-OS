@@ -508,6 +508,7 @@ def export_directory(
             headers={
                 "Content-Disposition": "inline; filename=customer_directory.png",
                 "X-Document-Preview-Type": "Visual-PNG-Preview",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -524,8 +525,8 @@ def export_directory(
             file,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={
-                "Content-Disposition":
-                "attachment; filename=customer_directory.xlsx"
+                "Content-Disposition": "attachment; filename=customer_directory.xlsx",
+                "X-Content-Type-Options": "nosniff",
             }
         )
 
@@ -936,11 +937,15 @@ def public_customer_ledger_pdf(
     pdf_stream = CustomerService(db).export_ledger_pdf(
         customer.tenant_id,
         customer.id,
+        store_id=getattr(customer, "store_id", None),
     )
     return StreamingResponse(
         pdf_stream,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"inline; filename=customer_{customer.id}_ledger.pdf"},
+        headers={
+            "Content-Disposition": f"inline; filename=customer_{customer.id}_ledger.pdf",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

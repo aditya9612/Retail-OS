@@ -264,11 +264,16 @@ def public_invoice_pdf(
         invoice.tenant_id,
         invoice.id,
         document_type=document_type,
+        system_context=True,
     )
+    prefix = "bill_" if document_type == "bill" else ""
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"inline; filename={invoice.invoice_number}.pdf"},
+        headers={
+            "Content-Disposition": f"inline; filename={prefix}{invoice.invoice_number}.pdf",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -358,7 +363,7 @@ def reprint_invoice(
     printer_type = data.printer_type if data and data.printer_type else "generic"
     selected_mode = mode or (data.mode if data else None)
 
-    if selected_mode and selected_mode != InvoiceThermalMode.json:
+    if selected_mode:
         return BillingService(db).export_invoice_thermal(
             user=user,
             invoice_id=invoice_id,
@@ -373,15 +378,6 @@ def reprint_invoice(
         printer_type=printer_type,
         user=user,
     )
-
-    if selected_mode == InvoiceThermalMode.json:
-        return BillingService(db).export_invoice_thermal(
-            user=user,
-            invoice_id=invoice_id,
-            mode=InvoiceThermalMode.json,
-            printer_type=printer_type,
-            is_reprint=True,
-        )
 
     return {
         "invoice": InvoiceResponse.model_validate(result["invoice"]),

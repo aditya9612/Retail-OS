@@ -1283,7 +1283,7 @@ class PurchaseOrderService:
 
         po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
         supplier = po.supplier
-        store_id = po.store_id
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
 
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,
@@ -1333,8 +1333,14 @@ class PurchaseOrderService:
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
+        from app.services.document_settings_service import DocumentSettingsService
 
         po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = po.supplier.name if po.supplier else "N/A"
         destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
         status_text = (po.status or "draft").upper()
@@ -1378,7 +1384,8 @@ class PurchaseOrderService:
 
         # 1. Title & Sub-banner
         ws.merge_cells("A1:I1")
-        c_title = ws.cell(row=1, column=1, value="PURCHASE ORDER")
+        biz_label = f"{branding.business_name} - PURCHASE ORDER" if getattr(branding, "business_name", None) else "PURCHASE ORDER"
+        c_title = ws.cell(row=1, column=1, value=biz_label)
         c_title.font = title_font
         c_title.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[1].height = 28
@@ -1387,7 +1394,10 @@ class PurchaseOrderService:
         merged_full_rows.add(1)
 
         ws.merge_cells("A2:I2")
-        c_sub = ws.cell(row=2, column=1, value=f"PO Number: {po.order_number}   |   Status: {status_text}")
+        sub_parts = [f"PO Number: {po.order_number}", f"Status: {status_text}"]
+        if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+            sub_parts.append(f"GSTIN: {branding.gstin}")
+        c_sub = ws.cell(row=2, column=1, value="   |   ".join(sub_parts))
         c_sub.font = sub_banner_font
         c_sub.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[2].height = 20
@@ -1589,17 +1599,36 @@ class PurchaseOrderService:
         return stream.getvalue()
 
     def generate_single_csv(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+        from app.core.export_utils import sanitize_csv_cell
+        from app.services.document_settings_service import DocumentSettingsService
+
         po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = po.supplier.name if po.supplier else "N/A"
         destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
 
         output = io.StringIO()
         writer = csv.writer(output)
+        if getattr(branding, "business_name", None):
+            writer.writerow([f"# Business: {branding.business_name}"])
+            contact_parts = []
+            if getattr(branding, "address", None):
+                contact_parts.append(f"Address: {branding.address}")
+            if getattr(branding, "phone", None):
+                contact_parts.append(f"Phone: {branding.phone}")
+            if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+                contact_parts.append(f"GSTIN: {branding.gstin}")
+            if contact_parts:
+                writer.writerow([f"# {' | '.join(contact_parts)}"])
         writer.writerow(["PURCHASE ORDER"])
-        writer.writerow(["PO Number", self._sanitize_csv_cell(po.order_number)])
-        writer.writerow(["Supplier", self._sanitize_csv_cell(supplier_name)])
-        writer.writerow(["Destination", self._sanitize_csv_cell(destination)])
-        writer.writerow(["Status", self._sanitize_csv_cell((po.status or "draft").upper())])
+        writer.writerow(["PO Number", sanitize_csv_cell(po.order_number)])
+        writer.writerow(["Supplier", sanitize_csv_cell(supplier_name)])
+        writer.writerow(["Destination", sanitize_csv_cell(destination)])
+        writer.writerow(["Status", sanitize_csv_cell((po.status or "draft").upper())])
         writer.writerow(["Order Date", po.created_at.strftime("%Y-%m-%d %H:%M:%S") if po.created_at else "N/A"])
         writer.writerow([
             "Expected Delivery",

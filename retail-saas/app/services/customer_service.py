@@ -43,6 +43,8 @@ from app.repositories.customer_repo import (
 from app.schemas.customer import (
     CustomerLedgerStatementResponse,
 )
+from app.services.document_renderer_service import DocumentRenderer
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.excel_export_service import ExcelExportService
 from app.utils.constants import OrderStatus
 from reportlab.lib import colors
@@ -1994,9 +1996,13 @@ class CustomerService:
             status,
             store_id=store_id,
         )
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         if format == "excel":
-            return self._create_excel(customers)
-        return self._create_pdf(customers)
+            return self._create_excel(customers, branding=branding, store_id=store_id, status=status)
+        return self._create_pdf(customers, branding=branding, store_id=store_id, status=status)
 
     def export_directory_preview_png(
         self,
@@ -2020,7 +2026,16 @@ class CustomerService:
 
         store_id = self._resolve_store_scope(user=user, store_id=store_id)
         customers = get_customers_for_export(self.db, tenant_id, status, store_id=store_id)
-        return self._create_directory_preview_png(customers, status=status, source_format=format)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        return self._create_directory_preview_png(
+            customers,
+            status=status,
+            source_format=format,
+            branding=branding,
+        )
 
     @staticmethod
     def _load_preview_fonts():
@@ -2047,6 +2062,7 @@ class CustomerService:
         customers,
         status: str = "all",
         source_format: str = "excel",
+        branding: Any = None,
     ) -> bytes:
         from PIL import Image, ImageDraw
 
@@ -2068,7 +2084,8 @@ class CustomerService:
         draw.rectangle([(8, 8), (width - 9, height - 9)], outline=(210, 214, 220), width=1)
 
         y = padding
-        draw.text((padding, y), "CUSTOMER DIRECTORY PREVIEW", font=font_title, fill=(24, 34, 48))
+        biz_prefix = f"{branding.business_name} - " if getattr(branding, "business_name", None) else ""
+        draw.text((padding, y), f"{biz_prefix}CUSTOMER DIRECTORY PREVIEW", font=font_title, fill=(24, 34, 48))
         y += 30
         subtitle = (
             f"Status: {status.upper()}   |   Format: {source_format.upper()}   |   "
@@ -2134,6 +2151,9 @@ class CustomerService:
     def _create_excel(
         self,
         customers,
+        branding: Any = None,
+        store_id: Optional[int] = None,
+        status: str = "all",
     ):
         headers = [
             "ID",
@@ -2154,51 +2174,61 @@ class CustomerService:
             ]
             for customer in customers
         ]
+        metadata = {
+            "Status Filter": status.capitalize(),
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Total Customers": len(rows),
+        }
         return ExcelExportService().export_to_stream(
             sheet_title="Customer Directory",
             headers=headers,
             rows=rows,
+            branding=branding,
+            metadata=metadata,
         )
 
     def _create_pdf(
         self,
         customers,
+        branding: Any = None,
+        store_id: Optional[int] = None,
+        status: str = "all",
     ):
-        output = BytesIO()
-        document = SimpleDocTemplate(
-            output,
-            pagesize=A4,
-        )
-        data = [
+        headers = ["ID", "Name", "Email", "Phone", "Status", "Points"]
+        rows = [
             [
-                "ID",
-                "Name",
-                "Email",
-                "Phone",
-                "Status",
-                "Points",
-            ]
-        ]
-        for customer in customers:
-            data.append([
                 customer.id,
                 customer.name,
                 customer.email or "",
                 customer.phone or "",
-                customer.status,
+                customer.status or "",
                 customer.loyalty_points or 0,
-            ])
-
-        table = Table(data)
-        table.setStyle(
-            TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.grey),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("GRID", (0, 0), (-1, -1), 1, colors.black),
-                ("PADDING", (0, 0), (-1, -1), 5),
-            ])
+            ]
+            for customer in customers
+        ]
+        active_cnt = sum(1 for c in customers if (c.status or "").lower() == "active")
+        total_pts = sum(int(c.loyalty_points or 0) for c in customers)
+        metadata = {
+            "Status Filter": status.capitalize(),
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Total Customers": len(rows),
+        }
+        kpis = [
+            {"label": "Total Customers", "value": len(rows)},
+            {"label": "Active Customers", "value": active_cnt},
+            {"label": "Total Loyalty Points", "value": total_pts},
+        ]
+        pdf_bytes = DocumentRenderer().render_report_pdf(
+            report_title="Customer Directory",
+            metadata=metadata,
+            kpis=kpis,
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            notes="No customers found for the selected filter." if not rows else None,
+            report_type="customers_overview",
         )
-        document.build([table])
+        output = BytesIO(pdf_bytes)
         output.seek(0)
         return output
 
@@ -2416,68 +2446,74 @@ class CustomerService:
         user=None,
         store_id: Optional[int] = None,
     ) -> BytesIO:
-        colors = import_module("reportlab.lib.colors")
-        A4 = import_module("reportlab.lib.pagesizes").A4
-        platypus = import_module("reportlab.platypus")
-        SimpleDocTemplate = platypus.SimpleDocTemplate
-        Table = platypus.Table
-        TableStyle = platypus.TableStyle
-
-        statement = self.get_customer_ledger(tenant_id, customer_id, from_date, to_date, user=user, store_id=store_id)
-        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
-
-        output = BytesIO()
-        document = SimpleDocTemplate(
-            output,
-            pagesize=A4,
-            leftMargin=30,
-            rightMargin=30,
-            topMargin=30,
-            bottomMargin=30,
+        effective_store_id = (
+            self._resolve_store_scope(user=user, store_id=store_id)
+            if user is not None
+            else store_id
+        )
+        statement = self.get_customer_ledger(
+            tenant_id,
+            customer_id,
+            from_date,
+            to_date,
+            user=user,
+            store_id=effective_store_id,
+        )
+        customer = self.get_customer(
+            tenant_id,
+            customer_id,
+            user=user,
+            store_id=effective_store_id,
+        )
+        branding_store_id = effective_store_id or getattr(customer, "store_id", None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=branding_store_id,
         )
 
-        data = [
-            ["CUSTOMER KHATA / ACCOUNT LEDGER", "", "", "", ""],
-            [f"Customer: {customer.name}", "", f"Phone: {customer.phone or 'N/A'}", "", ""],
-            [f"Credit Limit: Rs. {statement.credit_limit:,.2f}", "", f"Outstanding Balance: Rs. {statement.outstanding_balance:,.2f}", "", ""],
-            [f"Total Debit: Rs. {statement.total_debit:,.2f}", "", f"Total Credit: Rs. {statement.total_credit:,.2f}", "", ""],
-            ["", "", "", "", ""],
-            ["Date", "Type", "Reference", "Amount (Rs.)", "Balance After (Rs.)"],
-        ]
-
-        if statement.entries:
-            for entry in statement.entries:
-                created_str = (
-                    entry.created_at.strftime("%Y-%m-%d %H:%M")
-                    if hasattr(entry.created_at, "strftime")
-                    else str(entry.created_at)[:16]
-                )
-                data.append([
-                    created_str,
-                    entry.entry_type,
-                    entry.reference_no or "-",
-                    f"{entry.amount:,.2f}",
-                    f"{entry.balance_after:,.2f}",
-                ])
-        else:
-            data.append(["No ledger transactions found", "", "", "", ""])
-
-        table = Table(data, colWidths=[110, 65, 120, 110, 130], repeatRows=6)
-        table.setStyle(
-            TableStyle([
-                ("SPAN", (0, 0), (-1, 0)),
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("ALIGN", (0, 0), (-1, 0), "CENTER"),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, 0), 14),
-                ("BACKGROUND", (0, 5), (-1, 5), colors.HexColor("#e2e8f0")),
-                ("FONTNAME", (0, 5), (-1, 5), "Helvetica-Bold"),
-                ("GRID", (0, 5), (-1, -1), 0.5, colors.HexColor("#94a3b8")),
-                ("PADDING", (0, 0), (-1, -1), 6),
+        headers = ["Date", "Type", "Reference", "Notes", "Amount (₹)", "Balance After (₹)"]
+        rows = []
+        for entry in statement.entries:
+            created_str = (
+                entry.created_at.strftime("%Y-%m-%d %H:%M")
+                if hasattr(entry.created_at, "strftime")
+                else str(entry.created_at)[:16]
+            )
+            rows.append([
+                created_str,
+                entry.entry_type,
+                entry.reference_no or "-",
+                entry.notes or "-",
+                f"{entry.amount:,.2f}",
+                f"{entry.balance_after:,.2f}",
             ])
+
+        metadata = {
+            "Customer": customer.name,
+            "Phone": customer.phone or "N/A",
+            "Email": customer.email or "N/A",
+            "Period": f"{from_date.isoformat() if from_date else 'Start'} to {to_date.isoformat() if to_date else 'Present'}",
+        }
+        if getattr(customer, "gstin", None):
+            metadata["Customer GSTIN"] = customer.gstin
+
+        kpis = [
+            {"label": "Credit Limit", "value": f"₹{statement.credit_limit:,.2f}"},
+            {"label": "Total Debit", "value": f"₹{statement.total_debit:,.2f}"},
+            {"label": "Total Credit", "value": f"₹{statement.total_credit:,.2f}"},
+            {"label": "Outstanding Balance", "value": f"₹{statement.outstanding_balance:,.2f}"},
+        ]
+        pdf_bytes = DocumentRenderer().render_report_pdf(
+            report_title="Customer Khata / Account Ledger",
+            metadata=metadata,
+            kpis=kpis,
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            notes="No ledger transactions found." if not rows else None,
+            report_type="customer_ledger",
         )
-        document.build([table])
+        output = BytesIO(pdf_bytes)
         output.seek(0)
         return output
 

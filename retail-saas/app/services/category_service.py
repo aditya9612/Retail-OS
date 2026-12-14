@@ -1578,12 +1578,26 @@ class CategoryService:
             ])
 
         timestamp_str = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        from app.core.export_utils import build_csv_bytes
+        from app.services.document_settings_service import DocumentSettingsService
+
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        export_meta = {
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Status": "Active" if is_active is True else ("Inactive" if is_active is False else "All"),
+            "Total Categories": len(rows),
+        }
 
         if f_clean == "excel":
             output = ExcelExportService().export_to_stream(
                 sheet_title="Categories",
                 headers=headers,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -1591,15 +1605,17 @@ class CategoryService:
                 f"categories_export_{timestamp_str}.xlsx",
             )
         else:
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow(headers)
-            for r in rows:
-                writer.writerow(r)
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            csv_bytes = build_csv_bytes(
+                headers=headers,
+                rows=rows,
+                branding=branding,
+                title="Categories Export",
+                metadata=export_meta,
+            )
+            bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
             return (
                 bytes_output,
-                "text/csv",
+                "text/csv; charset=utf-8",
                 f"categories_export_{timestamp_str}.csv",
             )
