@@ -11,6 +11,7 @@ class OrderReturnSlipMode(str, Enum):
     preview = "preview"
     view = "view"
     download = "download"
+    pdf = "pdf"
     html = "html"
     json = "json"
 
@@ -435,6 +436,11 @@ class OrderReturnSlipResponse(BaseModel):
     customer_phone: Optional[str] = None
     store_id: Optional[int] = None
     store_name: Optional[str] = None
+    business_name: Optional[str] = None
+    store_address: Optional[str] = None
+    store_phone: Optional[str] = None
+    gstin: Optional[str] = None
+    footer_text: Optional[str] = None
     total_amount: Decimal
     refund_amount: Decimal
     reason: str

@@ -49,6 +49,25 @@ class DocumentSettingsService:
                 tenant_id=tenant_id,
                 store_id=store_id,
             )
+            # Inherit baseline non-nullable flags & sequence rules from tenant master setting
+            if store_id is not None:
+                tenant_master = self.get_setting(tenant_id, store_id=None)
+                if tenant_master is not None:
+                    for inherit_key in (
+                        *NON_NULLABLE_DOC_FIELDS,
+                        "currency",
+                        "currency_symbol",
+                        "timezone",
+                        "date_format",
+                        "time_format",
+                        "sequence_reset_frequency",
+                        "document_template",
+                        "primary_color",
+                        "secondary_color",
+                    ):
+                        t_val = getattr(tenant_master, inherit_key, None)
+                        if t_val is not None:
+                            setattr(setting, inherit_key, t_val)
             self.db.add(setting)
 
         payload = data.model_dump(exclude_unset=True) if hasattr(data, "model_dump") else data.dict(exclude_unset=True)
@@ -175,7 +194,7 @@ class DocumentSettingsService:
             for obj in (store_setting, tenant_setting):
                 if obj is not None:
                     val = getattr(obj, attr, None)
-                    if val is not None:
+                    if val is not None and str(val).strip() != "":
                         return str(val)
             return default
 

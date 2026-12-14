@@ -1,3 +1,4 @@
+import html
 from typing import Literal, Optional
 from fastapi import APIRouter, Depends, Path, Query, Response, status
 from fastapi.responses import HTMLResponse
@@ -286,17 +287,22 @@ def exchange_return(
         "Generate a customer return slip (RMA). "
         "Supports 'preview' (visual image rendered directly in Swagger UI), "
         "'view' (inline browser preview with print trigger), "
+        "'pdf' (printable A4 PDF return slip), "
         "'download' (HTML file download), "
         "'html' (raw printable HTML), or 'json' (structured payload)."
     ),
     responses={
         200: {
             "model": OrderReturnSlipResponse,
-            "description": "Visual RMA slip preview (PNG), HTML render, file download, or JSON payload.",
+            "description": "Visual RMA slip preview (PNG), A4 PDF, HTML render, file download, or JSON payload.",
             "content": {
                 "image/png": {
                     "schema": {"type": "string", "format": "binary"},
                     "description": "Visual RMA Return Slip PNG rendered directly in Swagger UI",
+                },
+                "application/pdf": {
+                    "schema": {"type": "string", "format": "binary"},
+                    "description": "Printable A4 PDF RMA return slip",
                 },
                 "text/html": {
                     "schema": {"type": "string"},
@@ -317,7 +323,7 @@ def get_return_slip(
     ),
     mode: OrderReturnSlipMode = Query(
         default=OrderReturnSlipMode.preview,
-        description="Select output mode from dropdown: 'preview' (renders image directly in Swagger UI), 'view' (inline browser preview), 'download' (HTML download), or 'json' (structured payload)",
+        description="Select output mode from dropdown: 'preview' (renders image directly in Swagger UI), 'pdf' (printable A4 PDF), 'view' (inline browser preview), 'download' (HTML download), or 'json' (structured payload)",
     ),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("orders:read")),
@@ -344,25 +350,49 @@ def get_return_slip(
         user=current_user,
     )
 
+    if selected_mode == "pdf":
+        pdf_bytes = OrderReturnService.get_return_slip_pdf(
+            db=db,
+            return_id=return_id,
+            tenant_id=current_user.tenant_id,
+            user=current_user,
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="return_slip_{slip.return_number}.pdf"'
+            },
+        )
+
     if selected_mode in ("html", "view", "download"):
         auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if selected_mode == "view" else ""
         rows_html = "".join([
             f"""<tr>
-                <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{item.product_name}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{item.sku or '-'}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{html.escape(str(item.product_name or ''))}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{html.escape(str(item.sku or '-'))}</td>
                 <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">{item.quantity}</td>
                 <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: right;">₹{item.unit_price:.2f}</td>
                 <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: right;">₹{item.total_amount:.2f}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">{item.condition}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">{html.escape(str(item.condition or ''))}</td>
             </tr>"""
             for item in slip.items
         ])
+
+        store_header_lines = []
+        if slip.store_name:
+            store_header_lines.append(f'<div style="font-size: 16px; font-weight: 700; color: #0f172a;">{html.escape(str(slip.store_name))}</div>')
+        sub_parts = [p for p in [slip.store_address, f"Tel: {slip.store_phone}" if slip.store_phone else None, f"GSTIN: {slip.gstin}" if slip.gstin else None] if p]
+        if sub_parts:
+            store_header_lines.append(f'<div style="font-size: 12px; color: #64748b; margin-bottom: 6px;">{html.escape(" | ".join(sub_parts))}</div>')
+        store_header_html = "".join(store_header_lines)
+        footer_html = f'<div style="margin-top: 20px; text-align: center; font-size: 12px; color: #64748b;">{html.escape(str(slip.footer_text))}</div>' if slip.footer_text else ""
 
         html_content = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
-    <title>Return Slip - {slip.return_number}</title>
+    <title>Return Slip - {html.escape(str(slip.return_number))}</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 40px; color: #1e293b; }}
         .header {{ border-bottom: 2px solid #0f172a; padding-bottom: 16px; margin-bottom: 24px; display: flex; justify-content: space-between; align-items: flex-start; }}
@@ -381,28 +411,29 @@ def get_return_slip(
     </div>
     <div class="header">
         <div>
+            {store_header_html}
             <h1 style="margin: 0 0 8px 0; font-size: 24px; font-weight: 700;">RETURN SLIP / RMA</h1>
-            <div style="font-size: 14px; color: #64748b;">RMA No: <strong>{slip.return_number}</strong></div>
+            <div style="font-size: 14px; color: #64748b;">RMA No: <strong>{html.escape(str(slip.return_number))}</strong></div>
             <div style="font-size: 14px; color: #64748b;">Date: {slip.created_at.strftime('%Y-%m-%d %H:%M')}</div>
         </div>
         <div style="text-align: right;">
-            <span class="badge">{slip.status}</span>
-            <div style="margin-top: 8px; font-size: 13px; color: #64748b;">Type: {slip.return_type}</div>
+            <span class="badge">{html.escape(str(slip.status))}</span>
+            <div style="margin-top: 8px; font-size: 13px; color: #64748b;">Type: {html.escape(str(slip.return_type))}</div>
         </div>
     </div>
 
     <div class="grid">
         <div style="background: #f8fafc; padding: 16px; border-radius: 8px;">
             <h4 style="margin: 0 0 8px 0; color: #475569;">Customer Details</h4>
-            <div>Name: <strong>{slip.customer_name or 'N/A'}</strong></div>
-            <div>Phone: {slip.customer_phone or 'N/A'}</div>
+            <div>Name: <strong>{html.escape(str(slip.customer_name or 'N/A'))}</strong></div>
+            <div>Phone: {html.escape(str(slip.customer_phone or 'N/A'))}</div>
             <div>Customer ID: #{slip.customer_id}</div>
         </div>
         <div style="background: #f8fafc; padding: 16px; border-radius: 8px;">
             <h4 style="margin: 0 0 8px 0; color: #475569;">Order Information</h4>
-            <div>Order ID: #{slip.order_id} ({slip.order_number or ''})</div>
-            <div>Store: {slip.store_name or 'Main Store'}</div>
-            <div>Reason: <em>{slip.reason}</em></div>
+            <div>Order ID: #{slip.order_id} ({html.escape(str(slip.order_number or ''))})</div>
+            <div>Store: {html.escape(str(slip.store_name or 'Main Store'))}</div>
+            <div>Reason: <em>{html.escape(str(slip.reason or ''))}</em></div>
         </div>
     </div>
 
@@ -427,6 +458,7 @@ def get_return_slip(
         <div style="font-size: 16px; margin-bottom: 4px;">Return Value: <strong>₹{slip.total_amount:.2f}</strong></div>
         <div style="font-size: 18px; color: #16a34a;">Refund / Credit Amount: <strong>₹{slip.refund_amount:.2f}</strong></div>
     </div>
+    {footer_html}
     {auto_print_script}
 </body>
 </html>"""

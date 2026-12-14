@@ -810,7 +810,7 @@ class ReportService:
                 "product_id": p_id,
                 "product_name": p_name,
                 "sku": p_sku,
-                "hsn_sac": p_hsn or "1234",
+                "hsn_sac": p_hsn or "-",
                 "category": cat_name,
                 "stock_qty": qty,
                 "cost_price": c_price,
@@ -2267,15 +2267,31 @@ class ReportService:
             raw_rows=rows,
         )
 
+        if isinstance(metadata, dict) and "Store" not in metadata:
+            metadata["Store"] = presentation.store_info
+        if isinstance(metadata, dict) and "Store ID" not in metadata:
+            metadata["Store ID"] = str(resolved_store_id) if resolved_store_id else "All Stores"
+
         # -------------------------------------------------------------
         # CSV FORMAT
         # -------------------------------------------------------------
         if fmt == "csv":
             from app.core.export_utils import build_csv_bytes
 
+            csv_headers = list(headers)
+            csv_rows = [list(r) for r in rows]
+            if presentation.summary_table and presentation.summary_table.get("rows") and csv_headers == ["Metric", "Value"]:
+                csv_rows.append(["---", "---"])
+                s_title = presentation.summary_table.get("title") or "Breakdown"
+                csv_rows.append([s_title, ""])
+                for sr in presentation.summary_table["rows"]:
+                    lbl = " | ".join(str(x) for x in sr[:-1] if str(x) != "")
+                    val = sr[-1] if sr else ""
+                    csv_rows.append([lbl, val])
+
             csv_bytes = build_csv_bytes(
-                headers=headers,
-                rows=rows,
+                headers=csv_headers,
+                rows=csv_rows,
                 branding=branding,
                 title=title,
                 metadata=metadata,

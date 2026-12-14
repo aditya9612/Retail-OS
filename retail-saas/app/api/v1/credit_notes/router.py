@@ -191,9 +191,12 @@ def credit_note_pdf(
         user=user,
     )
 
+    cn_no = str(credit_note.credit_note_no or credit_note_id)
+    filename_base = cn_no if cn_no.upper().startswith("CN-") else f"CN-{cn_no}"
+
     return render_pdf_or_preview(
         pdf_content=pdf_bytes,
-        filename_base=f"CN-{credit_note.credit_note_no}",
+        filename_base=filename_base,
         mode=mode,
     )
 

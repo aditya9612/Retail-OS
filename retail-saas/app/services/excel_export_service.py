@@ -176,17 +176,21 @@ class ExcelExportService:
         return wb
 
     def _sanitize_row(self, row: list[Any]) -> list[Any]:
-        """Convert objects or unsupported types to Excel-friendly representations."""
+        """Convert objects or unsupported types to Excel-friendly representations with formula protection."""
+        from app.core.export_utils import sanitize_csv_cell
+
         sanitized: list[Any] = []
         for val in row:
             if val is None:
                 sanitized.append("")
             elif isinstance(val, (Decimal,)):
                 sanitized.append(float(val))
-            elif isinstance(val, (int, float, str, bool, datetime, date)):
+            elif isinstance(val, (int, float, bool, datetime, date)):
                 sanitized.append(val)
+            elif isinstance(val, str):
+                sanitized.append(sanitize_csv_cell(val))
             else:
-                sanitized.append(str(val))
+                sanitized.append(sanitize_csv_cell(str(val)))
         return sanitized
 
     def export_to_stream(
@@ -310,35 +314,33 @@ class ExcelExportService:
         val_font = Font(name="Calibri", size=10, bold=False, color="111827")
 
         current_row = 1
-        # Title
+        # Title (row 1)
         display_title = (sheet_title or "Business Report").strip()
         ws_summary.cell(row=current_row, column=1, value=display_title).font = title_font
         current_row += 1
 
-        # Company branding
+        # Company branding on row 2 (preserves REPORT PARAMETERS header at row 4)
+        brand_parts: list[str] = []
         biz_name = getattr(branding, "business_name", None) if branding else None
         if biz_name:
-            ws_summary.cell(row=current_row, column=1, value=str(biz_name)).font = subtitle_font
-            current_row += 1
+            brand_parts.append(str(biz_name))
         biz_addr = getattr(branding, "address", None) if branding else None
         if biz_addr:
-            ws_summary.cell(row=current_row, column=1, value=str(biz_addr)).font = Font(name="Calibri", size=9, italic=True, color="555555")
-            current_row += 1
-        _biz_contact_parts = []
+            brand_parts.append(str(biz_addr))
         if branding:
             if getattr(branding, "phone", None):
-                _biz_contact_parts.append(f"Tel: {branding.phone}")
+                brand_parts.append(f"Tel: {branding.phone}")
             if getattr(branding, "email", None):
-                _biz_contact_parts.append(f"Email: {branding.email}")
+                brand_parts.append(f"Email: {branding.email}")
             if getattr(branding, "website", None):
-                _biz_contact_parts.append(f"Web: {branding.website}")
+                brand_parts.append(f"Web: {branding.website}")
             if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
-                _biz_contact_parts.append(f"GSTIN: {branding.gstin}")
-        if _biz_contact_parts:
-            ws_summary.cell(row=current_row, column=1, value=" | ".join(_biz_contact_parts)).font = Font(name="Calibri", size=9, color="666666")
+                brand_parts.append(f"GSTIN: {branding.gstin}")
+        if brand_parts:
+            ws_summary.cell(row=current_row, column=1, value=" | ".join(brand_parts)).font = subtitle_font
             current_row += 1
 
-        current_row += 1  # blank line
+        current_row += 1  # blank line (row 3 when branding present)
 
         # Metadata Section
         if metadata:
@@ -626,58 +628,74 @@ class ExcelExportService:
             cat_data_end_row = current_row - 1
 
             if s_tab.get("total_row"):
+                tot_vals = s_tab["total_row"]
                 ws_overview.row_dimensions[current_row].height = 22
                 for c_idx in range(1, len(s_tab["headers"]) + 1):
                     cell = ws_overview.cell(row=current_row, column=c_idx)
                     cell.font = font_total
                     cell.fill = fill_total_row
                     cell.border = cell_border
+                    hdr_l = str(s_tab["headers"][c_idx - 1]).lower()
+                    raw_tot = tot_vals[c_idx - 1] if c_idx - 1 < len(tot_vals) else ""
                     if c_idx == 1:
-                        cell.value = "Total"
-                    elif c_idx == 2:
-                        cell.value = ""
-                    elif c_idx in (3, 4):
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{cat_data_start_row}:{col_letter}{cat_data_end_row})"
+                        cell.value = raw_tot or "Total"
+                    elif "%" in hdr_l or "share" in hdr_l:
+                        cell.value = raw_tot or "100.00%"
                         cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "#,##0"
-                    elif c_idx in (5, 6):
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{cat_data_start_row}:{col_letter}{cat_data_end_row})"
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "₹#,##0.00"
-                    elif c_idx == 7:
-                        cell.value = "100.00%"
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
+                    else:
+                        num_t, fmt_t = self._parse_numeric(raw_tot)
+                        if num_t is not None and "#" not in hdr_l and "id" != hdr_l.strip():
+                            col_letter = get_column_letter(c_idx)
+                            cell.value = f"=SUM({col_letter}{cat_data_start_row}:{col_letter}{cat_data_end_row})"
+                            cell.alignment = Alignment(horizontal="right", vertical="center")
+                            is_curr = any(k in hdr_l for k in ("₹", "value", "amount", "sales", "revenue", "tax", "cost", "profit", "price", "spend"))
+                            cell.number_format = "₹#,##0.00" if is_curr else fmt_t
+                        else:
+                            cell.value = raw_tot
                 current_row += 1
 
             current_row += 2
 
         # 4. CHARTS ON OVERVIEW SHEET (Rows 10 to 19)
-        if cat_data_start_row > 0 and cat_data_end_row >= cat_data_start_row:
+        if cat_data_start_row > 0 and cat_data_end_row >= cat_data_start_row and p.summary_table:
             try:
                 from openpyxl.chart import DoughnutChart, BarChart, Reference
 
-                doughnut = DoughnutChart()
-                doughnut.title = "Retail Value by Category"
-                doughnut.width = 11.5
-                doughnut.height = 6.8
+                s_headers = p.summary_table.get("headers", [])
+                # Find the rightmost numeric/value column (skip '%' share column if present)
+                chart_val_col = None
+                for ci in range(len(s_headers), 1, -1):
+                    hl = str(s_headers[ci - 1]).lower()
+                    if "%" in hl or "share" in hl:
+                        continue
+                    sample_v, _ = self._parse_numeric(p.summary_table["rows"][0][ci - 1] if ci - 1 < len(p.summary_table["rows"][0]) else None)
+                    if sample_v is not None:
+                        chart_val_col = ci
+                        break
+                chart_cat_col = 2 if len(s_headers) >= 2 else 1
 
-                data_ref = Reference(ws_overview, min_col=6, min_row=cat_data_start_row - 1, max_row=cat_data_end_row)
-                cats_ref = Reference(ws_overview, min_col=2, min_row=cat_data_start_row, max_row=cat_data_end_row)
-                doughnut.add_data(data_ref, titles_from_data=True)
-                doughnut.set_categories(cats_ref)
-                ws_overview.add_chart(doughnut, "A10")
+                if chart_val_col is not None and chart_val_col != chart_cat_col:
+                    c_title = (p.chart_data or {}).get("title") or p.summary_table.get("title") or "Breakdown"
+                    doughnut = DoughnutChart()
+                    doughnut.title = c_title
+                    doughnut.width = 11.5
+                    doughnut.height = 6.8
 
-                col_chart = BarChart()
-                col_chart.type = "col"
-                col_chart.title = "Top Retail Values"
-                col_chart.width = 11.5
-                col_chart.height = 6.8
-                col_chart.legend = None
-                col_chart.add_data(data_ref, titles_from_data=True)
-                col_chart.set_categories(cats_ref)
-                ws_overview.add_chart(col_chart, "E10")
+                    data_ref = Reference(ws_overview, min_col=chart_val_col, min_row=cat_data_start_row - 1, max_row=cat_data_end_row)
+                    cats_ref = Reference(ws_overview, min_col=chart_cat_col, min_row=cat_data_start_row, max_row=cat_data_end_row)
+                    doughnut.add_data(data_ref, titles_from_data=True)
+                    doughnut.set_categories(cats_ref)
+                    ws_overview.add_chart(doughnut, "A10")
+
+                    col_chart = BarChart()
+                    col_chart.type = "col"
+                    col_chart.title = f"Top {c_title}"[:35]
+                    col_chart.width = 11.5
+                    col_chart.height = 6.8
+                    col_chart.legend = None
+                    col_chart.add_data(data_ref, titles_from_data=True)
+                    col_chart.set_categories(cats_ref)
+                    ws_overview.add_chart(col_chart, "E10")
             except Exception as e:
                 logger.warning(f"Failed to attach openpyxl charts on Overview sheet: {e}")
 
@@ -721,24 +739,30 @@ class ExcelExportService:
             det_end_row = current_row - 1
 
             if d_tab.get("total_row"):
+                d_tot_vals = d_tab["total_row"]
                 ws_overview.row_dimensions[current_row].height = 22
                 for c_idx in range(1, len(d_tab["headers"]) + 1):
                     cell = ws_overview.cell(row=current_row, column=c_idx)
                     cell.font = font_total
                     cell.fill = fill_total_row
                     cell.border = cell_border
+                    hdr_l = str(d_tab["headers"][c_idx - 1]).lower()
+                    raw_tot = d_tot_vals[c_idx - 1] if c_idx - 1 < len(d_tot_vals) else ""
                     if c_idx == 1:
-                        cell.value = "Total"
-                    elif c_idx == 6:
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{det_start_row}:{col_letter}{det_end_row})"
+                        cell.value = raw_tot or "Total"
+                    elif "%" in hdr_l or "share" in hdr_l:
+                        cell.value = raw_tot
                         cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "#,##0"
-                    elif c_idx == 9:
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{det_start_row}:{col_letter}{det_end_row})"
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "₹#,##0.00"
+                    else:
+                        num_t, fmt_t = self._parse_numeric(raw_tot)
+                        if num_t is not None and "#" not in hdr_l and hdr_l.strip() not in {"id", "store id"}:
+                            col_letter = get_column_letter(c_idx)
+                            cell.value = f"=SUM({col_letter}{det_start_row}:{col_letter}{det_end_row})"
+                            cell.alignment = Alignment(horizontal="right", vertical="center")
+                            is_curr = any(k in hdr_l for k in ("₹", "value", "amount", "sales", "revenue", "tax", "cost", "profit", "price", "spend"))
+                            cell.number_format = "₹#,##0.00" if is_curr else fmt_t
+                        else:
+                            cell.value = raw_tot
                 current_row += 1
 
             current_row += 2

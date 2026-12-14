@@ -966,14 +966,14 @@ class POSShiftService:
 </body>
 </html>"""
 
-    def _generate_thermal_image(self, zrep: POSZReportResponse) -> bytes:
+    def _generate_thermal_image(self, zrep: POSZReportResponse, branding: Optional[Any] = None) -> bytes:
         from PIL import Image, ImageDraw, ImageFont
 
         width = 576  # Standard 80mm printable width at 203 DPI
 
         num_pm = len(zrep.payment_method_breakdown) if zrep.payment_method_breakdown else 0
         num_denom = len(zrep.closing_denominations) if zrep.closing_denominations else 0
-        est_height = 700 + (num_pm * 24) + (num_denom * 24)
+        est_height = 920 + (num_pm * 24) + (num_denom * 24)
         if num_pm > 0:
             est_height += 30
         if num_denom > 0:
@@ -991,16 +991,29 @@ class POSShiftService:
         except Exception:
             font_title = font_head = font_bold = font_regular = font_small = ImageFont.load_default()
 
-        # Draw outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
-
         y = 20
 
-        # Store Title centered
-        store_txt = zrep.store_name.upper()
+        # Store Title centered (honoring DocumentSettings branding)
+        store_txt = str(getattr(branding, "business_name", None) or zrep.store_name).upper()
         bbox = draw.textbbox((0, 0), store_txt, font=font_title)
         draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
         y += 28
+
+        if branding and getattr(branding, "address", None):
+            addr_txt = str(branding.address)[:65]
+            abbox = draw.textbbox((0, 0), addr_txt, font=font_small)
+            draw.text(((width - (abbox[2] - abbox[0])) // 2, y), addr_txt, font=font_small, fill=(100, 100, 100))
+            y += 18
+        if branding and getattr(branding, "phone", None):
+            ph_txt = f"Tel: {branding.phone}"
+            pbbox = draw.textbbox((0, 0), ph_txt, font=font_small)
+            draw.text(((width - (pbbox[2] - pbbox[0])) // 2, y), ph_txt, font=font_small, fill=(100, 100, 100))
+            y += 18
+        if branding and getattr(branding, "show_gstin", False) and getattr(branding, "gstin", None):
+            g_txt = f"GSTIN: {branding.gstin}"
+            gbbox = draw.textbbox((0, 0), g_txt, font=font_small)
+            draw.text(((width - (gbbox[2] - gbbox[0])) // 2, y), g_txt, font=font_small, fill=(50, 50, 50))
+            y += 18
 
         # Report Header centered
         rep_txt = "POS SHIFT Z-REPORT"
@@ -1114,21 +1127,23 @@ class POSShiftService:
         draw.text(((width - (e_bbox[2] - e_bbox[0])) // 2, y), end_txt, font=font_bold, fill=(0, 0, 0))
         y += 20
 
-        foot_txt = "Retain for accounting & tax audit"
+        foot_txt = str(getattr(branding, "footer_text", None) or "Retain for accounting & tax audit")[:65]
         f_bbox = draw.textbbox((0, 0), foot_txt, font=font_small)
         draw.text(((width - (f_bbox[2] - f_bbox[0])) // 2, y), foot_txt, font=font_small, fill=(120, 120, 120))
         y += 28
 
-        actual_height = y + 10
+        actual_height = min(est_height, y + 10)
         cropped = img.crop((0, 0, width, actual_height))
+        draw_final = ImageDraw.Draw(cropped)
+        draw_final.rectangle([(6, 6), (width - 7, actual_height - 7)], outline=(200, 200, 200), width=1)
 
         out = io.BytesIO()
         cropped.save(out, format="PNG")
         out.seek(0)
         return out.read()
 
-    def _generate_thermal_pdf(self, zrep: POSZReportResponse) -> bytes:
-        img_bytes = self._generate_thermal_image(zrep)
+    def _generate_thermal_pdf(self, zrep: POSZReportResponse, branding: Optional[Any] = None) -> bytes:
+        img_bytes = self._generate_thermal_image(zrep, branding=branding)
         from PIL import Image
         from reportlab.lib.utils import ImageReader
         from reportlab.pdfgen import canvas
@@ -1167,7 +1182,7 @@ class POSShiftService:
 
         # 1. Preview mode (Default) -> Visual 80mm receipt PNG rendered directly in Swagger UI
         if mode_val == POSShiftThermalMode.preview.value:
-            img_bytes = self._generate_thermal_image(zrep)
+            img_bytes = self._generate_thermal_image(zrep, branding=branding)
             return Response(
                 content=img_bytes,
                 media_type="image/png",
@@ -1202,7 +1217,7 @@ class POSShiftService:
 
         # 4. PDF mode -> 80mm Thermal Receipt PDF download
         if mode_val == POSShiftThermalMode.pdf.value:
-            pdf_bytes = self._generate_thermal_pdf(zrep)
+            pdf_bytes = self._generate_thermal_pdf(zrep, branding=branding)
             return Response(
                 content=pdf_bytes,
                 media_type="application/pdf",
@@ -1302,18 +1317,18 @@ class POSShiftService:
             for note, cnt in sorted(zrep.closing_denominations.items(), key=lambda x: Decimal(x[0]), reverse=True):
                 rows.append([f"Closing Note Rs. {note} x {cnt}", str(Decimal(note) * Decimal(cnt))])
 
-        if fmt == "pdf":
-            from app.services.document_settings_service import DocumentSettingsService
-            from app.services.document_renderer_service import DocumentRenderer
-
+        from app.services.document_settings_service import DocumentSettingsService
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=user.tenant_id,
+                store_id=zrep.store_id,
+            )
+        except Exception:
             branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=user.tenant_id,
-                    store_id=zrep.store_id,
-                )
-            except Exception:
-                branding = None
+
+        if fmt == "pdf":
+            from app.services.document_renderer_service import DocumentRenderer
 
             pm_labels = [str(m).upper() for m, a in (zrep.payment_method_breakdown or {}).items() if float(a or 0) > 0]
             pm_vals = [float(a or 0) for m, a in (zrep.payment_method_breakdown or {}).items() if float(a or 0) > 0]
@@ -1370,17 +1385,7 @@ class POSShiftService:
             )
 
         elif fmt == "excel":
-            from app.services.document_settings_service import DocumentSettingsService
             from app.services.excel_export_service import ExcelExportService
-
-            branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=user.tenant_id,
-                    store_id=zrep.store_id,
-                )
-            except Exception:
-                branding = None
 
             return ExcelExportService().create_report_streaming_response(
                 sheet_title=title,
@@ -1395,16 +1400,6 @@ class POSShiftService:
 
         elif fmt == "csv":
             from app.core.export_utils import build_csv_response
-            from app.services.document_settings_service import DocumentSettingsService
-
-            branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=user.tenant_id,
-                    store_id=zrep.store_id,
-                )
-            except Exception:
-                branding = None
 
             return build_csv_response(
                 headers=headers,

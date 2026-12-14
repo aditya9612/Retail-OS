@@ -2001,8 +2001,8 @@ class CustomerService:
             store_id=store_id,
         )
         if format == "excel":
-            return self._create_excel(customers, branding=branding, store_id=store_id, status=status)
-        return self._create_pdf(customers, branding=branding, store_id=store_id, status=status)
+            return self._create_excel(customers, branding=branding, store_id=store_id, status=status, tenant_id=tenant_id)
+        return self._create_pdf(customers, branding=branding, store_id=store_id, status=status, tenant_id=tenant_id)
 
     def export_directory_preview_png(
         self,
@@ -2154,6 +2154,7 @@ class CustomerService:
         branding: Any = None,
         store_id: Optional[int] = None,
         status: str = "all",
+        tenant_id: Optional[int] = None,
     ):
         headers = [
             "ID",
@@ -2174,8 +2175,19 @@ class CustomerService:
             ]
             for customer in customers
         ]
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            q = self.db.query(Store.name).filter(Store.id == store_id)
+            if tenant_id is not None:
+                q = q.filter(Store.tenant_id == tenant_id)
+            st_obj = q.first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
         metadata = {
             "Status Filter": status.capitalize(),
+            "Store": store_name,
             "Store ID": str(store_id) if store_id else "All Stores",
             "Total Customers": len(rows),
         }
@@ -2193,6 +2205,7 @@ class CustomerService:
         branding: Any = None,
         store_id: Optional[int] = None,
         status: str = "all",
+        tenant_id: Optional[int] = None,
     ):
         headers = ["ID", "Name", "Email", "Phone", "Status", "Points"]
         rows = [
@@ -2210,8 +2223,19 @@ class CustomerService:
         inactive_cnt = max(0, len(rows) - active_cnt)
         total_pts = sum(int(c.loyalty_points or 0) for c in customers)
         avg_pts = round(total_pts / len(rows), 1) if rows else 0
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            q = self.db.query(Store.name).filter(Store.id == store_id)
+            if tenant_id is not None:
+                q = q.filter(Store.tenant_id == tenant_id)
+            st_obj = q.first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
         metadata = {
             "Status Filter": status.capitalize(),
+            "Store": store_name,
             "Store ID": str(store_id) if store_id else "All Stores",
             "Total Customers": len(rows),
         }
@@ -2517,7 +2541,15 @@ class CustomerService:
                 f"{entry.balance_after:,.2f}",
             ])
 
+        store_name = "All Stores"
+        if branding_store_id is not None:
+            from app.models.store import Store
+            st_obj = self.db.query(Store.name).filter(Store.id == branding_store_id, Store.tenant_id == tenant_id).first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
         metadata = {
+            "Store": store_name,
             "Customer": customer.name,
             "Phone": customer.phone or "N/A",
             "Email": customer.email or "N/A",

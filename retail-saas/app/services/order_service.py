@@ -2096,6 +2096,7 @@ class OrderService:
             "store_phone": store_phone,
             "gstin": gstin,
             "footer_text": footer_text,
+            "terms_and_conditions": branding.terms_and_conditions,
             "customer_name": customer_name,
             "customer_phone": customer_phone,
             "items": items_receipt,
@@ -2119,7 +2120,7 @@ class OrderService:
 
         width = 576  # Standard 80mm printable width at 203 DPI
         items = ctx.get("items", [])
-        est_height = 550 + max(len(items), 1) * 32
+        est_height = 850 + max(len(items), 1) * 32
 
         img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
@@ -2133,9 +2134,6 @@ class OrderService:
             font_big = ImageFont.truetype("arialbd.ttf", 18)
         except Exception:
             font_title = font_head = font_bold = font_regular = font_small = font_big = ImageFont.load_default()
-
-        # Outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
 
         y = 20
 
@@ -2154,6 +2152,16 @@ class OrderService:
             sc_txt = f"Store Code: {ctx.get('store_code')}"
             scbbox = draw.textbbox((0, 0), sc_txt, font=font_small)
             draw.text(((width - (scbbox[2] - scbbox[0])) // 2, y), sc_txt, font=font_small, fill=(100, 100, 100))
+            y += 18
+        if ctx.get("store_phone"):
+            ph_txt = f"Tel: {ctx.get('store_phone')}"
+            pbbox = draw.textbbox((0, 0), ph_txt, font=font_small)
+            draw.text(((width - (pbbox[2] - pbbox[0])) // 2, y), ph_txt, font=font_small, fill=(100, 100, 100))
+            y += 18
+        if ctx.get("gstin"):
+            g_txt = f"GSTIN: {ctx.get('gstin')}"
+            gbbox = draw.textbbox((0, 0), g_txt, font=font_small)
+            draw.text(((width - (gbbox[2] - gbbox[0])) // 2, y), g_txt, font=font_small, fill=(50, 50, 50))
             y += 18
 
         # Header centered
@@ -2246,13 +2254,22 @@ class OrderService:
         draw_dashed_line(draw, y, width)
         y += 20
 
-        ty_txt = "Thank you for shopping with us!"
+        ty_txt = str(ctx.get("footer_text") or "Thank you for shopping with us!")[:65]
         ty_bbox = draw.textbbox((0, 0), ty_txt, font=font_small)
         draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt, font=font_small, fill=(100, 100, 100))
-        y += 26
+        y += 22
+
+        if ctx.get("terms_and_conditions"):
+            for _tl in str(ctx["terms_and_conditions"]).splitlines():
+                _tl = _tl.strip()
+                if not _tl:
+                    continue
+                _tb = draw.textbbox((0, 0), _tl[:65], font=font_small)
+                draw.text(((width - (_tb[2] - _tb[0])) // 2, y), _tl[:65], font=font_small, fill=(120, 120, 120))
+                y += 16
 
         # Final crop to actual height
-        final_height = y + 15
+        final_height = min(est_height, y + 15)
         final_img = img.crop((0, 0, width, final_height))
         draw_final = ImageDraw.Draw(final_img)
         draw_final.rectangle([(6, 6), (width - 7, final_height - 7)], outline=(200, 200, 200), width=1)

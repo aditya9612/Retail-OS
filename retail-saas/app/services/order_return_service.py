@@ -930,6 +930,23 @@ class OrderReturnService:
 
         order = order_return.order
         customer = order_return.customer
+        store_id = order.store_id if order else None
+
+        branding = None
+        try:
+            from app.services.document_settings_service import DocumentSettingsService
+            branding = DocumentSettingsService(db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=store_id,
+            )
+        except Exception:
+            branding = None
+
+        raw_store_name = order.store.name if order and getattr(order, "store", None) else None
+        resolved_store_name = (
+            getattr(branding, "business_name", None)
+            or raw_store_name
+        )
 
         return OrderReturnSlipResponse(
             return_id=order_return.id,
@@ -942,8 +959,13 @@ class OrderReturnService:
             customer_id=order_return.customer_id,
             customer_name=customer.name if customer else None,
             customer_phone=customer.phone if customer else None,
-            store_id=order.store_id if order else None,
-            store_name=order.store.name if order and getattr(order, "store", None) else None,
+            store_id=store_id,
+            store_name=resolved_store_name,
+            business_name=getattr(branding, "business_name", None),
+            store_address=getattr(branding, "address", None),
+            store_phone=getattr(branding, "phone", None),
+            gstin=(branding.gstin if branding and branding.show_gstin else None),
+            footer_text=getattr(branding, "footer_text", None),
             total_amount=order_return.total_amount,
             refund_amount=order_return.refund_amount,
             reason=order_return.reason,
@@ -983,4 +1005,45 @@ class OrderReturnService:
             total_amount=float(slip.total_amount),
             refund_amount=float(slip.refund_amount),
             reason=slip.reason,
+            store_address=slip.store_address,
+            store_phone=slip.store_phone,
+            gstin=slip.gstin,
+            footer_text=slip.footer_text,
         )
+
+    @staticmethod
+    def get_return_slip_pdf(
+        db: Session,
+        return_id: int,
+        tenant_id: int,
+        user=None,
+    ) -> bytes:
+        import io
+        from PIL import Image
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfgen import canvas
+
+        img_bytes = OrderReturnService.get_return_slip_image(db, return_id, tenant_id, user=user)
+        pil_img = Image.open(io.BytesIO(img_bytes))
+        img_w, img_h = pil_img.size
+
+        page_w, page_h = A4
+        max_w = page_w - 72
+        max_h = page_h - 72
+        scale = min(max_w / float(img_w), max_h / float(img_h))
+        draw_w = img_w * scale
+        draw_h = img_h * scale
+
+        pdf_buf = io.BytesIO()
+        c = canvas.Canvas(pdf_buf, pagesize=A4)
+        c.drawImage(
+            ImageReader(io.BytesIO(img_bytes)),
+            (page_w - draw_w) / 2.0,
+            (page_h - draw_h) / 2.0,
+            width=draw_w,
+            height=draw_h,
+        )
+        c.showPage()
+        c.save()
+        return pdf_buf.getvalue()

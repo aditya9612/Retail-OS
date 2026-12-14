@@ -1585,7 +1585,13 @@ class CategoryService:
             tenant_id=tenant_id,
             store_id=store_id,
         )
+        from app.models.store import Store
+        store_label = "All Stores"
+        if store_id:
+            store_obj = self.db.query(Store).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+            store_label = store_obj.name if store_obj else f"Store #{store_id}"
         export_meta = {
+            "Store": store_label,
             "Store ID": str(store_id) if store_id else "All Stores",
             "Status": "Active" if is_active is True else ("Inactive" if is_active is False else "All"),
             "Total Categories": len(rows),

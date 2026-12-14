@@ -1064,8 +1064,16 @@ class CouponService:
             tenant_id=tenant_id,
             store_id=store_id,
         )
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            st_obj = self.db.query(Store.name).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
         export_meta = {
             "Status Filter": normalized_status.upper() if normalized_status else "ALL",
+            "Store": store_name,
             "Store ID": str(store_id) if store_id else "All Stores",
             "Total Coupons": len(coupons),
             "Exported At": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
@@ -1086,39 +1094,16 @@ class CouponService:
             )
 
         if f_clean == "csv":
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            if getattr(branding, "business_name", None):
-                writer.writerow([f"# Business: {branding.business_name}"])
-                contact_parts = []
-                if getattr(branding, "address", None):
-                    contact_parts.append(f"Address: {branding.address}")
-                if getattr(branding, "phone", None):
-                    contact_parts.append(f"Phone: {branding.phone}")
-                if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
-                    contact_parts.append(f"GSTIN: {branding.gstin}")
-                if contact_parts:
-                    writer.writerow([f"# {' | '.join(contact_parts)}"])
-            writer.writerow(["COUPONS EXPORT REPORT"])
-            writer.writerow(["Status Filter", normalized_status.upper() if normalized_status else "ALL"])
-            writer.writerow(["Total Records", str(len(coupons))])
-            writer.writerow(["Exported At", now_ist.strftime("%Y-%m-%d %H:%M:%S IST")])
-            writer.writerow([])
-            writer.writerow(["COUPON RECORDS"])
-            writer.writerow(self._EXPORT_HEADERS)
-            if rows:
-                for row in rows:
-                    writer.writerow([self._sanitize_csv_cell(cell) for cell in row])
-            else:
-                writer.writerow(["No coupon records found matching the selected filters."])
-            writer.writerow([])
-            writer.writerow(["EXPORT SUMMARY"])
-            writer.writerow(["Total Coupons", len(coupons)])
-            status_labels = [self._resolve_coupon_status_label(c, today) for c in coupons]
-            for label in ("Active", "Scheduled", "Expired", "Inactive"):
-                writer.writerow([label, status_labels.count(label)])
+            from app.core.export_utils import build_csv_bytes
 
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8-sig"))
+            csv_bytes = build_csv_bytes(
+                headers=self._EXPORT_HEADERS,
+                rows=rows,
+                branding=branding,
+                title="Coupons & Promotional Vouchers Report",
+                metadata=export_meta,
+            )
+            bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
             return (
                 bytes_output,

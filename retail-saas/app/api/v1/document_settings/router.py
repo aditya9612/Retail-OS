@@ -643,6 +643,13 @@ def delete_logo(
         if clean_sf_url == old_path_str:
             sf_setting.logo_url = None
 
+    if resolved_store_id is not None and hasattr(Store, "logo_url"):
+        store_rec = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
+        if store_rec and getattr(store_rec, "logo_url", None):
+            clean_store_logo = str(store_rec.logo_url).lstrip("/")
+            if clean_store_logo == old_path_str:
+                store_rec.logo_url = None
+
     db.commit()
     db.refresh(setting)
 

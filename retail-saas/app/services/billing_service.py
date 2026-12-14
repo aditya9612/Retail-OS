@@ -209,18 +209,21 @@ class BillingService:
                     .filter(Product.id == oi.product_id)
                     .first()
                 )
-                oi_discount = getattr(oi, "discount_amount", 0.0) or 0.0
-                fallback_total = (oi.unit_price * oi.quantity) - oi_discount
+                oi_discount = Decimal(str(getattr(oi, "discount_amount", None) or 0))
+                oi_unit_price = Decimal(str(getattr(oi, "unit_price", None) or 0))
+                oi_qty = Decimal(str(getattr(oi, "quantity", None) or 0))
+                fallback_total = (oi_unit_price * oi_qty) - oi_discount
+                oi_total = getattr(oi, "total_amount", None)
                 items.append(
                     {
                         "product_name": stored_name or (product.name if product else "Item"),
                         "hsn_code": product.hsn_code if product else "",
                         "quantity": oi.quantity,
-                        "unit_price": oi.unit_price,
+                        "unit_price": oi_unit_price,
                         "discount_amount": oi_discount,
-                        "gst_rate": getattr(oi, "tax_rate", 0.0),
-                        "gst_amount": getattr(oi, "tax_amount", 0.0),
-                        "total_amount": getattr(oi, "total_amount", fallback_total),
+                        "gst_rate": Decimal(str(getattr(oi, "tax_rate", None) or 0)),
+                        "gst_amount": Decimal(str(getattr(oi, "tax_amount", None) or 0)),
+                        "total_amount": Decimal(str(oi_total)) if oi_total is not None else fallback_total,
                     }
                 )
 
@@ -1824,7 +1827,11 @@ class BillingService:
                     "product_name": i.product_name,
                     "quantity": i.quantity,
                     "unit_price": i.unit_price,
-                    "total_amount": i.total_amount - i.tax_amount,
+                    "total_amount": (
+                        getattr(i, "total", None)
+                        if getattr(i, "total", None) is not None
+                        else (getattr(i, "total_amount", Decimal("0.00")) - getattr(i, "tax_amount", Decimal("0.00")))
+                    ),
                 }
                 for i in order.items
             ]
@@ -1868,6 +1875,10 @@ class BillingService:
             gstin=(branding.gstin if branding.show_gstin else None),
             printer_type=printer_type,
             is_reprint=is_reprint,
+            store_address=branding.address or (store.address if store and store.address else (tenant.address if tenant else None)),
+            store_phone=branding.phone or (store.phone if store and store.phone else (tenant.phone if tenant else None)),
+            footer_text=branding.footer_text,
+            terms_and_conditions=branding.terms_and_conditions,
         )
 
     def _find_logo_file(self, logo_url: Optional[str]):
@@ -1901,7 +1912,11 @@ class BillingService:
         items = ctx.get("items", [])
         num_items = len(items)
 
-        est_height = 680 + (num_items * 40)
+        _terms_str = str(ctx.get("terms_and_conditions") or "Retain this bill for exchange / returns\nExchange within 7 days in original condition")
+        _terms_lines = [ln.strip() for ln in _terms_str.split("\n") if ln.strip()]
+        est_height = 900 + (num_items * 45) + (len(_terms_lines) * 22)
+        if ctx.get("logo_url"):
+            est_height += 80
         if ctx.get("is_reprint"):
             est_height += 40
         if ctx.get("store_address"):
@@ -1926,9 +1941,6 @@ class BillingService:
             font_small = ImageFont.truetype("arial.ttf", 11)
         except Exception:
             font_title = font_head = font_bold = font_regular = font_small = ImageFont.load_default()
-
-        # Outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
 
         y = 20
 
@@ -2115,8 +2127,10 @@ class BillingService:
 
         y += 10
 
-        actual_height = y + 10
+        actual_height = min(est_height, y + 10)
         cropped = img.crop((0, 0, width, actual_height))
+        draw_final = ImageDraw.Draw(cropped)
+        draw_final.rectangle([(6, 6), (width - 7, actual_height - 7)], outline=(200, 200, 200), width=1)
 
         out = io.BytesIO()
         cropped.save(out, format="PNG")
@@ -2288,6 +2302,8 @@ class BillingService:
         lines.append(str(ctx.get("store_name", "RETAIL STORE")).upper().center(width))
         if ctx.get("store_address"):
             lines.append(str(ctx.get("store_address"))[:width].center(width))
+        if ctx.get("store_phone"):
+            lines.append(f"Tel: {ctx.get('store_phone')}"[:width].center(width))
         if ctx.get("gstin"):
             lines.append(f"GSTIN: {ctx.get('gstin')}".center(width))
         lines.append("=" * width)
@@ -2381,7 +2397,8 @@ class BillingService:
 
         order = self.db.query(Order).filter(Order.id == invoice.order_id).first() if invoice.order_id else None
         tenant = self.db.query(Tenant).filter(Tenant.id == user.tenant_id).first()
-        store = self.db.query(Store).filter(Store.id == order.store_id).first() if order and order.store_id else None
+        _resolved_store_id = (order.store_id if order and order.store_id else None) or getattr(invoice, "store_id", None)
+        store = self.db.query(Store).filter(Store.id == _resolved_store_id).first() if _resolved_store_id else None
         customer = self.db.query(Customer).filter(Customer.id == order.customer_id).first() if order and order.customer_id else None
         payments = self.db.query(Payment).filter(Payment.order_id == invoice.order_id).all() if invoice.order_id else []
         cashier = self.db.query(User).filter(User.id == order.user_id).first() if order and order.user_id else user
@@ -2564,6 +2581,9 @@ class BillingService:
             .first()
         )
 
+        if not tenant:
+            raise NotFoundException("Tenant not found")
+
         store_id = getattr(invoice, "store_id", None) or (order.store_id if order else None)
         store = (
             self.db.query(Store)
@@ -2586,6 +2606,32 @@ class BillingService:
             .filter(Payment.order_id == invoice.order_id)
             .all()
         )
+
+        inv_status = str(getattr(invoice, "status", "") or "").lower().strip()
+        if inv_status in ("void", "cancelled", "refunded", "draft", "unpaid", "pending"):
+            payment_status = inv_status.upper()
+        elif inv_status in ("partial", "partially_paid"):
+            payment_status = "PARTIAL"
+        elif payments:
+            paid_sum = sum(
+                Decimal(str(p.amount or 0))
+                for p in payments
+                if str(getattr(p, "status", "completed") or "completed").lower()
+                in ("completed", "paid", "captured", "success")
+            )
+            total_amt = Decimal(str(invoice.total_amount or 0))
+            if paid_sum >= total_amt and total_amt > 0:
+                payment_status = "PAID"
+            elif paid_sum > 0:
+                payment_status = "PARTIAL"
+            elif inv_status == "paid":
+                payment_status = "PAID"
+            else:
+                payment_status = "UNPAID"
+        elif inv_status == "paid":
+            payment_status = "PAID"
+        else:
+            payment_status = "UNPAID"
 
         # Use DocumentSettingsService and DocumentRenderer for PDF generation
         from app.services.document_settings_service import DocumentSettingsService
@@ -2615,6 +2661,7 @@ class BillingService:
             "order_number": order.order_number if order else getattr(invoice, "invoice_number", ""),
             "created_at": invoice.created_at,
             "order_date": order.created_at if order else invoice.created_at,
+            "payment_status": payment_status,
             "subtotal": float(invoice.subtotal),
             "discount_amount": float(invoice.discount_amount),
             "cgst_amount": float(invoice.cgst_amount),
@@ -2709,7 +2756,29 @@ class BillingService:
             tenant_id=tenant_id,
             store_id=store_id,
         )
-        cn_items = self._invoice_pdf_items(invoice, order) if invoice else []
+        cn_reason = getattr(credit_note.refund, "reason", None) or "Returned goods / adjustment"
+        if (
+            invoice
+            and invoice.total_amount is not None
+            and abs(float(credit_note.refund_amount) - float(invoice.total_amount)) > 0.05
+        ):
+            tax_adj = (
+                float(credit_note.cgst_amount or 0)
+                + float(credit_note.sgst_amount or 0)
+                + float(credit_note.igst_amount or 0)
+            )
+            cn_items = [
+                {
+                    "product_name": f"Credit Adjustment ({cn_reason})",
+                    "hsn_code": "-",
+                    "quantity": 1,
+                    "unit_price": max(0.0, float(credit_note.refund_amount) - tax_adj),
+                    "gst_amount": tax_adj,
+                    "total_amount": float(credit_note.refund_amount),
+                }
+            ]
+        else:
+            cn_items = self._invoice_pdf_items(invoice, order) if invoice else []
         from app.utils.pdf_generator import _build_qr_payload
         cn_qr_data = (
             _build_qr_payload(
@@ -2722,15 +2791,24 @@ class BillingService:
             else None
         )
 
+        cn_status = str(getattr(credit_note, "status", None) or "ISSUED").upper()
+        cn_balance = (
+            float(credit_note.balance_amount)
+            if getattr(credit_note, "balance_amount", None) is not None
+            else float(credit_note.refund_amount)
+        )
+
         data = {
             "credit_note_no": credit_note.credit_note_no,
             "invoice_number": invoice.invoice_number if invoice else "",
             "created_at": credit_note.created_at,
+            "status": cn_status,
+            "balance_amount": cn_balance,
             "refund_amount": float(credit_note.refund_amount),
             "cgst_amount": float(credit_note.cgst_amount) if credit_note.cgst_amount else 0.0,
             "sgst_amount": float(credit_note.sgst_amount) if credit_note.sgst_amount else 0.0,
             "igst_amount": float(credit_note.igst_amount) if credit_note.igst_amount else 0.0,
-            "reason": getattr(credit_note.refund, "reason", None) or "Returned goods / adjustment",
+            "reason": cn_reason,
             "items": cn_items,
             "qr_data": cn_qr_data,
             "customer": {
@@ -3703,6 +3781,9 @@ class BillingService:
         thermal_lines = [
             sep,
             f"{store_name.center(32)}",
+            *( [store_address[:32].center(32)] if store_address else [] ),
+            *( [f"Tel: {store_phone}"[:32].center(32)] if store_phone else [] ),
+            *( [f"GSTIN: {gstin}"[:32].center(32)] if gstin else [] ),
             "REFUND PAYMENT VOUCHER".center(32),
             sep,
             f"Voucher No   : REF-{refund.id}",
@@ -3721,7 +3802,7 @@ class BillingService:
             f"Approved By  : {approver_name}",
             sep,
             "Customer Signature: ____________".center(32),
-            "Thank You!".center(32),
+            str(ref_branding.footer_text or "Thank You!")[:32].center(32),
             sep,
         ]
         thermal_text = "\n".join(thermal_lines)
@@ -3742,6 +3823,8 @@ class BillingService:
             "store_phone": store_phone,
             "gstin": gstin,
             "logo_url": ref_branding.logo_url,
+            "footer_text": ref_branding.footer_text,
+            "terms_and_conditions": ref_branding.terms_and_conditions,
             "approved_by_name": approver_name,
             "created_at": refund.created_at,
             "thermal_text": thermal_text,
@@ -3967,9 +4050,9 @@ class BillingService:
         # Signatures
         draw.text((24, y), "Customer Signature: ____________", font=font_small, fill=(60, 60, 60))
         y += 30
-        ty_txt = "Thank You! Please visit again."
-        ty_bbox = draw.textbbox((0, 0), ty_txt, font=font_small)
-        draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt, font=font_small, fill=(100, 100, 100))
+        ty_txt = str(ctx.get("footer_text") or "Thank You! Please visit again.")
+        ty_bbox = draw.textbbox((0, 0), ty_txt[:65], font=font_small)
+        draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt[:65], font=font_small, fill=(100, 100, 100))
         y += 26
 
         # Final crop to actual height and draw outer border afterward so border never clips content
@@ -4165,7 +4248,7 @@ class BillingService:
   <div class="row"><span class="lbl">Approved By</span><span class="val">{html.escape(str(ctx.get('approved_by_name', 'System')))}</span></div>
   <div class="divider"></div>
   <div class="signature-box">Customer Signature: __________________</div>
-  <div class="footer-msg">Thank You! Please visit again.</div>
+  <div class="footer-msg">{html.escape(str(ctx.get('footer_text') or 'Thank You! Please visit again.'))}</div>
 </div>
 {auto_print_script}
 </body>
@@ -4736,6 +4819,9 @@ class BillingService:
         thermal_lines = [
             sep,
             f"{store_name.center(32)}",
+            *( [store_address[:32].center(32)] if store_address else [] ),
+            *( [f"Tel: {store_phone}"[:32].center(32)] if store_phone else [] ),
+            *( [f"GSTIN: {gstin}"[:32].center(32)] if gstin else [] ),
             "CREDIT NOTE VOUCHER".center(32),
             sep,
             f"Credit Note No: {credit_note.credit_note_no}",
@@ -4759,6 +4845,7 @@ class BillingService:
             sep,
             "Customer Signature: ____________".center(32),
             "Authorized Signature: __________".center(32),
+            str(cn_branding.footer_text or "Thank You! Please visit again.")[:32].center(32),
             sep,
         ]
         thermal_text = "\n".join(thermal_lines)
@@ -4784,13 +4871,15 @@ class BillingService:
             "created_at": credit_note.created_at,
             "thermal_text": thermal_text,
             "logo_url": cn_branding.logo_url,
+            "footer_text": cn_branding.footer_text,
+            "terms_and_conditions": cn_branding.terms_and_conditions,
         }
 
     def _generate_credit_note_thermal_image(self, ctx: Dict[str, Any]) -> bytes:
         from PIL import Image, ImageDraw, ImageFont
 
         width = 576  # Standard 80mm printable width at 203 DPI
-        est_height = 680
+        est_height = 1100
 
         img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
@@ -4804,9 +4893,6 @@ class BillingService:
             font_big = ImageFont.truetype("arialbd.ttf", 18)
         except Exception:
             font_title = font_head = font_bold = font_regular = font_small = font_big = ImageFont.load_default()
-
-        # Outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
 
         y = 20
 
@@ -4940,13 +5026,13 @@ class BillingService:
         draw.text((24, y), "Authorized Signature: __________", font=font_small, fill=(60, 60, 60))
         y += 28
 
-        ty_txt = "Thank You! Please visit again."
-        ty_bbox = draw.textbbox((0, 0), ty_txt, font=font_small)
-        draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt, font=font_small, fill=(100, 100, 100))
+        ty_txt = str(ctx.get("footer_text") or "Thank You! Please visit again.")
+        ty_bbox = draw.textbbox((0, 0), ty_txt[:65], font=font_small)
+        draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt[:65], font=font_small, fill=(100, 100, 100))
         y += 26
 
         # Final crop to actual height
-        final_height = y + 15
+        final_height = min(est_height, y + 15)
         final_img = img.crop((0, 0, width, final_height))
         draw_final = ImageDraw.Draw(final_img)
         draw_final.rectangle([(6, 6), (width - 7, final_height - 7)], outline=(200, 200, 200), width=1)
@@ -5109,7 +5195,7 @@ class BillingService:
   <div class="sig">Authorized Signature: ________________</div>
 
   <div class="center store-sub" style="margin-top: 12px;">
-    Thank You! Please visit again.
+    {html.escape(str(ctx.get('footer_text') or 'Thank You! Please visit again.'))}
   </div>
 </div>
 </body>

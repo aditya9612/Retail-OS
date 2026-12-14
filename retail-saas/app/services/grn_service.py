@@ -1,6 +1,7 @@
 import csv
 from datetime import date, datetime
 from decimal import Decimal
+import html as html_lib
 import io
 import secrets
 from typing import Optional
@@ -1012,10 +1013,19 @@ class GRNService:
         user=None,
     ) -> str:
         grn = self.get(tenant_id, grn_id, user=user)
+        from app.services.document_settings_service import DocumentSettingsService
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=self._resolve_grn_store_id(grn),
+            )
+        except Exception:
+            branding = None
 
         rows_html = ""
         for idx, item in enumerate(grn.items, start=1):
-            batch_str = item.batch_number or "-"
+            batch_str = html_lib.escape(str(item.batch_number or "-"))
             exp_str = item.expiry_date.strftime("%d-%m-%Y") if item.expiry_date else "-"
             cost_str = f"₹{item.unit_cost:.2f}" if item.unit_cost is not None else "-"
             accepted = item.accepted_quantity if item.accepted_quantity is not None else item.received_quantity
@@ -1023,7 +1033,7 @@ class GRNService:
             rows_html += f"""
             <tr>
                 <td style="border: 1px solid #ddd; padding: 8px; text-align: center;">{idx}</td>
-                <td style="border: 1px solid #ddd; padding: 8px;"><strong>{item.product_name or 'N/A'}</strong><br><small style="color: #666;">SKU: {item.product_sku or '-'}</small></td>
+                <td style="border: 1px solid #ddd; padding: 8px;"><strong>{html_lib.escape(str(item.product_name or 'N/A'))}</strong><br><small style="color: #666;">SKU: {html_lib.escape(str(item.product_sku or '-'))}</small></td>
                 <td style="border: 1px solid #ddd; padding: 8px; text-align: center;">{batch_str}</td>
                 <td style="border: 1px solid #ddd; padding: 8px; text-align: center;">{exp_str}</td>
                 <td style="border: 1px solid #ddd; padding: 8px; text-align: right;">{item.ordered_quantity}</td>
@@ -1036,12 +1046,21 @@ class GRNService:
 
         destination = grn.warehouse_name or grn.store_name or "Main Storage"
         status_color = "#28a745" if grn.status == "received" else ("#dc3545" if grn.status == "rejected" else "#ffc107")
+        brand_parts = []
+        if branding:
+            if getattr(branding, "business_name", None):
+                brand_parts.append(f'<div style="font-size: 16px; font-weight: 700; color: #0f172a;">{html_lib.escape(str(branding.business_name))}</div>')
+            sub_meta = [p for p in [getattr(branding, "address", None), f"Tel: {branding.phone}" if getattr(branding, "phone", None) else None, f"GSTIN: {branding.gstin}" if getattr(branding, "show_gstin", False) and getattr(branding, "gstin", None) else None] if p]
+            if sub_meta:
+                brand_parts.append(f'<div style="font-size: 12px; color: #475569; margin-bottom: 4px;">{html_lib.escape(" | ".join(sub_meta))}</div>')
+        brand_header_html = "".join(brand_parts)
+        footer_html = f'<div style="margin-top: 24px; text-align: center; font-size: 12px; color: #64748b;">{html_lib.escape(str(branding.footer_text))}</div>' if branding and getattr(branding, "footer_text", None) else ""
 
         html = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
-    <title>Goods Received Note - {grn.grn_number}</title>
+    <title>Goods Received Note - {html_lib.escape(str(grn.grn_number))}</title>
     <style>
         body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 20px; color: #333; }}
         @media print {{
@@ -1103,7 +1122,7 @@ class GRNService:
     <div class="action-bar no-print">
         <div class="action-title">
             <span class="action-badge">PRINT PREVIEW</span>
-            <span>Goods Received Note: <strong>{grn.grn_number}</strong></span>
+            <span>Goods Received Note: <strong>{html_lib.escape(str(grn.grn_number))}</strong></span>
         </div>
         <div class="action-buttons">
             <button onclick="window.print()" class="btn btn-print">
@@ -1123,25 +1142,26 @@ class GRNService:
 
     <div class="header">
         <div>
+            {brand_header_html}
             <div class="title">GOODS RECEIVED NOTE (GRN)</div>
-            <div class="barcode-box">*{grn.grn_number}*</div>
+            <div class="barcode-box">*{html_lib.escape(str(grn.grn_number))}*</div>
         </div>
         <div style="text-align: right;">
-            <div><span class="badge">{grn.status}</span></div>
+            <div><span class="badge">{html_lib.escape(str(grn.status))}</span></div>
             <div style="margin-top: 5px; font-size: 13px; color: #666;">Date: {grn.created_at.strftime("%d-%m-%Y %H:%M")}</div>
         </div>
     </div>
 
     <div class="meta-grid">
         <div>
-            <strong>Supplier / Vendor:</strong> {grn.supplier_name or 'Direct Inward'}<br>
-            <strong>PO Number:</strong> {grn.purchase_order_number or 'N/A'}<br>
-            <strong>Invoice / DC No:</strong> {grn.invoice_number or 'N/A'} {f"({grn.invoice_date.strftime('%d-%m-%Y')})" if grn.invoice_date else ''}<br>
+            <strong>Supplier / Vendor:</strong> {html_lib.escape(str(grn.supplier_name or 'Direct Inward'))}<br>
+            <strong>PO Number:</strong> {html_lib.escape(str(grn.purchase_order_number or 'N/A'))}<br>
+            <strong>Invoice / DC No:</strong> {html_lib.escape(str(grn.invoice_number or 'N/A'))} {f"({grn.invoice_date.strftime('%d-%m-%Y')})" if grn.invoice_date else ''}<br>
         </div>
         <div>
-            <strong>Destination Location:</strong> {destination}<br>
-            <strong>Transporter / Vehicle:</strong> {grn.transporter_name or 'N/A'} {f"[{grn.vehicle_number}]" if grn.vehicle_number else ''}<br>
-            <strong>Received By:</strong> {grn.received_by_name or 'Pending Inspection'}<br>
+            <strong>Destination Location:</strong> {html_lib.escape(str(destination))}<br>
+            <strong>Transporter / Vehicle:</strong> {html_lib.escape(str(grn.transporter_name or 'N/A'))} {html_lib.escape(f"[{grn.vehicle_number}]") if grn.vehicle_number else ''}<br>
+            <strong>Received By:</strong> {html_lib.escape(str(grn.received_by_name or 'Pending Inspection'))}<br>
         </div>
     </div>
 
@@ -1179,6 +1199,7 @@ class GRNService:
         <div class="sign-box">QC Inspector Signature</div>
         <div class="sign-box">Warehouse Incharge Signature</div>
     </div>
+    {footer_html}
 </body>
 </html>
 """
@@ -1355,7 +1376,11 @@ class GRNService:
             )
         except Exception:
             branding = None
-        supplier_name = grn.purchase_order.supplier.name if grn.purchase_order and grn.purchase_order.supplier else "N/A"
+        supplier_name = grn.supplier_name or (
+            grn.purchase_order.supplier.name
+            if grn.purchase_order and grn.purchase_order.supplier
+            else "N/A"
+        )
         destination = grn.warehouse.name if grn.warehouse else (grn.store.name if grn.store else "N/A")
 
         metadata = {
@@ -1370,10 +1395,12 @@ class GRNService:
         }
         total_ordered = sum(it.ordered_quantity or 0 for it in grn.items)
         total_received = sum(it.received_quantity or 0 for it in grn.items)
+        total_accepted = sum((it.accepted_quantity if it.accepted_quantity is not None else (it.received_quantity or 0)) for it in grn.items)
         total_rejected = sum(it.rejected_quantity or 0 for it in grn.items)
         kpis = [
             {"label": "Ordered Qty", "value": total_ordered},
             {"label": "Received Qty", "value": total_received},
+            {"label": "Accepted Qty", "value": total_accepted},
             {"label": "Rejected Qty", "value": total_rejected},
         ]
         headers = [
@@ -1381,8 +1408,10 @@ class GRNService:
             "Product Name",
             "SKU",
             "Batch Number",
+            "Expiry Date",
             "Ordered Qty",
             "Received Qty",
+            "Accepted Qty",
             "Rejected Qty",
             "Unit Cost (INR)",
             "Total Cost (INR)",
@@ -1392,14 +1421,18 @@ class GRNService:
             p_name = item.product.name if item.product else f"Product #{item.product_id}"
             sku = item.product.sku if item.product else ""
             unit_cost = float(item.unit_cost or 0)
-            total_cost = unit_cost * float(item.received_quantity or 0)
+            acc_qty = item.accepted_quantity if item.accepted_quantity is not None else (item.received_quantity or 0)
+            total_cost = unit_cost * float(acc_qty)
+            exp_str = item.expiry_date.strftime("%Y-%m-%d") if getattr(item, "expiry_date", None) else "-"
             rows.append([
                 idx,
                 p_name,
                 sku,
                 item.batch_number or "-",
+                exp_str,
                 item.ordered_quantity or 0,
                 item.received_quantity or 0,
+                acc_qty,
                 item.rejected_quantity or 0,
                 unit_cost,
                 total_cost,
@@ -1413,14 +1446,14 @@ class GRNService:
             metadata=metadata,
             kpis=kpis,
             branding=branding,
-            report_type="blue",
+            report_type="grn",
         )
         stream = io.BytesIO()
         wb.save(stream)
         return stream.getvalue()
 
     def generate_single_csv(self, tenant_id: int, grn_id: int, user=None) -> bytes:
-        from app.core.export_utils import sanitize_csv_cell
+        from app.core.export_utils import build_csv_bytes
         from app.services.document_settings_service import DocumentSettingsService
 
         grn = self.get(tenant_id, grn_id, user=user)
@@ -1432,58 +1465,63 @@ class GRNService:
             )
         except Exception:
             branding = None
-        supplier_name = grn.purchase_order.supplier.name if grn.purchase_order and grn.purchase_order.supplier else "N/A"
+        supplier_name = grn.supplier_name or (
+            grn.purchase_order.supplier.name
+            if grn.purchase_order and grn.purchase_order.supplier
+            else "N/A"
+        )
         destination = grn.warehouse.name if grn.warehouse else (grn.store.name if grn.store else "N/A")
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        if branding and getattr(branding, "business_name", None):
-            writer.writerow([f"# Business: {branding.business_name}"])
-            contact_parts = []
-            if getattr(branding, "address", None):
-                contact_parts.append(f"Address: {branding.address}")
-            if getattr(branding, "phone", None):
-                contact_parts.append(f"Phone: {branding.phone}")
-            if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
-                contact_parts.append(f"GSTIN: {branding.gstin}")
-            if contact_parts:
-                writer.writerow([f"# {' | '.join(contact_parts)}"])
-        writer.writerow(["GOODS RECEIVED NOTE (GRN)"])
-        writer.writerow(["GRN Number", sanitize_csv_cell(grn.grn_number)])
-        writer.writerow(["PO Number", sanitize_csv_cell(grn.purchase_order.order_number if grn.purchase_order else "N/A")])
-        writer.writerow(["Supplier", sanitize_csv_cell(supplier_name)])
-        writer.writerow(["Destination", sanitize_csv_cell(destination)])
-        writer.writerow(["Status", sanitize_csv_cell(grn.status.upper())])
-        writer.writerow(["Date", grn.created_at.strftime("%Y-%m-%d %H:%M:%S") if grn.created_at else ""])
-        writer.writerow(["Invoice Number", sanitize_csv_cell(grn.invoice_number or "")])
-        writer.writerow(["Vehicle Number", sanitize_csv_cell(grn.vehicle_number or "")])
-        writer.writerow([])
-        writer.writerow([
+        headers = [
             "S.No",
             "Product Name",
             "SKU",
             "Batch Number",
+            "Expiry Date",
             "Ordered Qty",
             "Received Qty",
+            "Accepted Qty",
             "Rejected Qty",
             "Unit Cost (INR)",
             "Total Cost (INR)",
-        ])
+        ]
+        rows = []
         for idx, item in enumerate(grn.items, 1):
             p_name = item.product.name if item.product else f"Product #{item.product_id}"
             sku = item.product.sku if item.product else ""
             unit_cost = float(item.unit_cost or 0)
-            total_cost = unit_cost * float(item.received_quantity or 0)
-            writer.writerow([
+            acc_qty = item.accepted_quantity if item.accepted_quantity is not None else (item.received_quantity or 0)
+            total_cost = unit_cost * float(acc_qty)
+            exp_str = item.expiry_date.strftime("%Y-%m-%d") if getattr(item, "expiry_date", None) else "-"
+            rows.append([
                 idx,
-                sanitize_csv_cell(p_name),
-                sanitize_csv_cell(sku),
-                sanitize_csv_cell(item.batch_number or "-"),
+                p_name,
+                sku,
+                item.batch_number or "-",
+                exp_str,
                 item.ordered_quantity or 0,
                 item.received_quantity or 0,
+                acc_qty,
                 item.rejected_quantity or 0,
                 f"{unit_cost:.2f}",
                 f"{total_cost:.2f}",
             ])
-        return output.getvalue().encode("utf-8-sig")
+
+        metadata = {
+            "GRN Number": grn.grn_number,
+            "PO Number": grn.purchase_order.order_number if grn.purchase_order else "N/A",
+            "Supplier": supplier_name,
+            "Destination": destination,
+            "Status": grn.status.upper(),
+            "Date": grn.created_at.strftime("%Y-%m-%d %H:%M:%S") if grn.created_at else "N/A",
+            "Invoice Number": grn.invoice_number or "N/A",
+            "Vehicle Number": grn.vehicle_number or "N/A",
+        }
+        return build_csv_bytes(
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            title=f"GOODS RECEIVED NOTE (GRN) - {grn.grn_number}",
+            metadata=metadata,
+        )
 

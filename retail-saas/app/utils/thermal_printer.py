@@ -40,6 +40,10 @@ def generate_thermal_payload(
     gstin: str | None = None,
     printer_type: PrinterType = "generic",
     is_reprint: bool = False,
+    store_address: str | None = None,
+    store_phone: str | None = None,
+    footer_text: str | None = None,
+    terms_and_conditions: str | None = None,
 ) -> dict:
     width = 42 if printer_type == "tvs" else 32
     lines: list[str] = [_esc_init(), _esc_align(1), _esc_bold(True)]
@@ -47,6 +51,10 @@ def generate_thermal_payload(
         lines.append(_line("*** DUPLICATE / REPRINT ***", width))
     lines.append(_line(store_name.upper(), width))
     lines.append(_esc_bold(False))
+    if store_address:
+        lines.append(_line(str(store_address), width))
+    if store_phone:
+        lines.append(_line(f"Tel: {store_phone}", width))
     if gstin:
         lines.append(_line(f"GSTIN: {gstin}", width))
     lines.append(_line(f"Invoice: {invoice_number}", width))
@@ -83,7 +91,12 @@ def generate_thermal_payload(
         lines.append(_line(f"Paid via: {', '.join(payment_modes)}", width))
 
     lines.append(_esc_align(1))
-    lines.append(_line("Thank you!", width))
+    lines.append(_line(footer_text or "Thank you!", width))
+    if terms_and_conditions:
+        for _tline in str(terms_and_conditions).splitlines():
+            _tline = _tline.strip()
+            if _tline:
+                lines.append(_line(_tline, width))
     lines.append(_esc_cut())
 
     payload = "".join(lines)

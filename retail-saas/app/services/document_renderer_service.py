@@ -496,13 +496,16 @@ class BrandedReportHeader(Flowable):
             canv.drawString(rx + 11.0, cy + 1.0, phone[:32])
             cy -= 12.0
 
-        contact_tail = email or website
+        contact_parts = [p for p in (email, website) if p]
+        contact_tail = "  |  ".join(contact_parts)
         if contact_tail:
             e_font = _pick_report_font(contact_tail, bold=False, unicode_font=self.unicode_font)
             _draw_contact_vector_icon(canv, "mail", rx, cy - 0.3, icon_col)
             canv.setFillColor(colors.HexColor("#334155"))
-            canv.setFont(e_font, 7.6)
-            canv.drawString(rx + 11.0, cy + 1.0, contact_tail[:38])
+            canv.setFont(e_font, 7.2)
+            tail_max_w = max(100.0, w - rx - 48.0)
+            tail_lines = simpleSplit(contact_tail, e_font, 7.2, tail_max_w) or [contact_tail]
+            canv.drawString(rx + 11.0, cy + 1.0, tail_lines[0])
 
         # Bottom dividing rule
         canv.setStrokeColor(colors.HexColor("#CBD5E1"))
@@ -2786,7 +2789,8 @@ class DocumentRenderer:
         margin = 36
 
         theme = THEMES["purchase_order"]
-        primary_color = theme.primary_color       # #6D28D9 Purple Indigo
+        custom_primary = getattr(branding, "primary_color", None) if branding else None
+        primary_color = colors.HexColor(custom_primary) if custom_primary else theme.primary_color
         box_bg = theme.bg_light_color             # #FAF5FF Soft Purple Tint
         border_color = theme.border_color         # #E9D5FF
         text_dark = colors.HexColor("#1E293B")
@@ -2798,6 +2802,15 @@ class DocumentRenderer:
         order_date_val = data.get("order_date") or data.get("created_at")
         date_str = order_date_val.strftime("%d-%m-%Y") if hasattr(order_date_val, "strftime") else (str(order_date_val)[:10] if order_date_val else "N/A")
         po_status = str(data.get("status") or "CONFIRMED").upper()
+        exp_val = data.get("expected_delivery_date")
+        exp_str = exp_val.strftime("%d-%m-%Y") if hasattr(exp_val, "strftime") else (str(exp_val)[:10] if exp_val else None)
+        po_meta_rows = [("PO Number", po_number), ("Order Date", date_str)]
+        if exp_str:
+            po_meta_rows.append(("Expected", exp_str))
+        elif data.get("destination"):
+            po_meta_rows.append(("Deliver To", str(data.get("destination"))[:22]))
+        else:
+            po_meta_rows.append(("Terms", "Net 30 Days"))
 
         y = self._draw_transactional_header_and_banner(
             c=c,
@@ -2808,7 +2821,7 @@ class DocumentRenderer:
             primary_color=primary_color,
             doc_title="PURCHASE ORDER",
             doc_subtitle="Official Supplier Procurement Order",
-            meta_rows=[("PO Number", po_number), ("Order Date", date_str), ("Terms", "Net 30 Days")],
+            meta_rows=po_meta_rows,
             status_text=po_status,
         )
 
@@ -2987,7 +3000,12 @@ class DocumentRenderer:
         y -= 16
 
         # 9. Terms and Signatory Section
-        notes_str = data.get("notes") or branding.footer_text or "Standard procurement terms apply. Please supply items in original packing."
+        notes_str = (
+            data.get("notes")
+            or getattr(branding, "terms_and_conditions", None)
+            or getattr(branding, "footer_text", None)
+            or "Standard procurement terms apply. Please supply items in original packing."
+        )
         
         # Left: Terms Box
         c.setFont(self.bold_font, 8)
@@ -3046,7 +3064,8 @@ class DocumentRenderer:
         margin = 36
 
         theme = THEMES.get("amber") or THEMES["credit_note"]
-        primary_color = theme.primary_color       # Amber #D97706
+        custom_primary = getattr(branding, "primary_color", None) if branding else None
+        primary_color = colors.HexColor(custom_primary) if custom_primary else theme.primary_color
         box_bg = theme.bg_light_color             # Soft Cream Amber #FFFBEB
         border_color = theme.border_color         # #FDE68A
         text_dark = colors.HexColor("#1E293B")
@@ -3246,7 +3265,11 @@ class DocumentRenderer:
         y -= 16
 
         # 9. Remarks & Instructions
-        remarks_str = data.get("remarks") or "Goods returned to vendor as defective/non-conforming. Please credit our ledger."
+        remarks_str = (
+            data.get("remarks")
+            or getattr(branding, "terms_and_conditions", None)
+            or "Goods returned to vendor as defective/non-conforming. Please credit our ledger."
+        )
         c.setFont(self.default_font, 8)
         c.setFillColor(text_muted)
         c.drawString(margin, y, f"Remarks: {str(remarks_str)[:90]}")
@@ -3276,7 +3299,7 @@ class DocumentRenderer:
         if branding and branding.footer_text:
             c._footer_center = str(branding.footer_text)[:75]
         else:
-            c._footer_center = "Retail-OS Inward Logistics & Inventory"
+            c._footer_center = "Retail-OS INWARD LOGISTICS & INVENTORY"
         c.printed_at = datetime.now().strftime("%d-%m-%Y %H:%M")
         self._draw_grn(c, data, branding)
         c.showPage()
@@ -3297,6 +3320,10 @@ class DocumentRenderer:
         text_dark = colors.HexColor("#1E293B")
         text_muted = colors.HexColor("#64748B")
 
+        biz_name = (
+            (getattr(branding, "business_name", None) if branding else None)
+            or str(data.get("store_name") or "Retail Store")
+        ).strip() or "Retail Store"
         grn_number = str(data.get("grn_number") or "GRN")
         status_text = str(data.get("status") or "PENDING").upper()
         created_val = data.get("created_at")
@@ -3313,10 +3340,10 @@ class DocumentRenderer:
             branding=branding,
             primary_color=primary_color,
             doc_title="GOODS RECEIVED NOTE (GRN)",
-            doc_subtitle="Warehouse Inward & Quality Verification",
+            doc_subtitle="INWARD LOGISTICS & QUALITY VERIFICATION",
             meta_rows=[("GRN Number", grn_number), ("PO / Inv", po_info[:22]), ("Date", date_str)],
             status_text=status_text,
-            fallback_biz_name=str(data.get("store_name") or "Retail Store"),
+            fallback_biz_name=biz_name,
         )
 
         # 4. Supplier & Destination Cards

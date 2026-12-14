@@ -864,8 +864,8 @@ class PurchaseOrderReturnService:
         return por
 
     def generate_csv(self, tenant_id: int, return_id: int, user=None) -> bytes:
-        """Exports a single Debit Note / Return Slip to structured CSV format."""
-        from app.core.export_utils import sanitize_csv_cell
+        """Exports a single Debit Note / Return Slip to unified CSV format."""
+        from app.core.export_utils import build_csv_bytes
         from app.services.document_settings_service import DocumentSettingsService
 
         por = self._validate_exportable_return(tenant_id, return_id, user=user)
@@ -885,31 +885,7 @@ class PurchaseOrderReturnService:
         dn_ref = por.debit_note_number or por.return_number
         po_ref = por.purchase_order_number or (po.order_number if po else f"PO #{por.purchase_order_id}")
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        if getattr(branding, "business_name", None):
-            writer.writerow([f"# Business: {branding.business_name}"])
-            contact_parts = []
-            if getattr(branding, "address", None):
-                contact_parts.append(f"Address: {branding.address}")
-            if getattr(branding, "phone", None):
-                contact_parts.append(f"Phone: {branding.phone}")
-            if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
-                contact_parts.append(f"GSTIN: {branding.gstin}")
-            if contact_parts:
-                writer.writerow([f"# {' | '.join(contact_parts)}"])
-        writer.writerow(["DEBIT NOTE / VENDOR RETURN SLIP"])
-        writer.writerow(["Return Number", sanitize_csv_cell(por.return_number)])
-        writer.writerow(["Debit Note Ref", self._sanitize_csv_cell(dn_ref)])
-        writer.writerow(["Original PO", self._sanitize_csv_cell(po_ref)])
-        writer.writerow(["Origin", self._sanitize_csv_cell(origin)])
-        writer.writerow(["Supplier", self._sanitize_csv_cell(supplier_name)])
-        writer.writerow(["Status", self._sanitize_csv_cell((por.status or "requested").upper())])
-        writer.writerow(["Date", por.created_at.strftime("%Y-%m-%d %H:%M:%S") if por.created_at else "N/A"])
-        writer.writerow(["Reason", self._sanitize_csv_cell(por.reason or "N/A")])
-        writer.writerow([])
-        writer.writerow(["LINE ITEMS"])
-        writer.writerow([
+        headers = [
             "S.No",
             "Product Name",
             "SKU",
@@ -918,8 +894,8 @@ class PurchaseOrderReturnService:
             "Quantity",
             "Unit Price (INR)",
             "Total Amount (INR)",
-        ])
-
+        ]
+        rows = []
         total_qty = 0
         for idx, item in enumerate(por.items, 1):
             p_name = item.product_name or f"Product #{item.product_id}"
@@ -930,23 +906,37 @@ class PurchaseOrderReturnService:
             total_qty += qty
             unit_price = self._to_decimal(item.unit_price)
             total = self._to_decimal(item.total)
-            writer.writerow([
+            rows.append([
                 idx,
-                self._sanitize_csv_cell(p_name),
-                self._sanitize_csv_cell(sku),
-                self._sanitize_csv_cell(batch),
-                self._sanitize_csv_cell(reason),
+                p_name,
+                sku,
+                batch,
+                reason,
                 qty,
                 f"{unit_price:.2f}",
                 f"{total:.2f}",
             ])
 
-        writer.writerow([])
-        writer.writerow(["SUMMARY"])
-        writer.writerow(["", "", "", "", "", "", "Total Return Lines", len(por.items)])
-        writer.writerow(["", "", "", "", "", "", "Total Quantity", total_qty])
-        writer.writerow(["", "", "", "", "", "", "Total Debit Amount (INR)", f"{self._to_decimal(por.total_amount):.2f}"])
-        return output.getvalue().encode("utf-8-sig")
+        metadata = {
+            "Return Number": por.return_number,
+            "Debit Note Ref": dn_ref,
+            "Original PO": po_ref,
+            "Origin": origin,
+            "Supplier": supplier_name,
+            "Status": (por.status or "requested").upper(),
+            "Date": por.created_at.strftime("%Y-%m-%d %H:%M:%S") if por.created_at else "N/A",
+            "Reason": por.reason or "N/A",
+            "Total Return Lines": len(por.items),
+            "Total Quantity": total_qty,
+            "Total Debit Amount (INR)": f"{self._to_decimal(por.total_amount):.2f}",
+        }
+        return build_csv_bytes(
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            title=f"DEBIT NOTE / VENDOR RETURN SLIP - {dn_ref}",
+            metadata=metadata,
+        )
 
     def generate_excel(self, tenant_id: int, return_id: int, user=None) -> bytes:
         """Exports a single Debit Note / Return Slip to a single-sheet styled Excel (.xlsx) workbook."""
@@ -1020,6 +1010,12 @@ class PurchaseOrderReturnService:
 
         ws.merge_cells("A2:H2")
         sub_parts = [f"Debit Note Ref: {dn_ref}", f"Return No: {por.return_number}", f"Status: {status_text}"]
+        if getattr(branding, "address", None):
+            sub_parts.append(str(branding.address))
+        if getattr(branding, "phone", None):
+            sub_parts.append(f"Tel: {branding.phone}")
+        if getattr(branding, "email", None):
+            sub_parts.append(f"Email: {branding.email}")
         if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
             sub_parts.append(f"GSTIN: {branding.gstin}")
         c_sub = ws.cell(

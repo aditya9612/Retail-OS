@@ -1467,11 +1467,13 @@ class ProductService:
             store_id=store_id,
         )
 
-    def _resolve_label_store_name(
+    def _resolve_label_branding(
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
-    ) -> Optional[str]:
+    ) -> tuple[Optional[str], str]:
+        resolved_store_id = store_id
+        store_name: Optional[str] = None
         if store_id is not None:
             store = (
                 self.db.query(Store)
@@ -1482,15 +1484,40 @@ class ProductService:
                 .first()
             )
             if store:
-                return store.name
+                store_name = store.name
+        if store_name is None:
+            main_store = (
+                self.db.query(Store)
+                .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                .order_by(Store.is_main.desc(), Store.id.asc())
+                .first()
+            )
+            if main_store:
+                store_name = main_store.name
+                if resolved_store_id is None:
+                    resolved_store_id = main_store.id
 
-        main_store = (
-            self.db.query(Store)
-            .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
-            .order_by(Store.is_main.desc(), Store.id.asc())
-            .first()
-        )
-        return main_store.name if main_store else None
+        curr_sym = "₹"
+        try:
+            from app.services.document_settings_service import DocumentSettingsService
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=resolved_store_id,
+            )
+            if branding:
+                store_name = (getattr(branding, "business_name", None) or "").strip() or store_name
+                curr_sym = (getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
+        except Exception:
+            pass
+        return store_name, curr_sym
+
+    def _resolve_label_store_name(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> Optional[str]:
+        store_name, _ = self._resolve_label_branding(tenant_id, store_id)
+        return store_name
 
     def _build_barcode_sticker_payload(
         self,
@@ -1510,13 +1537,14 @@ class ProductService:
             include_inactive=include_inactive,
         )
 
-        store_name = self._resolve_label_store_name(tenant_id, store_id)
+        store_name, curr_sym = self._resolve_label_branding(tenant_id, store_id)
         sticker_bytes = generate_thermal_sticker_image(
             barcode_value=barcode_val,
             product_name=display_name,
             selling_price=selling_price,
             mrp=product.mrp,
             store_name=store_name,
+            currency_symbol=curr_sym,
             sku=sku_val,
         )
         meta = {
@@ -1529,7 +1557,7 @@ class ProductService:
             "mrp": product.mrp,
             "selling_price": selling_price,
             "store_name": store_name,
-            "currency_symbol": "₹",
+            "currency_symbol": curr_sym,
             "label_format": "50x25mm",
         }
         return meta, sticker_bytes
@@ -1718,7 +1746,12 @@ class ProductService:
             tenant_id=tenant_id,
             store_id=store_id,
         )
+        store_label = "All Stores"
+        if store_id:
+            store_obj = self.db.query(Store).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+            store_label = store_obj.name if store_obj else f"Store #{store_id}"
         export_meta = {
+            "Store": store_label,
             "Store ID": str(store_id) if store_id else "All Stores",
             "Search": search or "None",
             "Total Products": len(rows),

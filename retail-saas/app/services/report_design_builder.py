@@ -365,7 +365,7 @@ class ReportDesignBuilder:
                 "",
                 "",
                 tot_qty,
-                "0.00",
+                "",
                 "",
                 f"{float(tot_val):,.2f}",
             ],
@@ -877,16 +877,30 @@ class ReportDesignBuilder:
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
         inv_cnt = res.get("invoice_count", 0)
-        taxable = Decimal(str(res.get("taxable_amount", res.get("total_output_tax", "0.00"))))
-        tot_tax = Decimal(str(res.get("total_tax", res.get("total_output_tax", "0.00"))))
-        tot_amt = Decimal(str(res.get("total_amount", res.get("net_tax_liability", "0.00"))))
+        if rtype == "gst_summary":
+            out_tax = Decimal(str(res.get("total_output_tax", "0.00")))
+            itc_val = Decimal(str(res.get("total_input_tax_credit", "0.00")))
+            net_tax = Decimal(str(res.get("net_tax_liability", "0.00")))
+            kpi_cards = [
+                {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
+                {"label": "OUTPUT TAX", "value": _format_currency(out_tax), "raw_value": float(out_tax), "icon": "currency", "tint": "orange"},
+                {"label": "INPUT TAX CREDIT", "value": _format_currency(itc_val), "raw_value": float(itc_val), "icon": "layers", "tint": "green"},
+                {"label": "NET TAX LIABILITY", "value": _format_currency(net_tax), "raw_value": float(net_tax), "icon": "chart", "tint": "purple"},
+            ]
+            taxable = Decimal(str(res.get("taxable_amount", "0.00")))
+            tot_tax = out_tax
+            tot_amt = net_tax
+        else:
+            taxable = Decimal(str(res.get("taxable_amount", "0.00")))
+            tot_tax = Decimal(str(res.get("total_tax", res.get("total_output_tax", "0.00"))))
+            tot_amt = Decimal(str(res.get("total_amount", res.get("net_tax_liability", "0.00"))))
 
-        kpi_cards = [
-            {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
-            {"label": "TAXABLE VALUE", "value": _format_currency(taxable), "raw_value": float(taxable), "icon": "currency", "tint": "green"},
-            {"label": "TOTAL TAX", "value": _format_currency(tot_tax), "raw_value": float(tot_tax), "icon": "layers", "tint": "orange"},
-            {"label": "TOTAL INVOICED", "value": _format_currency(tot_amt), "raw_value": float(tot_amt), "icon": "chart", "tint": "purple"},
-        ]
+            kpi_cards = [
+                {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
+                {"label": "TAXABLE VALUE", "value": _format_currency(taxable), "raw_value": float(taxable), "icon": "currency", "tint": "green"},
+                {"label": "TOTAL TAX", "value": _format_currency(tot_tax), "raw_value": float(tot_tax), "icon": "layers", "tint": "orange"},
+                {"label": "TOTAL INVOICED", "value": _format_currency(tot_amt), "raw_value": float(tot_amt), "icon": "chart", "tint": "purple"},
+            ]
 
         rb = res.get("rate_breakdown", {})
         rb_rows = []
@@ -900,12 +914,16 @@ class ReportDesignBuilder:
                 labels.append(rate_k)
                 vals.append(float(t_tax))
 
-        summary_table = {
-            "title": "GST Rate Breakdown",
-            "headers": ["#", "GST Slab", "Taxable Value (₹)", "Tax Collected (₹)"],
-            "rows": rb_rows,
-            "total_row": ["", "Total", f"{float(taxable):,.2f}", f"{float(tot_tax):,.2f}"],
-        }
+        summary_table = (
+            {
+                "title": "GST Rate Breakdown",
+                "headers": ["#", "GST Slab", "Taxable Value (₹)", "Tax Collected (₹)"],
+                "rows": rb_rows,
+                "total_row": ["", "Total", f"{float(taxable):,.2f}", f"{float(tot_tax):,.2f}"],
+            }
+            if rb_rows
+            else None
+        )
 
         chart_data = {
             "title": "Tax Collected by GST Slab",
@@ -927,16 +945,28 @@ class ReportDesignBuilder:
             {"title": "GST Register", "headers": raw_headers or ["Component", "Value"], "rows": raw_rows or [], "has_total": False},
         ]
 
-        secondary_chart_data = {
-            "title": "Taxable Value vs Tax Collected",
-            "type": "col",
-            "labels": ["Taxable Value", "Total Tax", "Total Invoiced"],
-            "values": [float(taxable), float(tot_tax), float(tot_amt)],
-        }
-        key_takeaways = [
-            f"{_format_number(inv_cnt)} tax invoices included with taxable value {_format_currency(taxable)}.",
-            f"Total GST collected/computed: {_format_currency(tot_tax)} (Gross invoiced: {_format_currency(tot_amt)}).",
-        ]
+        if rtype == "gst_summary":
+            secondary_chart_data = {
+                "title": "GST Output vs Input Credit vs Net Liability",
+                "type": "col",
+                "labels": ["Output Tax", "Input Credit", "Net Liability"],
+                "values": [float(out_tax), float(itc_val), float(net_tax)],
+            }
+            key_takeaways = [
+                f"{_format_number(inv_cnt)} tax invoices recorded with total Output GST {_format_currency(out_tax)}.",
+                f"Input Tax Credit claimed: {_format_currency(itc_val)} | Net GST Liability: {_format_currency(net_tax)}.",
+            ]
+        else:
+            secondary_chart_data = {
+                "title": "Taxable Value vs Tax Collected",
+                "type": "col",
+                "labels": ["Taxable Value", "Total Tax", "Total Invoiced"],
+                "values": [float(taxable), float(tot_tax), float(tot_amt)],
+            }
+            key_takeaways = [
+                f"{_format_number(inv_cnt)} tax invoices included with taxable value {_format_currency(taxable)}.",
+                f"Total GST collected/computed: {_format_currency(tot_tax)} (Gross invoiced: {_format_currency(tot_amt)}).",
+            ]
 
         return ReportPresentationData(
             title="GST COMPLIANCE & SALES REGISTER",
@@ -1242,16 +1272,17 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
-        tot_cust = res.get("total_customers", res.get("total_categorized", 0))
+        tot_cust = res.get("total_customers", res.get("total_categorized", res.get("total_customers_counted", 0)))
         act_cust = res.get("active_customers", 0)
         rep_cust = res.get("repeat_customers", 0)
         spend = Decimal(str(res.get("total_spend_all_customers", res.get("average_lifetime_value", "0.00"))))
+        spend_label = "AVG LIFETIME VALUE" if "average_lifetime_value" in res and "total_spend_all_customers" not in res else "CUSTOMER SPEND"
 
         kpi_cards = [
             {"label": "TOTAL CUSTOMERS", "value": _format_number(tot_cust), "raw_value": tot_cust, "icon": "box", "tint": "blue"},
             {"label": "ACTIVE CUSTOMERS", "value": _format_number(act_cust), "raw_value": act_cust, "icon": "layers", "tint": "green"},
             {"label": "REPEAT CUSTOMERS", "value": _format_number(rep_cust), "raw_value": rep_cust, "icon": "layers", "tint": "orange"},
-            {"label": "CUSTOMER SPEND", "value": _format_currency(spend), "raw_value": float(spend), "icon": "chart", "tint": "purple"},
+            {"label": spend_label, "value": _format_currency(spend), "raw_value": float(spend), "icon": "chart", "tint": "purple"},
         ]
 
         detail_table = {

@@ -169,16 +169,37 @@ def get_theme_for_report(report_type: Optional[str]) -> ExportTheme:
     if rtype == "profit_loss":
         return THEMES["green"]
 
-    # Stock & Inventory Valuation & GST & Payment
-    if rtype in ("inventory_stock", "inventory_valuation", "gst_sales", "gst_summary", "payment_summary", "multi_store_revenue", "multi_store_inventory"):
+    # Stock & Inventory Valuation & GST & Payment & Deliveries & GRN
+    if rtype in (
+        "inventory_stock",
+        "inventory_valuation",
+        "gst_sales",
+        "gst_summary",
+        "payment_summary",
+        "multi_store_revenue",
+        "multi_store_inventory",
+        "deliveries_export",
+        "deliveries",
+        "grn",
+        "grn_export",
+    ):
         return THEMES["blue"]
 
     # Low Stock & Slow Moving
     if rtype in ("inventory_low", "products_slow_moving"):
         return THEMES["amber"]
 
-    # Customers & Retention & Segments & Multi-Store Customer
-    if rtype in ("customers_overview", "customers_retention", "customers_segments", "multi_store_customer", "customer_directory"):
+    # Customers & Retention & Segments & Multi-Store Customer & Coupons
+    if rtype in (
+        "customers_overview",
+        "customers_retention",
+        "customers_segments",
+        "multi_store_customer",
+        "customer_directory",
+        "customer_ledger",
+        "coupons_export",
+        "coupons",
+    ):
         return THEMES["teal"]
 
     # Product Profitability, Customer Lifetime Value, Multi-Store Profit

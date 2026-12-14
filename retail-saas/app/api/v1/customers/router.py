@@ -494,7 +494,7 @@ def export_directory(
 ):
     service = CustomerService(db)
 
-    if mode == "preview":
+    if mode == "preview" and format.value != "pdf":
         png_bytes = service.export_directory_preview_png(
             tenant_id=user.tenant_id,
             status=status.value,
