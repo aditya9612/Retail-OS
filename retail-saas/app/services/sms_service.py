@@ -11,6 +11,7 @@ from app.core.exceptions import AppException, ConflictException, NotFoundExcepti
 from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.customer import Customer, CustomerCommunication
 from app.models.invoice import Invoice
+from app.models.order import Order
 from app.models.sms import SMSMessage, SMSSetting
 from app.models.store import Store
 from app.services.sms_provider import (
@@ -142,6 +143,8 @@ class SMSService:
                 "auto_send_order_confirm": False,
                 "auto_send_payment_confirm": False,
                 "auto_send_khata_reminder": False,
+                "auto_send_delivery": False,
+                "auto_send_return": False,
                 "sender_id": getattr(settings, "TWILIO_FROM_NUMBER", "") or getattr(settings, "SMS_SENDER_ID", "") or None,
                 "twilio_account_sid": getattr(settings, "TWILIO_ACCOUNT_SID", "") or None,
                 "twilio_messaging_service_sid": getattr(settings, "TWILIO_MESSAGING_SERVICE_SID", "") or None,
@@ -171,6 +174,8 @@ class SMSService:
             "auto_send_order_confirm": row.auto_send_order_confirm,
             "auto_send_payment_confirm": row.auto_send_payment_confirm,
             "auto_send_khata_reminder": row.auto_send_khata_reminder,
+            "auto_send_delivery": row.auto_send_delivery,
+            "auto_send_return": row.auto_send_return,
             "sender_id": row.sender_id,
             "twilio_account_sid": row.twilio_account_sid,
             "twilio_messaging_service_sid": row.twilio_messaging_service_sid,
@@ -251,7 +256,65 @@ class SMSService:
                 "Pass force=true to resend."
             )
 
+    def _recent_duplicate(
+        self,
+        tenant_id: int,
+        *,
+        message_type: str,
+        cooldown_seconds: int = 60,
+        phone: Optional[str] = None,
+        message_text: Optional[str] = None,
+        order_id: Optional[int] = None,
+        customer_id: Optional[int] = None,
+    ) -> bool:
+        if not self._is_real_session() or cooldown_seconds <= 0:
+            return False
+        cutoff = datetime.utcnow() - timedelta(seconds=cooldown_seconds)
+        query = self.db.query(SMSMessage.id).filter(
+            SMSMessage.tenant_id == tenant_id,
+            SMSMessage.message_type == message_type,
+            SMSMessage.status.in_(["PENDING", "SENT", "DELIVERED"]),
+            SMSMessage.created_at >= cutoff,
+        )
+        if phone:
+            query = query.filter(SMSMessage.recipient_phone == phone)
+        if message_text is not None:
+            query = query.filter(SMSMessage.message == message_text)
+        if order_id is not None:
+            query = query.filter(SMSMessage.order_id == order_id)
+        if customer_id is not None:
+            query = query.filter(SMSMessage.customer_id == customer_id)
+        return query.first() is not None
+
+    def get_otp_provider(self, tenant_id: Optional[int] = None):
+        """Return the OTP provider using tenant SMS settings when a tenant row exists."""
+        parsed_tenant_id: Optional[int] = None
+        if tenant_id is not None and str(tenant_id).strip().isdigit():
+            parsed_tenant_id = int(str(tenant_id).strip())
+        provider_name, overrides = self._resolve_provider_and_overrides(
+            parsed_tenant_id,
+            None,
+            for_invoice=False,
+            message_type="otp",
+        )
+        return get_sms_provider(provider_name, overrides or None)
+
+    @staticmethod
+    def _format_khata_reminder_message(customer_name: str, due: Decimal) -> str:
+        return (
+            f"Dear {customer_name.strip()}, gentle reminder of your outstanding Khata balance "
+            f"of Rs. {due:.2f}. Please settle at your convenience. Thank you!"
+        )
+
     def create_invoice_message(self, invoice: Invoice) -> SMSMessage:
+        if self._is_real_session():
+            row = self._get_setting_row(invoice.tenant_id, getattr(invoice, "store_id", None))
+            if row is not None and not row.is_enabled:
+                raise AppException(
+                    "SMS delivery is disabled for this store/organization",
+                    status_code=400,
+                )
+
         if invoice.order is None or invoice.order.customer is None:
             raise AppException(
                 "Invoice has no customer to receive an SMS",
@@ -367,9 +430,30 @@ class SMSService:
         dlt_template_id: Optional[str] = None,
         raise_on_queue_error: bool = True,
         force_sync: bool = False,
+        enforce_cooldown: bool = False,
+        force: bool = False,
+        cooldown_seconds: int = 60,
     ) -> SMSMessage:
         if not phone or not str(phone).strip():
             raise AppException("Recipient phone number is required", status_code=422)
+
+        normalized_phone = str(phone).strip()
+        normalized_text = message_text.strip()
+        if (
+            enforce_cooldown
+            and not force
+            and self._recent_duplicate(
+                tenant_id,
+                message_type=message_type,
+                phone=normalized_phone,
+                message_text=normalized_text,
+                cooldown_seconds=cooldown_seconds,
+            )
+        ):
+            raise ConflictException(
+                f"An identical {message_type.replace('_', ' ')} SMS was already sent to this number "
+                f"within the last {cooldown_seconds} seconds. Pass force=true to resend."
+            )
 
         row = self._get_setting_row(tenant_id, store_id)
         if row is not None and not row.is_enabled:
@@ -392,8 +476,8 @@ class SMSService:
             communication_id=communication_id,
             message_type=message_type,
             dlt_template_id=effective_template,
-            recipient_phone=str(phone).strip(),
-            message=message_text.strip(),
+            recipient_phone=normalized_phone,
+            message=normalized_text,
             provider=provider_name,
             status="PENDING",
         )
@@ -416,6 +500,7 @@ class SMSService:
         tenant_id: int,
         payload: Any,
         user: Optional[Any] = None,
+        force: bool = False,
     ) -> SMSMessage:
         effective_store_id = (
             resolve_effective_store_id(
@@ -455,6 +540,8 @@ class SMSService:
             customer_id=customer_id,
             message_type=getattr(payload, "message_type", "custom"),
             dlt_template_id=getattr(payload, "dlt_template_id", None),
+            enforce_cooldown=True,
+            force=force,
         )
 
     def _sync_linked_communication(
@@ -671,10 +758,7 @@ class SMSService:
         body = (
             custom_message.strip()
             if custom_message and custom_message.strip()
-            else (
-                f"Dear {customer.name.strip()}, gentle reminder of your outstanding Khata balance "
-                f"of Rs. {due:.2f}. Please settle at your convenience. Thank you!"
-            )
+            else self._format_khata_reminder_message(customer.name, due)
         )
         return self.queue_custom_sms(
             tenant_id=tenant_id,
@@ -729,10 +813,7 @@ class SMSService:
                 continue
             try:
                 due = Decimal(str(cust.outstanding_balance or 0))
-                body = (
-                    f"Dear {cust.name.strip()}, gentle reminder of your outstanding Khata balance "
-                    f"of Rs. {due:.2f}. Please settle at your convenience. Thank you!"
-                )
+                body = self._format_khata_reminder_message(cust.name, due)
                 self.queue_custom_sms(
                     tenant_id=tenant_id,
                     phone=cust.phone,
@@ -755,6 +836,124 @@ class SMSService:
             "message": f"Processed {len(customers)} Khata customers: {queued_count} queued, {skipped_count} skipped, {failed_count} failed",
         }
 
+    def run_scheduled_khata_reminders(self, cooldown_hours: int = 24) -> dict[str, Any]:
+        """Dispatch automatic Khata reminders for tenants/stores with auto_send_khata_reminder enabled."""
+        if not self._is_real_session():
+            return {
+                "processed_settings": 0,
+                "total_eligible": 0,
+                "queued_count": 0,
+                "skipped_cooldown": 0,
+                "skipped_opt_out": 0,
+                "failed_count": 0,
+            }
+
+        from app.services.customer_service import CustomerService
+
+        all_settings = self.db.query(SMSSetting).all()
+        store_overrides: dict[tuple[int, int], SMSSetting] = {
+            (row.tenant_id, row.store_id): row
+            for row in all_settings
+            if row.store_id is not None
+        }
+        active_targets = [
+            row
+            for row in all_settings
+            if row.is_enabled and row.auto_send_khata_reminder
+        ]
+
+        total_eligible = 0
+        queued_count = 0
+        skipped_cooldown = 0
+        skipped_opt_out = 0
+        failed_count = 0
+        cooldown_seconds = max(0, cooldown_hours) * 3600
+
+        for setting in active_targets:
+            threshold = Decimal(str(setting.khata_min_balance or Decimal("100.00")))
+            query = self.db.query(Customer).filter(
+                Customer.tenant_id == setting.tenant_id,
+                Customer.status == "active",
+                Customer.outstanding_balance >= threshold,
+            )
+            if setting.store_id is not None:
+                query = query.filter(
+                    Customer.id.in_(
+                        CustomerService(self.db)._store_customer_subquery(
+                            setting.tenant_id,
+                            setting.store_id,
+                        )
+                    )
+                )
+
+            customers = query.all()
+            for cust in customers:
+                cust_store_id = getattr(cust, "store_id", None)
+                if setting.store_id is None and cust_store_id is not None:
+                    override = store_overrides.get((setting.tenant_id, cust_store_id))
+                    if override is not None:
+                        # Store has an explicit override (handled by its own setting row if enabled)
+                        continue
+
+                total_eligible += 1
+                if cust.sms_opt_in is False or not cust.phone:
+                    skipped_opt_out += 1
+                    continue
+
+                if cooldown_seconds > 0 and self._recent_duplicate(
+                    setting.tenant_id,
+                    message_type="khata_reminder",
+                    customer_id=cust.id,
+                    cooldown_seconds=cooldown_seconds,
+                ):
+                    skipped_cooldown += 1
+                    continue
+
+                target_store_id = setting.store_id if setting.store_id is not None else cust_store_id
+                try:
+                    due = Decimal(str(cust.outstanding_balance or 0))
+                    self.queue_custom_sms(
+                        tenant_id=setting.tenant_id,
+                        phone=cust.phone,
+                        message_text=self._format_khata_reminder_message(cust.name, due),
+                        store_id=target_store_id,
+                        customer_id=cust.id,
+                        message_type="khata_reminder",
+                        raise_on_queue_error=False,
+                    )
+                    queued_count += 1
+                except Exception:
+                    failed_count += 1
+
+        return {
+            "processed_settings": len(active_targets),
+            "total_eligible": total_eligible,
+            "queued_count": queued_count,
+            "skipped_cooldown": skipped_cooldown,
+            "skipped_opt_out": skipped_opt_out,
+            "failed_count": failed_count,
+        }
+
+    def _get_eligible_customer_phone(
+        self,
+        tenant_id: int,
+        customer_id: Optional[int],
+        phone: Optional[str] = None,
+    ) -> Optional[str]:
+        resolved_phone = (phone or "").strip() or None
+        if customer_id is not None and self._is_real_session():
+            cust = (
+                self.db.query(Customer)
+                .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
+                .first()
+            )
+            if cust:
+                if cust.sms_opt_in is False or (cust.status or "").lower() != "active":
+                    return None
+                if not resolved_phone and cust.phone:
+                    resolved_phone = cust.phone.strip()
+        return resolved_phone
+
     def send_order_confirmation_sms(
         self,
         *,
@@ -767,16 +966,9 @@ class SMSService:
         phone: Optional[str],
         store_name: str = "Retail Store",
     ) -> Optional[SMSMessage]:
-        if not phone:
+        target_phone = self._get_eligible_customer_phone(tenant_id, customer_id, phone)
+        if not target_phone:
             return None
-        if customer_id is not None and self._is_real_session():
-            cust = (
-                self.db.query(Customer)
-                .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
-                .first()
-            )
-            if cust and (cust.sms_opt_in is False or (cust.status or "").lower() != "active"):
-                return None
 
         amt = Decimal(str(total_amount or 0))
         body = (
@@ -785,7 +977,7 @@ class SMSService:
         )
         return self.queue_custom_sms(
             tenant_id=tenant_id,
-            phone=phone,
+            phone=target_phone,
             message_text=body,
             store_id=store_id,
             customer_id=customer_id,
@@ -805,16 +997,9 @@ class SMSService:
         amount: Any,
         phone: Optional[str],
     ) -> Optional[SMSMessage]:
-        if not phone:
+        target_phone = self._get_eligible_customer_phone(tenant_id, customer_id, phone)
+        if not target_phone:
             return None
-        if customer_id is not None and self._is_real_session():
-            cust = (
-                self.db.query(Customer)
-                .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
-                .first()
-            )
-            if cust and (cust.sms_opt_in is False or (cust.status or "").lower() != "active"):
-                return None
 
         amt = Decimal(str(amount or 0))
         body = (
@@ -823,12 +1008,110 @@ class SMSService:
         )
         return self.queue_custom_sms(
             tenant_id=tenant_id,
-            phone=phone,
+            phone=target_phone,
             message_text=body,
             store_id=store_id,
             customer_id=customer_id,
             order_id=order_id,
             message_type="payment_confirmation",
+            raise_on_queue_error=False,
+        )
+
+    def send_delivery_status_sms(
+        self,
+        *,
+        tenant_id: int,
+        store_id: Optional[int],
+        customer_id: Optional[int],
+        order_id: int,
+        order_number: str,
+        delivery_status: str,
+        phone: Optional[str] = None,
+        failure_reason: Optional[str] = None,
+        tracking_number: Optional[str] = None,
+    ) -> Optional[SMSMessage]:
+        if not self.is_automation_enabled(tenant_id, "auto_send_delivery", store_id=store_id):
+            return None
+        target_phone = self._get_eligible_customer_phone(tenant_id, customer_id, phone)
+        if not target_phone:
+            return None
+
+        normalized = (delivery_status or "").strip().lower()
+        tracking_suffix = f" Tracking ID: {tracking_number}." if tracking_number else ""
+        if normalized == "out_for_delivery":
+            body = f"Order #{order_number} is out for delivery today.{tracking_suffix}"
+        elif normalized == "shipped":
+            body = f"Order #{order_number} has been shipped.{tracking_suffix}"
+        elif normalized == "delivered":
+            body = f"Order #{order_number} has been delivered. Thank you for shopping with us!"
+        elif normalized == "failed":
+            reason_suffix = f" Reason: {failure_reason}." if failure_reason else ""
+            body = f"Delivery attempt for order #{order_number} could not be completed.{reason_suffix}"
+        elif normalized == "cancelled":
+            body = f"Delivery for order #{order_number} has been cancelled."
+        else:
+            readable = normalized.replace("_", " ")
+            body = f"Delivery update for order #{order_number}: status is now {readable}.{tracking_suffix}"
+
+        return self.queue_custom_sms(
+            tenant_id=tenant_id,
+            phone=target_phone,
+            message_text=body,
+            store_id=store_id,
+            customer_id=customer_id,
+            order_id=order_id,
+            message_type="delivery_update",
+            raise_on_queue_error=False,
+        )
+
+    def send_return_status_sms(
+        self,
+        *,
+        tenant_id: int,
+        store_id: Optional[int],
+        customer_id: Optional[int],
+        order_id: Optional[int],
+        order_number: str,
+        return_number: Optional[str],
+        status_label: str,
+        refund_amount: Any = None,
+        phone: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> Optional[SMSMessage]:
+        if not self.is_automation_enabled(tenant_id, "auto_send_return", store_id=store_id):
+            return None
+        target_phone = self._get_eligible_customer_phone(tenant_id, customer_id, phone)
+        if not target_phone:
+            return None
+
+        normalized = (status_label or "").strip().lower()
+        ref_label = return_number or f"order #{order_number}"
+        amount_suffix = ""
+        if refund_amount is not None:
+            amt = Decimal(str(refund_amount or 0))
+            if amt > Decimal("0.00"):
+                amount_suffix = f" Refund amount: Rs. {amt:.2f}."
+
+        if normalized == "approved":
+            body = f"Your return request {ref_label} (Order #{order_number}) has been approved.{amount_suffix}"
+        elif normalized == "rejected":
+            reason_suffix = f" Reason: {reason}." if reason else ""
+            body = f"Your return request {ref_label} (Order #{order_number}) was declined.{reason_suffix}"
+        elif normalized in ("completed", "return_processed"):
+            body = f"Your return {ref_label} (Order #{order_number}) is completed.{amount_suffix}"
+        elif normalized == "refunded":
+            body = f"Your refund for Order #{order_number} has been processed.{amount_suffix}"
+        else:
+            body = f"Return update for {ref_label} (Order #{order_number}): {normalized}.{amount_suffix}"
+
+        return self.queue_custom_sms(
+            tenant_id=tenant_id,
+            phone=target_phone,
+            message_text=body,
+            store_id=store_id,
+            customer_id=customer_id,
+            order_id=order_id,
+            message_type="return_update",
             raise_on_queue_error=False,
         )
 

@@ -37,6 +37,34 @@ class OrderReturnService:
     }
 
     @staticmethod
+    def _notify_return_sms(
+        db: Session,
+        tenant_id: int,
+        order_return: OrderReturn,
+        status_label: str,
+        reason: Optional[str] = None,
+    ) -> None:
+        order = getattr(order_return, "order", None)
+        if not order:
+            return
+        try:
+            from app.services.sms_service import SMSService
+
+            SMSService(db).send_return_status_sms(
+                tenant_id=tenant_id,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                order_id=order.id,
+                order_number=order.order_number,
+                return_number=getattr(order_return, "return_number", None),
+                status_label=status_label,
+                refund_amount=getattr(order_return, "refund_amount", None),
+                reason=reason,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
     def _build_validated_return_items(
         db: Session,
         tenant_id: int,
@@ -600,10 +628,12 @@ class OrderReturnService:
         order_return.approved_by_id = user_id
         order_return.approved_at = datetime.utcnow()
 
-        return OrderReturnRepository.update(
+        updated = OrderReturnRepository.update(
             db,
             order_return,
         )
+        OrderReturnService._notify_return_sms(db, tenant_id, updated, "approved")
+        return updated
 
     @staticmethod
     def reject_return(
@@ -640,10 +670,12 @@ class OrderReturnService:
         order_return.rejected_by_id = user_id
         order_return.rejected_at = datetime.utcnow()
 
-        return OrderReturnRepository.update(
+        updated = OrderReturnRepository.update(
             db,
             order_return,
         )
+        OrderReturnService._notify_return_sms(db, tenant_id, updated, "rejected", reason=remarks)
+        return updated
 
     @staticmethod
     def complete_return(
@@ -759,10 +791,12 @@ class OrderReturnService:
         order_return.completed_by_id = user_id
         order_return.completed_at = datetime.utcnow()
 
-        return OrderReturnRepository.update(
+        updated = OrderReturnRepository.update(
             db,
             order_return,
         )
+        OrderReturnService._notify_return_sms(db, tenant_id, updated, "completed")
+        return updated
 
     @staticmethod
     def process_exchange(

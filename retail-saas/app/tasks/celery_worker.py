@@ -46,5 +46,9 @@ celery_app.conf.update(
             "task": "process_expired_store_targets",
             "schedule": crontab(minute=15, hour="*"),
         },
+        "sms-auto-khata-reminders-daily": {
+            "task": "process_auto_khata_sms_reminders",
+            "schedule": crontab(minute=0, hour=10),
+        },
     },
 )

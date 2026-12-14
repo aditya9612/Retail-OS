@@ -141,7 +141,7 @@ For a no-cost local test, leave `INVOICE_SMS_PROVIDER=mock` and `SMS_PROVIDER=mo
 - **Exotel (India DLT)**: Set `INVOICE_SMS_PROVIDER=exotel` with `SMS_API_KEY`, `SMS_API_SECRET`, `SMS_ACCOUNT_SID`, `SMS_SENDER_ID`, `SMS_DLT_ENTITY_ID`, and `SMS_DLT_TEMPLATE_ID` / `SMS_OTP_DLT_TEMPLATE_ID` / `SMS_GENERAL_DLT_TEMPLATE_ID`. Delivery callbacks arrive at `POST /api/v1/sms/exotel/status`.
 
 Available SMS endpoints under `/api/v1/sms`:
-- `GET /api/v1/sms/settings` and `PUT /api/v1/sms/settings` — Manage provider credentials, DLT IDs, and automatic send toggles (`auto_send_invoice`, `auto_send_order_confirm`, `auto_send_payment_confirm`, `auto_send_khata_reminder`).
+- `GET /api/v1/sms/settings` and `PUT /api/v1/sms/settings` — Manage provider credentials, DLT IDs, and automatic send toggles (`auto_send_invoice`, `auto_send_order_confirm`, `auto_send_payment_confirm`, `auto_send_khata_reminder`, `auto_send_delivery`, `auto_send_return`).
 - `POST /api/v1/sms/test-connection` — Send a test SMS using active provider configuration.
 - `POST /api/v1/sms/invoices/{invoice_id}` — Queue/send invoice SMS (with 60s duplicate cooldown unless `force=true`).
 - `POST /api/v1/sms/send` — Send custom or promotional SMS to a customer or phone number.

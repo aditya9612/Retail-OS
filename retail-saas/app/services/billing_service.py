@@ -3072,6 +3072,27 @@ class BillingService:
 
             self.db.commit()
 
+            try:
+                from app.services.sms_service import SMSService
+
+                order = getattr(invoice, "order", None)
+                order_id = order.id if order else getattr(invoice, "order_id", None)
+                order_number = order.order_number if order else invoice.invoice_number
+                customer_id = order.customer_id if order else getattr(invoice, "customer_id", None)
+                SMSService(self.db).send_return_status_sms(
+                    tenant_id=tenant_id,
+                    store_id=store_id,
+                    customer_id=customer_id,
+                    order_id=order_id,
+                    order_number=order_number,
+                    return_number=f"RET-{canonical_return.id}",
+                    status_label="return_processed",
+                    refund_amount=line_total,
+                    reason=reason,
+                )
+            except Exception as sms_exc:
+                logger.warning("Could not queue return SMS for return %s: %s", canonical_return.id, sms_exc)
+
             return {
                 "return_id": canonical_return.id,
                 "store_id": store_id,
@@ -3413,6 +3434,24 @@ class BillingService:
 
         if commit:
             self.db.commit()
+            try:
+                from app.services.sms_service import SMSService
+
+                order = self.db.query(Order).filter(Order.id == invoice.order_id).first() if invoice.order_id else None
+                customer_id = order.customer_id if order else getattr(invoice, "customer_id", None)
+                order_number = order.order_number if order else invoice.invoice_number
+                SMSService(self.db).send_return_status_sms(
+                    tenant_id=tenant_id,
+                    store_id=invoice.store_id,
+                    customer_id=customer_id,
+                    order_id=order.id if order else None,
+                    order_number=order_number,
+                    return_number=credit_note.credit_note_no,
+                    status_label="refunded",
+                    refund_amount=refund.refund_amount,
+                )
+            except Exception as sms_exc:
+                logger.warning("Could not queue refund SMS for credit note %s: %s", credit_note.credit_note_no, sms_exc)
         else:
             self.db.flush()
 

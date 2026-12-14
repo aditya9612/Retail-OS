@@ -1197,6 +1197,29 @@ class OrderService:
             if commit:
                 self.db.commit()
                 self.db.refresh(order)
+                if order.customer_id is not None:
+                    try:
+                        from app.services.sms_service import SMSService
+
+                        sms_svc = SMSService(self.db)
+                        if sms_svc.is_automation_enabled(
+                            tenant_id,
+                            "auto_send_order_confirm",
+                            store_id=order.store_id,
+                        ):
+                            store_name = order.store.name if getattr(order, "store", None) else "Retail Store"
+                            sms_svc.send_order_confirmation_sms(
+                                tenant_id=tenant_id,
+                                store_id=order.store_id,
+                                customer_id=order.customer_id,
+                                order_id=order.id,
+                                order_number=order.order_number,
+                                total_amount=order.total_amount,
+                                phone=None,
+                                store_name=store_name,
+                            )
+                    except Exception:
+                        pass
             else:
                 self.db.flush()
             return order
@@ -1401,7 +1424,22 @@ class OrderService:
 
         self.db.add(tracking)
 
-        return self.repo.update(order)
+        updated = self.repo.update(order)
+        if status in {OrderStatus.SHIPPED.value, OrderStatus.DELIVERED.value}:
+            try:
+                from app.services.sms_service import SMSService
+
+                SMSService(self.db).send_delivery_status_sms(
+                    tenant_id=tenant_id,
+                    store_id=updated.store_id,
+                    customer_id=updated.customer_id,
+                    order_id=updated.id,
+                    order_number=updated.order_number,
+                    delivery_status=status,
+                )
+            except Exception:
+                pass
+        return updated
 
     def get_order_tracking(
         self,

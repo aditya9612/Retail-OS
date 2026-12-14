@@ -51,6 +51,8 @@ class SMSSettingResponse(BaseModel):
     auto_send_order_confirm: bool = False
     auto_send_payment_confirm: bool = False
     auto_send_khata_reminder: bool = False
+    auto_send_delivery: bool = False
+    auto_send_return: bool = False
     sender_id: Optional[str] = None
     twilio_account_sid: Optional[str] = None
     twilio_messaging_service_sid: Optional[str] = None
@@ -77,6 +79,8 @@ class SMSSettingUpdate(BaseModel):
     auto_send_order_confirm: Optional[bool] = None
     auto_send_payment_confirm: Optional[bool] = None
     auto_send_khata_reminder: Optional[bool] = None
+    auto_send_delivery: Optional[bool] = None
+    auto_send_return: Optional[bool] = None
     sender_id: Optional[str] = Field(default=None, max_length=50)
     twilio_account_sid: Optional[str] = Field(default=None, max_length=100)
     twilio_auth_token: Optional[str] = Field(default=None, max_length=500)
@@ -106,7 +110,14 @@ class SMSSendCustomRequest(BaseModel):
     phone: Optional[str] = Field(default=None, min_length=8, max_length=30)
     store_id: Optional[int] = Field(default=None, gt=0)
     message: str = Field(..., min_length=2, max_length=1600)
-    message_type: Literal["custom", "khata_reminder", "order_confirmation", "payment_confirmation"] = "custom"
+    message_type: Literal[
+        "custom",
+        "khata_reminder",
+        "order_confirmation",
+        "payment_confirmation",
+        "delivery_update",
+        "return_update",
+    ] = "custom"
     dlt_template_id: Optional[str] = Field(default=None, max_length=100)
 
     @field_validator("message")

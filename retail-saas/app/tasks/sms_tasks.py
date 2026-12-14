@@ -65,3 +65,12 @@ def send_order_confirmation_sms_task(
         return {"status": msg.status.lower(), "message_id": msg.id} if msg else {"status": "skipped"}
     finally:
         db.close()
+
+
+@celery_app.task(name="process_auto_khata_sms_reminders")
+def process_auto_khata_sms_reminders_task(cooldown_hours: int = 24) -> dict:
+    db = SessionLocal()
+    try:
+        return SMSService(db).run_scheduled_khata_reminders(cooldown_hours=cooldown_hours)
+    finally:
+        db.close()

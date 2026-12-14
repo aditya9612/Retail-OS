@@ -1,5 +1,6 @@
 from typing import Any, Optional
 import csv
+import logging
 from datetime import datetime
 from decimal import Decimal
 from io import BytesIO, StringIO
@@ -35,6 +36,8 @@ from app.schemas.delivery import (
 from app.utils.barcode_generator import generate_barcode
 from app.utils.constants import OrderStatus
 
+logger = logging.getLogger(__name__)
+
 
 DELIVERY_STATUS_TRANSITIONS: dict[str, set[str]] = {
     "pending": {"assigned", "out_for_delivery", "delivered", "cancelled"},
@@ -50,6 +53,32 @@ class DeliveryService:
     def __init__(self, db):
         self.db = db
         self.repo = DeliveryRepository(db)
+
+    def _notify_delivery_sms(
+        self,
+        tenant_id: int,
+        delivery: Delivery,
+        status_label: str,
+        failure_reason: Optional[str] = None,
+    ) -> None:
+        order = getattr(delivery, "order", None)
+        if not order:
+            return
+        try:
+            from app.services.sms_service import SMSService
+
+            SMSService(self.db).send_delivery_status_sms(
+                tenant_id=tenant_id,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                order_id=order.id,
+                order_number=order.order_number,
+                delivery_status=status_label,
+                failure_reason=failure_reason,
+                tracking_number=delivery.tracking_number,
+            )
+        except Exception as exc:
+            logger.warning("Could not queue delivery SMS for order %s: %s", order.id, exc)
 
     def list_deliveries(
         self,
@@ -186,7 +215,10 @@ class DeliveryService:
         )
         self.db.add(tracking)
 
-        return self.repo.update(delivery)
+        updated = self.repo.update(delivery)
+        if target_status in {"assigned", "out_for_delivery", "delivered", "cancelled"}:
+            self._notify_delivery_sms(tenant_id, updated, target_status)
+        return updated
 
     def create_delivery(
         self,
@@ -340,7 +372,9 @@ class DeliveryService:
         )
         self.db.add(tracking)
 
-        return self.repo.update(delivery)
+        updated = self.repo.update(delivery)
+        self._notify_delivery_sms(tenant_id, updated, "cancelled", failure_reason=reason)
+        return updated
 
     def assign_partner(
         self,
@@ -438,7 +472,9 @@ class DeliveryService:
         )
         self.db.add(tracking)
 
-        return self.repo.update(delivery)
+        updated = self.repo.update(delivery)
+        self._notify_delivery_sms(tenant_id, updated, "failed", failure_reason=reason)
+        return updated
 
     def get_thermal_label_html(
         self,

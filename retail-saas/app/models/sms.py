@@ -34,6 +34,8 @@ class SMSSetting(Base, TimestampMixin):
     auto_send_order_confirm: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     auto_send_payment_confirm: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     auto_send_khata_reminder: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    auto_send_delivery: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    auto_send_return: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     sender_id: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     twilio_account_sid: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
