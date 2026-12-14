@@ -1,7 +1,10 @@
+import re
 from decimal import Decimal
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+CART_BARCODE_PATTERN = re.compile(r"^[0-9]{8,50}$")
 
 
 VALID_DISCOUNT_TYPES = {
@@ -54,7 +57,8 @@ class CartItemCreate(BaseModel):
 
 
 class CartScanRequest(BaseModel):
-    barcode: str = Field(min_length=1, max_length=100, description="Barcode or SKU of the product")
+    barcode: Optional[str] = Field(default=None, max_length=100, description="Numeric barcode of the product or variant")
+    sku: Optional[str] = Field(default=None, max_length=100, description="SKU code of the product or variant")
     quantity: Decimal = Field(default=Decimal("1.000"), gt=0, max_digits=12, decimal_places=3)
     unit_price: Optional[Decimal] = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     discount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2)
@@ -63,11 +67,33 @@ class CartScanRequest(BaseModel):
 
     @field_validator("barcode")
     @classmethod
-    def validate_barcode(cls, value: str) -> str:
+    def validate_barcode(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
         value = value.strip()
         if not value:
-            raise ValueError("Barcode cannot be empty")
+            return None
+        if not CART_BARCODE_PATTERN.fullmatch(value):
+            raise ValueError("Barcode must contain 8 to 50 digits only; use the 'sku' field for SKU codes")
         return value
+
+    @field_validator("sku")
+    @classmethod
+    def validate_sku(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = value.strip().upper()
+        if not value:
+            return None
+        if len(value) < 2:
+            raise ValueError("SKU must be at least 2 characters")
+        return value
+
+    @model_validator(mode="after")
+    def validate_scan_identifier(self) -> "CartScanRequest":
+        if not self.barcode and not self.sku:
+            raise ValueError("Either barcode or sku must be provided")
+        return self
 
 
 class CartItemUpdate(BaseModel):
@@ -91,6 +117,8 @@ class CartItemUpdate(BaseModel):
         max_digits=12,
         decimal_places=2,
     )
+    store_id: Optional[int] = Field(default=None, gt=0)
+    same_state: Optional[bool] = Field(default=None, description="Whether transaction is within the same state")
 
     @field_validator("quantity")
     @classmethod
@@ -124,6 +152,7 @@ class CartItemResponse(BaseModel):
     variant_name: Optional[str] = None
     product_name: str
     sku: str = ""
+    barcode: Optional[str] = None
     hsn_code: Optional[str] = None
     unit: str = "pcs"
     quantity: Decimal
@@ -162,6 +191,14 @@ class CartDiscountApply(BaseModel):
         if value < 0:
             raise ValueError("Discount value cannot be negative")
         return value
+
+    @field_validator("coupon_code", mode="before")
+    @classmethod
+    def normalize_coupon_code(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
 
 class CartSummaryResponse(BaseModel):

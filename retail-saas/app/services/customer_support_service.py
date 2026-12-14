@@ -257,6 +257,7 @@ class CustomerSupportService:
         *,
         customer_phone: Optional[str] = None,
         order_number: Optional[str] = None,
+        order_id: Optional[int] = None,
         strict_explicit_store: bool = False,
     ) -> Tuple[Optional[Tenant], Optional[Store], Optional[str]]:
         """
@@ -272,20 +273,32 @@ class CustomerSupportService:
         phone_10 = self._clean_10_digit_phone(customer_phone)
         resolved_source = "tenant_default"
 
-        # 1. Explicit order or invoice number lookup (when supplied with verified phone)
-        if order_number and order_number.strip() and phone_10:
-            clean_ref = order_number.strip().upper()
-            q = self.db.query(Order).filter(func.upper(Order.order_number) == clean_ref)
-            if self._tenant_explicit:
-                q = q.filter(Order.tenant_id == self.tenant_id)
-            ord_obj = q.first()
-            if not ord_obj:
-                inv_q = self.db.query(Invoice).filter(func.upper(Invoice.invoice_number) == clean_ref)
+        # 1. Explicit order ID, order number, or invoice number lookup (when supplied with verified phone)
+        if phone_10 and (order_id is not None or (order_number and order_number.strip())):
+            ord_obj = None
+            if order_id is not None:
+                q = self.db.query(Order).filter(Order.id == order_id)
                 if self._tenant_explicit:
-                    inv_q = inv_q.filter(Invoice.tenant_id == self.tenant_id)
-                inv_obj = inv_q.first()
-                if inv_obj and inv_obj.order:
-                    ord_obj = inv_obj.order
+                    q = q.filter(Order.tenant_id == self.tenant_id)
+                ord_obj = q.first()
+            if not ord_obj and order_number and order_number.strip():
+                clean_ref = order_number.strip().upper()
+                q = self.db.query(Order).filter(func.upper(Order.order_number) == clean_ref)
+                if self._tenant_explicit:
+                    q = q.filter(Order.tenant_id == self.tenant_id)
+                ord_obj = q.first()
+                if not ord_obj and clean_ref.isdigit():
+                    q_id = self.db.query(Order).filter(Order.id == int(clean_ref))
+                    if self._tenant_explicit:
+                        q_id = q_id.filter(Order.tenant_id == self.tenant_id)
+                    ord_obj = q_id.first()
+                if not ord_obj:
+                    inv_q = self.db.query(Invoice).filter(func.upper(Invoice.invoice_number) == clean_ref)
+                    if self._tenant_explicit:
+                        inv_q = inv_q.filter(Invoice.tenant_id == self.tenant_id)
+                    inv_obj = inv_q.first()
+                    if inv_obj and inv_obj.order:
+                        ord_obj = inv_obj.order
             if ord_obj and ord_obj.customer and self._clean_10_digit_phone(ord_obj.customer.phone) == phone_10:
                 if ord_obj.store_id:
                     ord_store = (
@@ -859,6 +872,7 @@ class CustomerSupportService:
         customer_phone: Optional[str] = None,
         base_url: Optional[str] = None,
         lang: str = "mr",
+        order_id: Optional[int] = None,
     ) -> CustomerOrderTrackResponse:
         supplied_10 = self._clean_10_digit_phone(customer_phone)
         if not supplied_10:
@@ -870,14 +884,22 @@ class CustomerSupportService:
             self._resolve_customer_store_context(
                 customer_phone=supplied_10,
                 order_number=order_number,
+                order_id=order_id,
             )
 
         query = self.db.query(Order).filter(Order.tenant_id == self.tenant_id)
         target_order: Optional[Order] = None
 
-        if order_number and order_number.strip():
+        if order_id is not None:
+            target_order = query.filter(Order.id == order_id).first()
+            if not target_order:
+                raise NotFoundException(f"Order ID '{order_id}' not found in our records.")
+            self._verify_customer_phone(target_order, supplied_10)
+        elif order_number and order_number.strip():
             clean_ord = order_number.strip().upper()
             target_order = query.filter(func.upper(Order.order_number) == clean_ord).first()
+            if not target_order and clean_ord.isdigit():
+                target_order = query.filter(Order.id == int(clean_ord)).first()
             if not target_order:
                 raise NotFoundException(f"Order '{order_number}' not found in our records.")
             self._verify_customer_phone(target_order, supplied_10)
@@ -1016,6 +1038,7 @@ class CustomerSupportService:
         order_or_invoice: str,
         customer_phone: Optional[str] = None,
         base_url: Optional[str] = None,
+        order_id: Optional[int] = None,
     ) -> CustomerInvoiceDownloadResponse:
         supplied_10 = self._clean_10_digit_phone(customer_phone)
         if not supplied_10:
@@ -1027,17 +1050,26 @@ class CustomerSupportService:
             self._resolve_customer_store_context(
                 customer_phone=supplied_10,
                 order_number=order_or_invoice,
+                order_id=order_id,
             )
 
         clean_input = order_or_invoice.strip().upper()
-        invoice = (
-            self.db.query(Invoice)
-            .filter(
-                Invoice.tenant_id == self.tenant_id,
-                func.upper(Invoice.invoice_number) == clean_input,
+        invoice = None
+        if order_id is not None:
+            invoice = (
+                self.db.query(Invoice)
+                .filter(Invoice.order_id == order_id, Invoice.tenant_id == self.tenant_id)
+                .first()
             )
-            .first()
-        )
+        if not invoice:
+            invoice = (
+                self.db.query(Invoice)
+                .filter(
+                    Invoice.tenant_id == self.tenant_id,
+                    func.upper(Invoice.invoice_number) == clean_input,
+                )
+                .first()
+            )
 
         if not invoice:
             order = (
@@ -1048,6 +1080,15 @@ class CustomerSupportService:
                 )
                 .first()
             )
+            if not order and clean_input.isdigit():
+                order = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.tenant_id == self.tenant_id,
+                        Order.id == int(clean_input),
+                    )
+                    .first()
+                )
             if order:
                 invoice = (
                     self.db.query(Invoice)

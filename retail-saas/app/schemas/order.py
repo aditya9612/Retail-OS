@@ -14,6 +14,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from app.schemas.payment import validate_transaction_id
 from app.utils.validators import validate_single_pincode
 
 
@@ -1120,6 +1121,18 @@ class POSPaymentData(BaseModel):
         default=None,
         max_length=255,
     )
+
+    @field_validator("transaction_id", mode="before")
+    @classmethod
+    def validate_pos_transaction_id(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Transaction ID must be a string")
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        return validate_transaction_id(cleaned)
 
     @field_validator("payment_method")
     @classmethod

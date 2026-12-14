@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 import json
 import pathlib
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 import uuid
 
 from fastapi import (
@@ -36,6 +36,7 @@ from app.models.product import ProductImage
 from app.models.user import User
 from app.schemas.common import ActiveStatusUpdate, ListWithCountsResponse, TotalCountOnly
 from app.schemas.product import (
+    BarcodeBatchPrintRequest,
     BarcodeLabelMode,
     GenerateMissingBarcodesResponse,
     ProductBarcodeLabelResponse,
@@ -1042,6 +1043,100 @@ def generate_missing_barcodes(
         store_id=effective_store_id,
         in_store_only=in_store_only,
     )
+
+
+@router.post(
+    "/barcode-batch",
+    summary="Print Barcode Label Batch",
+    description="Generates a printable batch of 50x25mm thermal barcode stickers (HTML print view or JSON payload) for multiple products and quantities.",
+)
+def print_barcode_batch(
+    payload: BarcodeBatchPrintRequest,
+    mode: Literal["html", "json"] = Query(
+        default="html",
+        description="Output format: 'html' (printable sticker sheet) or 'json' (raw sticker data)",
+    ),
+    user: User = Depends(require_permission("products:read")),
+    db: Session = Depends(get_db),
+):
+    import html as html_lib
+
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        payload.store_id,
+        cross_store_msg="Access denied: cannot print barcode labels for another store",
+    )
+    batch_result = ProductService(db).get_barcode_batch_labels(
+        tenant_id=user.tenant_id,
+        items=payload.items,
+        store_id=effective_store_id,
+        user=user,
+    )
+    if mode == "json":
+        return batch_result
+
+    sticker_blocks: list[str] = []
+    for entry in batch_result["items"]:
+        lbl = entry["label"]
+        store_title = html_lib.escape(str(lbl.get("store_name") or "RETAIL STORE"))
+        prod_name = html_lib.escape(str(lbl.get("product_name") or "Product"))
+        barcode_val = html_lib.escape(str(lbl.get("barcode") or ""))
+        curr = html_lib.escape(str(lbl.get("currency_symbol") or "₹"))
+        mrp_val = float(lbl["mrp"]) if lbl.get("mrp") is not None else 0.0
+        price_val = float(lbl["selling_price"]) if lbl.get("selling_price") is not None else 0.0
+        mrp_line = f'<span class="mrp">MRP: {curr}{mrp_val:.2f}</span>' if mrp_val > 0 else "<span></span>"
+        price_line = f'<span class="price">OUR PRICE: {curr}{price_val:.2f}</span>'
+        img_src = lbl.get("barcode_image_base64") or ""
+
+        sticker_html = (
+            '<div class="sticker">'
+            f'<div class="store-name">{store_title}</div>'
+            f'<div class="prod-name">{prod_name}</div>'
+            f'<img class="barcode-img" src="{img_src}" alt="Barcode {barcode_val}" />'
+            f'<div class="pricing">{mrp_line}{price_line}</div>'
+            "</div>"
+        )
+        sticker_blocks.extend([sticker_html] * int(entry["quantity"]))
+
+    html_doc = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Batch Barcode Stickers ({batch_result["total_labels"]})</title>
+    <style>
+        @page {{ size: 50mm 25mm; margin: 0; }}
+        body {{ margin: 0; padding: 20px; font-family: Arial, sans-serif; background: #f8fafc; }}
+        .controls {{ margin-bottom: 16px; display: flex; gap: 12px; align-items: center; }}
+        .btn {{ background: #2563eb; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; cursor: pointer; font-weight: 600; }}
+        .grid {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+        .sticker {{
+            width: 50mm; height: 25mm; box-sizing: border-box; background: #fff;
+            border: 1px dashed #94a3b8; padding: 1.5mm 2mm; display: flex;
+            flex-direction: column; justify-content: space-between; align-items: center; text-align: center;
+        }}
+        .store-name {{ font-size: 7.5pt; font-weight: 800; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46mm; }}
+        .prod-name {{ font-size: 7pt; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46mm; }}
+        .barcode-img {{ height: 11mm; max-width: 46mm; object-fit: contain; }}
+        .pricing {{ width: 100%; display: flex; justify-content: space-between; font-size: 6.5pt; }}
+        .mrp {{ color: #64748b; text-decoration: line-through; }}
+        .price {{ font-weight: 800; font-size: 7.5pt; }}
+        @media print {{
+            body {{ background: none; padding: 0; }}
+            .controls {{ display: none !important; }}
+            .grid {{ display: block; }}
+            .sticker {{ border: none; margin: 0; page-break-after: always; }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="controls">
+        <button class="btn" onclick="window.print()">Print {batch_result["total_labels"]} Barcode Stickers</button>
+    </div>
+    <div class="grid">{"".join(sticker_blocks)}</div>
+</body>
+</html>"""
+    return HTMLResponse(content=html_doc)
 
 
 @router.get(

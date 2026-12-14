@@ -1578,6 +1578,43 @@ class ProductService:
         )
         return meta["barcode"], sticker_bytes
 
+    def get_barcode_batch_labels(
+        self,
+        tenant_id: int,
+        items: list[Any],
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+    ) -> dict:
+        """Generate print-ready thermal barcode label payloads for a batch of products."""
+        total_copies = sum(int(item.quantity) for item in items)
+        if total_copies > 500:
+            raise ConflictException("Total batch label copies cannot exceed 500 per request")
+
+        labels: list[dict] = []
+        cached_by_product: dict[int, dict] = {}
+        for item in items:
+            pid = int(item.product_id)
+            if pid not in cached_by_product:
+                cached_by_product[pid] = self.get_barcode_label(
+                    tenant_id=tenant_id,
+                    product_id=pid,
+                    store_id=store_id,
+                    user=user,
+                )
+            label_payload = cached_by_product[pid]
+            labels.append({
+                "product_id": pid,
+                "quantity": int(item.quantity),
+                "label": label_payload,
+            })
+
+        return {
+            "success": True,
+            "total_products": len(items),
+            "total_labels": total_copies,
+            "items": labels,
+        }
+
     def export_products(
         self,
         tenant_id: int,

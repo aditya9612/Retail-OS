@@ -343,6 +343,7 @@ class CartService:
             "variant_name": variant.variant_name if variant else None,
             "product_name": product.name,
             "sku": (variant.sku if variant else product.sku) or "",
+            "barcode": (variant.barcode if variant else product.barcode) or None,
             "hsn_code": product.hsn_code,
             "unit": getattr(product, "unit", None) or "pcs",
             "quantity": str(quantity),
@@ -784,6 +785,9 @@ class CartService:
             discount,
         )
 
+        if same_state is not None:
+            cart["same_state"] = bool(same_state)
+
         self._build_summary(cart)
         self._save_cart(
             tenant_id,
@@ -805,6 +809,7 @@ class CartService:
         unit_price: Decimal | None = None,
         discount: Decimal | None = None,
         variant_id: int | None = None,
+        same_state: bool | None = None,
     ) -> dict:
         if product_id <= 0:
             raise AppException(
@@ -904,6 +909,9 @@ class CartService:
             new_discount,
         )
 
+        if same_state is not None:
+            cart["same_state"] = bool(same_state)
+
         self._build_summary(cart)
 
         self._save_cart(
@@ -957,6 +965,9 @@ class CartService:
             cart["coupon_code"] = None
             if not cart.get("customer_id"):
                 cart["store_id"] = None
+
+        if same_state is not None:
+            cart["same_state"] = bool(same_state)
 
         self._build_summary(cart)
 
@@ -1083,6 +1094,9 @@ class CartService:
         )
 
         cart["coupon_code"] = normalized_coupon_code
+
+        if same_state is not None:
+            cart["same_state"] = bool(same_state)
 
         self._build_summary(cart)
 
@@ -1393,7 +1407,8 @@ class CartService:
         tenant_id: int,
         user_id: int,
         store_id: int,
-        barcode: str,
+        barcode: str | None = None,
+        sku: str | None = None,
         quantity: Decimal = Decimal("1.000"),
         unit_price: Decimal | None = None,
         discount: Decimal = ZERO,
@@ -1402,51 +1417,88 @@ class CartService:
         if store_id <= 0:
             raise AppException("Store ID must be greater than zero")
 
-        clean_code = barcode.strip()
-        if not clean_code:
-            raise AppException("Barcode cannot be empty")
+        clean_barcode = barcode.strip() if barcode else ""
+        clean_sku = sku.strip().upper() if sku else ""
+        if not clean_barcode and not clean_sku:
+            raise AppException("Either barcode or sku must be provided")
 
-        from sqlalchemy import func, or_
-        product = (
-            self.db.query(Product)
-            .filter(
-                Product.tenant_id == tenant_id,
-                or_(
-                    Product.barcode == clean_code,
-                    func.lower(Product.sku) == clean_code.lower(),
-                ),
-            )
-            .first()
-        )
+        from sqlalchemy import func
+        product = None
         matched_variant_id: int | None = None
 
-        if not product:
-            variant = (
-                self.db.query(ProductVariant)
+        if clean_barcode:
+            product = (
+                self.db.query(Product)
                 .filter(
-                    ProductVariant.tenant_id == tenant_id,
-                    or_(
-                        ProductVariant.barcode == clean_code,
-                        func.lower(ProductVariant.sku) == clean_code.lower(),
-                    ),
+                    Product.tenant_id == tenant_id,
+                    Product.barcode == clean_barcode,
                 )
                 .first()
             )
-            if variant:
-                if hasattr(variant, "is_active") and not variant.is_active:
-                    raise AppException(f"Product variant '{variant.variant_name}' is inactive")
-                product = (
-                    self.db.query(Product)
+            if not product:
+                variant = (
+                    self.db.query(ProductVariant)
                     .filter(
-                        Product.id == variant.product_id,
-                        Product.tenant_id == tenant_id,
+                        ProductVariant.tenant_id == tenant_id,
+                        ProductVariant.barcode == clean_barcode,
                     )
                     .first()
                 )
-                matched_variant_id = variant.id
+                if variant:
+                    if hasattr(variant, "is_active") and not variant.is_active:
+                        raise AppException(f"Product variant '{variant.variant_name}' is inactive")
+                    if clean_sku and (variant.sku or "").strip().upper() != clean_sku:
+                        raise NotFoundException(
+                            f"No product variant matches both barcode '{clean_barcode}' and SKU '{clean_sku}'"
+                        )
+                    product = (
+                        self.db.query(Product)
+                        .filter(
+                            Product.id == variant.product_id,
+                            Product.tenant_id == tenant_id,
+                        )
+                        .first()
+                    )
+                    matched_variant_id = variant.id
+            elif clean_sku and (product.sku or "").strip().upper() != clean_sku:
+                raise NotFoundException(
+                    f"No product matches both barcode '{clean_barcode}' and SKU '{clean_sku}'"
+                )
+        else:
+            product = (
+                self.db.query(Product)
+                .filter(
+                    Product.tenant_id == tenant_id,
+                    func.upper(Product.sku) == clean_sku,
+                )
+                .first()
+            )
+            if not product:
+                variant = (
+                    self.db.query(ProductVariant)
+                    .filter(
+                        ProductVariant.tenant_id == tenant_id,
+                        func.upper(ProductVariant.sku) == clean_sku,
+                    )
+                    .first()
+                )
+                if variant:
+                    if hasattr(variant, "is_active") and not variant.is_active:
+                        raise AppException(f"Product variant '{variant.variant_name}' is inactive")
+                    product = (
+                        self.db.query(Product)
+                        .filter(
+                            Product.id == variant.product_id,
+                            Product.tenant_id == tenant_id,
+                        )
+                        .first()
+                    )
+                    matched_variant_id = variant.id
 
         if not product:
-            raise NotFoundException(f"Product with barcode/SKU '{clean_code}' not found")
+            if clean_barcode:
+                raise NotFoundException(f"Product with barcode '{clean_barcode}' not found")
+            raise NotFoundException(f"Product with SKU '{clean_sku}' not found")
 
         if hasattr(product, "is_active") and not product.is_active:
             raise AppException(f"Product '{product.name}' is inactive")

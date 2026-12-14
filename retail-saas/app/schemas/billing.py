@@ -7,6 +7,8 @@ from typing import Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator
 
+from app.schemas.payment import validate_transaction_id
+
 VALID_REFUND_METHODS = ["cash", "upi", "store_credit"]
 VALID_PAYMENT_MODES = [
     "cash",
@@ -513,9 +515,9 @@ class PaymentSplit(BaseModel):
         if not isinstance(value, str):
             raise ValueError("transaction_reference must be a string")
         value = value.strip()
-        if not value or value.lower() in {"string", "null", "none", "undefined"}:
-            raise ValueError("transaction_reference cannot be empty or a placeholder")
-        return value
+        if not value:
+            return None
+        return validate_transaction_id(value)
 
 
 class TenderPaymentSplit(BaseModel):

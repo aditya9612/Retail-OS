@@ -1212,6 +1212,31 @@ class StorefrontService:
         except Exception as exc:
             logger.info("WhatsApp order confirmation queued/skipped: %s", exc)
 
+        # Asynchronously send SMS order confirmation if enabled in SMS settings
+        if customer.phone:
+            try:
+                from app.services.sms_service import SMSService
+
+                if SMSService(self.db).is_automation_enabled(
+                    tenant_id,
+                    "auto_send_order_confirm",
+                    store_id=store.id,
+                ):
+                    from app.tasks.sms_tasks import send_order_confirmation_sms_task
+
+                    send_order_confirmation_sms_task.delay(
+                        tenant_id=tenant_id,
+                        store_id=store.id,
+                        customer_id=customer.id,
+                        order_id=order.id,
+                        order_number=order.order_number,
+                        total=str(order.total_amount),
+                        phone=customer.phone,
+                        store_name=store.name,
+                    )
+            except Exception as exc:
+                logger.info("SMS order confirmation queued/skipped: %s", exc)
+
         return StorefrontCheckoutResponse(
             order_id=order.id,
             order_number=order.order_number,

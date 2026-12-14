@@ -64,6 +64,7 @@ python scripts/seed_data.py
 | Payments | `/api/v1/payments` |
 | Customers | `/api/v1/customers` |
 | WhatsApp | `/api/v1/whatsapp` |
+| SMS | `/api/v1/sms` |
 | Reports | `/api/v1/reports` |
 | Analytics | `/api/v1/analytics` |
 | AI | `/api/v1/ai` |
@@ -131,35 +132,23 @@ In Meta Business Manager:
 3. Create and approve the invoice and order-confirmation templates configured in WhatsApp settings.
 4. Use a permanent/system-user access token and keep it server-side.
 
-## Invoice SMS via Twilio
+## SMS Notifications (Twilio, Exotel/DLT, Mock)
 
-Invoice SMS is separate from WhatsApp. It uses Twilio Programmable Messaging
-and has its own provider setting; changing `INVOICE_SMS_PROVIDER` does not
-change the SMS provider used by authentication OTPs.
+SMS notifications support per-tenant and per-store configuration (`mock`, `twilio`, or `exotel` with Indian DLT Entity/Template IDs) via `GET /api/v1/sms/settings` and `PUT /api/v1/sms/settings`, falling back to `.env` defaults when no database setting is saved.
 
-For a no-cost local test, leave `INVOICE_SMS_PROVIDER=mock`. Mock messages are
-recorded locally and are not delivered to a phone; mock sends run inline and
-do not require Redis or a Celery worker. To send a real test, configure
-`INVOICE_SMS_PROVIDER=twilio` and set `TWILIO_ACCOUNT_SID`,
-`TWILIO_AUTH_TOKEN`, and either `TWILIO_FROM_NUMBER` or
-`TWILIO_MESSAGING_SERVICE_SID` in `.env`. Use an E.164 destination number.
-Twilio trial accounts can only send to verified recipient numbers and may
-prefix trial messages.
+For a no-cost local test, leave `INVOICE_SMS_PROVIDER=mock` and `SMS_PROVIDER=mock`. Mock messages are recorded locally and run inline without requiring Redis or a Celery worker. To send live SMS:
+- **Twilio**: Set `INVOICE_SMS_PROVIDER=twilio` (or update via `/api/v1/sms/settings`) with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER` or `TWILIO_MESSAGING_SERVICE_SID`. Delivery callbacks arrive at `POST /api/v1/sms/twilio/status` (authenticated with `SMS_STATUS_CALLBACK_TOKEN` and `X-Twilio-Signature`).
+- **Exotel (India DLT)**: Set `INVOICE_SMS_PROVIDER=exotel` with `SMS_API_KEY`, `SMS_API_SECRET`, `SMS_ACCOUNT_SID`, `SMS_SENDER_ID`, `SMS_DLT_ENTITY_ID`, and `SMS_DLT_TEMPLATE_ID` / `SMS_OTP_DLT_TEMPLATE_ID` / `SMS_GENERAL_DLT_TEMPLATE_ID`. Delivery callbacks arrive at `POST /api/v1/sms/exotel/status`.
 
-Set `SMS_STATUS_CALLBACK_TOKEN` to a random value of at least 16 characters to
-receive Twilio delivery updates at
-`https://<public-api-host>/api/v1/sms/twilio/status`. For local callback
-testing, `SMS_PUBLIC_API_URL` must be a publicly reachable tunnel URL; Twilio
-cannot call `localhost`. `APP_BASE_URL` must be reachable by customers because
-invoice SMS includes a signed PDF link. Some destinations, including India,
-have additional sender-registration and messaging requirements; confirm these
-with Twilio before testing delivery there.
+Available SMS endpoints under `/api/v1/sms`:
+- `GET /api/v1/sms/settings` and `PUT /api/v1/sms/settings` — Manage provider credentials, DLT IDs, and automatic send toggles (`auto_send_invoice`, `auto_send_order_confirm`, `auto_send_payment_confirm`, `auto_send_khata_reminder`).
+- `POST /api/v1/sms/test-connection` — Send a test SMS using active provider configuration.
+- `POST /api/v1/sms/invoices/{invoice_id}` — Queue/send invoice SMS (with 60s duplicate cooldown unless `force=true`).
+- `POST /api/v1/sms/send` — Send custom or promotional SMS to a customer or phone number.
+- `POST /api/v1/sms/khata-reminders/{customer_id}` and `POST /api/v1/sms/khata-reminders/broadcast` — Send Khata due balance reminders.
+- `GET /api/v1/sms/history`, `GET /api/v1/sms/messages/{message_id}`, and `POST /api/v1/sms/messages/{message_id}/retry` — Inspect logs and retry failed messages.
 
-Use `POST /api/v1/sms/invoices/{invoice_id}` to manually send an invoice SMS
-and `GET /api/v1/sms/history` to view SMS status. Sending automatically after
-invoice creation is disabled by default; enable it with
-`SMS_AUTO_SEND_INVOICES=true` after verifying manual delivery. SMS is skipped
-for customers who have opted out.
+Customer communication endpoints (`POST /api/v1/customers/notifications/sms`, `POST /api/v1/customers/campaigns/send`, and `POST /api/v1/customers/{customer_id}/send-ledger-pdf?channel=SMS`) also dispatch through `SMSService`. SMS is skipped automatically for customers with `sms_opt_in=false`.
 
 5. Start Redis, the Celery worker, and Celery beat when using Docker Compose.
 

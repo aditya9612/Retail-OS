@@ -135,6 +135,7 @@ def track_order_direct(
     order_number: str,
     request: Request,
     phone: str = Query(..., min_length=10, max_length=25, description="Registered customer phone number for verification"),
+    order_id: Optional[int] = Query(default=None, gt=0, description="Optional numeric order ID"),
     tenant_id: Optional[int] = Query(default=None, gt=0, description="Optional tenant organization ID"),
     lang: Literal["mr", "hi", "en"] = Query(default="mr", description="Status message language"),
     db: Session = Depends(get_db),
@@ -143,6 +144,7 @@ def track_order_direct(
     service = CustomerSupportService(db=db, tenant_id=tenant_id)
     return service.track_order(
         order_number=order_number,
+        order_id=order_id,
         customer_phone=phone,
         base_url=_resolve_public_base_url(request),
         lang=lang,
@@ -162,6 +164,7 @@ def get_invoice_direct(
     order_or_invoice_number: str,
     request: Request,
     phone: str = Query(..., min_length=10, max_length=25, description="Registered customer phone number for verification"),
+    order_id: Optional[int] = Query(default=None, gt=0, description="Optional numeric order ID"),
     tenant_id: Optional[int] = Query(default=None, gt=0, description="Optional tenant organization ID"),
     db: Session = Depends(get_db),
 ):
@@ -169,6 +172,7 @@ def get_invoice_direct(
     service = CustomerSupportService(db=db, tenant_id=tenant_id)
     return service.get_invoice_download(
         order_or_invoice=order_or_invoice_number,
+        order_id=order_id,
         customer_phone=phone,
         base_url=_resolve_public_base_url(request),
     )

@@ -43,7 +43,7 @@ from app.models.warehouse import Warehouse
 from app.models.grn import GRN, GRNItem
 from app.models.coupon import Coupon, CouponRedemption
 from app.models.sale import Sale, SaleItem
-from app.models.sms import SMSMessage
+from app.models.sms import SMSMessage, SMSSetting
 from app.models.super_admin import SuperAdmin
 from app.models.pos_shift import POSShift
 from app.models.pos_cash_movement import POSCashMovement
@@ -117,6 +117,7 @@ __all__ = [
     "Sale",
     "SaleItem",
     "SMSMessage",
+    "SMSSetting",
     "SuperAdmin",
     "SaaSPlan",
     "SaaSSubscription",

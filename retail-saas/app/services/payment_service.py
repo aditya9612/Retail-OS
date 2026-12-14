@@ -1306,9 +1306,27 @@ class PaymentService:
                         tenant_id=self.tenant_id,
                         store_id=order.store_id,
                     )
+                if customer and customer.phone:
+                    from app.services.sms_service import SMSService
+
+                    sms_service = SMSService(self.db)
+                    if sms_service.is_automation_enabled(
+                        self.tenant_id,
+                        "auto_send_payment_confirm",
+                        store_id=order.store_id,
+                    ):
+                        sms_service.send_payment_confirmation_sms(
+                            tenant_id=self.tenant_id,
+                            store_id=order.store_id,
+                            customer_id=customer.id,
+                            order_id=order.id,
+                            order_number=order.order_number,
+                            amount=payment.amount,
+                            phone=customer.phone,
+                        )
             except Exception as exc:
                 logger.warning(
-                    "Could not queue WhatsApp payment confirmation for payment %s: %s",
+                    "Could not queue payment confirmation for payment %s: %s",
                     payment.id,
                     exc,
                 )

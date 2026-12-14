@@ -69,13 +69,22 @@ class Settings(BaseSettings):
     AUTH_FIXED_OTP_ENABLED: bool = False
     AUTH_FIXED_OTP: str = "123456"
     
-    # SMS provider configuration (development defaults to mock)
+    # SMS provider configuration (development defaults to mock; supports mock | twilio | exotel)
     SMS_PROVIDER: str = "mock"
     INVOICE_SMS_PROVIDER: str = "mock"
     TWILIO_ACCOUNT_SID: str = ""
     TWILIO_AUTH_TOKEN: str = ""
     TWILIO_FROM_NUMBER: str = ""
     TWILIO_MESSAGING_SERVICE_SID: str = ""
+    SMS_API_KEY: str = ""
+    SMS_API_SECRET: str = ""
+    SMS_ACCOUNT_SID: str = ""
+    SMS_SENDER_ID: str = ""
+    SMS_BASE_URL: str = "https://api.in.exotel.com"
+    SMS_DLT_ENTITY_ID: str = ""
+    SMS_DLT_TEMPLATE_ID: str = ""
+    SMS_OTP_DLT_TEMPLATE_ID: str = ""
+    SMS_GENERAL_DLT_TEMPLATE_ID: str = ""
     SMS_PUBLIC_API_URL: str = ""
     SMS_STATUS_CALLBACK_TOKEN: str = ""
     SMS_AUTO_SEND_INVOICES: bool = False

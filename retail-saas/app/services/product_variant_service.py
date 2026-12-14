@@ -631,15 +631,22 @@ class ProductVariantService:
         reject_if_exists: bool = True,
     ) -> ProductVariant:
         variant = self.get_variant(tenant_id, variant_id, user=user, store_id=store_id)
-        locked_variant = (
-            self.db.query(ProductVariant)
-            .filter(
-                ProductVariant.id == variant.id,
-                ProductVariant.tenant_id == tenant_id,
-            )
-            .with_for_update()
-            .first()
+        if variant.barcode:
+            if reject_if_exists or overwrite:
+                sku_label = getattr(variant, "sku", variant.id)
+                raise ConflictException(
+                    f"Variant '{sku_label}' already has barcode '{variant.barcode}'. "
+                    "Existing barcodes cannot be overwritten or duplicated."
+                )
+            return variant
+
+        lock_query = self.db.query(ProductVariant).filter(
+            ProductVariant.id == variant.id,
+            ProductVariant.tenant_id == tenant_id,
         )
+        if hasattr(lock_query, "with_for_update"):
+            lock_query = lock_query.with_for_update()
+        locked_variant = lock_query.first()
         if not locked_variant:
             raise NotFoundException("Product variant not found")
 

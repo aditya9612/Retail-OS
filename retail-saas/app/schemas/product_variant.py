@@ -333,7 +333,7 @@ class ProductVariantUpdate(BaseModel):
 
         if not value:
             raise ValueError(
-                "barcode cannot be empty; use null to clear it"
+                "barcode cannot be empty; omit it if not updating"
             )
 
         if not BARCODE_PATTERN.fullmatch(value):

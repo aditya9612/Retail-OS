@@ -79,12 +79,17 @@ class BillingService:
         self.db = db
 
     def _queue_automatic_invoice_sms(self, invoice: Invoice) -> None:
-        if not settings.SMS_AUTO_SEND_INVOICES:
-            return
         try:
             from app.services.sms_service import SMSService
 
-            SMSService(self.db).queue_invoice_sms(invoice)
+            sms_service = SMSService(self.db)
+            if not sms_service.is_automation_enabled(
+                invoice.tenant_id,
+                "auto_send_invoice",
+                store_id=invoice.store_id,
+            ):
+                return
+            sms_service.queue_invoice_sms(invoice)
         except Exception as exc:
             logger.warning("Could not queue invoice SMS: %s", exc)
 

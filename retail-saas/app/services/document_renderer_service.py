@@ -495,6 +495,25 @@ class DocumentRenderer:
             logger.error(f"Error rendering PDF: {str(e)}", exc_info=True)
             raise RendererError("Failed to generate PDF document due to an internal error.")
 
+    @staticmethod
+    def _fit_text_width(
+        c: canvas.Canvas,
+        text: str,
+        font_name: str,
+        font_size: float,
+        max_width: float,
+    ) -> str:
+        """Truncate text with an ellipsis so its rendered width stays within max_width."""
+        if not text:
+            return ""
+        if c.stringWidth(text, font_name, font_size) <= max_width:
+            return text
+        ellipsis = "..."
+        trimmed = text
+        while trimmed and c.stringWidth(trimmed + ellipsis, font_name, font_size) > max_width:
+            trimmed = trimmed[:-1]
+        return (trimmed + ellipsis) if trimmed else ""
+
     def _render_invoice(self, data: Dict[str, Any], branding: BrandingContext) -> bytes:
         """Renders a formal A4 Tax Invoice PDF using ReportLab with corporate blue theme."""
         buffer = io.BytesIO()
@@ -574,33 +593,41 @@ class DocumentRenderer:
         invoice_num = data.get("invoice_number", "")
         doc_no = format_document_number(invoice_num, branding.invoice_prefix, "invoice")
 
-        meta_box_h = 42
+        meta_box_h = 46
         c.setFillColor(box_bg)
         c.setStrokeColor(border_color)
         c.rect(margin, y - meta_box_h, width - 2 * margin, meta_box_h, fill=1, stroke=1)
 
+        has_qr = bool(branding.show_qr and data.get("qr_data"))
+        qr_reserve = 48.0 if has_qr else 8.0
+        usable_meta_w = (width - 2 * margin) - qr_reserve - 10.0
+
         c.setFillColor(text_dark)
         c.setFont(self.bold_font, 9)
-        c.drawString(margin + 10, y - 14, f"Invoice No: {doc_no}")
+        col2_x = margin + usable_meta_w * 0.62
+        inv_text = self._fit_text_width(c, f"Invoice No: {doc_no}", self.bold_font, 9, usable_meta_w * 0.60)
+        c.drawString(margin + 10, y - 15, inv_text)
 
         created_at_val = data.get("created_at")
         date_str = ""
         if created_at_val:
             date_str = created_at_val.strftime("%d-%m-%Y") if hasattr(created_at_val, "strftime") else str(created_at_val)[:10]
-            c.drawString(margin + 250, y - 14, f"Date: {date_str}")
-
-        order_no = data.get("order_number")
-        if order_no:
-            c.drawString(margin + 370, y - 14, f"Ref / Order: {order_no}")
+            date_text = self._fit_text_width(c, f"Date: {date_str}", self.bold_font, 9, usable_meta_w * 0.36)
+            c.drawString(col2_x, y - 15, date_text)
 
         inv_type = "B2B Tax Invoice" if data.get("is_b2b") else "B2C Retail Invoice"
         c.setFont(self.default_font, 8.5)
-        c.drawString(margin + 10, y - 30, f"Category: {inv_type}")
+        c.drawString(margin + 10, y - 32, self._fit_text_width(c, f"Category: {inv_type}", self.default_font, 8.5, usable_meta_w * 0.33))
         payment_status = str(data.get("payment_status", "PAID")).upper()
-        c.drawString(margin + 200, y - 30, f"Payment Status: {payment_status}")
+        c.drawString(margin + usable_meta_w * 0.35, y - 32, self._fit_text_width(c, f"Payment: {payment_status}", self.default_font, 8.5, usable_meta_w * 0.25))
+
+        order_no = data.get("order_number")
+        if order_no:
+            ref_text = self._fit_text_width(c, f"Ref / Order: {order_no}", self.default_font, 8.5, usable_meta_w * 0.36)
+            c.drawString(col2_x, y - 32, ref_text)
 
         # QR Code on top right of metadata if enabled
-        if branding.show_qr and data.get("qr_data"):
+        if has_qr:
             try:
                 qr = qrcode.QRCode(box_size=3, border=1)
                 qr.add_data(data.get("qr_data"))
@@ -610,7 +637,7 @@ class DocumentRenderer:
                 img.save(qr_buf, format="PNG")
                 qr_buf.seek(0)
                 qr_reader = ImageReader(qr_buf)
-                c.drawImage(qr_reader, width - margin - 40, y - meta_box_h + 3, width=36, height=36)
+                c.drawImage(qr_reader, width - margin - 42, y - meta_box_h + 5, width=36, height=36)
             except Exception as e:
                 logger.warning(f"Failed to draw QR code: {e}")
 
@@ -695,8 +722,9 @@ class DocumentRenderer:
             c.drawString(margin + 5, y - 8, str(idx))
 
             p_name = str(item.get("product_name") or item.get("description") or "Item")
-            c.setFont(self._get_font(p_name, False), 8.5)
-            c.drawString(margin + 25, y - 8, p_name[:30])
+            item_font = self._get_font(p_name, False)
+            c.setFont(item_font, 8.5)
+            c.drawString(margin + 25, y - 8, self._fit_text_width(c, p_name, item_font, 8.5, 168.0))
 
             c.setFont(self.default_font, 8.5)
             c.drawString(margin + 200, y - 8, str(item.get("hsn_code") or ""))
@@ -768,7 +796,8 @@ class DocumentRenderer:
         c.setFont(self.bold_font, 8.5)
         c.drawString(margin, y, "Amount in Words:")
         c.setFont(self.default_font, 8.5)
-        c.drawString(margin + 90, y, words)
+        words_max_w = (width - margin) - (margin + 90)
+        c.drawString(margin + 90, y, self._fit_text_width(c, words, self.default_font, 8.5, words_max_w))
         y -= 16
 
         # 9. Payment Details
@@ -784,7 +813,8 @@ class DocumentRenderer:
                     ref = f" (Ref: {p['transaction_id']})" if p.get("transaction_id") else ""
                     pay_strs.append(f"{method}: {amt:.2f}{ref}")
                 c.setFont(self.default_font, 8.5)
-                c.drawString(margin + 80, y, " | ".join(pay_strs))
+                pay_max_w = (width - margin) - (margin + 80)
+                c.drawString(margin + 80, y, self._fit_text_width(c, " | ".join(pay_strs), self.default_font, 8.5, pay_max_w))
                 y -= 16
 
         # 10. Terms and Signature
@@ -862,28 +892,38 @@ class DocumentRenderer:
         invoice_num = data.get("invoice_number", "")
         doc_no = format_document_number(invoice_num, branding.bill_prefix, "bill")
 
-        meta_box_h = 32
+        meta_box_h = 42
         c.setFillColor(fill_light_green)
         c.setStrokeColor(border_green)
         c.rect(margin, y - meta_box_h, width - 2 * margin, meta_box_h, fill=1, stroke=1)
 
+        has_qr = bool(branding.show_qr and data.get("qr_data"))
+        qr_reserve = 42.0 if has_qr else 8.0
+        usable_meta_w = (width - 2 * margin) - qr_reserve - 10.0
+        col2_x = margin + usable_meta_w * 0.60
+
         c.setFillColor(text_dark)
         c.setFont(self.bold_font, 9)
-        c.drawString(margin + 10, y - 13, f"Bill No: {doc_no}")
+        c.drawString(margin + 10, y - 14, self._fit_text_width(c, f"Bill No: {doc_no}", self.bold_font, 9, usable_meta_w * 0.58))
 
         created_at_val = data.get("created_at")
         date_str = ""
         if created_at_val:
             date_str = created_at_val.strftime("%d-%m-%Y %H:%M") if hasattr(created_at_val, "strftime") else str(created_at_val)[:16]
-            c.drawString(margin + 180, y - 13, f"Date: {date_str}")
+            c.drawString(col2_x, y - 14, self._fit_text_width(c, f"Date: {date_str}", self.bold_font, 9, usable_meta_w * 0.38))
 
         customer = data.get("customer") or {}
         cust_name = customer.get("name") or "Walk-in Customer"
-        c.setFont(self._get_font(cust_name, False), 8.5)
-        c.drawString(margin + 330, y - 13, f"Customer: {cust_name[:25]}")
+        cust_font = self._get_font(cust_name, False)
+        c.setFont(cust_font, 8.5)
+        c.drawString(margin + 10, y - 30, self._fit_text_width(c, f"Customer: {cust_name}", cust_font, 8.5, usable_meta_w * 0.58))
+
+        bill_status = str(data.get("payment_status", "PAID")).upper()
+        c.setFont(self.default_font, 8.5)
+        c.drawString(col2_x, y - 30, self._fit_text_width(c, f"Status: {bill_status}", self.default_font, 8.5, usable_meta_w * 0.38))
 
         # QR Code on top right if enabled
-        if branding.show_qr and data.get("qr_data"):
+        if has_qr:
             try:
                 qr = qrcode.QRCode(box_size=3, border=1)
                 qr.add_data(data.get("qr_data"))
@@ -893,7 +933,7 @@ class DocumentRenderer:
                 img.save(qr_buf, format="PNG")
                 qr_buf.seek(0)
                 qr_reader = ImageReader(qr_buf)
-                c.drawImage(qr_reader, width - margin - 35, y - meta_box_h + 2, width=30, height=30)
+                c.drawImage(qr_reader, width - margin - 36, y - meta_box_h + 6, width=30, height=30)
             except Exception as e:
                 logger.warning(f"Failed to draw QR code: {e}")
 
@@ -935,8 +975,9 @@ class DocumentRenderer:
             c.drawString(margin + 5, y - 8, str(idx))
 
             p_name = str(item.get("product_name") or item.get("description") or "Item")
-            c.setFont(self._get_font(p_name, False), 8.5)
-            c.drawString(margin + 25, y - 8, p_name[:32])
+            bill_item_font = self._get_font(p_name, False)
+            c.setFont(bill_item_font, 8.5)
+            c.drawString(margin + 25, y - 8, self._fit_text_width(c, p_name, bill_item_font, 8.5, 178.0))
 
             c.setFont(self.default_font, 8.5)
             c.drawString(margin + 210, y - 8, str(item.get("hsn_code") or ""))
@@ -1003,7 +1044,8 @@ class DocumentRenderer:
                     ref = f" (Ref: {p['transaction_id']})" if p.get("transaction_id") else ""
                     pay_strs.append(f"{method}: {amt:.2f}{ref}")
                 c.setFont(self.default_font, 8.5)
-                c.drawString(margin + 55, y, " | ".join(pay_strs))
+                pay_max_w = (width - margin) - (margin + 55)
+                c.drawString(margin + 55, y, self._fit_text_width(c, " | ".join(pay_strs), self.default_font, 8.5, pay_max_w))
                 y -= 16
 
         retail_note = branding.footer_text or "Thank you for shopping with us! Please visit again."

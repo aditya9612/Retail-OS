@@ -1,3 +1,5 @@
+from typing import Any, Optional
+
 from app.core.database import SessionLocal
 from app.core.logger import logger
 from app.models.sms import SMSMessage
@@ -22,6 +24,7 @@ def send_sms_message_task(self, message_id: int) -> dict:
             if message is not None and self.request.retries >= self.max_retries:
                 message.status = "FAILED"
                 message.error_message = str(exc)[:2000]
+                service._sync_linked_communication(message, "FAILED")
                 db.commit()
                 logger.error("SMS %s failed after retries: %s", message_id, exc)
                 raise
@@ -29,5 +32,36 @@ def send_sms_message_task(self, message_id: int) -> dict:
                 message.error_message = str(exc)[:2000]
                 db.commit()
             raise self.retry(exc=exc, countdown=min(2 ** self.request.retries, 30))
+    finally:
+        db.close()
+
+
+@celery_app.task(bind=True, name="send_order_confirmation_sms", max_retries=3)
+def send_order_confirmation_sms_task(
+    self,
+    *,
+    tenant_id: int,
+    store_id: Optional[int],
+    customer_id: Optional[int],
+    order_id: int,
+    order_number: str,
+    total: Any,
+    phone: str,
+    store_name: str = "Retail Store",
+) -> dict:
+    db = SessionLocal()
+    try:
+        svc = SMSService(db)
+        msg = svc.send_order_confirmation_sms(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            customer_id=customer_id,
+            order_id=order_id,
+            order_number=order_number,
+            total_amount=total,
+            phone=phone,
+            store_name=store_name,
+        )
+        return {"status": msg.status.lower(), "message_id": msg.id} if msg else {"status": "skipped"}
     finally:
         db.close()

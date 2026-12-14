@@ -1,26 +1,255 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlencode
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.exceptions import AppException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.security import enforce_single_store_access, resolve_effective_store_id
+from app.models.customer import Customer, CustomerCommunication
 from app.models.invoice import Invoice
-from app.models.sms import SMSMessage
+from app.models.sms import SMSMessage, SMSSetting
+from app.models.store import Store
 from app.services.sms_provider import (
     SMSProviderError,
     SMSRetryableError,
     get_sms_provider,
 )
+from app.utils.pagination import compute_total_pages
 from app.utils.public_links import create_public_invoice_token
 
 
 class SMSService:
     def __init__(self, db: Session):
         self.db = db
+
+    def _is_real_session(self) -> bool:
+        return isinstance(self.db, Session)
+
+    def _get_setting_row(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> Optional[SMSSetting]:
+        if not self._is_real_session():
+            return None
+        if store_id is not None:
+            store_row = (
+                self.db.query(SMSSetting)
+                .filter(
+                    SMSSetting.tenant_id == tenant_id,
+                    SMSSetting.store_id == store_id,
+                )
+                .first()
+            )
+            if store_row is not None:
+                return store_row
+        return (
+            self.db.query(SMSSetting)
+            .filter(
+                SMSSetting.tenant_id == tenant_id,
+                SMSSetting.store_id.is_(None),
+            )
+            .order_by(SMSSetting.id.asc())
+            .first()
+        )
+
+    def _resolve_provider_and_overrides(
+        self,
+        tenant_id: Optional[int],
+        store_id: Optional[int] = None,
+        *,
+        for_invoice: bool = True,
+        message_type: str = "invoice",
+    ) -> tuple[str, dict[str, Any]]:
+        settings = get_settings()
+        default_provider = (
+            getattr(settings, "INVOICE_SMS_PROVIDER", "mock")
+            if for_invoice
+            else getattr(settings, "SMS_PROVIDER", "mock")
+        ).lower()
+
+        row = self._get_setting_row(tenant_id, store_id) if tenant_id is not None else None
+        if row is None:
+            return default_provider, {}
+
+        provider_name = (row.provider or default_provider).strip().lower()
+        overrides: dict[str, Any] = {}
+        if row.twilio_account_sid:
+            overrides["TWILIO_ACCOUNT_SID"] = row.twilio_account_sid
+        if row.twilio_auth_token:
+            overrides["TWILIO_AUTH_TOKEN"] = row.twilio_auth_token
+        if row.twilio_messaging_service_sid:
+            overrides["TWILIO_MESSAGING_SERVICE_SID"] = row.twilio_messaging_service_sid
+        if row.sender_id:
+            if provider_name == "twilio":
+                overrides["TWILIO_FROM_NUMBER"] = row.sender_id
+            else:
+                overrides["SMS_SENDER_ID"] = row.sender_id
+        if row.exotel_api_key:
+            overrides["SMS_API_KEY"] = row.exotel_api_key
+        if row.exotel_api_secret:
+            overrides["SMS_API_SECRET"] = row.exotel_api_secret
+        if row.exotel_account_sid:
+            overrides["SMS_ACCOUNT_SID"] = row.exotel_account_sid
+        if row.exotel_base_url:
+            overrides["SMS_BASE_URL"] = row.exotel_base_url
+        if row.dlt_entity_id:
+            overrides["SMS_DLT_ENTITY_ID"] = row.dlt_entity_id
+        if message_type == "invoice" and row.dlt_invoice_template_id:
+            overrides["SMS_DLT_TEMPLATE_ID"] = row.dlt_invoice_template_id
+        elif row.dlt_general_template_id:
+            overrides["SMS_DLT_TEMPLATE_ID"] = row.dlt_general_template_id
+        if row.dlt_otp_template_id:
+            overrides["SMS_OTP_DLT_TEMPLATE_ID"] = row.dlt_otp_template_id
+
+        return provider_name, overrides
+
+    def is_automation_enabled(
+        self,
+        tenant_id: int,
+        feature: str,
+        store_id: Optional[int] = None,
+    ) -> bool:
+        row = self._get_setting_row(tenant_id, store_id)
+        if row is None:
+            if feature == "auto_send_invoice":
+                return bool(getattr(get_settings(), "SMS_AUTO_SEND_INVOICES", False))
+            return False
+        if not row.is_enabled:
+            return False
+        return bool(getattr(row, feature, False))
+
+    def get_effective_settings(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        settings = get_settings()
+        row = self._get_setting_row(tenant_id, store_id)
+        if row is None:
+            provider = str(getattr(settings, "INVOICE_SMS_PROVIDER", "mock") or "mock").lower()
+            return {
+                "id": None,
+                "tenant_id": tenant_id,
+                "store_id": store_id,
+                "provider": provider,
+                "is_enabled": True,
+                "auto_send_invoice": bool(getattr(settings, "SMS_AUTO_SEND_INVOICES", False)),
+                "auto_send_order_confirm": False,
+                "auto_send_payment_confirm": False,
+                "auto_send_khata_reminder": False,
+                "sender_id": getattr(settings, "TWILIO_FROM_NUMBER", "") or getattr(settings, "SMS_SENDER_ID", "") or None,
+                "twilio_account_sid": getattr(settings, "TWILIO_ACCOUNT_SID", "") or None,
+                "twilio_messaging_service_sid": getattr(settings, "TWILIO_MESSAGING_SERVICE_SID", "") or None,
+                "has_twilio_auth_token": bool(getattr(settings, "TWILIO_AUTH_TOKEN", "")),
+                "exotel_account_sid": getattr(settings, "SMS_ACCOUNT_SID", "") or None,
+                "exotel_base_url": getattr(settings, "SMS_BASE_URL", "") or None,
+                "has_exotel_credentials": bool(
+                    getattr(settings, "SMS_API_KEY", "") and getattr(settings, "SMS_API_SECRET", "")
+                ),
+                "dlt_entity_id": getattr(settings, "SMS_DLT_ENTITY_ID", "") or None,
+                "dlt_invoice_template_id": getattr(settings, "SMS_DLT_TEMPLATE_ID", "") or None,
+                "dlt_otp_template_id": getattr(settings, "SMS_OTP_DLT_TEMPLATE_ID", "") or None,
+                "dlt_general_template_id": getattr(settings, "SMS_GENERAL_DLT_TEMPLATE_ID", "") or None,
+                "khata_min_balance": Decimal("100.00"),
+                "source": "env_default",
+                "updated_at": None,
+            }
+
+        provider = (row.provider or getattr(settings, "INVOICE_SMS_PROVIDER", "mock") or "mock").lower()
+        return {
+            "id": row.id,
+            "tenant_id": row.tenant_id,
+            "store_id": row.store_id,
+            "provider": provider,
+            "is_enabled": row.is_enabled,
+            "auto_send_invoice": row.auto_send_invoice,
+            "auto_send_order_confirm": row.auto_send_order_confirm,
+            "auto_send_payment_confirm": row.auto_send_payment_confirm,
+            "auto_send_khata_reminder": row.auto_send_khata_reminder,
+            "sender_id": row.sender_id,
+            "twilio_account_sid": row.twilio_account_sid,
+            "twilio_messaging_service_sid": row.twilio_messaging_service_sid,
+            "has_twilio_auth_token": bool(row.twilio_auth_token),
+            "exotel_account_sid": row.exotel_account_sid,
+            "exotel_base_url": row.exotel_base_url,
+            "has_exotel_credentials": bool(row.exotel_api_key and row.exotel_api_secret),
+            "dlt_entity_id": row.dlt_entity_id,
+            "dlt_invoice_template_id": row.dlt_invoice_template_id,
+            "dlt_otp_template_id": row.dlt_otp_template_id,
+            "dlt_general_template_id": row.dlt_general_template_id,
+            "khata_min_balance": row.khata_min_balance,
+            "source": "store_override" if row.store_id is not None else "tenant_setting",
+            "updated_at": row.updated_at,
+        }
+
+    def update_settings(
+        self,
+        tenant_id: int,
+        data: Any,
+        store_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        target_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        if target_store_id is not None:
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == target_store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store:
+                raise NotFoundException("Store not found")
+
+        query = self.db.query(SMSSetting).filter(SMSSetting.tenant_id == tenant_id)
+        if target_store_id is not None:
+            row = query.filter(SMSSetting.store_id == target_store_id).first()
+        else:
+            row = query.filter(SMSSetting.store_id.is_(None)).first()
+
+        if row is None:
+            row = SMSSetting(
+                tenant_id=tenant_id,
+                store_id=target_store_id,
+            )
+            self.db.add(row)
+
+        updates = data.model_dump(exclude_unset=True)
+        updates.pop("store_id", None)
+        for key, value in updates.items():
+            setattr(row, key, value)
+
+        self.db.commit()
+        self.db.refresh(row)
+        return self.get_effective_settings(tenant_id, store_id=target_store_id)
+
+    def enforce_invoice_cooldown(
+        self,
+        tenant_id: int,
+        invoice_id: int,
+        cooldown_seconds: int = 60,
+    ) -> None:
+        if not self._is_real_session() or cooldown_seconds <= 0:
+            return
+        cutoff = datetime.utcnow() - timedelta(seconds=cooldown_seconds)
+        recent = (
+            self.db.query(SMSMessage.id)
+            .filter(
+                SMSMessage.tenant_id == tenant_id,
+                SMSMessage.invoice_id == invoice_id,
+                SMSMessage.message_type == "invoice",
+                SMSMessage.status.in_(["PENDING", "SENT", "DELIVERED"]),
+                SMSMessage.created_at >= cutoff,
+            )
+            .first()
+        )
+        if recent is not None:
+            raise ConflictException(
+                f"An invoice SMS was already sent within the last {cooldown_seconds} seconds. "
+                "Pass force=true to resend."
+            )
 
     def create_invoice_message(self, invoice: Invoice) -> SMSMessage:
         if invoice.order is None or invoice.order.customer is None:
@@ -67,24 +296,35 @@ class SMSService:
             "Thank you for shopping with us!"
         )
 
+        provider_name, overrides = self._resolve_provider_and_overrides(
+            getattr(invoice, "tenant_id", None),
+            getattr(invoice, "store_id", None),
+            for_invoice=True,
+            message_type="invoice",
+        )
+
         return SMSMessage(
             tenant_id=invoice.tenant_id,
             store_id=invoice.store_id,
             customer_id=customer.id,
             invoice_id=invoice.id,
+            order_id=getattr(invoice, "order_id", None),
+            message_type="invoice",
+            dlt_template_id=overrides.get("SMS_DLT_TEMPLATE_ID") or None,
             recipient_phone=customer.phone,
             message=message,
-            provider=get_settings().INVOICE_SMS_PROVIDER.lower(),
+            provider=provider_name,
             status="PENDING",
         )
 
-    def queue_invoice_sms(self, invoice: Invoice) -> SMSMessage:
-        message = self.create_invoice_message(invoice)
-        self.db.add(message)
-        self.db.commit()
-        self.db.refresh(message)
-
-        if message.provider == "mock":
+    def _dispatch_message_record(
+        self,
+        message: SMSMessage,
+        *,
+        raise_on_queue_error: bool = True,
+        force_sync_mock: bool = True,
+    ) -> SMSMessage:
+        if message.provider == "mock" and force_sync_mock:
             self.send_message(message.id)
             return message
 
@@ -95,13 +335,145 @@ class SMSService:
         except Exception as exc:
             message.status = "FAILED"
             message.error_message = "Could not queue SMS delivery"
+            self._sync_linked_communication(message, "FAILED")
             self.db.commit()
-            raise AppException(
-                "Could not queue SMS delivery",
-                status_code=503,
-            ) from exc
+            if raise_on_queue_error:
+                raise AppException(
+                    "Could not queue SMS delivery",
+                    status_code=503,
+                ) from exc
 
         return message
+
+    def queue_invoice_sms(self, invoice: Invoice) -> SMSMessage:
+        message = self.create_invoice_message(invoice)
+        self.db.add(message)
+        self.db.commit()
+        self.db.refresh(message)
+        return self._dispatch_message_record(message)
+
+    def queue_custom_sms(
+        self,
+        tenant_id: int,
+        phone: str,
+        message_text: str,
+        *,
+        store_id: Optional[int] = None,
+        customer_id: Optional[int] = None,
+        order_id: Optional[int] = None,
+        invoice_id: Optional[int] = None,
+        communication_id: Optional[int] = None,
+        message_type: str = "custom",
+        dlt_template_id: Optional[str] = None,
+        raise_on_queue_error: bool = True,
+        force_sync: bool = False,
+    ) -> SMSMessage:
+        if not phone or not str(phone).strip():
+            raise AppException("Recipient phone number is required", status_code=422)
+
+        row = self._get_setting_row(tenant_id, store_id)
+        if row is not None and not row.is_enabled:
+            raise AppException("SMS delivery is disabled for this store/organization", status_code=400)
+
+        provider_name, overrides = self._resolve_provider_and_overrides(
+            tenant_id,
+            store_id,
+            for_invoice=True,
+            message_type=message_type,
+        )
+        effective_template = (dlt_template_id or "").strip() or overrides.get("SMS_DLT_TEMPLATE_ID") or None
+
+        msg = SMSMessage(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            customer_id=customer_id,
+            invoice_id=invoice_id,
+            order_id=order_id,
+            communication_id=communication_id,
+            message_type=message_type,
+            dlt_template_id=effective_template,
+            recipient_phone=str(phone).strip(),
+            message=message_text.strip(),
+            provider=provider_name,
+            status="PENDING",
+        )
+        self.db.add(msg)
+        self.db.commit()
+        self.db.refresh(msg)
+
+        if force_sync:
+            self.send_message(msg.id)
+            return msg
+
+        return self._dispatch_message_record(
+            msg,
+            raise_on_queue_error=raise_on_queue_error,
+            force_sync_mock=True,
+        )
+
+    def send_custom_sms(
+        self,
+        tenant_id: int,
+        payload: Any,
+        user: Optional[Any] = None,
+    ) -> SMSMessage:
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                getattr(payload, "store_id", None),
+                cross_store_msg="Access denied: cannot send SMS for another store",
+            )
+            if user is not None
+            else getattr(payload, "store_id", None)
+        )
+
+        target_phone = getattr(payload, "phone", None)
+        customer_id = getattr(payload, "customer_id", None)
+        if customer_id is not None:
+            from app.services.customer_service import CustomerService
+
+            customer = CustomerService(self.db).get_customer(
+                tenant_id,
+                customer_id,
+                user=user,
+                store_id=effective_store_id,
+            )
+            if (customer.status or "").lower() != "active":
+                raise AppException(f"Cannot send SMS to {customer.status} customer", status_code=422)
+            if customer.sms_opt_in is False:
+                raise AppException("Customer has opted out of SMS communications", status_code=422)
+            if not customer.phone:
+                raise AppException("Customer does not have a valid phone number", status_code=422)
+            target_phone = target_phone or customer.phone
+
+        return self.queue_custom_sms(
+            tenant_id=tenant_id,
+            phone=target_phone,
+            message_text=payload.message,
+            store_id=effective_store_id,
+            customer_id=customer_id,
+            message_type=getattr(payload, "message_type", "custom"),
+            dlt_template_id=getattr(payload, "dlt_template_id", None),
+        )
+
+    def _sync_linked_communication(
+        self,
+        message: SMSMessage,
+        comm_status: str,
+    ) -> None:
+        if not self._is_real_session():
+            return
+        comm_id = getattr(message, "communication_id", None)
+        if not comm_id:
+            return
+        comm = (
+            self.db.query(CustomerCommunication)
+            .filter(CustomerCommunication.id == comm_id)
+            .first()
+        )
+        if comm is not None:
+            comm.delivery_status = comm_status
 
     def send_message(self, message_id: int) -> dict:
         message = (
@@ -117,11 +489,33 @@ class SMSService:
         message.attempt_count += 1
         self.db.commit()
 
-        try:
-            result = get_sms_provider(message.provider).send_message(
-                message.recipient_phone,
-                message.message,
+        overrides: dict[str, Any] = {}
+        if self._is_real_session() and getattr(message, "tenant_id", None) is not None:
+            _, overrides = self._resolve_provider_and_overrides(
+                message.tenant_id,
+                getattr(message, "store_id", None),
+                for_invoice=True,
+                message_type=getattr(message, "message_type", "invoice"),
             )
+
+        try:
+            provider = (
+                get_sms_provider(message.provider, config_overrides=overrides)
+                if overrides
+                else get_sms_provider(message.provider)
+            )
+            dlt_tpl = getattr(message, "dlt_template_id", None)
+            if dlt_tpl:
+                result = provider.send_message(
+                    message.recipient_phone,
+                    message.message,
+                    dlt_template_id=dlt_tpl,
+                )
+            else:
+                result = provider.send_message(
+                    message.recipient_phone,
+                    message.message,
+                )
         except SMSRetryableError as exc:
             message.error_message = str(exc)[:2000]
             self.db.commit()
@@ -129,6 +523,7 @@ class SMSService:
         except SMSProviderError as exc:
             message.status = "FAILED"
             message.error_message = str(exc)[:2000]
+            self._sync_linked_communication(message, "FAILED")
             self.db.commit()
             raise
 
@@ -141,12 +536,15 @@ class SMSService:
                 message.status = "DELIVERED"
                 message.delivered_at = datetime.utcnow()
                 message.sent_at = message.sent_at or message.delivered_at
+                self._sync_linked_communication(message, "SENT")
             elif provider_status in {"failed", "undelivered", "canceled"}:
                 message.status = "FAILED"
                 message.error_message = provider_status
+                self._sync_linked_communication(message, "FAILED")
             else:
                 message.status = "SENT"
                 message.sent_at = datetime.utcnow()
+                self._sync_linked_communication(message, "SENT")
         self.db.commit()
 
         return {
@@ -155,13 +553,293 @@ class SMSService:
             "provider_message_id": message.provider_message_id,
         }
 
+    def get_message(
+        self,
+        tenant_id: int,
+        message_id: int,
+        user: Optional[Any] = None,
+    ) -> SMSMessage:
+        message = (
+            self.db.query(SMSMessage)
+            .filter(SMSMessage.id == message_id, SMSMessage.tenant_id == tenant_id)
+            .first()
+        )
+        if not message:
+            raise NotFoundException("SMS message not found")
+        if user is not None and message.store_id is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                message.store_id,
+                cross_store_msg="Access denied: SMS belongs to another store",
+                not_found_msg="SMS message not found",
+            )
+        return message
+
+    def retry_message(
+        self,
+        tenant_id: int,
+        message_id: int,
+        user: Optional[Any] = None,
+    ) -> SMSMessage:
+        message = self.get_message(tenant_id, message_id, user=user)
+        if message.status in ("SENT", "DELIVERED"):
+            raise ConflictException(
+                f"SMS message {message.id} is already '{message.status}' and cannot be retried"
+            )
+        message.status = "PENDING"
+        message.error_message = None
+        self._sync_linked_communication(message, "PENDING")
+        self.db.commit()
+        self.db.refresh(message)
+        return self._dispatch_message_record(message)
+
+    def send_test_sms(
+        self,
+        tenant_id: int,
+        phone: str,
+        store_id: Optional[int] = None,
+        message_text: Optional[str] = None,
+        user: Optional[Any] = None,
+    ) -> dict[str, Any]:
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot test SMS for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        body = (message_text or "Test SMS from Retail-OS: SMS configuration is working.").strip()
+        msg = self.queue_custom_sms(
+            tenant_id=tenant_id,
+            phone=phone,
+            message_text=body,
+            store_id=effective_store_id,
+            message_type="test",
+            force_sync=True,
+        )
+        self.db.refresh(msg)
+        return {
+            "success": msg.status != "FAILED",
+            "provider": msg.provider,
+            "sms_message_id": msg.id,
+            "status": msg.status,
+            "provider_message_id": msg.provider_message_id,
+            "message": f"Test SMS {msg.status.lower()} via {msg.provider}",
+        }
+
+    def send_khata_reminder(
+        self,
+        tenant_id: int,
+        customer_id: int,
+        store_id: Optional[int] = None,
+        custom_message: Optional[str] = None,
+        user: Optional[Any] = None,
+    ) -> SMSMessage:
+        from app.services.customer_service import CustomerService
+
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot send Khata reminder for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        customer = CustomerService(self.db).get_customer(
+            tenant_id,
+            customer_id,
+            user=user,
+            store_id=effective_store_id,
+        )
+        if (customer.status or "").lower() != "active":
+            raise AppException(f"Cannot send SMS to {customer.status} customer", status_code=422)
+        if customer.sms_opt_in is False:
+            raise AppException("Customer has opted out of SMS communications", status_code=422)
+        if not customer.phone:
+            raise AppException("Customer does not have a valid phone number", status_code=422)
+
+        due = Decimal(str(customer.outstanding_balance or 0))
+        if due <= Decimal("0.00") and not custom_message:
+            raise AppException("Customer has no outstanding Khata balance", status_code=422)
+
+        body = (
+            custom_message.strip()
+            if custom_message and custom_message.strip()
+            else (
+                f"Dear {customer.name.strip()}, gentle reminder of your outstanding Khata balance "
+                f"of Rs. {due:.2f}. Please settle at your convenience. Thank you!"
+            )
+        )
+        return self.queue_custom_sms(
+            tenant_id=tenant_id,
+            phone=customer.phone,
+            message_text=body,
+            store_id=effective_store_id,
+            customer_id=customer.id,
+            message_type="khata_reminder",
+        )
+
+    def broadcast_khata_reminders(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        min_balance: Optional[Decimal] = None,
+        user: Optional[Any] = None,
+    ) -> dict[str, Any]:
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot broadcast Khata reminders for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        eff_cfg = self.get_effective_settings(tenant_id, store_id=effective_store_id)
+        threshold = min_balance if min_balance is not None else Decimal(str(eff_cfg["khata_min_balance"]))
+
+        query = self.db.query(Customer).filter(
+            Customer.tenant_id == tenant_id,
+            Customer.status == "active",
+            Customer.outstanding_balance >= threshold,
+        )
+        if effective_store_id is not None:
+            from app.services.customer_service import CustomerService
+
+            query = query.filter(
+                Customer.id.in_(
+                    CustomerService(self.db)._store_customer_subquery(tenant_id, effective_store_id)
+                )
+            )
+        customers = query.all()
+
+        queued_count = 0
+        skipped_count = 0
+        failed_count = 0
+        for cust in customers:
+            if cust.sms_opt_in is False or not cust.phone:
+                skipped_count += 1
+                continue
+            try:
+                due = Decimal(str(cust.outstanding_balance or 0))
+                body = (
+                    f"Dear {cust.name.strip()}, gentle reminder of your outstanding Khata balance "
+                    f"of Rs. {due:.2f}. Please settle at your convenience. Thank you!"
+                )
+                self.queue_custom_sms(
+                    tenant_id=tenant_id,
+                    phone=cust.phone,
+                    message_text=body,
+                    store_id=effective_store_id,
+                    customer_id=cust.id,
+                    message_type="khata_reminder",
+                    raise_on_queue_error=False,
+                )
+                queued_count += 1
+            except Exception:
+                failed_count += 1
+
+        return {
+            "success": True,
+            "total_eligible": len(customers),
+            "queued_count": queued_count,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+            "message": f"Processed {len(customers)} Khata customers: {queued_count} queued, {skipped_count} skipped, {failed_count} failed",
+        }
+
+    def send_order_confirmation_sms(
+        self,
+        *,
+        tenant_id: int,
+        store_id: Optional[int],
+        customer_id: Optional[int],
+        order_id: int,
+        order_number: str,
+        total_amount: Any,
+        phone: Optional[str],
+        store_name: str = "Retail Store",
+    ) -> Optional[SMSMessage]:
+        if not phone:
+            return None
+        if customer_id is not None and self._is_real_session():
+            cust = (
+                self.db.query(Customer)
+                .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
+                .first()
+            )
+            if cust and (cust.sms_opt_in is False or (cust.status or "").lower() != "active"):
+                return None
+
+        amt = Decimal(str(total_amount or 0))
+        body = (
+            f"Thank you for your order #{order_number} at {store_name}! "
+            f"Total: Rs. {amt:.2f}. We are preparing your order."
+        )
+        return self.queue_custom_sms(
+            tenant_id=tenant_id,
+            phone=phone,
+            message_text=body,
+            store_id=store_id,
+            customer_id=customer_id,
+            order_id=order_id,
+            message_type="order_confirmation",
+            raise_on_queue_error=False,
+        )
+
+    def send_payment_confirmation_sms(
+        self,
+        *,
+        tenant_id: int,
+        store_id: Optional[int],
+        customer_id: Optional[int],
+        order_id: int,
+        order_number: str,
+        amount: Any,
+        phone: Optional[str],
+    ) -> Optional[SMSMessage]:
+        if not phone:
+            return None
+        if customer_id is not None and self._is_real_session():
+            cust = (
+                self.db.query(Customer)
+                .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
+                .first()
+            )
+            if cust and (cust.sms_opt_in is False or (cust.status or "").lower() != "active"):
+                return None
+
+        amt = Decimal(str(amount or 0))
+        body = (
+            f"Payment received for order #{order_number}. "
+            f"Amount: Rs. {amt:.2f}. Thank you for shopping with us!"
+        )
+        return self.queue_custom_sms(
+            tenant_id=tenant_id,
+            phone=phone,
+            message_text=body,
+            store_id=store_id,
+            customer_id=customer_id,
+            order_id=order_id,
+            message_type="payment_confirmation",
+            raise_on_queue_error=False,
+        )
+
     def update_delivery_status(
         self,
         provider_message_id: Optional[str],
         provider_status: str,
         detail: Optional[str] = None,
+        provider: str = "twilio",
     ) -> bool:
-        query = self.db.query(SMSMessage).filter(SMSMessage.provider == "twilio")
+        query = self.db.query(SMSMessage).filter(SMSMessage.provider == provider)
         message = None
         if provider_message_id:
             message = query.filter(
@@ -176,13 +854,16 @@ class SMSService:
             message.delivered_at = datetime.utcnow()
             message.sent_at = message.sent_at or message.delivered_at
             message.error_message = None
-        elif normalized_status in {"failed", "undelivered", "canceled"}:
+            self._sync_linked_communication(message, "SENT")
+        elif normalized_status in {"failed", "undelivered", "canceled", "failed-dnd", "dnd"}:
             message.status = "FAILED"
             message.error_message = (detail or normalized_status)[:2000]
-        elif normalized_status in {"accepted", "queued", "sending", "sent"}:
+            self._sync_linked_communication(message, "FAILED")
+        elif normalized_status in {"accepted", "queued", "sending", "sent", "submitted"}:
             if message.status not in {"DELIVERED", "FAILED"}:
                 message.status = "SENT"
                 message.sent_at = message.sent_at or datetime.utcnow()
+                self._sync_linked_communication(message, "SENT")
 
         self.db.commit()
         return True
@@ -194,6 +875,8 @@ class SMSService:
         page_size: int,
         store_id: Optional[int] = None,
         invoice_id: Optional[int] = None,
+        customer_id: Optional[int] = None,
+        message_type: Optional[str] = None,
         status: Optional[str] = None,
     ) -> dict:
         query = self.db.query(SMSMessage).filter(
@@ -203,6 +886,10 @@ class SMSService:
             query = query.filter(SMSMessage.store_id == store_id)
         if invoice_id is not None:
             query = query.filter(SMSMessage.invoice_id == invoice_id)
+        if customer_id is not None:
+            query = query.filter(SMSMessage.customer_id == customer_id)
+        if message_type is not None:
+            query = query.filter(SMSMessage.message_type == message_type.strip().lower())
         if status is not None:
             query = query.filter(SMSMessage.status == status)
 
@@ -218,4 +905,5 @@ class SMSService:
             "total": total,
             "page": page,
             "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
         }
