@@ -716,7 +716,7 @@ class BillingService:
             is_cart_checkout = False
         else:
             cart_svc = CartService(self.db)
-            cart = cart_svc.get_cart(tenant_id, user_id)
+            cart = cart_svc.get_cart(tenant_id, user_id, store_id=data.store_id)
 
             if not cart.get("items"):
                 raise AppException("Cart is empty. Provide 'items' in request body or add items to cart.")
@@ -864,6 +864,7 @@ class BillingService:
                 CartService(self.db).clear_cart(
                     tenant_id,
                     user_id,
+                    store_id=data.store_id,
                 )
 
             # Step 8: Single, atomic commit of all changes
@@ -1013,7 +1014,7 @@ class BillingService:
             )
             notes_prefix = data.notes or "POS pending order"
         else:
-            cart = cart_svc.get_cart(tenant_id, user_id)
+            cart = cart_svc.get_cart(tenant_id, user_id, store_id=data.store_id)
             if not cart.get("items"):
                 raise AppException("Cart is empty. Add items to cart or provide items in request.")
             if cart.get("store_id") != data.store_id:
@@ -1266,11 +1267,11 @@ class BillingService:
             )
 
             cart_svc = CartService(self.db)
-            current_cart = cart_svc._load_cart(tenant_id, user_id)
+            current_cart = cart_svc._load_cart(tenant_id, user_id, store_id=order.store_id)
             if current_cart.get("store_id") in (None, order.store_id) and current_cart.get("items"):
-                cart_svc.clear_cart(tenant_id, user_id, cancel_pending=False)
+                cart_svc.clear_cart(tenant_id, user_id, cancel_pending=False, store_id=order.store_id)
             else:
-                cart_svc.clear_pending_order(tenant_id, user_id, order_id=order.id)
+                cart_svc.clear_pending_order(tenant_id, user_id, order_id=order.id, store_id=order.store_id)
 
             self.db.commit()
             return (
@@ -1333,7 +1334,7 @@ class BillingService:
         order.notes = f"{order.notes} | Failed: {reason_text}".strip(" |")
 
         self.db.commit()
-        CartService(self.db).clear_pending_order(tenant_id, user_id, order_id=order.id)
+        CartService(self.db).clear_pending_order(tenant_id, user_id, order_id=order.id, store_id=order.store_id)
         return PendingOrderFailResponse(
             success=True,
             order_id=order.id,

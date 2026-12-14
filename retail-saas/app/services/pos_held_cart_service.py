@@ -45,14 +45,14 @@ class POSHeldCartService:
             raise AppException("User must be assigned to a store to hold a cart")
 
         cart_svc = CartService(self.db)
-        cart = cart_svc.get_cart(user.tenant_id, user.id)
+        requested_store_id = getattr(data, "store_id", None)
+        cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=requested_store_id)
 
         items = cart.get("items", [])
         if not items:
             raise AppException("Cart is empty. Cannot hold an empty cart.")
 
         cart_store_id = cart.get("store_id")
-        requested_store_id = getattr(data, "store_id", None)
         if requested_store_id is not None and cart_store_id is not None and requested_store_id != cart_store_id:
             raise AppException(
                 "Requested store_id does not match active cart store",
@@ -116,8 +116,8 @@ class POSHeldCartService:
         self.db.add(held_cart)
         self.db.flush()
 
-        # Clear active cart from Redis/memory so cashier can serve next customer
-        cart_svc.clear_cart(user.tenant_id, user.id)
+        # Clear active cart for this store from Redis/memory so cashier can serve next customer
+        cart_svc.clear_cart(user.tenant_id, user.id, store_id=store_id)
         self.db.commit()
         self.db.refresh(held_cart)
 
@@ -239,8 +239,11 @@ class POSHeldCartService:
         if held_cart.status != "held":
             raise ConflictException(f"Cannot recall cart: cart is already {held_cart.status}")
 
+        recalled_store_id = (
+            held_cart.store_id if (tenant_wide or user.store_id is None) else user.store_id
+        )
         cart_svc = CartService(self.db)
-        active_cart = cart_svc.get_cart(user.tenant_id, user.id)
+        active_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=recalled_store_id)
 
         active_items = active_cart.get("items", [])
         if active_items and not data.force_override:
@@ -261,15 +264,12 @@ class POSHeldCartService:
             if hasattr(prod, "is_active") and not prod.is_active:
                 raise AppException(f"Product '{prod.name}' from held cart is currently inactive")
 
-        # Restore cart into active Redis/memory cart
-        recalled_store_id = (
-            held_cart.store_id if (tenant_wide or user.store_id is None) else user.store_id
-        )
+        # Restore cart into active Redis/memory cart for that store
         recalled_cart_payload = {
             **held_cart.cart_data,
             "store_id": recalled_store_id,
         }
-        cart_svc._save_cart(user.tenant_id, user.id, recalled_cart_payload)
+        cart_svc._save_cart(user.tenant_id, user.id, recalled_cart_payload, store_id=recalled_store_id)
 
         # Update held cart status to recalled
         held_cart.status = "recalled"
@@ -277,7 +277,7 @@ class POSHeldCartService:
         self.db.commit()
 
         # Return the restored cart
-        restored = cart_svc.get_cart(user.tenant_id, user.id)
+        restored = cart_svc.get_cart(user.tenant_id, user.id, store_id=recalled_store_id)
         return restored
 
     def cancel_held_cart(

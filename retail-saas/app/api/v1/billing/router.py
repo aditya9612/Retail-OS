@@ -281,7 +281,7 @@ def _resolve_cart_store(
     cross_store_msg: str = "Access denied: cannot access another store's cart",
 ) -> Optional[int]:
     if allow_tenant_default:
-        effective_store_id = resolve_authorized_store_id(
+        return resolve_authorized_store_id(
             db,
             user,
             requested_store_id,
@@ -289,27 +289,13 @@ def _resolve_cart_store(
             missing_store_msg="Access denied: user has no assigned store",
             cross_store_msg=cross_store_msg,
         )
-    else:
-        effective_store_id = resolve_effective_store_id(
-            db,
-            user,
-            requested_store_id,
-            missing_store_msg="Access denied: user has no assigned store",
-            cross_store_msg=cross_store_msg,
-        )
-
-    cart = cart_svc._load_cart(user.tenant_id, user.id)
-    cart_store_id = cart.get("store_id")
-    if (
-        effective_store_id is not None
-        and cart_store_id is not None
-        and int(cart_store_id) != int(effective_store_id)
-        and cart_svc._has_active_cart_state(cart)
-    ):
-        raise ConflictException(
-            f"The active cart belongs to store {cart_store_id}, not store {effective_store_id}"
-        )
-    return effective_store_id
+    return resolve_effective_store_id(
+        db,
+        user,
+        requested_store_id,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg=cross_store_msg,
+    )
 
 
 def _apply_empty_store_context(cart: dict, effective_store_id: Optional[int]) -> dict:
@@ -435,6 +421,7 @@ def cart_update_item(
             user.id,
             payload.product_id,
             variant_id=payload.variant_id,
+            store_id=effective_store_id,
         )
         return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
@@ -455,6 +442,7 @@ def cart_update_item(
         payload.unit_price,
         payload.discount,
         variant_id=payload.variant_id,
+        store_id=effective_store_id,
     )
 
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
@@ -487,6 +475,7 @@ def cart_remove_item(
         user.id,
         product_id,
         variant_id=variant_id,
+        store_id=effective_store_id,
     )
 
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
@@ -508,23 +497,14 @@ def cart_clear(
 ):
     """Empties/discards the current active cart completely (and cancels any linked unpaid pending order)."""
     cart_svc = CartService(db)
-    if force:
-        effective_store_id = resolve_effective_store_id(
-            db,
-            user,
-            store_id,
-            missing_store_msg="Access denied: user has no assigned store",
-            cross_store_msg="Access denied: cannot clear another store's cart",
-        )
-    else:
-        effective_store_id = _resolve_cart_store(
-            db,
-            user,
-            cart_svc,
-            store_id,
-            cross_store_msg="Access denied: cannot clear another store's cart",
-        )
-    cart_svc.clear_cart(user.tenant_id, user.id)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot clear another store's cart",
+    )
+    cart_svc.clear_cart(user.tenant_id, user.id, store_id=effective_store_id)
     empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id)
     return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
 
@@ -686,34 +666,14 @@ def cart_remove_customer(
 ):
     """Detaches/removes the customer from the active cart."""
     cart_svc = CartService(db)
-    if force:
-        effective_store_id = resolve_effective_store_id(
-            db,
-            user,
-            store_id,
-            missing_store_msg="Access denied: user has no assigned store",
-            cross_store_msg="Access denied: cannot modify another store's cart",
-        )
-        raw_cart = cart_svc._load_cart(user.tenant_id, user.id)
-        cart_store_id = raw_cart.get("store_id")
-        if (
-            effective_store_id is not None
-            and cart_store_id is not None
-            and int(cart_store_id) != int(effective_store_id)
-            and cart_svc._has_active_cart_state(raw_cart)
-        ):
-            cart_svc.clear_cart(user.tenant_id, user.id)
-            empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id)
-            return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
-    else:
-        effective_store_id = _resolve_cart_store(
-            db,
-            user,
-            cart_svc,
-            store_id,
-            cross_store_msg="Access denied: cannot modify another store's cart",
-        )
-    cart = cart_svc.clear_customer(user.tenant_id, user.id)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot modify another store's cart",
+    )
+    cart = cart_svc.clear_customer(user.tenant_id, user.id, store_id=effective_store_id)
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
@@ -736,7 +696,7 @@ def cart_validate_stock(
         allow_tenant_default=False,
         cross_store_msg="Access denied: cannot validate stock for another store",
     )
-    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id).get("store_id")
+    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id, store_id=scoped_store_id).get("store_id")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
@@ -825,7 +785,7 @@ def billing_checkout(
         allow_tenant_default=False,
         cross_store_msg="Access denied: cannot create invoice for another store",
     )
-    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id).get("store_id")
+    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id, store_id=scoped_store_id).get("store_id")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
