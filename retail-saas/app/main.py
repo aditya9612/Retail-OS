@@ -114,7 +114,7 @@ openapi_tags = [
     {"name": "payments", "description": "Customer payment processing, split tenders, and payment records."},
     {"name": "customers", "description": "Customer directory, loyalty points, customer ledger, credit limits, and directory exports."},
     {"name": "Document Settings", "description": "Customizable branding, invoice prefix/padding sequence rules, terms, and visual document styling."},
-    {"name": "Report Exports", "description": "Unified on-demand document export engine supporting 22 business reports in CSV, Excel (.xlsx), and PDF formats."},
+    {"name": "Report Exports", "description": "Unified on-demand document export engine supporting 22 business reports (23 identifiers including alias) in CSV, Excel (.xlsx), and PDF formats."},
     {"name": "Sales Reports", "description": "Daily, monthly, and yearly sales analytics, turnover trends, and top selling products."},
     {"name": "Inventory Reports", "description": "Live stock levels, low-stock reorder alerts, slow-moving items, and inventory valuation."},
     {"name": "GST Reports", "description": "Tax compliance, GSTR sales registers, and tax liability breakdowns."},

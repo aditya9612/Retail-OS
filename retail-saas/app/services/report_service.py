@@ -144,7 +144,9 @@ class ReportService:
         end_date: Optional[date] = None,
         disallow_future: bool = True,
     ) -> None:
-        """Validate optional report start/end dates against historical bounds, future IST dates, and ordering."""
+        """Validate optional report start/end dates against ordering, historical bounds, and future IST dates."""
+        if start_date is not None and end_date is not None:
+            self._validate_date_range(start_date, end_date)
         today_ist = datetime.now(self._IST_OFFSET).date()
         if start_date is not None and start_date < self._MIN_REPORT_DATE:
             raise HTTPException(
@@ -167,8 +169,6 @@ class ReportService:
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="end_date cannot be a future date",
                 )
-        if start_date is not None and end_date is not None:
-            self._validate_date_range(start_date, end_date)
 
     # =========================================================================
     # A. SALES REPORTS
@@ -498,7 +498,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -593,7 +593,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -1338,8 +1338,7 @@ class ReportService:
         metrics to customers who have confirmed/delivered orders in that store
         and/or reporting period.
         """
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
 
         if store_id is not None and store_id <= 0:
             raise HTTPException(
@@ -1717,8 +1716,8 @@ class ReportService:
         user: User,
         data: ReportExportRequest,
     ) -> StreamingResponse:
-        rtype = data.report_type
-        fmt = data.format.lower()
+        rtype = data.report_type.value if hasattr(data.report_type, "value") else str(data.report_type)
+        fmt = (data.format.value if hasattr(data.format, "value") else str(data.format)).lower()
 
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
@@ -1960,6 +1959,7 @@ class ReportService:
                 start_date=data.start_date,
                 end_date=data.end_date,
                 store_id=resolved_store_id,
+                include_zero_sales=getattr(data, "include_zero_sales", False),
             )
             title = "Slow Moving Products Report"
             metadata = {"Threshold": res["threshold"], "Store ID": str(resolved_store_id or "All Stores")}
@@ -2145,7 +2145,7 @@ class ReportService:
 
         elif rtype == "multi_store_revenue":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).revenue_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -2163,7 +2163,7 @@ class ReportService:
 
         elif rtype == "multi_store_profit":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).profit_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -2191,7 +2191,7 @@ class ReportService:
 
         elif rtype == "multi_store_inventory":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).inventory_comparison(
                 user=user, store_ids=store_ids_list
             )
@@ -2219,7 +2219,7 @@ class ReportService:
 
         elif rtype == "multi_store_customer":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).customer_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
