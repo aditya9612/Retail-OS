@@ -33,6 +33,7 @@ from app.models.order_item import OrderItem
 from app.models.order_return import OrderReturn, OrderReturnItem
 from app.models.payment import Payment, PaymentGateway
 from app.models.product import Product
+from app.schemas._decimal import serialize_quantity_json, to_decimal_quantity
 from app.models.role import Role
 from app.models.store import Store
 from app.models.storefront_setting import StorefrontSetting
@@ -2657,7 +2658,7 @@ class CustomerSupportService:
             )
 
         prod_ids = [p.id for p in products]
-        inv_map: Dict[int, float] = {}
+        inv_map: Dict[int, Decimal] = {}
         if store:
             inv_rows = (
                 self.db.query(Inventory.product_id, func.coalesce(func.sum(Inventory.quantity), 0))
@@ -2670,15 +2671,16 @@ class CustomerSupportService:
                 .group_by(Inventory.product_id)
                 .all()
             )
-            inv_map = {int(pid): float(qty) for pid, qty in inv_rows}
+            inv_map = {int(pid): to_decimal_quantity(qty) for pid, qty in inv_rows}
 
         lines = []
         prod_data = []
         for p in products:
-            stock_qty = inv_map.get(p.id, 0.0)
-            in_stock = stock_qty > 0
+            stock_qty = inv_map.get(p.id, Decimal("0"))
+            in_stock = stock_qty > Decimal("0")
+            stock_display = serialize_quantity_json(stock_qty)
             stock_label = (
-                f"In Stock ({stock_qty:g} {p.unit})"
+                f"In Stock ({stock_display:g} {p.unit})"
                 if in_stock
                 else ("Out of Stock" if lang == "en" else "स्टॉक उपलब्ध नाही")
             )
@@ -2693,7 +2695,7 @@ class CustomerSupportService:
                     "selling_price": float(p.selling_price),
                     "unit": p.unit,
                     "store_id": store.id if store else None,
-                    "stock_quantity": stock_qty,
+                    "stock_quantity": stock_display,
                     "in_stock": in_stock,
                 }
             )

@@ -1,7 +1,7 @@
 import base64
 import json
 import re
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from sqlalchemy.orm import Session
@@ -332,7 +332,7 @@ class VoicePOSService:
 
         for item in parsed_items:
             raw_name = item["item_name"]
-            qty = Decimal(str(item["quantity"]))
+            qty = item["quantity"] if isinstance(item["quantity"], Decimal) else Decimal(str(item["quantity"]))
             product = self.match_product(tenant_id, raw_name)
 
             if product:
@@ -346,8 +346,8 @@ class VoicePOSService:
                 )
                 unit_price = Decimal(str(product.selling_price))
                 tax_rate = Decimal(str(product.tax_rate or Decimal("0.00")))
-                item_tot = (unit_price * qty).quantize(Decimal("0.01"))
-                tax_amt = ((item_tot * tax_rate) / Decimal("100.00")).quantize(Decimal("0.01"))
+                item_tot = (unit_price * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                tax_amt = ((item_tot * tax_rate) / Decimal("100.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
                 items_added.append({
                     "product_id": product.id,
@@ -370,7 +370,7 @@ class VoicePOSService:
         tender_resp = None
         if tender_info:
             tendered_amt = tender_info["tendered_amount"]
-            change_due = max(Decimal("0.00"), (tendered_amt - grand_total).quantize(Decimal("0.01")))
+            change_due = max(Decimal("0.00"), (tendered_amt - grand_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
             tender_resp = {
                 "payment_mode": tender_info["payment_mode"],
                 "tendered_amount": tendered_amt,

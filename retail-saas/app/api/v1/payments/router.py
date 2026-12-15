@@ -156,7 +156,7 @@ def generate_payment_qr(
     )
 
 
-@router.post("/webhook", dependencies=[Depends(require_operational_write)])
+@router.post("/webhook")
 async def process_webhook(
     request: Request,
     data: PaymentWebhookRequest,
@@ -175,7 +175,12 @@ async def process_webhook(
     )
 
 
-@router.post("/webhooks", response_model=PaymentWebhookLogResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/webhooks",
+    response_model=PaymentWebhookLogResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
+)
 def create_webhook_log(
     data: PaymentWebhookLogCreate,
     user: User = Depends(require_permission("payments:create")),
@@ -215,6 +220,7 @@ def get_webhook_log(log_id: int, user: User = Depends(require_permission("paymen
     "/payment-gateways",
     response_model=PaymentGatewayResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
 )
 def create_payment_gateway(
     data: PaymentGatewayCreate,
@@ -237,12 +243,20 @@ def get_payment_gateway(gateway_id: int, user: User = Depends(require_permission
     return result
 
 
-@router.put("/payment-gateways/{gateway_id}", response_model=PaymentGatewayResponse)
+@router.put(
+    "/payment-gateways/{gateway_id}",
+    response_model=PaymentGatewayResponse,
+    dependencies=[Depends(require_operational_write)],
+)
 def update_payment_gateway(gateway_id: int, data: PaymentGatewayUpdate, user: User = Depends(require_permission("payments:update")), service: PaymentService = Depends(get_payment_service)):
     return service.update_gateway(gateway_id, data)
 
 
-@router.delete("/payment-gateways/{gateway_id}", response_model=PaymentGatewayResponse)
+@router.delete(
+    "/payment-gateways/{gateway_id}",
+    response_model=PaymentGatewayResponse,
+    dependencies=[Depends(require_operational_write)],
+)
 def delete_payment_gateway(gateway_id: int, user: User = Depends(require_permission("payments:delete")), service: PaymentService = Depends(get_payment_service)):
     return service.delete_gateway(gateway_id)
 
@@ -251,6 +265,7 @@ def delete_payment_gateway(gateway_id: int, user: User = Depends(require_permiss
     "/payment-splits",
     response_model=PaymentSplitResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
 )
 def create_payment_split(
     data: PaymentSplitCreate,

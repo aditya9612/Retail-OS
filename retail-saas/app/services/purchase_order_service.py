@@ -1543,7 +1543,7 @@ class PurchaseOrderService:
                 idx,
                 p_name,
                 sku,
-                float(Decimal(str(item.quantity or 0))),
+                Decimal(str(item.quantity or 0)),
                 item.unit_of_measure or "pcs",
                 unit_cost,
                 tax_rate,
@@ -1565,7 +1565,7 @@ class PurchaseOrderService:
                     cell.number_format = "#,##0"
                 elif col_idx == 4:
                     cell.alignment = Alignment(horizontal="right", vertical="center")
-                    cell.number_format = "#,##0"
+                    cell.number_format = "#,##0.###"
                 elif col_idx == 5:
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                 elif col_idx in (6, 8, 9):

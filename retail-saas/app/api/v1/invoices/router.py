@@ -32,7 +32,12 @@ from app.tasks.invoice_tasks import generate_invoice_pdf_task
 router = APIRouter(prefix="/invoices", tags=["invoices"])
 
 
-@router.post("", response_model=InvoiceResponse, status_code=201)
+@router.post(
+    "",
+    response_model=InvoiceResponse,
+    status_code=201,
+    dependencies=[Depends(require_operational_write)],
+)
 def create_invoice(
     payload: InvoiceCreate,
     user: User = Depends(require_permission("invoices:create")),

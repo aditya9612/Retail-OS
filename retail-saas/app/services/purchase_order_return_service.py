@@ -1281,12 +1281,11 @@ class PurchaseOrderReturnService:
             batch = item.batch_number or "-"
             reason = item.item_reason or por.reason or "Return"
             qty_dec = Decimal(str(item.quantity or 0))
-            qty = float(qty_dec)
             total_qty += qty_dec
             unit_price = float(self._to_decimal(item.unit_price))
             total_amt = float(self._to_decimal(item.total))
 
-            row_vals = [idx, p_name, sku, batch, reason, qty, unit_price, total_amt]
+            row_vals = [idx, p_name, sku, batch, reason, qty_dec, unit_price, total_amt]
             ws.row_dimensions[curr_row].height = 20
             use_zebra = (idx % 2 == 0)
 
@@ -1302,7 +1301,7 @@ class PurchaseOrderReturnService:
                     cell.number_format = "#,##0"
                 elif col_idx == 6:
                     cell.alignment = Alignment(horizontal="right", vertical="center")
-                    cell.number_format = "#,##0"
+                    cell.number_format = "#,##0.###"
                 elif col_idx in (7, 8):
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                     cell.number_format = "₹#,##0.00"
@@ -1315,7 +1314,7 @@ class PurchaseOrderReturnService:
         # 4. Summary Section
         summary_rows = [
             ("Total Return Lines", len(por.items), "#,##0", False),
-            ("Total Quantity", total_qty, "#,##0", False),
+            ("Total Quantity", total_qty, "#,##0.###", False),
             ("Total Debit Amount (INR)", float(self._to_decimal(por.total_amount)), "₹#,##0.00", True),
         ]
         for lbl, val, num_fmt, is_grand in summary_rows:

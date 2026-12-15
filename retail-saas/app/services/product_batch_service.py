@@ -68,8 +68,17 @@ class ProductBatchService:
         notes: str,
     ) -> ProductBatch:
         self._check_permission(permissions.BATCHES_WRITE)
-        if tenant_id != self.user.tenant_id:
-            raise PermissionError("Tenant mismatch")
+        if self.user is not None:
+            if getattr(self.user, "tenant_id", None) is None:
+                raise ForbiddenException("Access denied: tenant context required")
+            if tenant_id != self.user.tenant_id:
+                raise PermissionError("Tenant mismatch")
+            store_id = self._resolve_authorized_store(
+                tenant_id,
+                store_id,
+                permission=permissions.BATCHES_WRITE,
+                cross_store_msg="Access denied: cannot write batch for another store",
+            )
         product = self._ensure_product(product_id)
         self._ensure_variant(variant_id, product_id)
 
@@ -161,12 +170,33 @@ class ProductBatchService:
             notes=f"ProductBatchService.create ({batch_number})",
         )
 
-    def get(self, batch_id: int) -> ProductBatch:
-        self._check_permission(permissions.BATCHES_READ)
+    def _get_authorized_batch(
+        self,
+        batch_id: int,
+        *,
+        permission: str,
+        cross_store_msg: str,
+    ) -> ProductBatch:
+        self._check_permission(permission)
+        if not self.user or getattr(self.user, "tenant_id", None) is None:
+            raise ForbiddenException("Access denied: tenant context required")
         batch = self.repo.get_by_id(batch_id)
-        if not batch or batch.tenant_id != self.user.tenant_id:
+        if not batch or int(batch.tenant_id) != int(self.user.tenant_id):
             raise ValueError("Batch not found")
+        self._resolve_authorized_store(
+            batch.tenant_id,
+            batch.store_id,
+            permission=permission,
+            cross_store_msg=cross_store_msg,
+        )
         return batch
+
+    def get(self, batch_id: int) -> ProductBatch:
+        return self._get_authorized_batch(
+            batch_id,
+            permission=permissions.BATCHES_READ,
+            cross_store_msg="Access denied: cannot access batch for another store",
+        )
 
     def list(
         self,
@@ -195,8 +225,11 @@ class ProductBatchService:
         return batches
 
     def update(self, batch_id: int, update_data: dict) -> ProductBatch:
-        self._check_permission(permissions.BATCHES_WRITE)
-        batch = self.get(batch_id)
+        batch = self._get_authorized_batch(
+            batch_id,
+            permission=permissions.BATCHES_WRITE,
+            cross_store_msg="Access denied: cannot update batch for another store",
+        )
         # Immutable fields protection
         immutable = {"tenant_id", "store_id", "product_id", "variant_id", "quantity", "remaining_quantity"}
         if any(k in immutable for k in update_data):
@@ -213,8 +246,11 @@ class ProductBatchService:
         return batch
 
     def deactivate(self, batch_id: int) -> None:
-        self._check_permission(permissions.BATCHES_WRITE)
-        batch = self.get(batch_id)
+        batch = self._get_authorized_batch(
+            batch_id,
+            permission=permissions.BATCHES_WRITE,
+            cross_store_msg="Access denied: cannot deactivate batch for another store",
+        )
         if batch.remaining_quantity > 0:
             raise ValueError("Cannot deactivate batch with remaining stock")
         batch.is_active = False
@@ -248,8 +284,15 @@ class ProductBatchService:
             notes=f"ProductBatchService.get_or_create_by_number ({batch_number})",
         )
 
-    def _resolve_authorized_read_store(self, tenant_id: int, store_id: int) -> int:
-        self._check_permission(permissions.BATCHES_READ)
+    def _resolve_authorized_store(
+        self,
+        tenant_id: int,
+        store_id: int,
+        *,
+        permission: str,
+        cross_store_msg: str,
+    ) -> int:
+        self._check_permission(permission)
         if not self.user or getattr(self.user, "tenant_id", None) is None:
             raise ForbiddenException("Access denied: tenant context required")
         if int(tenant_id) != int(self.user.tenant_id):
@@ -262,10 +305,18 @@ class ProductBatchService:
                 allow_tenant_default=False,
                 require_active=False,
                 missing_store_msg="Access denied: user has no assigned store",
-                cross_store_msg="Access denied: cannot access batch expiry for another store",
+                cross_store_msg=cross_store_msg,
                 not_found_msg=f"Store with ID {store_id} not found",
                 use_header_fallback=False,
             )
+        )
+
+    def _resolve_authorized_read_store(self, tenant_id: int, store_id: int) -> int:
+        return self._resolve_authorized_store(
+            tenant_id,
+            store_id,
+            permission=permissions.BATCHES_READ,
+            cross_store_msg="Access denied: cannot access batch expiry for another store",
         )
 
     def _query_expiry_batches(self, *, tenant_id: int, store_id: int, date_conditions: tuple):
