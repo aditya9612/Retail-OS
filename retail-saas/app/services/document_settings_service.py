@@ -198,7 +198,27 @@ class DocumentSettingsService:
                         return str(val)
             return default
 
-        # Resolve Business Name
+        def _pick_store_str(store_attr: str, setting_attr: Optional[str] = None) -> str:
+            """Store override -> exact Store model field -> Tenant DocumentSetting."""
+            s_attr = setting_attr or store_attr
+            if store_setting is not None:
+                val = getattr(store_setting, s_attr, None)
+                if val is not None and str(val).strip() != "":
+                    return str(val)
+            if store is not None:
+                s_val = getattr(store, store_attr, None)
+                if s_val is not None and str(s_val).strip() != "":
+                    return str(s_val)
+            if tenant_setting is not None:
+                t_val = getattr(tenant_setting, s_attr, None)
+                if t_val is not None and str(t_val).strip() != "":
+                    return str(t_val)
+            return ""
+
+        branch_name = (store.name.strip() if store and store.name else "")
+        branch_code = (store.code.strip() if store and getattr(store, "code", None) else "")
+
+        # Resolve Business Name (Store setting > Store name when tenant setting absent > Tenant setting > Store name > Tenant name)
         business_name = _pick_str("business_name")
         if not business_name:
             if store and store.name:
@@ -208,42 +228,44 @@ class DocumentSettingsService:
             elif sf_fallback and sf_fallback.store_name and sf_fallback.store_name != "RetailOS Shop":
                 business_name = sf_fallback.store_name
 
-        # Resolve Structured Address
+        # Resolve Structured Address (selected store's own address fields take precedence over tenant master)
         country = _pick_str("country") or (sf_fallback.country if sf_fallback and sf_fallback.country else "")
-        state = _pick_str("state") or (store.state if store and store.state else "") or (sf_fallback.state if sf_fallback and sf_fallback.state else "")
-        city = _pick_str("city") or (store.city if store and store.city else "") or (sf_fallback.city if sf_fallback and sf_fallback.city else "")
-        pincode = _pick_str("pincode") or (store.pincode if store and store.pincode else "") or (sf_fallback.pincode if sf_fallback and sf_fallback.pincode else "")
+        state = _pick_store_str("state") or (sf_fallback.state if sf_fallback and sf_fallback.state else "")
+        city = _pick_store_str("city") or (sf_fallback.city if sf_fallback and sf_fallback.city else "")
+        pincode = _pick_store_str("pincode") or (sf_fallback.pincode if sf_fallback and sf_fallback.pincode else "")
 
-        address = _pick_str("address")
+        address = ""
+        if store_setting is not None:
+            s_addr = getattr(store_setting, "address", None)
+            if s_addr is not None and str(s_addr).strip() != "":
+                address = str(s_addr)
+        if not address and store is not None and store.address and str(store.address).strip():
+            addr_parts = [p for p in [store.address, store.city, store.state, store.pincode] if p and str(p).strip()]
+            address = ", ".join(addr_parts)
         if not address:
-            if store and store.address:
-                addr_parts = [p for p in [store.address, store.city, store.state, store.pincode] if p]
-                address = ", ".join(addr_parts)
-            elif t_settings.get("address"):
+            address = _pick_str("address")
+        if not address:
+            if t_settings.get("address"):
                 address = str(t_settings.get("address"))
             elif sf_fallback and sf_fallback.address:
                 address = sf_fallback.address
 
-        phone = _pick_str("phone")
+        phone = _pick_store_str("phone")
         if not phone:
-            if store and store.phone:
-                phone = store.phone
-            elif t_settings.get("phone"):
+            if t_settings.get("phone"):
                 phone = str(t_settings.get("phone"))
             elif sf_fallback:
                 phone = sf_fallback.contact_phone or sf_fallback.whatsapp_number or ""
 
-        email = _pick_str("email")
+        email = _pick_store_str("email")
         if not email:
-            if store and store.email:
-                email = store.email
-            elif tenant and tenant.email:
+            if tenant and tenant.email:
                 email = tenant.email
             elif sf_fallback and sf_fallback.contact_email:
                 email = sf_fallback.contact_email
 
         website = _pick_str("website") or (str(t_settings.get("website")) if t_settings.get("website") else "")
-        gstin = _pick_str("gstin") or (store.gstin if store and store.gstin else "") or (tenant.gstin if tenant and tenant.gstin else "")
+        gstin = _pick_store_str("gstin") or (tenant.gstin if tenant and tenant.gstin else "")
 
         # Resolve UPI ID & Payee Name
         upi_id = None
@@ -275,6 +297,8 @@ class DocumentSettingsService:
 
         return BrandingContext(
             business_name=business_name,
+            branch_name=branch_name,
+            branch_code=branch_code,
             address=address,
             country=country,
             state=state,

@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 import qrcode
 
 from fastapi import HTTPException, status
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -229,7 +229,31 @@ class PaymentService:
         self._enforce_payment_store(user, payment, not_found_msg="Payment not found")
         return payment
 
-    def list_payments(self, order_id=None, status=None, method=None, store_id=None, user=None):
+    def _build_payment_list_query(
+        self,
+        order_id=None,
+        invoice_id=None,
+        customer_id=None,
+        status=None,
+        method=None,
+        store_id=None,
+        date_from=None,
+        date_to=None,
+        search=None,
+        user=None,
+    ):
+        from app.models.invoice import Invoice
+        from app.utils.pagination import escape_like, normalize_date_bounds
+
+        if date_from is not None and date_to is not None:
+            df_cmp = date_from.replace(tzinfo=None) if getattr(date_from, "tzinfo", None) is not None else date_from
+            dt_cmp = date_to.replace(tzinfo=None) if getattr(date_to, "tzinfo", None) is not None else date_to
+            if df_cmp > dt_cmp:
+                raise HTTPException(
+                    status_code=422,
+                    detail="date_from must be earlier than or equal to date_to",
+                )
+
         effective_store_id = (
             resolve_effective_store_id(
                 self.db,
@@ -243,8 +267,13 @@ class PaymentService:
         query = self.db.query(Payment).filter(
             Payment.tenant_id == self.tenant_id
         )
+        search_clean = search.strip() if isinstance(search, str) and search.strip() else None
+
+        if effective_store_id is not None or search_clean is not None:
+            query = query.outerjoin(Order, Payment.order_id == Order.id)
+
         if effective_store_id is not None:
-            query = query.join(Order, Payment.order_id == Order.id).filter(Order.store_id == effective_store_id)
+            query = query.filter(Order.store_id == effective_store_id)
 
         if order_id is not None:
             order = (
@@ -265,6 +294,12 @@ class PaymentService:
 
             query = query.filter(Payment.order_id == order_id)
 
+        if invoice_id is not None:
+            query = query.filter(Payment.invoice_id == invoice_id)
+
+        if customer_id is not None:
+            query = query.filter(Payment.customer_id == customer_id)
+
         if status is not None:
             normalized_status = str(status).strip().lower()
             if normalized_status == "success":
@@ -275,42 +310,94 @@ class PaymentService:
             normalized_method = str(method).strip().lower()
             query = query.filter(Payment.payment_method == normalized_method)
 
-        payments = query.order_by(Payment.id.desc()).all()
-        if not payments:
-            raise HTTPException(
-                status_code=404,
-                detail="No Data Found",
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            query = query.filter(Payment.created_at >= start_dt)
+
+        if end_dt is not None:
+            query = query.filter(Payment.created_at <= end_dt)
+
+        if search_clean is not None:
+            pattern = f"%{escape_like(search_clean)}%"
+            query = query.outerjoin(Invoice, Payment.invoice_id == Invoice.id).filter(
+                or_(
+                    Payment.transaction_id.ilike(pattern, escape="\\"),
+                    Payment.gateway_transaction_id.ilike(pattern, escape="\\"),
+                    Order.order_number.ilike(pattern, escape="\\"),
+                    Invoice.invoice_number.ilike(pattern, escape="\\"),
+                )
             )
 
-        return payments
+        return query.order_by(Payment.id.desc()), effective_store_id
+
+    def list_payments(
+        self,
+        order_id=None,
+        invoice_id=None,
+        customer_id=None,
+        status=None,
+        method=None,
+        store_id=None,
+        date_from=None,
+        date_to=None,
+        search=None,
+        page=None,
+        page_size=None,
+        user=None,
+    ):
+        from app.utils.pagination import paginate_query
+
+        query, _ = self._build_payment_list_query(
+            order_id=order_id,
+            invoice_id=invoice_id,
+            customer_id=customer_id,
+            status=status,
+            method=method,
+            store_id=store_id,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+            user=user,
+        )
+        if page is not None or page_size is not None:
+            items, _, _, _, _ = paginate_query(query, page=page, page_size=page_size)
+            return items
+        return query.all()
 
     def list_payments_with_counts(
         self,
         order_id=None,
+        invoice_id=None,
+        customer_id=None,
         status=None,
         method=None,
         store_id=None,
+        date_from=None,
+        date_to=None,
+        search=None,
+        page=None,
+        page_size=None,
         user=None,
     ) -> dict:
-        from app.utils.pagination import count_by_status
-        effective_store_id = (
-            resolve_effective_store_id(
-                self.db,
-                user,
-                store_id,
-                cross_store_msg="Access denied: cannot view payments for another store",
-            )
-            if user is not None
-            else store_id
-        )
-        payments = self.list_payments(
+        from app.utils.pagination import count_by_status, paginate_query
+
+        query, effective_store_id = self._build_payment_list_query(
             order_id=order_id,
+            invoice_id=invoice_id,
+            customer_id=customer_id,
             status=status,
             method=method,
-            store_id=effective_store_id,
+            store_id=store_id,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
             user=user,
         )
-        total = len(payments)
+        payments, total, eff_page, eff_size, total_pages = paginate_query(
+            query,
+            page=page,
+            page_size=page_size,
+        )
         counts = count_by_status(
             self.db,
             Payment,
@@ -325,9 +412,9 @@ class PaymentService:
             "message": "Payments retrieved successfully" if payments else "No payments found",
             "items": payments,
             "total": total,
-            "page": 1,
-            "page_size": total,
-            "total_pages": 1 if total > 0 else 0,
+            "page": eff_page,
+            "page_size": eff_size,
+            "total_pages": total_pages,
             "counts": counts,
         }
 

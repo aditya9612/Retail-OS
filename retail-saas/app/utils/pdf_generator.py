@@ -3,6 +3,7 @@ import json
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlencode
 
 import qrcode
 from reportlab.lib.pagesizes import A4
@@ -27,7 +28,38 @@ def _build_qr_payload(
     store: Store | None,
     customer: Customer | None,
     seller_gstin: str | None = None,
+    *,
+    upi_id: str | None = None,
+    upi_payee_name: str | None = None,
+    payment_status: str | None = None,
+    public_pdf_url: str | None = None,
 ) -> str:
+    """
+    Build a functional scannable QR payload:
+    1. For unpaid/partial invoices with a store UPI ID -> standard UPI payment URI (upi://pay?...).
+    2. For paid/other invoices when public_pdf_url is available -> signed public invoice PDF URL.
+    3. Fallback -> compact verifiable GST/invoice JSON payload.
+    """
+    status_norm = str(payment_status or getattr(invoice, "status", "") or "").strip().upper()
+    total_dec = Decimal(str(getattr(invoice, "total_amount", 0) or 0))
+    clean_upi = str(upi_id).strip() if upi_id and str(upi_id).strip() else None
+
+    if clean_upi and total_dec > Decimal("0.00") and status_norm in ("UNPAID", "PARTIAL", "PENDING", "ISSUED", ""):
+        payee = str(upi_payee_name or (store.name if store and store.name else "Retail Store")).strip()
+        params = urlencode(
+            {
+                "pa": clean_upi,
+                "pn": payee[:50],
+                "am": _fmt(total_dec),
+                "cu": "INR",
+                "tn": f"Inv {invoice.invoice_number}"[:40],
+            }
+        )
+        return f"upi://pay?{params}"
+
+    if public_pdf_url:
+        return str(public_pdf_url)
+
     resolved_seller_gstin = seller_gstin if seller_gstin is not None else (store.gstin if store and store.gstin else "")
     payload = {
         "invoice_no": invoice.invoice_number,

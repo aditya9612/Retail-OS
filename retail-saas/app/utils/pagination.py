@@ -1,4 +1,5 @@
-from typing import Any, Optional, Sequence, Tuple
+from datetime import date, datetime
+from typing import Any, Optional, Sequence, Tuple, Union
 from sqlalchemy import case, func
 from sqlalchemy.orm import Query, Session
 
@@ -6,6 +7,40 @@ from sqlalchemy.orm import Query, Session
 def escape_like(value: str) -> str:
     """Escape SQL LIKE/ILIKE wildcard characters (\\\\, %, _)."""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def normalize_date_bounds(
+    date_from: Optional[Union[date, datetime]] = None,
+    date_to: Optional[Union[date, datetime]] = None,
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    """
+    Normalize start/end date or datetime bounds so date-only end bounds include
+    the entire calendar day up to 23:59:59.999999.
+    """
+    start_dt: Optional[datetime] = None
+    end_dt: Optional[datetime] = None
+
+    if date_from is not None:
+        if isinstance(date_from, datetime):
+            start_dt = date_from
+        else:
+            start_dt = datetime.combine(date_from, datetime.min.time())
+
+    if date_to is not None:
+        if isinstance(date_to, datetime):
+            if (
+                date_to.hour == 0
+                and date_to.minute == 0
+                and date_to.second == 0
+                and date_to.microsecond == 0
+            ):
+                end_dt = date_to.replace(hour=23, minute=59, second=59, microsecond=999999)
+            else:
+                end_dt = date_to
+        else:
+            end_dt = datetime.combine(date_to, datetime.max.time())
+
+    return start_dt, end_dt
 
 
 def compute_total_pages(total: int, page_size: Optional[int]) -> int:

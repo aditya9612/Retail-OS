@@ -1804,14 +1804,26 @@ def generate_product_barcode(
 )
 def delete_product(
     product_id: int,
+    store_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Optional store ID to validate store-scoped delete access",
+    ),
     user: User = Depends(
         require_permission("products:delete")
     ),
     db: Session = Depends(get_db),
 ):
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot delete product of another store",
+    )
     ProductService(db).delete_product(
         user.tenant_id,
         product_id,
+        store_id=effective_store_id,
         user=user,
     )
 

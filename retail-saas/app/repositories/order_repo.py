@@ -1,10 +1,12 @@
 from datetime import datetime
 from typing import List, Optional
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
+from app.models.customer import Customer
 from app.models.order import Order
+from app.utils.pagination import escape_like, normalize_date_bounds
 
 
 class OrderRepository:
@@ -33,6 +35,8 @@ class OrderRepository:
         tenant_id: int,
         store_id: Optional[int] = None,
         status: Optional[str] = None,
+        payment_status: Optional[str] = None,
+        payment_method: Optional[str] = None,
         customer_id: Optional[int] = None,
         order_type: Optional[str] = None,
         date_from: Optional[datetime] = None,
@@ -49,20 +53,31 @@ class OrderRepository:
                 query = query.filter(status_col.in_(["delivered", "completed"]))
             else:
                 query = query.filter(status_col == norm_status)
+        if payment_status is not None:
+            norm_ps = payment_status.strip().lower()
+            query = query.filter(func.lower(func.trim(func.coalesce(Order.payment_status, ""))) == norm_ps)
+        if payment_method is not None:
+            norm_pm = payment_method.strip().lower()
+            query = query.filter(func.lower(func.trim(func.coalesce(Order.payment_method, ""))) == norm_pm)
         if customer_id is not None:
             query = query.filter(Order.customer_id == customer_id)
         if order_type is not None:
             query = query.filter(func.lower(func.trim(func.coalesce(Order.order_type, ""))) == order_type.strip().lower())
-        if date_from is not None:
-            query = query.filter(Order.created_at >= date_from)
-        if date_to is not None:
-            query = query.filter(Order.created_at <= date_to)
-        if search:
-            search_pattern = f"%{search.strip()}%"
-            query = query.filter(
-                (Order.order_number.ilike(search_pattern)) |
-                (Order.notes.ilike(search_pattern)) |
-                (Order.coupon_code.ilike(search_pattern))
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            query = query.filter(Order.created_at >= start_dt)
+        if end_dt is not None:
+            query = query.filter(Order.created_at <= end_dt)
+        if search and search.strip():
+            search_pattern = f"%{escape_like(search.strip())}%"
+            query = query.outerjoin(Customer, Order.customer_id == Customer.id).filter(
+                or_(
+                    Order.order_number.ilike(search_pattern, escape="\\"),
+                    Order.notes.ilike(search_pattern, escape="\\"),
+                    Order.coupon_code.ilike(search_pattern, escape="\\"),
+                    Customer.name.ilike(search_pattern, escape="\\"),
+                    Customer.phone.ilike(search_pattern, escape="\\"),
+                )
             )
         return query
 
@@ -71,6 +86,8 @@ class OrderRepository:
         tenant_id: int,
         store_id: Optional[int] = None,
         status: Optional[str] = None,
+        payment_status: Optional[str] = None,
+        payment_method: Optional[str] = None,
         customer_id: Optional[int] = None,
         order_type: Optional[str] = None,
         date_from: Optional[datetime] = None,
@@ -84,6 +101,8 @@ class OrderRepository:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,
@@ -97,6 +116,8 @@ class OrderRepository:
         tenant_id: int,
         store_id: Optional[int] = None,
         status: Optional[str] = None,
+        payment_status: Optional[str] = None,
+        payment_method: Optional[str] = None,
         customer_id: Optional[int] = None,
         order_type: Optional[str] = None,
         date_from: Optional[datetime] = None,
@@ -108,6 +129,8 @@ class OrderRepository:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,

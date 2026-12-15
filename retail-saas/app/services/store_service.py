@@ -92,9 +92,64 @@ class StoreService:
         )
 
         store = self.repo.create(store)
+        if data.gstin is not None:
+            self._sync_store_gstin(tenant_id, store.id, data.gstin)
         self.db.commit()
         self.db.refresh(store)
+        if data.gstin is not None:
+            store.gstin = data.gstin
         return store
+
+    def _sync_store_gstin(self, tenant_id: int, store_id: int, gstin: str | None) -> None:
+        """Persist per-store GSTIN into the store's DocumentSetting record."""
+        setting = (
+            self.db.query(DocumentSetting)
+            .filter(
+                DocumentSetting.tenant_id == tenant_id,
+                DocumentSetting.store_id == store_id,
+            )
+            .first()
+        )
+        if setting is not None:
+            setting.gstin = gstin
+        elif gstin is not None:
+            tenant_setting = (
+                self.db.query(DocumentSetting)
+                .filter(
+                    DocumentSetting.tenant_id == tenant_id,
+                    DocumentSetting.store_id.is_(None),
+                )
+                .first()
+            )
+            setting = DocumentSetting(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                gstin=gstin,
+                show_gstin=tenant_setting.show_gstin if tenant_setting is not None else True,
+                show_qr=tenant_setting.show_qr if tenant_setting is not None else True,
+                show_signature=tenant_setting.show_signature if tenant_setting is not None else False,
+                show_payment_details=tenant_setting.show_payment_details if tenant_setting is not None else True,
+            )
+            self.db.add(setting)
+
+    def _hydrate_store_gstins(self, tenant_id: int, stores: list[Store]) -> None:
+        """Populate transient Store.gstin from per-store DocumentSetting records."""
+        store_ids = [s.id for s in stores if s is not None and s.id is not None]
+        if not store_ids:
+            return
+        rows = (
+            self.db.query(DocumentSetting.store_id, DocumentSetting.gstin)
+            .filter(
+                DocumentSetting.tenant_id == tenant_id,
+                DocumentSetting.store_id.in_(store_ids),
+                DocumentSetting.gstin.isnot(None),
+            )
+            .all()
+        )
+        gstin_map = {sid: val for sid, val in rows if val}
+        for s in stores:
+            if s.id in gstin_map and not s.gstin:
+                s.gstin = gstin_map[s.id]
 
     def get_store(self, tenant_id: int, store_id: int, include_inactive: bool = False) -> Store:
 
@@ -103,6 +158,7 @@ class StoreService:
         if not store:
             raise NotFoundException("Store not found")
 
+        self._hydrate_store_gstins(tenant_id, [store])
         return store
 
     def list_stores(
@@ -137,14 +193,17 @@ class StoreService:
                     return []
             if is_warehouse is not None and store.is_warehouse != is_warehouse:
                 return []
+            self._hydrate_store_gstins(tenant_id, [store])
             return [store]
-        return self.repo.list_stores(
+        stores = self.repo.list_stores(
             tenant_id=tenant_id,
             include_inactive=include_inactive,
             is_active=is_active,
             search=search,
             is_warehouse=is_warehouse,
         )
+        self._hydrate_store_gstins(tenant_id, stores)
+        return stores
 
     def list_stores_with_counts(
         self,
@@ -301,7 +360,15 @@ class StoreService:
         for key, value in update_data.items():
             setattr(store, key, value)
 
-        return self.repo.update(store)
+        if "gstin" in update_data:
+            self._sync_store_gstin(tenant_id, store.id, update_data["gstin"])
+
+        updated = self.repo.update(store)
+        if "gstin" in update_data:
+            updated.gstin = update_data["gstin"]
+        else:
+            self._hydrate_store_gstins(tenant_id, [updated])
+        return updated
 
     def _find_linked_store_records(self, store_id: int) -> list[str]:
         """Return labels for any database records referencing this store."""

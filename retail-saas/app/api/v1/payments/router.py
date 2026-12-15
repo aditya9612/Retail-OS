@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -63,16 +63,30 @@ def create_payment(
 def list_payments(
     user: User = Depends(require_permission("payments:read")),
     order_id: int | None = Query(default=None, gt=0),
+    invoice_id: int | None = Query(default=None, gt=0, description="Filter payments by invoice ID"),
+    customer_id: int | None = Query(default=None, gt=0, description="Filter payments by customer ID"),
     payment_method: PaymentMethodValue | None = Query(default=None),
     status: PaymentStatusValue | None = Query(default=None),
     store_id: int | None = Query(default=None, gt=0, description="Filter payments by store ID"),
+    date_from: datetime | None = Query(default=None, description="Filter payments created on or after date/timestamp"),
+    date_to: datetime | None = Query(default=None, description="Filter payments created on or before date/timestamp"),
+    search: str | None = Query(default=None, min_length=1, max_length=100, description="Search by transaction ID, gateway transaction ID, order number, or invoice number"),
+    page: int | None = Query(default=None, ge=1, description="Optional page number for pagination"),
+    page_size: int | None = Query(default=None, ge=1, le=100, description="Optional items per page"),
     service: PaymentService = Depends(get_payment_service),
 ):
     return service.list_payments_with_counts(
         order_id=order_id,
+        invoice_id=invoice_id,
+        customer_id=customer_id,
         status=status,
         method=payment_method,
         store_id=store_id,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+        page=page,
+        page_size=page_size,
         user=user,
     )
 

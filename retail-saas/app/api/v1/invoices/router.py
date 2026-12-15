@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Optional, Literal
 
 from celery.exceptions import CeleryError
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException, Request
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -79,6 +79,10 @@ def list_invoices(
     ] = Query(default=None, description="Filter by payment status"),
     store_id: Optional[int] = Query(default=None, gt=0, description="Filter by store ID"),
     customer_id: Optional[int] = Query(default=None, gt=0, description="Filter by customer ID"),
+    is_b2b: Optional[bool] = Query(default=None, description="Filter B2B (true) or B2C (false) invoices"),
+    order_type: Optional[Literal["pos", "ecommerce", "online"]] = Query(
+        default=None, description="Filter by originating order type (pos, ecommerce, online)"
+    ),
     invoice_number: Optional[str] = Query(
         default=None,
         min_length=1,
@@ -177,6 +181,8 @@ def list_invoices(
         search=search,
         status=status,
         customer_id=customer_id,
+        is_b2b=is_b2b,
+        order_type=order_type,
         user=user,
         page=page,
         page_size=page_size,
@@ -217,6 +223,7 @@ def get_invoice(
 )
 def invoice_pdf(
     invoice_id: int,
+    request: Request,
     mode: Literal["download", "preview"] = Query(default="download"),
     document_type: Literal["invoice", "bill"] = Query(default="invoice"),
     user: User = Depends(require_permission("invoices:read")),
@@ -228,11 +235,13 @@ def invoice_pdf(
         user=user,
     )
 
+    base_url = str(request.base_url).rstrip("/") if request is not None else None
     pdf_bytes = BillingService(db).generate_pdf(
         user.tenant_id,
         invoice_id,
         document_type=document_type,
         user=user,
+        base_url=base_url,
     )
 
     filename_prefix = "bill_" if document_type == "bill" else ""
@@ -321,6 +330,7 @@ def public_invoice_pdf(
 )
 def export_invoice_thermal(
     invoice_id: int,
+    request: Request,
     mode: InvoiceThermalMode = Query(
         default=InvoiceThermalMode.preview,
         description="Thermal receipt output mode: preview (visual image in Swagger UI), view (browser preview with print), download (ESC/POS text file), pdf (80mm PDF), html (raw HTML), json (structured JSON), text (raw ESC/POS text)",
@@ -336,12 +346,14 @@ def export_invoice_thermal(
     user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
+    base_url = str(request.base_url).rstrip("/") if request is not None else None
     return BillingService(db).export_invoice_thermal(
         user=user,
         invoice_id=invoice_id,
         mode=mode,
         printer_type=printer_type,
         is_reprint=is_reprint,
+        base_url=base_url,
     )
 
 
@@ -352,6 +364,7 @@ def export_invoice_thermal(
 )
 def reprint_invoice(
     invoice_id: int,
+    request: Request,
     data: Optional[InvoiceReprintRequest] = None,
     mode: Optional[InvoiceThermalMode] = Query(
         default=None,
@@ -362,6 +375,7 @@ def reprint_invoice(
 ):
     printer_type = data.printer_type if data and data.printer_type else "generic"
     selected_mode = mode or (data.mode if data else None)
+    base_url = str(request.base_url).rstrip("/") if request is not None else None
 
     if selected_mode:
         return BillingService(db).export_invoice_thermal(
@@ -370,6 +384,7 @@ def reprint_invoice(
             mode=selected_mode,
             printer_type=printer_type,
             is_reprint=True,
+            base_url=base_url,
         )
 
     result = BillingService(db).reprint_invoice(

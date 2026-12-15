@@ -750,6 +750,8 @@ class OrderService:
         tenant_id: int,
         store_id: int | None = None,
         status: str | None = None,
+        payment_status: str | None = None,
+        payment_method: str | None = None,
         customer_id: int | None = None,
         order_type: str | None = None,
         date_from: datetime | None = None,
@@ -786,6 +788,8 @@ class OrderService:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,
@@ -800,6 +804,8 @@ class OrderService:
         tenant_id: int,
         store_id: int | None = None,
         status: str | None = None,
+        payment_status: str | None = None,
+        payment_method: str | None = None,
         customer_id: int | None = None,
         order_type: str | None = None,
         date_from: datetime | None = None,
@@ -813,6 +819,8 @@ class OrderService:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,
@@ -825,6 +833,8 @@ class OrderService:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,
@@ -1714,6 +1724,7 @@ class OrderService:
                         pass
 
                 # Customer spend increment
+                customer = None
                 if order.customer_id is not None:
                     customer = self._get_customer(tenant_id, order.customer_id)
                     customer.total_spend = int((customer.total_spend or 0) + round(order.total_amount))
@@ -1763,13 +1774,18 @@ class OrderService:
                 invoice = None
                 if data.generate_invoice:
                     from app.models.invoice_item import InvoiceItem
-                    invoice_number = f"INV-{order.order_number}"
+                    from app.services.document_number_service import DocumentNumberService
+
+                    invoice_number = DocumentNumberService(self.db).generate_invoice_number(
+                        tenant_id=tenant_id,
+                        store_id=order.store_id,
+                    )
                     invoice = Invoice(
                         tenant_id=tenant_id,
                         store_id=order.store_id,
                         order_id=order.id,
                         invoice_number=invoice_number,
-                        status="issued",
+                        status="paid",
                         subtotal=order.subtotal,
                         discount_amount=order.discount_amount,
                         tax_amount=order.tax_amount,
@@ -1777,9 +1793,11 @@ class OrderService:
                         sgst_amount=order.sgst_amount,
                         igst_amount=order.igst_amount,
                         total_amount=order.total_amount,
+                        is_b2b=bool(customer and getattr(customer, "gstin", None)),
                     )
                     self.db.add(invoice)
                     self.db.flush()
+                    invoice.pdf_url = f"/api/v1/invoices/{invoice.id}/pdf"
 
                     for item in order.items:
                         item_prod = (
@@ -2006,6 +2024,7 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         user: Optional[User] = None,
+        base_url: Optional[str] = None,
     ) -> dict:
         order = self.get_order(tenant_id, order_id, user=user)
         store = self.db.query(Store).filter(Store.id == order.store_id, Store.tenant_id == tenant_id).first()
@@ -2014,6 +2033,7 @@ class OrderService:
             store_id=order.store_id,
         )
         store_name = branding.business_name or (store.name if store else "Retail Store")
+        branch_name = branding.branch_name or (store.name if store else "")
         store_code = store.code if store else None
         store_address = branding.address or (
             f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
@@ -2087,16 +2107,50 @@ class OrderService:
 
         formatted_receipt = "\n".join(lines)
 
+        qr_data = None
+        if branding.show_qr:
+            from urllib.parse import urlencode
+            from app.models.invoice import Invoice
+            from app.utils.public_links import create_public_invoice_token
+
+            pay_st = str(order.payment_status or "").lower().strip()
+            total_dec = Decimal(str(order.total_amount or 0))
+            if branding.upi_id and total_dec > Decimal("0.00") and pay_st in ("unpaid", "partial", "pending", ""):
+                payee = str(branding.upi_payee_name or store_name).strip()
+                qr_data = "upi://pay?" + urlencode(
+                    {
+                        "pa": branding.upi_id,
+                        "pn": payee[:50],
+                        "am": f"{total_dec:.2f}",
+                        "cu": "INR",
+                        "tn": f"Ord {order.order_number}"[:40],
+                    }
+                )
+            else:
+                linked_inv = (
+                    self.db.query(Invoice)
+                    .filter(Invoice.order_id == order.id, Invoice.tenant_id == tenant_id)
+                    .first()
+                )
+                if linked_inv and base_url:
+                    tok = create_public_invoice_token(linked_inv.id, tenant_id)
+                    qr_data = f"{base_url.rstrip('/')}/api/v1/invoices/{linked_inv.id}/public-pdf?token={tok}&document_type=bill"
+                else:
+                    qr_data = f"ORDER:{order.order_number}|TOTAL:{total_dec:.2f}|STORE:{store_code or order.store_id}"
+
         return {
             "order_id": order.id,
             "order_number": order.order_number,
             "store_name": store_name,
+            "branch_name": branch_name,
             "store_code": store_code,
             "store_address": store_address,
             "store_phone": store_phone,
             "gstin": gstin,
             "footer_text": footer_text,
             "terms_and_conditions": branding.terms_and_conditions,
+            "show_qr": branding.show_qr,
+            "qr_data": qr_data,
             "customer_name": customer_name,
             "customer_phone": customer_phone,
             "items": items_receipt,
@@ -2120,7 +2174,7 @@ class OrderService:
 
         width = 576  # Standard 80mm printable width at 203 DPI
         items = ctx.get("items", [])
-        est_height = 850 + max(len(items), 1) * 32
+        est_height = 1040 + max(len(items), 1) * 32
 
         img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
@@ -2252,7 +2306,24 @@ class OrderService:
 
         y += 4
         draw_dashed_line(draw, y, width)
-        y += 20
+        y += 14
+
+        if ctx.get("show_qr", True) and ctx.get("qr_data"):
+            try:
+                import qrcode as _qr_mod
+                qr_obj = _qr_mod.QRCode(box_size=4, border=1)
+                qr_obj.add_data(str(ctx["qr_data"]))
+                qr_obj.make(fit=True)
+                qr_pil = qr_obj.make_image(fill_color="black", back_color="white").convert("RGB")
+                qr_pil = qr_pil.resize((120, 120), Image.NEAREST)
+                img.paste(qr_pil, ((width - 120) // 2, y))
+                y += 126
+                qr_cap = "Scan to Pay via UPI" if str(ctx["qr_data"]).startswith("upi://") else "Scan for Digital Order Receipt"
+                cbbox = draw.textbbox((0, 0), qr_cap, font=font_small)
+                draw.text(((width - (cbbox[2] - cbbox[0])) // 2, y), qr_cap, font=font_small, fill=(60, 60, 60))
+                y += 18
+            except Exception:
+                pass
 
         ty_txt = str(ctx.get("footer_text") or "Thank you for shopping with us!")[:65]
         ty_bbox = draw.textbbox((0, 0), ty_txt, font=font_small)
@@ -2397,6 +2468,7 @@ class OrderService:
 
   <div class="row"><span class="lbl">Status</span><span class="val">{str(ctx.get('payment_status', 'PAID')).upper()}</span></div>
   {f'<div class="row"><span class="lbl">Method</span><span class="val">{str(ctx.get("payment_method")).upper()}</span></div>' if ctx.get("payment_method") else ''}
+  {self._build_order_qr_html(ctx)}
 
   <div class="divider"></div>
 
@@ -2428,14 +2500,41 @@ class OrderService:
         c.save()
         return pdf_buf.getvalue()
 
+    @staticmethod
+    def _build_order_qr_html(ctx: dict) -> str:
+        if not ctx.get("show_qr", True) or not ctx.get("qr_data"):
+            return ""
+        try:
+            import base64
+            import io
+            import qrcode as _qr_mod
+
+            qr_obj = _qr_mod.QRCode(box_size=4, border=1)
+            qr_obj.add_data(str(ctx["qr_data"]))
+            qr_obj.make(fit=True)
+            qr_img = qr_obj.make_image(fill_color="black", back_color="white")
+            buf = io.BytesIO()
+            qr_img.save(buf, format="PNG")
+            qb64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+            cap = "Scan to Pay via UPI" if str(ctx["qr_data"]).startswith("upi://") else "Scan for Digital Order Receipt"
+            return (
+                f'<div style="text-align:center;margin:10px 0 4px;">'
+                f'<img src="data:image/png;base64,{qb64}" alt="QR Code" style="width:110px;height:110px;" />'
+                f'<div style="font-size:10px;color:#4b5563;margin-top:2px;">{cap}</div>'
+                f"</div>"
+            )
+        except Exception:
+            return ""
+
     def export_order_thermal(
         self,
         tenant_id: int,
         order_id: int,
         mode: Any = "preview",
         user: Optional[User] = None,
+        base_url: Optional[str] = None,
     ) -> Response:
-        data = self.get_order_receipt(tenant_id, order_id, user=user)
+        data = self.get_order_receipt(tenant_id, order_id, user=user, base_url=base_url)
         mode_val = str(getattr(mode, "value", mode) or "preview").lower().strip()
         ord_num = data.get("order_number", f"ORD-{order_id}")
 

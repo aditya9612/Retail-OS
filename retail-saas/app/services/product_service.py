@@ -354,6 +354,14 @@ class ProductService:
 
         product_data["sku"] = sku
         product_data["barcode"] = barcode
+        opening_qty = Decimal(str(opening_stock or 0))
+        min_alert = Decimal(str(product_data.get("min_stock_alert") or 5))
+        if opening_qty <= 0:
+            product_data["stock_status"] = "out_of_stock"
+        elif opening_qty <= min_alert:
+            product_data["stock_status"] = "low_stock"
+        else:
+            product_data["stock_status"] = "in_stock"
 
         product = Product(
             tenant_id=tenant_id,

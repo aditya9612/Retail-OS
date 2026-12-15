@@ -925,6 +925,8 @@ class PaymentResponse(BaseModel):
     id: int
     tenant_id: int
     order_id: int
+    invoice_id: Optional[int] = None
+    customer_id: Optional[int] = None
     payment_method: str
     payment_mode: str = Field(
         validation_alias=AliasChoices("payment_mode", "payment_method")
@@ -962,6 +964,7 @@ class InvoiceResponse(BaseModel):
     order_id: int
     customer_id: Optional[int] = None
     same_state: Optional[bool] = None
+    is_b2b: bool = False
     invoice_number: str
     status: str
     subtotal: Decimal = Decimal("0.00")

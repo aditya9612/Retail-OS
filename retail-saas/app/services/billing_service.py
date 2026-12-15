@@ -180,23 +180,30 @@ class BillingService:
         for item in invoice.items or []:
             stored_name = getattr(item, "product_name", None)
             stored_hsn = getattr(item, "hsn_code", None)
-            product = None
-            if not stored_name or not stored_hsn:
-                product = (
-                    self.db.query(Product)
-                    .filter(Product.id == item.product_id)
-                    .first()
-                )
+            product = (
+                self.db.query(Product)
+                .filter(Product.id == item.product_id)
+                .first()
+                if getattr(item, "product_id", None)
+                else None
+            )
+            mrp_val = getattr(product, "mrp", None) if product else None
+            if mrp_val is None or Decimal(str(mrp_val)) < Decimal(str(item.unit_price or 0)):
+                mrp_val = item.unit_price
 
             items.append(
                 {
                     "product_name": stored_name or (product.name if product else "Item"),
                     "hsn_code": stored_hsn or (product.hsn_code if product else ""),
                     "quantity": item.quantity,
+                    "mrp": mrp_val,
                     "unit_price": item.unit_price,
                     "discount_amount": item.discount_amount,
                     "gst_rate": item.gst_rate,
                     "gst_amount": item.gst_amount,
+                    "cgst_amount": getattr(item, "cgst_amount", Decimal("0.00")) or Decimal("0.00"),
+                    "sgst_amount": getattr(item, "sgst_amount", Decimal("0.00")) or Decimal("0.00"),
+                    "igst_amount": getattr(item, "igst_amount", Decimal("0.00")) or Decimal("0.00"),
                     "total_amount": item.total_amount,
                 }
             )
@@ -212,6 +219,9 @@ class BillingService:
                 oi_discount = Decimal(str(getattr(oi, "discount_amount", None) or 0))
                 oi_unit_price = Decimal(str(getattr(oi, "unit_price", None) or 0))
                 oi_qty = Decimal(str(getattr(oi, "quantity", None) or 0))
+                mrp_val = getattr(product, "mrp", None) if product else None
+                if mrp_val is None or Decimal(str(mrp_val)) < oi_unit_price:
+                    mrp_val = oi_unit_price
                 fallback_total = (oi_unit_price * oi_qty) - oi_discount
                 oi_total = getattr(oi, "total_amount", None)
                 items.append(
@@ -219,10 +229,14 @@ class BillingService:
                         "product_name": stored_name or (product.name if product else "Item"),
                         "hsn_code": product.hsn_code if product else "",
                         "quantity": oi.quantity,
+                        "mrp": mrp_val,
                         "unit_price": oi_unit_price,
                         "discount_amount": oi_discount,
                         "gst_rate": Decimal(str(getattr(oi, "tax_rate", None) or 0)),
                         "gst_amount": Decimal(str(getattr(oi, "tax_amount", None) or 0)),
+                        "cgst_amount": getattr(oi, "cgst_amount", Decimal("0.00")) or Decimal("0.00"),
+                        "sgst_amount": getattr(oi, "sgst_amount", Decimal("0.00")) or Decimal("0.00"),
+                        "igst_amount": getattr(oi, "igst_amount", Decimal("0.00")) or Decimal("0.00"),
                         "total_amount": Decimal(str(oi_total)) if oi_total is not None else fallback_total,
                     }
                 )
@@ -1400,9 +1414,13 @@ class BillingService:
         search: str | None = None,
         status: str | None = None,
         customer_id: int | None = None,
+        is_b2b: bool | None = None,
+        order_type: str | None = None,
         user: Optional[User] = None,
         system_context: bool = False,
     ):
+        from app.utils.pagination import escape_like, normalize_date_bounds
+
         query = self.db.query(Invoice).filter(Invoice.tenant_id == tenant_id)
 
         effective_store_id = store_id
@@ -1421,9 +1439,13 @@ class BillingService:
         if effective_store_id is not None:
             query = query.filter(Invoice.store_id == effective_store_id)
 
+        if is_b2b is not None:
+            query = query.filter(Invoice.is_b2b.is_(is_b2b))
+
         if invoice_number:
+            inv_pat = f"%{escape_like(invoice_number.strip())}%"
             query = query.filter(
-                Invoice.invoice_number.ilike(f"%{invoice_number}%")
+                Invoice.invoice_number.ilike(inv_pat, escape="\\")
             )
 
         if status:
@@ -1433,17 +1455,23 @@ class BillingService:
             else:
                 query = query.filter(func.lower(Invoice.status) == st_lower)
 
-        if date_from:
-            query = query.filter(Invoice.created_at >= date_from)
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            query = query.filter(Invoice.created_at >= start_dt)
 
-        if date_to:
-            query = query.filter(Invoice.created_at <= date_to)
+        if end_dt is not None:
+            query = query.filter(Invoice.created_at <= end_dt)
 
         needs_customer = bool(search or customer_name or mobile or gstin)
-        needs_order = bool(needs_customer or customer_id is not None or payment_status)
+        needs_order = bool(needs_customer or customer_id is not None or payment_status or order_type)
 
         if needs_order:
             query = query.outerjoin(Order, Invoice.order_id == Order.id)
+
+        if order_type:
+            query = query.filter(
+                func.lower(func.trim(func.coalesce(Order.order_type, ""))) == order_type.strip().lower()
+            )
 
         if customer_id is not None:
             query = query.filter(Order.customer_id == customer_id)
@@ -1452,24 +1480,24 @@ class BillingService:
             query = query.outerjoin(Customer, Order.customer_id == Customer.id)
 
             if search:
-                pattern = f"%{search}%"
+                pattern = f"%{escape_like(search.strip())}%"
                 query = query.filter(
                     or_(
-                        Invoice.invoice_number.ilike(pattern),
-                        Customer.name.ilike(pattern),
-                        Customer.phone.ilike(pattern),
-                        Customer.gstin.ilike(pattern),
+                        Invoice.invoice_number.ilike(pattern, escape="\\"),
+                        Customer.name.ilike(pattern, escape="\\"),
+                        Customer.phone.ilike(pattern, escape="\\"),
+                        Customer.gstin.ilike(pattern, escape="\\"),
                     )
                 )
 
             if customer_name:
-                query = query.filter(Customer.name.ilike(f"%{customer_name}%"))
+                query = query.filter(Customer.name.ilike(f"%{escape_like(customer_name.strip())}%", escape="\\"))
 
             if mobile:
-                query = query.filter(Customer.phone.ilike(f"%{mobile}%"))
+                query = query.filter(Customer.phone.ilike(f"%{escape_like(mobile.strip())}%", escape="\\"))
 
             if gstin:
-                query = query.filter(Customer.gstin.ilike(f"%{gstin}%"))
+                query = query.filter(Customer.gstin.ilike(f"%{escape_like(gstin.strip())}%", escape="\\"))
 
         if payment_status:
             ps_lower = payment_status.strip().lower()
@@ -1527,6 +1555,8 @@ class BillingService:
         search: str | None = None,
         status: str | None = None,
         customer_id: int | None = None,
+        is_b2b: bool | None = None,
+        order_type: str | None = None,
         user: Optional[User] = None,
         system_context: bool = False,
         page: int = 1,
@@ -1545,6 +1575,8 @@ class BillingService:
             search=search,
             status=status,
             customer_id=customer_id,
+            is_b2b=is_b2b,
+            order_type=order_type,
             user=user,
             system_context=system_context,
         )
@@ -1600,6 +1632,8 @@ class BillingService:
         search: str | None = None,
         status: str | None = None,
         customer_id: int | None = None,
+        is_b2b: bool | None = None,
+        order_type: str | None = None,
         user: Optional[User] = None,
         system_context: bool = False,
         page: int = 1,
@@ -1619,6 +1653,8 @@ class BillingService:
             search=search,
             status=status,
             customer_id=customer_id,
+            is_b2b=is_b2b,
+            order_type=order_type,
             user=user,
             system_context=system_context,
         )
@@ -1914,9 +1950,11 @@ class BillingService:
 
         _terms_str = str(ctx.get("terms_and_conditions") or "Retain this bill for exchange / returns\nExchange within 7 days in original condition")
         _terms_lines = [ln.strip() for ln in _terms_str.split("\n") if ln.strip()]
-        est_height = 900 + (num_items * 45) + (len(_terms_lines) * 22)
+        est_height = 1040 + (num_items * 52) + (len(_terms_lines) * 22)
         if ctx.get("logo_url"):
             est_height += 80
+        if ctx.get("branch_name") and str(ctx.get("branch_name")).lower() != str(ctx.get("store_name", "")).lower():
+            est_height += 24
         if ctx.get("is_reprint"):
             est_height += 40
         if ctx.get("store_address"):
@@ -1929,6 +1967,8 @@ class BillingService:
             est_height += 24
         if ctx.get("customer_mobile"):
             est_height += 24
+        if ctx.get("show_qr", True) and ctx.get("qr_data"):
+            est_height += 180
 
         img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
@@ -1977,6 +2017,12 @@ class BillingService:
         bbox = draw.textbbox((0, 0), store_txt, font=font_title)
         draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
         y += 28
+
+        if ctx.get("branch_name") and str(ctx.get("branch_name")).strip().lower() != store_txt.lower():
+            br_txt = f"Branch: {ctx.get('branch_name')}"
+            bbbox = draw.textbbox((0, 0), br_txt, font=font_small)
+            draw.text(((width - (bbbox[2] - bbbox[0])) // 2, y), br_txt, font=font_small, fill=(60, 60, 60))
+            y += 18
 
         # Store Address & Contact
         if ctx.get("store_address"):
@@ -2039,8 +2085,8 @@ class BillingService:
 
         # Items Table Header
         draw.text((24, y), "ITEM", font=font_bold, fill=(0, 0, 0))
-        h_qty = "QTY x PRICE"
-        draw.text((300, y), h_qty, font=font_bold, fill=(0, 0, 0))
+        h_qty = "QTY x MRP / RATE"
+        draw.text((255, y), h_qty, font=font_bold, fill=(0, 0, 0))
         h_tot = "TOTAL"
         h_tbbox = draw.textbbox((0, 0), h_tot, font=font_bold)
         draw.text((width - 24 - (h_tbbox[2] - h_tbbox[0]), y), h_tot, font=font_bold, fill=(0, 0, 0))
@@ -2053,11 +2099,13 @@ class BillingService:
             p_name = str(itm.get("product_name", "Item"))
             qty = itm.get("quantity", 1)
             u_price = Decimal(str(itm.get("unit_price", 0)))
+            mrp_v = Decimal(str(itm.get("mrp") or u_price))
             t_amt = Decimal(str(itm.get("total_amount", 0)))
 
             draw.text((24, y), p_name[:36], font=font_bold, fill=(20, 20, 20))
             y += 18
-            qty_price_str = f"  {qty} x Rs. {u_price:.2f}"
+            mrp_part = f"MRP {mrp_v:.2f} | " if mrp_v > u_price else ""
+            qty_price_str = f"  {qty} x {mrp_part}Rs. {u_price:.2f}"
             draw.text((24, y), qty_price_str, font=font_regular, fill=(80, 80, 80))
             tot_str = f"Rs. {t_amt:.2f}"
             t_bbox = draw.textbbox((0, 0), tot_str, font=font_bold)
@@ -2088,6 +2136,10 @@ class BillingService:
         if igst > 0:
             draw_kv("IGST (+)", f"Rs. {igst:.2f}")
 
+        round_off_v = Decimal(str(ctx.get("round_off") or 0))
+        if round_off_v != Decimal("0.00"):
+            draw_kv("Round Off", f"Rs. {round_off_v:+.2f}")
+
         y += 4
         draw.line([(24, y), (width - 24, y)], fill=(0, 0, 0), width=2)
         y += 10
@@ -2096,17 +2148,50 @@ class BillingService:
         draw_kv("NET PAYABLE", f"Rs. {grand_total:.2f}", font_l=font_head, font_r=font_head, fill_r=(22, 101, 52))
         y += 4
         draw.line([(24, y), (width - 24, y)], fill=(0, 0, 0), width=2)
-        y += 12
+        y += 10
+
+        mrp_savings = Decimal(str(ctx.get("total_mrp_savings") or 0))
+        if mrp_savings > Decimal("0.00"):
+            sav_txt = f"YOU SAVED: Rs. {mrp_savings:.2f} ON MRP!"
+            sbbox = draw.textbbox((0, 0), sav_txt, font=font_bold)
+            sw = sbbox[2] - sbbox[0]
+            draw.rectangle([(24, y), (width - 24, y + 26)], fill=(240, 253, 244), outline=(22, 101, 52), width=1)
+            draw.text(((width - sw) // 2, y + 5), sav_txt, font=font_bold, fill=(22, 101, 52))
+            y += 34
 
         # Payment details
         p_modes = ctx.get("payment_modes", [])
         if p_modes:
             pm_str = ", ".join([str(p).upper() for p in p_modes])
             draw_kv("Paid via", pm_str, font_r=font_regular)
+        if ctx.get("amount_tendered") is not None:
+            paid_v = Decimal(str(ctx.get("amount_tendered")))
+            chg_v = Decimal(str(ctx.get("change_due") or 0))
+            draw_kv("Paid / Change", f"Rs. {paid_v:.2f} / Rs. {chg_v:.2f}", font_r=font_regular)
+        if ctx.get("transaction_id"):
+            draw_kv("Txn Ref", str(ctx.get("transaction_id"))[:26], font_r=font_small)
 
         y += 6
         draw_dashed_line(draw, y, width)
-        y += 16
+        y += 12
+
+        # Scannable QR Code (UPI / Digital Invoice)
+        if ctx.get("show_qr", True) and ctx.get("qr_data"):
+            try:
+                import qrcode as _qr_mod
+                qr_obj = _qr_mod.QRCode(box_size=4, border=1)
+                qr_obj.add_data(str(ctx["qr_data"]))
+                qr_obj.make(fit=True)
+                qr_pil = qr_obj.make_image(fill_color="black", back_color="white").convert("RGB")
+                qr_pil = qr_pil.resize((126, 126), Image.NEAREST)
+                img.paste(qr_pil, ((width - 126) // 2, y))
+                y += 132
+                qr_cap = "Scan to Pay via UPI" if str(ctx["qr_data"]).startswith("upi://") else "Scan for Digital Invoice"
+                cbbox = draw.textbbox((0, 0), qr_cap, font=font_small)
+                draw.text(((width - (cbbox[2] - cbbox[0])) // 2, y), qr_cap, font=font_small, fill=(50, 50, 50))
+                y += 20
+            except Exception:
+                pass
 
         # Footer - Dynamic from DocumentSettings or defaults
         _footer = ctx.get("footer_text") or "*** THANK YOU FOR YOUR VISIT ***"
@@ -2178,12 +2263,14 @@ class BillingService:
             p_name = html.escape(str(itm.get("product_name", "Item")))
             qty = itm.get("quantity", 1)
             u_price = Decimal(str(itm.get("unit_price", 0)))
+            mrp_v = Decimal(str(itm.get("mrp") or u_price))
+            mrp_span = f"MRP {mrp_v:.2f} | " if mrp_v > u_price else ""
             t_amt = Decimal(str(itm.get("total_amount", 0)))
             items_html += f"""
             <div class="item-row">
                 <div class="item-name">{p_name}</div>
                 <div class="item-sub">
-                    <span>{qty} x Rs. {u_price:.2f}</span>
+                    <span>{qty} x {mrp_span}Rs. {u_price:.2f}</span>
                     <span class="item-total">Rs. {t_amt:.2f}</span>
                 </div>
             </div>"""
@@ -2193,15 +2280,47 @@ class BillingService:
         cgst = Decimal(str(ctx.get("cgst_amount", 0)))
         sgst = Decimal(str(ctx.get("sgst_amount", 0)))
         igst = Decimal(str(ctx.get("igst_amount", 0)))
+        round_off_v = Decimal(str(ctx.get("round_off") or 0))
+        mrp_savings = Decimal(str(ctx.get("total_mrp_savings") or 0))
         grand_total = Decimal(str(ctx.get("total_amount", 0)))
 
         discount_html = f'<div class="line-row" style="color: #dc2626;"><span class="line-label">Discount (-)</span><span class="line-val">-Rs. {discount:.2f}</span></div>' if discount > 0 else ""
         cgst_html = f'<div class="line-row"><span class="line-label">CGST (+)</span><span class="line-val">Rs. {cgst:.2f}</span></div>' if cgst > 0 else ""
         sgst_html = f'<div class="line-row"><span class="line-label">SGST (+)</span><span class="line-val">Rs. {sgst:.2f}</span></div>' if sgst > 0 else ""
         igst_html = f'<div class="line-row"><span class="line-label">IGST (+)</span><span class="line-val">Rs. {igst:.2f}</span></div>' if igst > 0 else ""
+        round_off_html = f'<div class="line-row"><span class="line-label">Round Off</span><span class="line-val">Rs. {round_off_v:+.2f}</span></div>' if round_off_v != Decimal("0.00") else ""
+        savings_html = f'<div style="border: 1px dashed #15803d; background: #f0fdf4; color: #166534; text-align: center; font-weight: 800; padding: 5px; margin: 8px 0; font-size: 11px;">YOU SAVED: Rs. {mrp_savings:.2f} ON MRP!</div>' if mrp_savings > Decimal("0.00") else ""
 
         pm_list = ctx.get("payment_modes", [])
         pm_str = ", ".join([str(p).upper() for p in pm_list]) if pm_list else "CASH"
+        tendered_html = ""
+        if ctx.get("amount_tendered") is not None:
+            paid_v = Decimal(str(ctx.get("amount_tendered")))
+            chg_v = Decimal(str(ctx.get("change_due") or 0))
+            tendered_html = f'<div class="line-row"><span class="line-label">Paid / Change</span><span class="line-val">Rs. {paid_v:.2f} / Rs. {chg_v:.2f}</span></div>'
+        txn_html = f'<div class="line-row"><span class="line-label">Txn Ref</span><span class="line-val">{html.escape(str(ctx["transaction_id"])[:24])}</span></div>' if ctx.get("transaction_id") else ""
+        branch_html = (
+            f'<div class="store-meta">Branch: {html.escape(str(ctx["branch_name"]))}</div>'
+            if ctx.get("branch_name") and str(ctx.get("branch_name")).strip().lower() != str(ctx.get("store_name", "")).strip().lower()
+            else ""
+        )
+
+        qr_html = ""
+        if ctx.get("show_qr", True) and ctx.get("qr_data"):
+            try:
+                import base64
+                import qrcode as _qr_mod
+                qr_obj = _qr_mod.QRCode(box_size=4, border=1)
+                qr_obj.add_data(str(ctx["qr_data"]))
+                qr_obj.make(fit=True)
+                qr_img = qr_obj.make_image(fill_color="black", back_color="white")
+                qbuf = io.BytesIO()
+                qr_img.save(qbuf, format="PNG")
+                qb64 = base64.b64encode(qbuf.getvalue()).decode("utf-8")
+                qr_cap = "Scan to Pay via UPI" if str(ctx["qr_data"]).startswith("upi://") else "Scan for Digital Invoice"
+                qr_html = f'<div style="text-align: center; margin: 10px 0 4px;"><img src="data:image/png;base64,{qb64}" alt="QR Code" style="width: 112px; height: 112px;" /><div style="font-size: 10px; color: #444; margin-top: 2px;">{qr_cap}</div></div>'
+            except Exception:
+                qr_html = ""
 
         return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2248,6 +2367,7 @@ class BillingService:
   <div class="header">
     {logo_html}
     <div class="store-title">{html.escape(str(ctx.get("store_name", "RETAIL STORE")))}</div>
+    {branch_html}
     {addr_html}
     {phone_html}
     {gstin_html}
@@ -2276,6 +2396,7 @@ class BillingService:
   {cgst_html}
   {sgst_html}
   {igst_html}
+  {round_off_html}
 
   <div class="solid-divider"></div>
   <div class="total-row">
@@ -2283,8 +2404,12 @@ class BillingService:
     <span style="color: #15803d;">Rs. {grand_total:.2f}</span>
   </div>
   <div class="solid-divider"></div>
+  {savings_html}
 
   <div class="line-row"><span class="line-label">Paid via</span><span class="line-val">{pm_str}</span></div>
+  {tendered_html}
+  {txn_html}
+  {qr_html}
 
   <div class="footer">
     {footer_val}<br>
@@ -2345,9 +2470,21 @@ class BillingService:
         grand_total = Decimal(str(ctx.get("total_amount", 0)))
         lines.append(f"TOTAL AMOUNT:{'':>{max(1, width - 24)}}Rs. {grand_total:>8.2f}")
         lines.append("=" * width)
+        mrp_savings = Decimal(str(ctx.get("total_mrp_savings") or 0))
+        if mrp_savings > Decimal("0.00"):
+            lines.append(f"YOU SAVED: Rs. {mrp_savings:.2f} ON MRP!".center(width))
+            lines.append("=" * width)
         p_modes = ctx.get("payment_modes", [])
         if p_modes:
             lines.append(f"Paid via: {', '.join([str(p).upper() for p in p_modes])}")
+        if ctx.get("amount_tendered") is not None:
+            paid_v = Decimal(str(ctx.get("amount_tendered")))
+            chg_v = Decimal(str(ctx.get("change_due") or 0))
+            lines.append(f"Paid: Rs. {paid_v:.2f} | Change: Rs. {chg_v:.2f}")
+        if ctx.get("transaction_id"):
+            lines.append(f"Txn Ref: {ctx.get('transaction_id')}")
+        if ctx.get("show_qr", True) and ctx.get("qr_data"):
+            lines.append(f"Digital Link/QR: {str(ctx.get('qr_data'))}")
         _footer = ctx.get("footer_text") or "THANK YOU FOR YOUR VISIT!"
         _terms = ctx.get("terms_and_conditions")
         lines.append("-" * width)
@@ -2388,6 +2525,7 @@ class BillingService:
         mode: Any = "preview",
         printer_type: str = "generic",
         is_reprint: bool = False,
+        base_url: Optional[str] = None,
     ) -> Response:
         invoice = self.get_invoice(
             user.tenant_id,
@@ -2404,35 +2542,91 @@ class BillingService:
         cashier = self.db.query(User).filter(User.id == order.user_id).first() if order and order.user_id else user
 
         item_list = []
+        mrp_savings_total = Decimal("0.00")
         for itm in (invoice.items or []):
-            p_name = self.db.query(Product.name).filter(Product.id == itm.product_id).scalar() or "Item"
+            prod = self.db.query(Product).filter(Product.id == itm.product_id).first() if getattr(itm, "product_id", None) else None
+            p_name = getattr(itm, "product_name", None) or (prod.name if prod else "Item")
+            u_price = Decimal(str(itm.unit_price or 0))
+            qty_d = Decimal(str(itm.quantity or 1))
+            mrp_val = Decimal(str(prod.mrp)) if (prod and getattr(prod, "mrp", None) is not None) else u_price
+            if mrp_val < u_price:
+                mrp_val = u_price
+            mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
             item_list.append({
                 "product_name": p_name,
                 "quantity": itm.quantity,
-                "unit_price": itm.unit_price,
+                "mrp": mrp_val,
+                "unit_price": u_price,
                 "total_amount": itm.total_amount,
             })
         if not item_list and order and order.items:
             for itm in order.items:
+                prod = self.db.query(Product).filter(Product.id == itm.product_id).first() if getattr(itm, "product_id", None) else None
+                u_price = Decimal(str(itm.unit_price or 0))
+                qty_d = Decimal(str(itm.quantity or 1))
+                mrp_val = Decimal(str(prod.mrp)) if (prod and getattr(prod, "mrp", None) is not None) else u_price
+                if mrp_val < u_price:
+                    mrp_val = u_price
+                mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
                 item_list.append({
                     "product_name": itm.product_name,
                     "quantity": itm.quantity,
-                    "unit_price": itm.unit_price,
+                    "mrp": mrp_val,
+                    "unit_price": u_price,
                     "total_amount": itm.total,
                 })
 
+        total_mrp_savings = (mrp_savings_total + Decimal(str(invoice.discount_amount or 0))).quantize(Decimal("0.01"))
+
         # Resolve branding from DocumentSettings hierarchy
         from app.services.document_settings_service import DocumentSettingsService
+        from app.utils.pdf_generator import _build_qr_payload
+        from app.utils.public_links import create_public_invoice_token
+
         _store_id = store.id if store else getattr(invoice, "store_id", None)
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=user.tenant_id,
             store_id=_store_id,
         )
 
+        completed_pmts = [
+            p for p in payments
+            if str(getattr(p, "status", "") or "").lower() in ("completed", "paid", "captured", "success")
+        ]
+        paid_sum = sum(Decimal(str(p.amount or 0)) for p in completed_pmts)
+        inv_status_u = str(getattr(invoice, "status", "") or "").upper()
+        if inv_status_u == "PAID" or (paid_sum >= Decimal(str(invoice.total_amount or 0)) and Decimal(str(invoice.total_amount or 0)) > 0):
+            eff_pay_status = "PAID"
+        elif paid_sum > 0:
+            eff_pay_status = "PARTIAL"
+        else:
+            eff_pay_status = inv_status_u or "UNPAID"
+
+        public_pdf_url = None
+        if base_url:
+            tok = create_public_invoice_token(invoice.id, invoice.tenant_id)
+            public_pdf_url = f"{base_url.rstrip('/')}/api/v1/invoices/{invoice.id}/public-pdf?token={tok}&document_type=bill"
+
+        qr_data = _build_qr_payload(
+            invoice,
+            store,
+            customer,
+            seller_gstin=(branding.gstin if branding.show_gstin else ""),
+            upi_id=branding.upi_id,
+            upi_payee_name=branding.upi_payee_name,
+            payment_status=eff_pay_status,
+            public_pdf_url=public_pdf_url,
+        )
+
+        tendered_vals = [Decimal(str(p.amount_tendered)) for p in payments if getattr(p, "amount_tendered", None) is not None]
+        change_vals = [Decimal(str(p.change_due)) for p in payments if getattr(p, "change_due", None) is not None]
+        txn_ids = [str(p.transaction_id) for p in payments if getattr(p, "transaction_id", None)]
+
         receipt_context = {
             "invoice_id": invoice.id,
             "invoice_number": invoice.invoice_number,
             "store_name": branding.business_name or (store.name if store else (tenant.name if tenant else "Retail Store")),
+            "branch_name": branding.branch_name or (store.name if store else ""),
             "store_address": branding.address or (store.address if store and store.address else (tenant.address if tenant else None)),
             "store_phone": branding.phone or (store.phone if store and store.phone else (tenant.phone if tenant else None)),
             "gstin": branding.gstin if branding.show_gstin else None,
@@ -2440,17 +2634,24 @@ class BillingService:
             "footer_text": branding.footer_text,
             "terms_and_conditions": branding.terms_and_conditions,
             "created_at": invoice.created_at,
-            "cashier_name": cashier.full_name if cashier and hasattr(cashier, "full_name") and cashier.full_name else (cashier.username if cashier else "Staff"),
+            "cashier_name": cashier.full_name if cashier and hasattr(cashier, "full_name") and cashier.full_name else (getattr(cashier, "email", None) or "Staff"),
             "customer_name": customer.name if customer else None,
             "customer_mobile": customer.phone if customer else None,
             "items": item_list,
             "subtotal": invoice.subtotal,
             "discount_amount": invoice.discount_amount or Decimal("0.00"),
+            "total_mrp_savings": total_mrp_savings,
+            "round_off": getattr(order, "round_off", Decimal("0.00")) if order else Decimal("0.00"),
             "cgst_amount": invoice.cgst_amount or Decimal("0.00"),
             "sgst_amount": invoice.sgst_amount or Decimal("0.00"),
             "igst_amount": invoice.igst_amount or Decimal("0.00"),
             "total_amount": invoice.total_amount,
             "payment_modes": [p.payment_method for p in payments] if payments else ["UNPAID"],
+            "amount_tendered": sum(tendered_vals) if tendered_vals else None,
+            "change_due": sum(change_vals) if change_vals else None,
+            "transaction_id": txn_ids[0] if txn_ids else None,
+            "show_qr": branding.show_qr,
+            "qr_data": qr_data,
             "is_reprint": is_reprint,
         }
 
@@ -2561,6 +2762,7 @@ class BillingService:
         document_type: str = "invoice",
         user: Optional[User] = None,
         system_context: bool = False,
+        base_url: Optional[str] = None,
     ) -> bytes:
         invoice = self.get_invoice(
             tenant_id,
@@ -2637,17 +2839,28 @@ class BillingService:
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
         from app.utils.pdf_generator import _build_qr_payload
+        from app.utils.public_links import create_public_invoice_token
 
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant.id,
             store_id=store_id,
         )
 
+        public_pdf_url = None
+        if base_url:
+            tok = create_public_invoice_token(invoice.id, invoice.tenant_id)
+            doc_q = "bill" if document_type == "bill" else "invoice"
+            public_pdf_url = f"{base_url.rstrip('/')}/api/v1/invoices/{invoice.id}/public-pdf?token={tok}&document_type={doc_q}"
+
         qr_data = _build_qr_payload(
             invoice,
             store,
             customer,
             seller_gstin=(branding.gstin if branding.show_gstin else ""),
+            upi_id=branding.upi_id,
+            upi_payee_name=branding.upi_payee_name,
+            payment_status=payment_status,
+            public_pdf_url=public_pdf_url,
         )
 
         cashier_name = ""
@@ -2656,12 +2869,20 @@ class BillingService:
             if cashier_user:
                 cashier_name = cashier_user.full_name or cashier_user.email or ""
 
+        place_of_supply = (
+            (customer.state if customer and getattr(customer, "state", None) else "")
+            or (store.state if store and getattr(store, "state", None) else "")
+            or (branding.state or "")
+        )
+
         data = {
             "invoice_number": invoice.invoice_number,
             "order_number": order.order_number if order else getattr(invoice, "invoice_number", ""),
             "created_at": invoice.created_at,
             "order_date": order.created_at if order else invoice.created_at,
             "payment_status": payment_status,
+            "place_of_supply": place_of_supply,
+            "round_off": float(getattr(order, "round_off", 0) or 0) if order else 0.0,
             "subtotal": float(invoice.subtotal),
             "discount_amount": float(invoice.discount_amount),
             "cgst_amount": float(invoice.cgst_amount),
@@ -2673,6 +2894,7 @@ class BillingService:
             "is_b2b": bool(customer and customer.gstin),
             "cashier": cashier_name,
             "store_name": (branding.business_name if branding and branding.business_name else "") or (store.name if store else ""),
+            "branch_name": (branding.branch_name if branding and branding.branch_name else "") or (store.name if store else ""),
             "store_address": (branding.address if branding and branding.address else "") or (store.address if store else ""),
             "store_phone": (branding.phone if branding and branding.phone else "") or (store.phone if store else ""),
             "store_gstin": (branding.gstin if branding and branding.gstin else "") or (store.gstin if store else ""),
@@ -3618,6 +3840,8 @@ class BillingService:
         invoice_id: int | None = None,
         store_id: int | None = None,
         status: Optional[str] = None,
+        refund_method: Optional[str] = None,
+        search: Optional[str] = None,
         page: int = 1,
         page_size: int = 50,
         date_from: Optional[datetime] = None,
@@ -3625,6 +3849,8 @@ class BillingService:
         user: Optional[User] = None,
         system_context: bool = False,
     ) -> list[Refund]:
+        from app.utils.pagination import escape_like, normalize_date_bounds
+
         query = self.db.query(Refund).filter(
             Refund.tenant_id == tenant_id
         )
@@ -3634,6 +3860,7 @@ class BillingService:
             query = query.filter(
                 Refund.invoice_id == invoice_id
             )
+        effective_store_id = None
         if not system_context:
             effective_store_id = resolve_effective_store_id(
                 self.db,
@@ -3642,20 +3869,39 @@ class BillingService:
                 missing_store_msg="Access denied: user has no assigned store",
                 cross_store_msg="Access denied: cannot view refunds for another store",
             )
-            if effective_store_id is not None:
-                query = query.join(
-                    Invoice,
-                    Refund.invoice_id == Invoice.id,
-                ).filter(Invoice.store_id == effective_store_id)
+
+        needs_invoice_join = bool(effective_store_id is not None or (search and search.strip()))
+        if needs_invoice_join:
+            query = query.outerjoin(Invoice, Refund.invoice_id == Invoice.id)
+
+        if effective_store_id is not None:
+            query = query.filter(Invoice.store_id == effective_store_id)
 
         if status:
             query = query.filter(func.lower(Refund.status) == status.strip().lower())
 
-        if date_from:
-            query = query.filter(Refund.created_at >= date_from)
+        if refund_method:
+            query = query.filter(func.lower(Refund.refund_method) == refund_method.strip().lower())
 
-        if date_to:
-            query = query.filter(Refund.created_at <= date_to)
+        if search and search.strip():
+            pattern = f"%{escape_like(search.strip())}%"
+            query = query.outerjoin(Order, Invoice.order_id == Order.id).outerjoin(
+                Customer, Order.customer_id == Customer.id
+            ).filter(
+                or_(
+                    Invoice.invoice_number.ilike(pattern, escape="\\"),
+                    Refund.reason.ilike(pattern, escape="\\"),
+                    Customer.name.ilike(pattern, escape="\\"),
+                    Customer.phone.ilike(pattern, escape="\\"),
+                )
+            )
+
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            query = query.filter(Refund.created_at >= start_dt)
+
+        if end_dt is not None:
+            query = query.filter(Refund.created_at <= end_dt)
 
         query = query.order_by(
             Refund.created_at.desc()
@@ -3672,6 +3918,8 @@ class BillingService:
         invoice_id: int | None = None,
         store_id: int | None = None,
         status: Optional[str] = None,
+        refund_method: Optional[str] = None,
+        search: Optional[str] = None,
         page: int = 1,
         page_size: int = 50,
         date_from: Optional[datetime] = None,
@@ -3685,6 +3933,8 @@ class BillingService:
             invoice_id=invoice_id,
             store_id=store_id,
             status=status,
+            refund_method=refund_method,
+            search=search,
             page=page,
             page_size=page_size,
             date_from=date_from,
@@ -3697,6 +3947,8 @@ class BillingService:
             invoice_id=invoice_id,
             store_id=store_id,
             status=status,
+            refund_method=refund_method,
+            search=search,
             page=None,
             page_size=None,
             date_from=date_from,
@@ -4417,8 +4669,12 @@ class BillingService:
                     CreditNote.invoice_id == Invoice.id,
                 ).filter(Invoice.store_id == effective_store_id)
 
+        from app.utils.pagination import escape_like, normalize_date_bounds
+
         if credit_note_no:
-            query = query.filter(CreditNote.credit_note_no.ilike(f"%{credit_note_no.strip()}%"))
+            query = query.filter(
+                CreditNote.credit_note_no.ilike(f"%{escape_like(credit_note_no.strip())}%", escape="\\")
+            )
 
         if status:
             query = query.filter(func.lower(CreditNote.status) == status.strip().lower())
@@ -4426,11 +4682,12 @@ class BillingService:
         if customer_id is not None:
             query = query.filter(CreditNote.customer_id == customer_id)
 
-        if date_from:
-            query = query.filter(CreditNote.created_at >= date_from)
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            query = query.filter(CreditNote.created_at >= start_dt)
 
-        if date_to:
-            query = query.filter(CreditNote.created_at <= date_to)
+        if end_dt is not None:
+            query = query.filter(CreditNote.created_at <= end_dt)
 
         query = query.order_by(
             CreditNote.created_at.desc()
@@ -4929,6 +5186,12 @@ class BillingService:
         bbox = draw.textbbox((0, 0), store_txt, font=font_title)
         draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
         y += 28
+
+        if ctx.get("branch_name") and str(ctx.get("branch_name")).strip().lower() != store_txt.lower():
+            br_txt = f"Branch: {ctx.get('branch_name')}"
+            bbbox = draw.textbbox((0, 0), br_txt, font=font_small)
+            draw.text(((width - (bbbox[2] - bbbox[0])) // 2, y), br_txt, font=font_small, fill=(60, 60, 60))
+            y += 18
 
         if ctx.get("store_address"):
             addr_txt = str(ctx.get("store_address"))[:65]
