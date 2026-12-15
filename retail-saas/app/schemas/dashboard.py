@@ -1,8 +1,11 @@
 
 from datetime import datetime
+from decimal import Decimal
 from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.schemas._decimal import QuantityDecimal
 
 
 class StoreSummaryItem(BaseModel):
@@ -62,7 +65,7 @@ class MonthlyRevCost(BaseModel):
 class TopProduct(BaseModel):
     product_id: Optional[int] = None
     product_name: Optional[str] = "Unknown Product"
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: float
 
 

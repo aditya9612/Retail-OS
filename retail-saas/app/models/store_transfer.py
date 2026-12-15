@@ -1,7 +1,9 @@
+from datetime import datetime
+from decimal import Decimal
+
 from sqlalchemy import Column, Integer, String, ForeignKey, DateTime
 from sqlalchemy.orm import relationship
 from app.core.database import Base
-from datetime import datetime
 
 
 class StoreTransfer(Base):
@@ -77,7 +79,7 @@ class StoreTransfer(Base):
         return len(self.items) if self.items else 0
 
     @property
-    def total_quantity(self) -> int:
+    def total_quantity(self) -> Decimal:
         if not self.items:
-            return 0
-        return int(sum(item.quantity for item in self.items))
+            return Decimal("0")
+        return sum((Decimal(str(item.quantity or 0)) for item in self.items), Decimal("0"))

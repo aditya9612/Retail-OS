@@ -1,7 +1,11 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 import re
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
+
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
 
 
 _INDIAN_PHONE_RE = re.compile(r"^(?:\+91|91|0)?[6-9]\d{9}$")
@@ -51,15 +55,28 @@ class ReturnItemDetail(BaseModel):
     product_id: Optional[int] = Field(default=None, gt=0, description="Product ID to return")
     order_item_id: Optional[int] = Field(default=None, gt=0, description="OrderItem ID if known")
     product_name: Optional[str] = Field(default=None, min_length=1, max_length=255, description="Product name or keyword")
-    quantity: int = Field(default=1, ge=1, le=1000, description="Quantity to return")
+    quantity: Decimal = Field(default=Decimal("1"), gt=0, le=1000, description="Quantity to return")
     reason: Optional[str] = Field(default=None, max_length=255, description="Item specific return reason")
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, v: Any) -> Decimal:
+        if v is None:
+            return Decimal("1")
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("1000"),
+        )
 
 
 class ReturnItemSummary(BaseModel):
     order_item_id: int
     product_id: int
     product_name: str
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: float
     refund_amount: float
 
@@ -121,7 +138,7 @@ class OrderItemSummary(BaseModel):
     order_item_id: Optional[int] = None
     product_id: Optional[int] = None
     product_name: str
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: float
     total: float
 

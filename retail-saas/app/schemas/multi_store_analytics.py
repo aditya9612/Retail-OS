@@ -3,6 +3,8 @@ from decimal import Decimal
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas._decimal import QuantityDecimal
+
 
 class StoreRevenueComparisonItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -78,7 +80,7 @@ class StoreInventoryComparisonItem(BaseModel):
     city: Optional[str] = None
     is_main: bool = False
     total_products: int = 0
-    total_units: int = 0
+    total_units: QuantityDecimal = Decimal("0")
     cost_valuation: Decimal = Field(default=Decimal("0.00"))
     retail_valuation: Decimal = Field(default=Decimal("0.00"))
     low_stock_count: int = 0
@@ -89,7 +91,7 @@ class StoreInventoryComparisonResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     as_of_date: date
-    total_tenant_units: int = 0
+    total_tenant_units: QuantityDecimal = Decimal("0")
     total_tenant_cost_valuation: Decimal = Field(default=Decimal("0.00"))
     total_tenant_retail_valuation: Decimal = Field(default=Decimal("0.00"))
     store_count: int = 0

@@ -5,17 +5,21 @@ import uuid
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import ConflictException
 from app.core.security import enforce_single_store_access, resolve_effective_store_id
 
 from app.models.customer import Customer, CustomerWallet, WalletTransaction
 from app.models.inventory import Inventory, StockMovement
 from app.models.order import Order
 from app.models.order_item import OrderItem
+from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 from app.models.order_return import OrderReturn, OrderReturnItem
 from app.models.product import Product
 from app.repositories.order_return_repo import OrderReturnRepository
+from app.services.batch_allocation_service import BatchAllocationService
 from app.schemas.order_return import (
     OrderReturnCreate,
     OrderReturnExchangeRequest,
@@ -25,6 +29,7 @@ from app.schemas.order_return import (
     OrderReturnUpdate,
 )
 from app.utils.constants import StockMovementType
+from app.utils.validators import validate_quantity_for_uom
 
 
 class OrderReturnService:
@@ -85,6 +90,23 @@ class OrderReturnService:
                 )
 
             order_item = order_items_map[item_in.order_item_id]
+            prod_obj = order_item.product or db.scalar(
+                select(Product).where(Product.id == order_item.product_id, Product.tenant_id == tenant_id)
+            )
+            try:
+                ret_qty_dec = validate_quantity_for_uom(
+                    item_in.quantity,
+                    unit=getattr(prod_obj, "unit", "pcs") if prod_obj else "pcs",
+                    field_name=f"Return quantity (product {order_item.product_id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
 
             ret_qty_query = (
                 select(func.coalesce(func.sum(OrderReturnItem.quantity), 0))
@@ -98,18 +120,18 @@ class OrderReturnService:
             if exclude_return_id is not None:
                 ret_qty_query = ret_qty_query.where(OrderReturn.id != exclude_return_id)
 
-            already_returned = db.scalar(ret_qty_query) or 0
-            available_qty = order_item.quantity - already_returned
-            if item_in.quantity > available_qty:
+            already_returned = Decimal(str(db.scalar(ret_qty_query) or 0))
+            available_qty = Decimal(str(order_item.quantity or 0)) - already_returned
+            if ret_qty_dec > available_qty:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(
-                        f"Cannot return {item_in.quantity} units for order item {item_in.order_item_id}. "
-                        f"Only {max(0, available_qty)} units available for return."
+                        f"Cannot return {ret_qty_dec} units for order item {item_in.order_item_id}. "
+                        f"Only {max(Decimal('0'), available_qty)} units available for return."
                     ),
                 )
 
-            item_total = Decimal(str(order_item.unit_price)) * Decimal(str(item_in.quantity))
+            item_total = Decimal(str(order_item.unit_price)) * ret_qty_dec
             total_amount += item_total
 
             return_items.append(
@@ -117,7 +139,7 @@ class OrderReturnService:
                     tenant_id=tenant_id,
                     order_item_id=order_item.id,
                     product_id=order_item.product_id,
-                    quantity=item_in.quantity,
+                    quantity=ret_qty_dec,
                     unit_price=order_item.unit_price,
                     total_amount=item_total,
                     condition=item_in.condition or "sellable",
@@ -685,118 +707,270 @@ class OrderReturnService:
         user_id: Optional[int] = None,
         user=None,
     ) -> OrderReturn:
-        order_return = OrderReturnService.get_return(
+        from app.services.inventory_service import InventoryService
+
+        # Pre-lock read for tenant/store isolation (404 / 403) and parent order_id lookup
+        pre_return = OrderReturnService.get_return(
             db,
             return_id,
             tenant_id,
             user=user,
         )
+        order_id = pre_return.order_id
+        actor_id = user_id or (getattr(user, "id", None) if user else None)
 
-        if order_return.status != "approved":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only approved returns can be completed",
+        try:
+            # Global lock hierarchy:
+            # Order -> OrderReturn -> sorted Product -> canonical Inventory ->
+            # OrderItemBatchAllocation -> ProductBatch -> Customer -> CustomerWallet
+            locked_order = None
+            if order_id is not None:
+                locked_order = (
+                    db.query(Order)
+                    .populate_existing()
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+
+            order_return = (
+                db.query(OrderReturn)
+                .populate_existing()
+                .filter(
+                    OrderReturn.id == return_id,
+                    OrderReturn.tenant_id == tenant_id,
+                )
+                .with_for_update()
+                .first()
             )
+            if not order_return:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Return with ID {return_id} not found",
+                )
 
-        order = order_return.order
-        store_id = order.store_id if order else None
+            store_id = locked_order.store_id if locked_order else (
+                order_return.order.store_id if getattr(order_return, "order", None) else None
+            )
+            if user is not None:
+                enforce_single_store_access(
+                    db,
+                    user,
+                    store_id,
+                    cross_store_msg="Access denied: order return belongs to another store",
+                    not_found_msg=f"Return with ID {return_id} not found",
+                )
 
-        # 1. Restock sellable items into inventory
-        if store_id and order_return.items:
-            for item in order_return.items:
-                if item.condition == "sellable":
-                    inventory = db.query(Inventory).filter(
-                        Inventory.tenant_id == tenant_id,
-                        Inventory.store_id == store_id,
-                        Inventory.product_id == item.product_id,
-                    ).first()
+            current_status = (order_return.status or "").strip().lower()
+            if current_status == "completed":
+                raise ConflictException("Order return is already completed")
+            if current_status != "approved":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Only approved returns can be completed",
+                )
 
-                    if not inventory:
-                        inventory = Inventory(
+            completed_at = datetime.utcnow()
+            refund_amount = Decimal(str(order_return.total_amount or 0))
+            claimed = (
+                db.query(OrderReturn)
+                .filter(
+                    OrderReturn.id == return_id,
+                    OrderReturn.tenant_id == tenant_id,
+                    func.lower(OrderReturn.status) == "approved",
+                )
+                .update(
+                    {
+                        OrderReturn.status: "completed",
+                        OrderReturn.completed_by_id: user_id,
+                        OrderReturn.completed_at: completed_at,
+                        OrderReturn.refund_amount: refund_amount,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if claimed == 0:
+                raise ConflictException("Order return was already transitioned by another request")
+
+            order_return.status = "completed"
+            order_return.completed_by_id = user_id
+            order_return.completed_at = completed_at
+            order_return.refund_amount = refund_amount
+
+            # 1. Pre-lock Product and canonical Inventory BEFORE locking allocations/batches
+            if store_id and order_return.items:
+                inv_svc = InventoryService(db)
+                batch_alloc_svc = BatchAllocationService(db, user=user)
+                sorted_pids = sorted({int(it.product_id) for it in order_return.items if it.product_id is not None})
+                if sorted_pids:
+                    (
+                        db.query(Product)
+                        .filter(
+                            Product.tenant_id == tenant_id,
+                            Product.id.in_(sorted_pids),
+                        )
+                        .order_by(Product.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+                    (
+                        db.query(Inventory)
+                        .filter(
+                            Inventory.tenant_id == tenant_id,
+                            Inventory.store_id == store_id,
+                            Inventory.product_id.in_(sorted_pids),
+                            Inventory.batch_id.is_(None),
+                        )
+                        .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+
+                sorted_return_items = sorted(
+                    order_return.items,
+                    key=lambda it: (store_id, it.product_id, it.id or 0),
+                )
+                for item in sorted_return_items:
+                    item_cond = (item.condition or "sellable").strip().lower()
+                    allocations = []
+                    if getattr(item, "order_item_id", None):
+                        allocations = (
+                            db.query(OrderItemBatchAllocation)
+                            .filter(OrderItemBatchAllocation.order_item_id == item.order_item_id)
+                            .order_by(OrderItemBatchAllocation.id.asc())
+                            .with_for_update()
+                            .all()
+                        )
+
+                    if allocations:
+                        batch_alloc_svc.restore_batch_allocation(
+                            tenant_id=tenant_id,
+                            store_id=store_id,
+                            order_item_id=item.order_item_id,
+                            quantity_to_restore=Decimal(str(item.quantity)),
+                            condition=item_cond,
+                            reference_id=order_return.id,
+                            reference_type="order_return",
+                            notes=f"Restocked from Return {order_return.return_number}",
+                            commit=False,
+                            created_by=actor_id,
+                        )
+                    elif item_cond == "sellable":
+                        prod = (
+                            db.query(Product)
+                            .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                            .with_for_update()
+                            .first()
+                        )
+                        if prod and getattr(prod, "track_batch", False):
+                            raise ConflictException(
+                                f"Cannot safely restore stock for batch-tracked product #{item.product_id} "
+                                f"on return #{order_return.return_number} without batch allocation records."
+                            )
+                        inventory = inv_svc._get_or_create_inventory(
+                            tenant_id,
+                            store_id,
+                            item.product_id,
+                            for_update=True,
+                        )
+                        if prod is not None:
+                            inv_svc._assert_no_residual_active_batches(tenant_id, store_id, prod)
+                        qty_dec = Decimal(str(item.quantity))
+                        prev_stock = Decimal(str(inventory.quantity or 0))
+                        inventory.quantity = prev_stock + qty_dec
+                        new_stock = inventory.quantity
+
+                        movement = StockMovement(
                             tenant_id=tenant_id,
                             store_id=store_id,
                             product_id=item.product_id,
-                            quantity=0,
+                            batch_id=None,
+                            movement_type=StockMovementType.RETURN.value,
+                            quantity=qty_dec,
+                            previous_stock=prev_stock,
+                            new_stock=new_stock,
+                            reference_id=order_return.id,
+                            reference_type="order_return",
+                            notes=f"Restocked from Return {order_return.return_number}",
+                            created_by=actor_id,
                         )
-                        db.add(inventory)
-                        db.flush()
+                        db.add(movement)
 
-                    prev_stock = inventory.quantity
-                    inventory.quantity += item.quantity
-                    new_stock = inventory.quantity
-
-                    movement = StockMovement(
-                        tenant_id=tenant_id,
-                        store_id=store_id,
-                        product_id=item.product_id,
-                        movement_type=StockMovementType.RETURN.value,
-                        quantity=item.quantity,
-                        previous_stock=prev_stock,
-                        new_stock=new_stock,
-                        reference_id=order_return.id,
-                        reference_type="order_return",
-                        notes=f"Restocked from Return {order_return.return_number}",
+            # 2. Wallet credit for store_credit returns: lock Customer -> CustomerWallet
+            if order_return.return_type == "store_credit" and order_return.refund_amount > Decimal("0.00"):
+                (
+                    db.query(Customer)
+                    .filter(
+                        Customer.id == order_return.customer_id,
+                        Customer.tenant_id == tenant_id,
                     )
-                    db.add(movement)
-
-        # 2. Refund calculation & Wallet credit if store credit
-        order_return.refund_amount = order_return.total_amount
-        if order_return.return_type == "store_credit" and order_return.refund_amount > Decimal("0.00"):
-            wallet = db.query(CustomerWallet).filter(
-                CustomerWallet.customer_id == order_return.customer_id,
-            ).first()
-
-            if not wallet:
-                wallet = CustomerWallet(
-                    customer_id=order_return.customer_id,
-                    current_balance=Decimal("0.00"),
+                    .with_for_update()
+                    .first()
                 )
-                db.add(wallet)
-                db.flush()
-
-            wallet.current_balance = Decimal(str(wallet.current_balance or 0)) + order_return.refund_amount
-            tx = WalletTransaction(
-                wallet_id=wallet.id,
-                transaction_type="CREDIT",
-                amount=order_return.refund_amount,
-                reference_no=f"RET-{order_return.return_number}",
-                remarks=f"Store credit for return {order_return.return_number}",
-            )
-            db.add(tx)
-
-        # 3. Synchronize Order Status (returned or partially_returned)
-        if order and order.items:
-            total_order_qty = sum(it.quantity for it in order.items)
-            completed_returns_qty = db.scalar(
-                select(func.coalesce(func.sum(OrderReturnItem.quantity), 0))
-                .join(OrderReturn, OrderReturn.id == OrderReturnItem.order_return_id)
-                .where(
-                    OrderReturnItem.tenant_id == tenant_id,
-                    OrderReturn.order_id == order.id,
-                    OrderReturn.status == "completed",
-                    OrderReturn.id != order_return.id,
+                wallet = (
+                    db.query(CustomerWallet)
+                    .filter(CustomerWallet.customer_id == order_return.customer_id)
+                    .with_for_update()
+                    .first()
                 )
-            ) or 0
+                if not wallet:
+                    wallet = CustomerWallet(
+                        customer_id=order_return.customer_id,
+                        current_balance=Decimal("0.00"),
+                    )
+                    db.add(wallet)
+                    db.flush()
 
-            current_return_qty = sum(it.quantity for it in order_return.items)
-            total_returned_qty = completed_returns_qty + current_return_qty
+                wallet.current_balance = Decimal(str(wallet.current_balance or 0)) + order_return.refund_amount
+                tx = WalletTransaction(
+                    wallet_id=wallet.id,
+                    transaction_type="CREDIT",
+                    amount=order_return.refund_amount,
+                    reference_no=f"RET-{order_return.return_number}",
+                    remarks=f"Store credit for return {order_return.return_number}",
+                )
+                db.add(tx)
 
-            if total_returned_qty >= total_order_qty and total_order_qty > 0:
-                order.status = "returned"
-            elif total_returned_qty > 0:
-                order.status = "partially_returned"
+            # 3. Synchronize Order Status (returned or partially_returned) under Order lock
+            target_order = locked_order or order_return.order
+            if target_order and target_order.items:
+                total_order_qty = sum(it.quantity for it in target_order.items)
+                prior_qty_rows = db.execute(
+                    select(OrderReturnItem.quantity)
+                    .join(OrderReturn, OrderReturn.id == OrderReturnItem.order_return_id)
+                    .where(
+                        OrderReturnItem.tenant_id == tenant_id,
+                        OrderReturn.order_id == target_order.id,
+                        OrderReturn.status == "completed",
+                        OrderReturn.id != order_return.id,
+                    )
+                    .with_for_update()
+                ).scalars().all()
+                completed_returns_qty = sum(prior_qty_rows, 0)
 
-        # 4. Mark return as completed
-        order_return.status = "completed"
-        order_return.completed_by_id = user_id
-        order_return.completed_at = datetime.utcnow()
+                current_return_qty = sum(it.quantity for it in order_return.items)
+                total_returned_qty = completed_returns_qty + current_return_qty
 
-        updated = OrderReturnRepository.update(
-            db,
-            order_return,
-        )
-        OrderReturnService._notify_return_sms(db, tenant_id, updated, "completed")
-        return updated
+                if total_returned_qty >= total_order_qty and total_order_qty > 0:
+                    target_order.status = "returned"
+                elif total_returned_qty > 0:
+                    target_order.status = "partially_returned"
+
+            OrderReturnRepository.update(db, order_return, commit=False)
+            db.commit()
+            db.refresh(order_return)
+            OrderReturnService._notify_return_sms(db, tenant_id, order_return, "completed")
+            return order_return
+        except OperationalError as exc:
+            db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            db.rollback()
+            raise
 
     @staticmethod
     def process_exchange(
@@ -853,55 +1027,105 @@ class OrderReturnService:
                     detail=f"Exchange product '{product.name}' is inactive",
                 )
 
+            try:
+                ex_qty_dec = validate_quantity_for_uom(
+                    ex_item.quantity,
+                    unit=getattr(product, "unit", None) or "pcs",
+                    field_name=f"Exchange quantity (product {product.id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+
+            from app.services.inventory_service import InventoryService
+
+            inv_svc = InventoryService(db)
             inv = (
                 db.query(Inventory)
                 .filter(
                     Inventory.tenant_id == tenant_id,
                     Inventory.store_id == original_order.store_id,
                     Inventory.product_id == product.id,
+                    Inventory.batch_id.is_(None),
                 )
                 .with_for_update()
                 .first()
             )
-            req_qty = Decimal(str(ex_item.quantity))
             if not inv:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"No inventory found in store for exchange product '{product.name}'",
                 )
-            if inv.quantity < req_qty:
+            if inv.quantity < ex_qty_dec:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Insufficient stock for exchange product '{product.name}'. Available: {inv.quantity}, Required: {req_qty}",
+                    detail=f"Insufficient stock for exchange product '{product.name}'. Available: {inv.quantity}, Required: {ex_qty_dec}",
                 )
+
             prev_qty = inv.quantity
-            inv.quantity -= req_qty
-            db.add(
-                StockMovement(
+            if getattr(product, "track_batch", False):
+                batch_chunks = inv_svc._deduct_product_batches(
                     tenant_id=tenant_id,
                     store_id=original_order.store_id,
-                    product_id=product.id,
-                    batch_id=inv.batch_id,
-                    movement_type="stock_out",
-                    quantity=req_qty,
-                    previous_stock=prev_qty,
-                    new_stock=inv.quantity,
-                    reference_id=order_return.id,
-                    reference_type="EXCHANGE_ORDER",
-                    notes=f"Exchange order stock deduction for return {order_return.return_number}",
-                    created_by=user_id,
+                    product=product,
+                    qty_dec=ex_qty_dec,
+                    allow_expired=False,
                 )
-            )
+                inv.quantity -= ex_qty_dec
+                running_prev = prev_qty
+                for src_batch, take, _pr, _nr in batch_chunks:
+                    running_new = running_prev - take
+                    db.add(
+                        StockMovement(
+                            tenant_id=tenant_id,
+                            store_id=original_order.store_id,
+                            product_id=product.id,
+                            batch_id=src_batch.id,
+                            movement_type="stock_out",
+                            quantity=take,
+                            previous_stock=running_prev,
+                            new_stock=running_new,
+                            reference_id=order_return.id,
+                            reference_type="EXCHANGE_ORDER",
+                            notes=f"Exchange order stock deduction for return {order_return.return_number}",
+                            created_by=user_id,
+                        )
+                    )
+                    running_prev = running_new
+            else:
+                inv_svc._assert_no_residual_active_batches(tenant_id, original_order.store_id, product)
+                inv.quantity -= ex_qty_dec
+                db.add(
+                    StockMovement(
+                        tenant_id=tenant_id,
+                        store_id=original_order.store_id,
+                        product_id=product.id,
+                        batch_id=None,
+                        movement_type="stock_out",
+                        quantity=ex_qty_dec,
+                        previous_stock=prev_qty,
+                        new_stock=inv.quantity,
+                        reference_id=order_return.id,
+                        reference_type="EXCHANGE_ORDER",
+                        notes=f"Exchange order stock deduction for return {order_return.return_number}",
+                        created_by=user_id,
+                    )
+                )
 
             unit_price = ex_item.unit_price if ex_item.unit_price is not None else product.selling_price
-            item_total = Decimal(str(unit_price)) * Decimal(str(ex_item.quantity))
+            item_total = Decimal(str(unit_price)) * ex_qty_dec
             exchange_total += item_total
 
             exchange_order_items.append(
                 OrderItem(
                     product_id=product.id,
                     variant_id=ex_item.variant_id,
-                    quantity=ex_item.quantity,
+                    quantity=ex_qty_dec,
                     unit_price=unit_price,
                     total_amount=item_total,
                 )

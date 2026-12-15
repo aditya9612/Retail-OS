@@ -4,6 +4,8 @@ from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
+from app.schemas._decimal import QuantityDecimal
+
 
 # ============================================================================
 # SALES REPORTS
@@ -26,7 +28,7 @@ class DailySalesResponse(BaseModel):
 class MonthlySalesTopProduct(BaseModel):
     product_id: int
     product_name: str
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: Decimal
 
 
@@ -121,7 +123,7 @@ class CurrentStockItem(BaseModel):
     product_name: str
     sku: str
     store_id: int
-    quantity: int
+    quantity: QuantityDecimal
     min_stock_level: int
     reorder_point: int
     stock_status: str
@@ -129,7 +131,7 @@ class CurrentStockItem(BaseModel):
 
 class CurrentStockResponse(BaseModel):
     total_items: int
-    total_quantity: int
+    total_quantity: QuantityDecimal
     items: List[CurrentStockItem] = Field(default_factory=list)
     store_id: Optional[int] = None
 
@@ -139,10 +141,10 @@ class LowStockItem(BaseModel):
     product_name: str
     sku: str
     store_id: int
-    quantity: int
+    quantity: QuantityDecimal
     min_stock_level: int
     reorder_point: int
-    deficit: int
+    deficit: QuantityDecimal
 
 
 class LowStockResponse(BaseModel):
@@ -153,7 +155,7 @@ class LowStockResponse(BaseModel):
 
 class InventoryValuationResponse(BaseModel):
     total_products: int
-    total_units: int
+    total_units: QuantityDecimal
     cost_valuation: Decimal
     retail_valuation: Decimal
     store_id: Optional[int] = None
@@ -170,7 +172,7 @@ class ProductVelocityItem(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: Decimal
     orders_count: int
 
@@ -195,7 +197,7 @@ class ProductProfitabilityItem(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: Decimal
     estimated_cost: Decimal
     estimated_gross_profit: Decimal

@@ -3,6 +3,8 @@ from decimal import Decimal
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field, ConfigDict
 
+from app.schemas._decimal import QuantityDecimal
+
 
 class WhatsAppSettingBase(BaseModel):
     phone_number_id: Optional[str] = Field(default=None, max_length=50, description="Meta Phone Number ID")
@@ -114,7 +116,7 @@ class WhatsAppLogListResponse(BaseModel):
 class ExtractedGroceryItem(BaseModel):
     raw_text: str = Field(..., description="Raw text snippet read from handwritten list")
     item_name: str = Field(..., description="Normalized item name (e.g. Basmati Rice, Sugar)")
-    quantity: float = Field(default=1.0, description="Requested quantity number (supports decimals like 0.5, 1.5)")
+    quantity: QuantityDecimal = Field(default=Decimal("1"), description="Requested quantity number (supports decimals like 0.5, 1.5)")
     unit: str = Field(default="pcs", description="Unit of measurement (kg, g, l, ml, pcs, pack)")
     confidence: float = Field(default=0.9, description="Recognition confidence score")
 
@@ -123,7 +125,7 @@ class MappedOrderItemDetail(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    quantity: float
+    quantity: QuantityDecimal
     unit: str
     unit_price: float
     tax_amount: float

@@ -3,11 +3,13 @@ import re
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator
 
+from app.schemas._decimal import QuantityDecimal
 from app.schemas.payment import validate_transaction_id
+from app.utils.validators import validate_decimal_quantity_input
 
 VALID_REFUND_METHODS = ["cash", "upi", "store_credit"]
 VALID_PAYMENT_MODES = [
@@ -550,7 +552,7 @@ class InvoiceItemCreate(BaseModel):
         gt=0,
         description="Optional Product Variant ID",
     )
-    quantity: int = Field(gt=0, description="Quantity must be positive")
+    quantity: Decimal = Field(gt=0, le=100000, description="Quantity must be positive")
     unit_price: Optional[Decimal] = Field(
         default=None,
         gt=0,
@@ -561,6 +563,17 @@ class InvoiceItemCreate(BaseModel):
         ge=0,
         description="Line item discount",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
 
 class InvoiceCreate(BaseModel):
@@ -622,7 +635,7 @@ class InvoicePreviewItemResponse(BaseModel):
     hsn_code: Optional[str] = None
     unit: str = "pcs"
     mrp: Decimal = Decimal("0.00")
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal
     discount_amount: Decimal = Decimal("0.00")
     taxable_amount: Decimal
@@ -632,7 +645,7 @@ class InvoicePreviewItemResponse(BaseModel):
     sgst_amount: Decimal
     igst_amount: Decimal
     total_amount: Decimal
-    available_stock: Decimal = Decimal("0.0000")
+    available_stock: QuantityDecimal = Decimal("0.0000")
     is_stock_sufficient: bool = True
 
 
@@ -729,6 +742,17 @@ class ReturnItemRequest(BaseModel):
         le=Decimal("10000"),
         description="Return quantity must be greater than 0",
     )
+
+    @field_validator("return_quantity", mode="before")
+    @classmethod
+    def validate_return_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Return quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("10000"),
+        )
     reason: Optional[str] = Field(
         default=None,
         min_length=3,

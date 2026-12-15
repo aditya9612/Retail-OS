@@ -20,6 +20,7 @@ from app.models.store import Store
 from app.models.whatsapp import WhatsAppSetting, WhatsAppLog, KhataFollowup
 from app.services.whatsapp_service import WhatsAppService, normalize_whatsapp_phone
 from app.utils.constants import OrderStatus
+from app.utils.validators import validate_quantity_for_uom
 
 settings = get_settings()
 
@@ -87,6 +88,19 @@ def normalize_digits(text: str) -> str:
 class WhatsAppOrderingService:
     def __init__(self, db: Session):
         self.db = db
+
+    @staticmethod
+    def _validate_matched_quantity(product: Product, raw_quantity: Any) -> Decimal:
+        """Validate a parsed/OCR item quantity against the matched catalog product's UOM."""
+        product_unit = getattr(product, "unit", None) or "pcs"
+        return validate_quantity_for_uom(
+            raw_quantity,
+            unit=product_unit,
+            field_name=f"Quantity for '{product.name}'",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     def resolve_setting_and_store(
         self,
@@ -507,15 +521,22 @@ class WhatsAppOrderingService:
 
         matched_items = []
         unmatched_names = []
+        invalid_quantity_items = []
         subtotal = Decimal("0.00")
         total_tax = Decimal("0.00")
 
         for item in extracted_items:
             raw_name = item.get("item_name", "")
-            raw_qty = Decimal(str(item.get("quantity", 1.0)))
+            raw_input_qty = item.get("quantity", 1.0)
             product = self.match_product_in_catalog(tenant_id, raw_name, store_id=effective_store_id)
 
             if product:
+                try:
+                    raw_qty = self._validate_matched_quantity(product, raw_input_qty)
+                except ValueError as exc:
+                    invalid_quantity_items.append(f"{product.name}: {exc}")
+                    continue
+
                 price = product.selling_price
                 tax_rate = getattr(product, "tax_rate", Decimal("0.00")) or Decimal("0.00")
                 item_total = price * raw_qty
@@ -528,8 +549,8 @@ class WhatsAppOrderingService:
                     "product_id": product.id,
                     "product_name": product.name,
                     "sku": product.sku,
-                    "quantity": float(raw_qty),
-                    "unit": product.unit or item.get("unit", "pcs"),
+                    "quantity": raw_qty,
+                    "unit": getattr(product, "unit", None) or "pcs",
                     "unit_price": float(price),
                     "tax_amount": float(item_tax),
                     "total_amount": float(item_total),
@@ -613,22 +634,39 @@ class WhatsAppOrderingService:
 
         items_str = "\n".join(item_lines) if item_lines else "कोणत्याही वस्तू आढळल्या नाहीत."
         unmatched_str = f"\n\n⚠️ *दुकान स्टॉकमध्ये नसलेल्या वस्तू:* {', '.join(unmatched_names)}" if unmatched_names else ""
-
-        reply_message = (
-            f"📝 *{store_name} - किराणा चिठ्ठी स्कॅन यशस्वी!*\n"
-            f"नमस्ते {customer_name}! आपल्या हस्तलिखित चिठ्ठीनुसार खालील ऑर्डर तयार केली आहे:\n\n"
-            f"{items_str}\n"
-            f"--------------------------------\n"
-            f"💰 *एकूण देय रक्कम: ₹{float(order_total):,.2f}*\n"
-            f"📑 ऑर्डर क्रमांक: *#{order_number or 'DRAFT'}*"
-            f"{unmatched_str}\n\n"
+        invalid_qty_str = (
+            f"\n\n⚠️ *अवैध प्रमाणामुळे वगळलेल्या वस्तू (Invalid quantity):* {'; '.join(invalid_quantity_items)}"
+            if invalid_quantity_items
+            else ""
         )
-        if upi_link:
-            reply_message += (
-                f"💳 *पेमेंट करण्यासाठी थेट UPI लिंकवर क्लिक करा:*\n"
-                f"👉 {upi_link}\n\n"
-                f"पेमेंट पूर्ण होताच आपली ऑर्डर तात्काळ पॅकिंगसाठी घेतली जाईल. धन्यवाद! 🙏✨"
+
+        if not matched_items and invalid_quantity_items:
+            reply_message = (
+                f"⚠️ *{store_name} - किराणा चिठ्ठीतील प्रमाण अवैध आहे!*\n"
+                f"नमस्ते {customer_name}! खालील वस्तूंसाठी दिलेले प्रमाण त्यांच्या युनिटनुसार वैध नसल्यामुळे ऑर्डर तयार केली नाही:"
+                f"{invalid_qty_str}"
+                f"{unmatched_str}\n\n"
+                f"कृपया नगांच्या वस्तूंसाठी पूर्ण संख्या (उदा. 1, 2) आणि वजन/मापाच्या वस्तूंसाठी कमाल 3 दशांश अंकांपर्यंत (उदा. 0.5 kg) प्रमाण पाठवा. 🙏"
             )
+            response_status = "rejected"
+        else:
+            reply_message = (
+                f"📝 *{store_name} - किराणा चिठ्ठी स्कॅन यशस्वी!*\n"
+                f"नमस्ते {customer_name}! आपल्या हस्तलिखित चिठ्ठीनुसार खालील ऑर्डर तयार केली आहे:\n\n"
+                f"{items_str}\n"
+                f"--------------------------------\n"
+                f"💰 *एकूण देय रक्कम: ₹{float(order_total):,.2f}*\n"
+                f"📑 ऑर्डर क्रमांक: *#{order_number or 'DRAFT'}*"
+                f"{invalid_qty_str}"
+                f"{unmatched_str}\n\n"
+            )
+            if upi_link:
+                reply_message += (
+                    f"💳 *पेमेंट करण्यासाठी थेट UPI लिंकवर क्लिक करा:*\n"
+                    f"👉 {upi_link}\n\n"
+                    f"पेमेंट पूर्ण होताच आपली ऑर्डर तात्काळ पॅकिंगसाठी घेतली जाईल. धन्यवाद! 🙏✨"
+                )
+            response_status = "success"
 
         # Dispatch via WhatsApp if customer phone is provided and setting is enabled
         if from_phone and setting and setting.is_enabled:
@@ -636,7 +674,7 @@ class WhatsAppOrderingService:
             wa_service.send_message(to=from_phone, message=reply_message)
 
         return {
-            "status": "success",
+            "status": response_status,
             "extracted_items": extracted_items,
             "matched_items": serializable_matched,
             "unmatched_items": unmatched_names,
@@ -763,15 +801,22 @@ class WhatsAppOrderingService:
 
         matched_items: List[Dict[str, Any]] = []
         unmatched_names: List[str] = []
+        invalid_quantity_items: List[str] = []
         subtotal = Decimal("0.00")
         total_tax = Decimal("0.00")
 
         for item in parsed_items:
             raw_name = item.get("item_name", "")
-            raw_qty = Decimal(str(item.get("quantity", 1.0)))
+            raw_input_qty = item.get("quantity", 1.0)
             product = self.match_product_in_catalog(tenant_id, raw_name, store_id=store_id)
 
             if product:
+                try:
+                    raw_qty = self._validate_matched_quantity(product, raw_input_qty)
+                except ValueError as exc:
+                    invalid_quantity_items.append(f"{product.name}: {exc}")
+                    continue
+
                 price = product.selling_price
                 tax_rate = getattr(product, "tax_rate", Decimal("0.00")) or Decimal("0.00")
                 item_total = price * raw_qty
@@ -782,16 +827,39 @@ class WhatsAppOrderingService:
 
                 matched_items.append({
                     "product": product,
-                    "quantity": float(raw_qty),
+                    "quantity": raw_qty,
                     "price": price,
                     "tax": item_tax,
                     "total": item_total,
-                    "unit": product.unit or item.get("unit", "pcs"),
+                    "unit": getattr(product, "unit", None) or "pcs",
                 })
             else:
                 unmatched_names.append(raw_name)
 
         if not matched_items:
+            if invalid_quantity_items:
+                invalid_str = "; ".join(invalid_quantity_items)
+                unmatched_note = (
+                    f"\n\n⚠️ *उपलब्ध नसलेल्या वस्तू:* {', '.join(unmatched_names)}"
+                    if unmatched_names
+                    else ""
+                )
+                reply_text = (
+                    f"⚠️ दिलगीर आहोत {customer_name}! खालील उत्पादनांसाठी दिलेले प्रमाण त्यांच्या युनिटनुसार वैध नसल्यामुळे ऑर्डर तयार केली नाही:\n"
+                    f"• {invalid_str}{unmatched_note}\n\n"
+                    f"कृपया नगांच्या वस्तूंसाठी पूर्ण संख्या आणि वजन/मापाच्या वस्तूंसाठी कमाल 3 दशांश अंकांपर्यंत वैध प्रमाण पाठवा."
+                )
+                self._send_and_log(setting, from_phone, reply_text, "invalid_quantity")
+                return {
+                    "status": "rejected",
+                    "intent": "invalid_quantity",
+                    "order_id": None,
+                    "order_number": None,
+                    "total_amount": None,
+                    "upi_link": None,
+                    "reply": reply_text,
+                }
+
             unmatched_str = ", ".join(unmatched_names)
             reply_text = (
                 f"दिलगीर आहोत {customer_name}! आपण मागवलेली उत्पादने ({unmatched_str}) "
@@ -855,6 +923,11 @@ class WhatsAppOrderingService:
             item_lines.append(f"{idx}. *{pname}* ({iqty} {iunit}) — ₹{itot:,.2f}")
 
         items_str = "\n".join(item_lines)
+        invalid_qty_note = (
+            f"\n\n⚠️ *अवैध प्रमाणामुळे वगळलेल्या वस्तू (Invalid quantity):* {'; '.join(invalid_quantity_items)}"
+            if invalid_quantity_items
+            else ""
+        )
         unmatched_note = f"\n\n⚠️ *टीप:* '{', '.join(unmatched_names)}' सध्या उपलब्ध नाही." if unmatched_names else ""
 
         reply_text = (
@@ -864,6 +937,7 @@ class WhatsAppOrderingService:
             f"--------------------------------\n"
             f"💰 *एकूण देय रक्कम: ₹{float(order_total):,.2f}*\n"
             f"📑 ऑर्डर क्रमांक: *#{order_number}*"
+            f"{invalid_qty_note}"
             f"{unmatched_note}\n\n"
             f"💳 *पेमेंट करण्यासाठी खालील UPI लिंकवर क्लिक करा:*\n"
             f"👉 {upi_link}\n\n"

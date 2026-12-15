@@ -13,6 +13,7 @@ from app.models.product_variant import ProductVariant
 from app.services.audit_service import AuditService
 from app.services.coupon_service import CouponService
 from app.utils.gst_engine import aggregate_taxes, calculate_line_tax, resolve_gst_rate
+from app.utils.validators import validate_quantity_for_uom
 
 
 CART_TTL_SECONDS = 3600
@@ -179,6 +180,16 @@ class CartService:
                 f"Product '{product.name}' does not belong to store #{store_id}'s inventory"
             )
 
+        if (
+            bool(getattr(product, "track_expiry", False))
+            and not bool(getattr(product, "track_batch", False))
+            and getattr(product, "expiry_date", None) is not None
+            and product.expiry_date < date.today()
+        ):
+            raise AppException(
+                f"Product '{product.name}' expired on {product.expiry_date} and cannot be added to cart"
+            )
+
         from app.services.product_service import get_pos_sellable_stock
 
         available = get_pos_sellable_stock(
@@ -222,7 +233,12 @@ class CartService:
                 f"Product {product_id} is inactive"
             )
 
-        if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+        if (
+            getattr(product, "track_expiry", False)
+            and not getattr(product, "track_batch", False)
+            and getattr(product, "expiry_date", None)
+            and product.expiry_date < date.today()
+        ):
             raise AppException(
                 f"Product {product_id} has expired"
             )
@@ -656,6 +672,17 @@ class CartService:
             product_id,
         )
         self._enforce_store_product_access(tenant_id, product_id, store_id)
+        try:
+            quantity = validate_quantity_for_uom(
+                quantity,
+                unit=getattr(product, "unit", "pcs"),
+                field_name="Quantity",
+                allow_zero=True,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
         variant = self._get_variant(tenant_id, product_id, variant_id)
         default_price = (
             variant.selling_price
@@ -716,6 +743,17 @@ class CartService:
                 Decimal(str(existing["quantity"]))
                 + quantity
             )
+            try:
+                new_quantity = validate_quantity_for_uom(
+                    new_quantity,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name="Quantity",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
 
             existing_price = (
                 Decimal(str(existing["unit_price"]))
@@ -842,6 +880,17 @@ class CartService:
             tenant_id,
             product_id,
         )
+        try:
+            quantity = validate_quantity_for_uom(
+                quantity,
+                unit=getattr(product, "unit", "pcs"),
+                field_name="Quantity",
+                allow_zero=True,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
         eff_var_id = variant_id if variant_id is not None else item.get("variant_id")
         variant = self._get_variant(tenant_id, product_id, int(eff_var_id)) if eff_var_id is not None else None
         fallback_price = (
@@ -869,6 +918,18 @@ class CartService:
             if quantity is not None
             else current_quantity
         )
+        if quantity is not None:
+            try:
+                new_quantity = validate_quantity_for_uom(
+                    new_quantity,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name="Quantity",
+                    allow_zero=True,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
 
         new_price = (
             Decimal(str(unit_price))
@@ -1503,7 +1564,12 @@ class CartService:
         if hasattr(product, "is_active") and not product.is_active:
             raise AppException(f"Product '{product.name}' is inactive")
 
-        if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+        if (
+            getattr(product, "track_expiry", False)
+            and not getattr(product, "track_batch", False)
+            and getattr(product, "expiry_date", None)
+            and product.expiry_date < date.today()
+        ):
             raise AppException(f"Product '{product.name}' has expired")
 
         return self.add_item(

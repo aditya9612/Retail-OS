@@ -5,6 +5,9 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field, StrictInt, ValidationInfo, field_validator, model_validator
 
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
+
 
 FORBIDDEN_PLACEHOLDERS = {
     "string",
@@ -38,11 +41,13 @@ def _validate_semantic_text(v: Optional[str], field_name: str, min_len: int = 1)
     return cleaned
 
 
-def classify_inventory_stock_status(quantity: int, low_stock_threshold: int) -> tuple[str, str, str]:
+def classify_inventory_stock_status(quantity: Decimal | int | float, low_stock_threshold: int) -> tuple[str, str, str]:
     """Classify inventory quantity against threshold into status code, status label, and availability."""
-    if quantity <= 0:
+    qty_dec = Decimal(str(quantity or 0))
+    threshold_dec = Decimal(str(low_stock_threshold))
+    if qty_dec <= Decimal("0"):
         return ("out_of_stock", "Out of Stock", "Unavailable")
-    if quantity <= low_stock_threshold:
+    if qty_dec <= threshold_dec:
         return ("low_stock", "Low Stock", "Running Low")
     return ("in_stock", "In Stock", "Available")
 
@@ -53,7 +58,7 @@ class InventoryResponse(BaseModel):
     store_id: int
     product_id: int
     supplier_id: Optional[int] = None
-    quantity: int = Field(default=0, ge=0)
+    quantity: QuantityDecimal = Field(default=Decimal("0"), ge=0)
     min_stock_level: int = Field(default=0, ge=0)
     max_stock_level: int = Field(default=0, ge=0)
     reorder_point: int = Field(default=0, ge=0)
@@ -77,7 +82,8 @@ class InventoryResponse(BaseModel):
     @model_validator(mode="after")
     def compute_stock_status_fields(self) -> "InventoryResponse":
         threshold = self.low_stock_threshold if self.low_stock_threshold is not None else 5
-        code, label, avail = classify_inventory_stock_status(int(self.quantity or 0), int(threshold))
+        qty_dec = Decimal(str(self.quantity if self.quantity is not None else 0))
+        code, label, avail = classify_inventory_stock_status(qty_dec, int(threshold))
         self.stock_status = code
         self.stock_status_label = label
         self.availability_label = avail
@@ -150,12 +156,23 @@ FORBIDDEN_BATCH_PLACEHOLDERS = {
 class StockInRequest(BaseModel):
     store_id: Optional[int] = Field(default=None, gt=0, description="Store ID must be positive (defaults to X-Store-Id header or assigned user store)")
     product_id: int = Field(gt=0, description="Product ID must be positive")
-    quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
+    quantity: Decimal = Field(gt=0, le=100000, description="Quantity must be greater than 0 and at most 100000")
     supplier_id: Optional[StrictInt] = Field(default=None, gt=0, description="Optional Supplier ID (positive integer)")
     batch_number: Optional[str] = Field(default=None, max_length=100)
     expiry_date: Optional[date] = None
     unit_cost: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999.99"), description="Unit cost must be at least 1.00")
     notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("batch_number")
     @classmethod
@@ -169,8 +186,8 @@ class StockInRequest(BaseModel):
         cleaned = v.strip()
         if not cleaned:
             raise ValueError("batch_number cannot be empty or whitespace")
-        if len(cleaned) < 3:
-            raise ValueError("batch_number must be at least 3 characters")
+        if len(cleaned) < 2:
+            raise ValueError("batch_number must be at least 2 characters")
 
         lower = cleaned.lower()
         if lower in FORBIDDEN_BATCH_PLACEHOLDERS:
@@ -251,11 +268,59 @@ class StockInRequest(BaseModel):
         return _validate_semantic_text(cleaned, "notes", min_len=3)
 
 
+def _validate_optional_batch_number(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("batch_number must be a string")
+    if v != v.strip():
+        raise ValueError("batch_number cannot have leading or trailing whitespace")
+    cleaned = v.strip()
+    if not cleaned:
+        raise ValueError("batch_number cannot be empty or whitespace")
+    if len(cleaned) < 2:
+        raise ValueError("batch_number must be at least 2 characters")
+    lower = cleaned.lower()
+    if lower in FORBIDDEN_BATCH_PLACEHOLDERS:
+        raise ValueError("batch_number contains an invalid placeholder value")
+    norm = re.sub(r"[-_\s/.]", "", lower)
+    if norm in FORBIDDEN_BATCH_PLACEHOLDERS or (
+        norm and norm in {"na", "none", "null", "undefined", "dummy", "test", "string", "abc"}
+    ):
+        raise ValueError("batch_number contains an invalid placeholder value")
+    if not re.search(r"[a-zA-Z0-9]", cleaned):
+        raise ValueError("batch_number must contain alphanumeric characters")
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9\-_/. ]*$", cleaned) or "@" in cleaned or "*" in cleaned:
+        raise ValueError("batch_number contains invalid special characters")
+    alnum_only = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
+    if alnum_only and len(set(alnum_only.lower())) == 1 and len(alnum_only) > 1:
+        raise ValueError("batch_number cannot be repeated dummy characters")
+    return cleaned
+
+
 class StockOutRequest(BaseModel):
     store_id: Optional[int] = Field(default=None, gt=0, description="Store ID must be positive (defaults to X-Store-Id header or assigned user store)")
     product_id: int = Field(gt=0, description="Product ID must be positive")
-    quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
+    quantity: Decimal = Field(gt=0, le=100000, description="Quantity must be greater than 0 and at most 100000")
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0, description="Optional explicit batch ID for batch-tracked products")
+    batch_number: Optional[str] = Field(default=None, max_length=100, description="Optional explicit batch number for batch-tracked products")
     notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
 
     @field_validator("notes")
     @classmethod
@@ -283,8 +348,26 @@ class StockTransferRequest(BaseModel):
     product_id: int = Field(gt=0, description="Product ID must be positive")
     from_store_id: int = Field(gt=0, description="From Store ID must be positive")
     to_store_id: int = Field(gt=0, description="To Store ID must be positive")
-    quantity: int = Field(gt=0, le=100000, description="Quantity must be between 1 and 100000")
+    quantity: Decimal = Field(gt=0, le=100000, description="Quantity must be greater than 0 and at most 100000")
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0, description="Optional explicit source batch ID for batch-tracked products")
+    batch_number: Optional[str] = Field(default=None, max_length=100, description="Optional explicit source batch number for batch-tracked products")
     notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
 
     @field_validator("to_store_id")
     @classmethod
@@ -320,10 +403,12 @@ class StockMovementResponse(BaseModel):
     tenant_id: int
     store_id: int
     product_id: int
+    batch_id: Optional[int] = None
+    batch_number: Optional[str] = None
     movement_type: str
-    quantity: int
-    previous_stock: int = 0
-    new_stock: int = 0
+    quantity: QuantityDecimal
+    previous_stock: QuantityDecimal = Decimal("0")
+    new_stock: QuantityDecimal = Decimal("0")
     reference_id: Optional[int] = None
     reference_type: Optional[str] = None
     reference: Optional[str] = None
@@ -364,10 +449,10 @@ class InventoryAdjustmentRequest(BaseModel):
         gt=0,
         description="Product ID must be positive"
     )
-    quantity: int = Field(
+    quantity: Decimal = Field(
         gt=0,
         le=100000,
-        description="Quantity must be between 1 and 100000"
+        description="Quantity must be greater than 0 and at most 100000"
     )
     adjustment_type: str = Field(
         pattern="^(increase|decrease)$"
@@ -376,6 +461,34 @@ class InventoryAdjustmentRequest(BaseModel):
         min_length=3,
         max_length=500,
     )
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0)
+    batch_number: Optional[str] = Field(default=None, max_length=100)
+    expiry_date: Optional[date] = None
+    unit_cost: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999.99"))
+    allow_expired: bool = False
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
+
+    @field_validator("expiry_date")
+    @classmethod
+    def validate_expiry_date(cls, v: Optional[date]) -> Optional[date]:
+        if v is not None and v <= date.today():
+            raise ValueError("Expiry date cannot be in the past or today (must be a future date)")
+        return v
 
     @field_validator("reason")
     @classmethod
@@ -402,7 +515,7 @@ class InventoryAdjustmentRequest(BaseModel):
 class InventoryDashboardResponse(BaseModel):
     total_products: int
     total_catalog_products: int = 0
-    total_stock: int
+    total_stock: QuantityDecimal
     total_stock_value: Decimal
     low_stock_items: int
     expired_products: int
@@ -411,7 +524,7 @@ class InventoryDashboardResponse(BaseModel):
 
 
 class NearExpiryItem(BaseModel):
-    inventory_id: int
+    inventory_id: Optional[int] = None
     store_id: int
     store_name: Optional[str] = None
     product_id: int
@@ -420,7 +533,7 @@ class NearExpiryItem(BaseModel):
     batch_number: Optional[str] = None
     expiry_date: date
     days_until_expiry: int
-    quantity: int
+    quantity: QuantityDecimal
     min_stock_level: int = 0
 
     model_config = {"from_attributes": True}
@@ -438,7 +551,7 @@ class ProductStoreStockItem(BaseModel):
     store_id: int
     store_name: str
     store_code: Optional[str] = None
-    quantity: int
+    quantity: QuantityDecimal
     min_stock_level: int = 0
     max_stock_level: int = 0
     reorder_point: int = 0
@@ -451,7 +564,7 @@ class ProductMultiStoreAvailabilityResponse(BaseModel):
     product_id: int
     product_name: str
     product_sku: str
-    total_stock: int
+    total_stock: QuantityDecimal
     stores_count: int
     data: list[ProductStoreStockItem] = Field(default_factory=list)
 
@@ -460,7 +573,7 @@ class ValuationStoreBreakdown(BaseModel):
     store_id: int
     store_name: str
     item_count: int
-    total_quantity: int
+    total_quantity: QuantityDecimal
     total_cost_value: Decimal
     total_retail_value: Decimal
     potential_gross_profit: Decimal
@@ -471,14 +584,14 @@ class ValuationCategoryBreakdown(BaseModel):
     category_id: Optional[int] = None
     category_name: str
     item_count: int
-    total_quantity: int
+    total_quantity: QuantityDecimal
     total_cost_value: Decimal
     total_retail_value: Decimal
 
 
 class ValuationSummary(BaseModel):
     total_items: int
-    total_quantity: int
+    total_quantity: QuantityDecimal
     total_cost_value: Decimal
     total_retail_value: Decimal
     potential_gross_profit: Decimal
@@ -495,17 +608,36 @@ class InventoryValuationBreakdownResponse(BaseModel):
 
 class BulkAdjustmentItem(BaseModel):
     product_id: int = Field(gt=0, description="Product ID must be positive")
-    counted_quantity: int = Field(ge=0, le=10000, description="Counted physical stock quantity must be between 0 and 10000")
+    counted_quantity: Decimal = Field(ge=0, le=10000, description="Counted physical stock quantity must be between 0 and 10000")
     reason: Optional[str] = Field(default=None, max_length=255)
+    batch_id: Optional[StrictInt] = Field(default=None, gt=0)
+    batch_number: Optional[str] = Field(default=None, max_length=100)
+    expiry_date: Optional[date] = None
+    unit_cost: Optional[Decimal] = Field(default=None, ge=Decimal("1.00"), le=Decimal("999999.99"))
+    allow_expired: bool = False
 
-    @field_validator("counted_quantity")
+    @field_validator("batch_number")
     @classmethod
-    def validate_counted_quantity(cls, v: int) -> int:
-        if v < 0:
-            raise ValueError("Counted quantity cannot be negative")
-        if v > 10000:
-            raise ValueError("Counted quantity cannot exceed 10,000 (extremely high stock quantity)")
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
+
+    @field_validator("expiry_date")
+    @classmethod
+    def validate_expiry_date(cls, v: Optional[date]) -> Optional[date]:
+        if v is not None and v <= date.today():
+            raise ValueError("Expiry date cannot be in the past or today (must be a future date)")
         return v
+
+    @field_validator("counted_quantity", mode="before")
+    @classmethod
+    def validate_counted_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Counted quantity",
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("10000"),
+        )
 
     @field_validator("reason")
     @classmethod
@@ -538,9 +670,11 @@ class BulkAdjustmentProcessedItem(BaseModel):
     product_id: int
     product_name: str
     product_sku: str
-    previous_stock: int
-    counted_stock: int
-    difference: int
+    batch_id: Optional[int] = None
+    batch_number: Optional[str] = None
+    previous_stock: QuantityDecimal
+    counted_stock: QuantityDecimal
+    difference: QuantityDecimal
     movement_type: Optional[str] = None
     movement_reference: Optional[str] = None
 
@@ -562,7 +696,7 @@ class BulkInventoryAdjustmentResponse(BaseModel):
     total_items_processed: int
     adjusted_items_count: int
     unchanged_items_count: int
-    net_quantity_change: int
+    net_quantity_change: QuantityDecimal
     audit_reference: Optional[str] = None
     adjustments: list[BulkAdjustmentProcessedItem] = Field(default_factory=list)
 

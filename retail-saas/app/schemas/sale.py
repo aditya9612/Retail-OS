@@ -1,8 +1,9 @@
 from enum import Enum
 from datetime import datetime
+from decimal import Decimal
 import math
 import re
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from pydantic import (
     BaseModel,
@@ -13,6 +14,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from app.schemas._decimal import QuantityDecimal
+from app.schemas.inventory import _validate_optional_batch_number
+from app.utils.validators import validate_decimal_quantity_input
 
 
 VALID_PAYMENT_METHODS = {
@@ -51,14 +55,14 @@ class SaleItemCreate(BaseModel):
         description="Product ID must be a positive integer",
     )
 
-    quantity: Optional[StrictInt] = Field(
+    quantity: Optional[Decimal] = Field(
         default=None,
         gt=0,
         le=100000,
         description="Quantity must be greater than 0 and at most 100,000",
     )
 
-    stock: Optional[StrictInt] = Field(
+    stock: Optional[Decimal] = Field(
         default=None,
         ge=0,
         le=100000,
@@ -107,6 +111,23 @@ class SaleItemCreate(BaseModel):
         description="Discount must be greater than or equal to 0",
     )
 
+    batch_id: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="Optional explicit batch ID for batch-tracked products",
+    )
+
+    batch_number: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional explicit batch number for batch-tracked products",
+    )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
+
     @field_validator("product_id", mode="before")
     @classmethod
     def validate_product_id(cls, value):
@@ -121,16 +142,15 @@ class SaleItemCreate(BaseModel):
     @field_validator("quantity", mode="before")
     @classmethod
     def validate_quantity(cls, value):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("Quantity must be a valid integer.")
-
-        if value <= 0:
-            raise ValueError("Quantity must be greater than 0.")
-
-        if value > 100000:
-            raise ValueError("Quantity must not exceed 100,000.")
-
-        return value
+        if value is None:
+            return None
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("stock", mode="before")
     @classmethod
@@ -138,16 +158,13 @@ class SaleItemCreate(BaseModel):
         if value is None:
             return None
 
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("Stock must be a valid integer.")
-
-        if value < 0:
-            raise ValueError("Stock must be greater than or equal to 0.")
-
-        if value > 100000:
-            raise ValueError("Stock must not exceed 100,000.")
-
-        return value
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Stock",
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator(
         "unit_price",
@@ -362,14 +379,14 @@ class SaleItemUpdate(BaseModel):
         description="Product ID must be a positive integer",
     )
 
-    quantity: Optional[StrictInt] = Field(
+    quantity: Optional[Decimal] = Field(
         default=None,
         gt=0,
         le=100000,
         description="Quantity must be greater than 0 and at most 100,000",
     )
 
-    stock: Optional[StrictInt] = Field(
+    stock: Optional[Decimal] = Field(
         default=None,
         ge=0,
         le=100000,
@@ -404,6 +421,23 @@ class SaleItemUpdate(BaseModel):
         description="Discount must be greater than or equal to 0",
     )
 
+    batch_id: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="Optional explicit batch ID for batch-tracked products",
+    )
+
+    batch_number: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional explicit batch number for batch-tracked products",
+    )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
+
     @field_validator("product_id", mode="before")
     @classmethod
     def validate_product_id(cls, value):
@@ -424,16 +458,13 @@ class SaleItemUpdate(BaseModel):
         if value is None:
             return None
 
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("Quantity must be a valid integer.")
-
-        if value <= 0:
-            raise ValueError("Quantity must be greater than 0.")
-
-        if value > 100000:
-            raise ValueError("Quantity must not exceed 100,000.")
-
-        return value
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("stock", mode="before")
     @classmethod
@@ -441,16 +472,13 @@ class SaleItemUpdate(BaseModel):
         if value is None:
             return None
 
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("Stock must be a valid integer.")
-
-        if value < 0:
-            raise ValueError("Stock must be greater than or equal to 0.")
-
-        if value > 100000:
-            raise ValueError("Stock must not exceed 100,000.")
-
-        return value
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Stock",
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator(
         "unit_price",
@@ -660,16 +688,27 @@ class SaleUpdate(BaseModel):
 # SALE ITEM RESPONSE
 # ============================================================
 
+class SaleItemBatchAllocationResponse(BaseModel):
+    id: int
+    batch_id: int
+    quantity: QuantityDecimal
+    unit_cost: Decimal
+    returned_quantity: QuantityDecimal = Decimal("0.0000")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class SaleItemResponse(BaseModel):
     id: int
     product_id: int
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: float
     tax_rate: float = 0.0
     tax_amount: float = 0.0
     total_price: float
     discount: float = 0.0
     tax: float = 0.0
+    batch_allocations: List[SaleItemBatchAllocationResponse] = Field(default_factory=list)
 
     model_config = ConfigDict(
         from_attributes=True

@@ -9,13 +9,14 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import ConflictException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.category import Category
 from app.models.inventory import Inventory
 from app.models.product import Product
 from app.models.product_batch import ProductBatch
 from app.models.product_variant import ProductVariant
+from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.saas_plan_entitlement import EntitlementDimension
 from app.models.store import Store
 from app.repositories.product_repo import ProductRepository
@@ -35,6 +36,11 @@ from app.utils.barcode_generator import (
     generate_unique_ean13,
 )
 from app.utils.gst_engine import resolve_gst_rate
+from app.utils.validators import (
+    CANONICAL_DISCRETE_UOMS,
+    CANONICAL_UOMS,
+    normalize_uom,
+)
 
 
 def get_pos_sellable_stock(
@@ -187,6 +193,7 @@ class ProductService:
         tenant_id: int,
         data: ProductCreate,
         user_store_id: Optional[int] = None,
+        created_by_id: Optional[int] = None,
     ) -> Product:
         name_val = str(data.name).strip() if data.name else ""
         if not name_val or len(name_val) < 2:
@@ -426,7 +433,7 @@ class ProductService:
                     stock_in_kwargs["batch_number"] = product.batch_number
                 elif product.track_batch:
                     stock_in_kwargs["batch_number"] = f"OPEN-{product.sku[:20]}"
-                if product.expiry_date and product.expiry_date > date.today():
+                if product.track_expiry and product.expiry_date and product.expiry_date > date.today():
                     stock_in_kwargs["expiry_date"] = product.expiry_date
                 if product.cost_price and product.cost_price >= Decimal("1.00"):
                     stock_in_kwargs["unit_cost"] = product.cost_price
@@ -435,6 +442,7 @@ class ProductService:
                     tenant_id=tenant_id,
                     data=StockInRequest(**stock_in_kwargs),
                     commit=False,
+                    created_by=created_by_id,
                 )
             else:
                 InventoryService(self.db)._get_or_create_inventory(
@@ -781,6 +789,79 @@ class ProductService:
             exclude_unset=True
         )
 
+        if "unit" in update_data:
+            requested_raw = update_data.get("unit")
+            if requested_raw is None:
+                update_data.pop("unit", None)
+            else:
+                current_raw = (product.unit or "pcs").strip() or "pcs"
+                current_norm = normalize_uom(current_raw, allow_unknown=True)
+                requested_norm = normalize_uom(requested_raw, allow_unknown=True)
+                if requested_norm == current_norm:
+                    if current_norm in CANONICAL_UOMS:
+                        update_data["unit"] = current_norm
+                    else:
+                        # Preserve unchanged legacy unknown UOMs during unrelated updates.
+                        update_data.pop("unit", None)
+                else:
+                    if requested_norm not in CANONICAL_UOMS:
+                        raise AppException(
+                            f"Unsupported unit of measure '{requested_raw}'",
+                            status_code=422,
+                        )
+                    if requested_norm in CANONICAL_DISCRETE_UOMS:
+                        inv_qtys = (
+                            self.db.query(Inventory.quantity)
+                            .filter(
+                                Inventory.tenant_id == tenant_id,
+                                Inventory.product_id == product.id,
+                                Inventory.quantity != 0,
+                            )
+                            .all()
+                        )
+                        for (q,) in inv_qtys:
+                            qd = Decimal(str(q or 0))
+                            if qd != qd.to_integral_value():
+                                raise ConflictException(
+                                    f"Cannot change product unit to discrete '{requested_norm}' while fractional inventory ({qd}) exists"
+                                )
+                        batch_qtys = (
+                            self.db.query(ProductBatch.remaining_quantity)
+                            .filter(
+                                ProductBatch.tenant_id == tenant_id,
+                                ProductBatch.product_id == product.id,
+                                ProductBatch.is_active.is_(True),
+                                ProductBatch.remaining_quantity > 0,
+                            )
+                            .all()
+                        )
+                        for (bq,) in batch_qtys:
+                            bqd = Decimal(str(bq or 0))
+                            if bqd != bqd.to_integral_value():
+                                raise ConflictException(
+                                    f"Cannot change product unit to discrete '{requested_norm}' while fractional active batch stock ({bqd}) exists"
+                                )
+                    open_po_uoms = (
+                        self.db.query(PurchaseOrder.order_number, PurchaseOrderItem.unit_of_measure)
+                        .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.po_id)
+                        .filter(
+                            PurchaseOrder.tenant_id == tenant_id,
+                            PurchaseOrder.is_deleted.is_(False),
+                            PurchaseOrderItem.product_id == product.id,
+                            PurchaseOrder.status.in_(
+                                ("draft", "pending", "approved", "sent", "ordered", "partially_received")
+                            ),
+                        )
+                        .all()
+                    )
+                    for order_num, po_uom in open_po_uoms:
+                        po_uom_norm = normalize_uom(po_uom or "pcs", allow_unknown=True)
+                        if po_uom_norm != requested_norm:
+                            raise ConflictException(
+                                f"Cannot change product unit to '{requested_norm}': open purchase order #{order_num} uses '{po_uom_norm}'"
+                            )
+                    update_data["unit"] = requested_norm
+
         if "category_id" in update_data and update_data["category_id"] is not None:
             cat = self.db.query(Category).filter(
                 Category.id == update_data["category_id"],
@@ -911,6 +992,212 @@ class ProductService:
             product.track_batch,
         )
 
+        old_track_batch = bool(getattr(product, "track_batch", False))
+        new_track_batch = bool(effective_track_batch)
+        if "track_batch" in update_data and new_track_batch != old_track_batch:
+            from app.models.grn import GRN, GRNItem
+            from app.models.order import Order
+            from app.models.order_item import OrderItem
+            from app.models.order_item_batch_allocation import OrderItemBatchAllocation
+            from app.models.order_return import OrderReturn, OrderReturnItem
+            from app.models.purchase_order_return import PurchaseOrderReturn, PurchaseOrderReturnItem
+            from app.models.sale import Sale, SaleItem
+            from app.models.sale_item_batch_allocation import SaleItemBatchAllocation
+            from app.models.store_transfer import StoreTransfer
+            from app.models.store_transfer_batch_allocation import StoreTransferBatchAllocation
+            from app.models.store_transfer_item import StoreTransferItem
+
+            # Lock Product -> Canonical Inventory -> ProductBatch consistently before checking transition preconditions
+            locked_prod = (
+                self.db.query(Product)
+                .filter(Product.id == product.id, Product.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
+            )
+            if not locked_prod:
+                raise NotFoundException("Product not found")
+
+            inv_rows = (
+                self.db.query(Inventory)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.product_id == product.id,
+                    Inventory.batch_id.is_(None),
+                )
+                .order_by(Inventory.store_id.asc(), Inventory.id.asc())
+                .with_for_update()
+                .all()
+            )
+            batch_rows = (
+                self.db.query(ProductBatch)
+                .filter(
+                    ProductBatch.tenant_id == tenant_id,
+                    ProductBatch.product_id == product.id,
+                )
+                .order_by(ProductBatch.id.asc())
+                .with_for_update()
+                .all()
+            )
+
+            # Shared open-document blockers for any track_batch toggle
+            open_po = (
+                self.db.query(PurchaseOrder.order_number)
+                .join(PurchaseOrderItem, PurchaseOrderItem.po_id == PurchaseOrder.id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrder.is_deleted.is_(False),
+                    PurchaseOrderItem.product_id == product.id,
+                    PurchaseOrder.status.in_(
+                        ("draft", "pending", "approved", "sent", "ordered", "partially_received")
+                    ),
+                )
+                .first()
+            )
+            if open_po:
+                raise ConflictException(
+                    f"Cannot change track_batch: open purchase order #{open_po[0]} exists for this product"
+                )
+
+            open_grn = (
+                self.db.query(GRN.grn_number)
+                .join(GRNItem, GRNItem.grn_id == GRN.id)
+                .filter(
+                    GRN.tenant_id == tenant_id,
+                    GRNItem.product_id == product.id,
+                    func.lower(GRN.status).notin_(("received", "rejected", "cancelled")),
+                )
+                .first()
+            )
+            if open_grn:
+                raise ConflictException(
+                    f"Cannot change track_batch: open GRN #{open_grn[0]} exists for this product"
+                )
+
+            open_transfer = (
+                self.db.query(StoreTransfer.transfer_number)
+                .join(StoreTransferItem, StoreTransferItem.transfer_id == StoreTransfer.id)
+                .join(Store, Store.id == StoreTransfer.source_store_id)
+                .filter(
+                    Store.tenant_id == tenant_id,
+                    StoreTransferItem.product_id == product.id,
+                    func.lower(StoreTransfer.status).in_(("draft", "approved", "dispatched")),
+                )
+                .first()
+            )
+            if open_transfer:
+                raise ConflictException(
+                    f"Cannot change track_batch: open store transfer #{open_transfer[0]} exists for this product"
+                )
+
+            open_order_return = (
+                self.db.query(OrderReturn.return_number)
+                .join(OrderReturnItem, OrderReturnItem.order_return_id == OrderReturn.id)
+                .filter(
+                    OrderReturn.tenant_id == tenant_id,
+                    OrderReturnItem.product_id == product.id,
+                    func.lower(OrderReturn.status).in_(("requested", "pending", "approved")),
+                )
+                .first()
+            )
+            if open_order_return:
+                raise ConflictException(
+                    f"Cannot change track_batch: open order return #{open_order_return[0]} exists for this product"
+                )
+
+            open_po_return = (
+                self.db.query(PurchaseOrderReturn.return_number)
+                .join(PurchaseOrderReturnItem, PurchaseOrderReturnItem.purchase_order_return_id == PurchaseOrderReturn.id)
+                .filter(
+                    PurchaseOrderReturn.tenant_id == tenant_id,
+                    PurchaseOrderReturnItem.product_id == product.id,
+                    func.lower(PurchaseOrderReturn.status).in_(("requested", "approved")),
+                )
+                .first()
+            )
+            if open_po_return:
+                raise ConflictException(
+                    f"Cannot change track_batch: open purchase order return #{open_po_return[0]} exists for this product"
+                )
+
+            if not old_track_batch and new_track_batch:
+                batch_sum_by_store: dict[int, Decimal] = {}
+                for b in batch_rows:
+                    if getattr(b, "is_active", True) and Decimal(str(b.remaining_quantity or 0)) > Decimal("0"):
+                        batch_sum_by_store[b.store_id] = (
+                            batch_sum_by_store.get(b.store_id, Decimal("0"))
+                            + Decimal(str(b.remaining_quantity or 0))
+                        )
+                for inv in inv_rows:
+                    inv_qty = Decimal(str(inv.quantity or 0))
+                    store_batch_total = batch_sum_by_store.get(inv.store_id, Decimal("0"))
+                    if inv_qty != Decimal("0") and inv_qty != store_batch_total:
+                        raise ConflictException(
+                            f"Cannot enable track_batch while store #{inv.store_id} has unbatched inventory "
+                            f"({inv_qty} vs batch total {store_batch_total}); clear or reconcile inventory before enabling batch tracking"
+                        )
+            else:
+                for b in batch_rows:
+                    rem = Decimal(str(b.remaining_quantity or 0))
+                    if getattr(b, "is_active", True) and rem > Decimal("0"):
+                        raise ConflictException(
+                            f"Cannot disable track_batch while active batch '{b.batch_number}' has remaining stock ({rem})"
+                        )
+                    if rem > Decimal("0"):
+                        raise ConflictException(
+                            f"Cannot disable track_batch while batch '{b.batch_number}' still has remaining stock ({rem})"
+                        )
+
+                open_order_alloc = (
+                    self.db.query(OrderItemBatchAllocation.id)
+                    .join(OrderItem, OrderItem.id == OrderItemBatchAllocation.order_item_id)
+                    .join(Order, Order.id == OrderItem.order_id)
+                    .filter(
+                        Order.tenant_id == tenant_id,
+                        OrderItem.product_id == product.id,
+                        func.lower(Order.status).notin_(("delivered", "completed", "cancelled", "returned")),
+                        OrderItemBatchAllocation.quantity > OrderItemBatchAllocation.returned_quantity,
+                    )
+                    .first()
+                )
+                if open_order_alloc:
+                    raise ConflictException(
+                        "Cannot disable track_batch while unfulfilled order batch allocations remain"
+                    )
+
+                open_sale_alloc = (
+                    self.db.query(SaleItemBatchAllocation.id)
+                    .join(SaleItem, SaleItem.id == SaleItemBatchAllocation.sale_item_id)
+                    .join(Sale, Sale.id == SaleItem.sale_id)
+                    .filter(
+                        Sale.tenant_id == tenant_id,
+                        SaleItem.product_id == product.id,
+                        func.lower(Sale.payment_status).notin_(("paid", "completed", "voided", "cancelled", "refunded", "returned")),
+                        SaleItemBatchAllocation.quantity > SaleItemBatchAllocation.returned_quantity,
+                    )
+                    .first()
+                )
+                if open_sale_alloc:
+                    raise ConflictException(
+                        "Cannot disable track_batch while open sale batch allocations remain"
+                    )
+
+                open_transfer_alloc = (
+                    self.db.query(StoreTransferBatchAllocation.id)
+                    .join(StoreTransferItem, StoreTransferItem.id == StoreTransferBatchAllocation.transfer_item_id)
+                    .join(StoreTransfer, StoreTransfer.id == StoreTransferItem.transfer_id)
+                    .join(Store, Store.id == StoreTransfer.source_store_id)
+                    .filter(
+                        Store.tenant_id == tenant_id,
+                        StoreTransferItem.product_id == product.id,
+                        func.lower(StoreTransfer.status).in_(("draft", "approved", "dispatched")),
+                    )
+                    .first()
+                )
+                if open_transfer_alloc:
+                    raise ConflictException(
+                        "Cannot disable track_batch while open store transfer batch allocations remain"
+                    )
+
         effective_track_expiry = update_data.get(
             "track_expiry",
             product.track_expiry,
@@ -965,6 +1252,28 @@ class ProductService:
                     "expiry_date cannot be in the past"
                 )
 
+        if (
+            "is_active" in update_data
+            and not product.is_active
+            and update_data["is_active"] is True
+        ):
+            if (
+                effective_track_expiry
+                and not effective_track_batch
+                and effective_expiry_date
+                and effective_expiry_date < date.today()
+            ):
+                raise ConflictException("Cannot activate an expired product")
+            entitlement_svc = SaaSEntitlementService(
+                self.db
+            )
+
+            entitlement_svc.require_limit(
+                tenant_id=tenant_id,
+                dimension=EntitlementDimension.PRODUCTS,
+                requested_amount=1,
+                lock_tenant=True,
+            )
         for key, value in update_data.items():
             setattr(
                 product,
@@ -1007,7 +1316,12 @@ class ProductService:
 
         if product.is_active != is_active and is_active:
             from datetime import date
-            if product.expiry_date and product.expiry_date < date.today():
+            if (
+                getattr(product, "track_expiry", False)
+                and not getattr(product, "track_batch", False)
+                and product.expiry_date
+                and product.expiry_date < date.today()
+            ):
                 raise ConflictException("Cannot activate an expired product")
             entitlement_svc = SaaSEntitlementService(self.db)
             entitlement_svc.require_limit(
@@ -1687,7 +2001,10 @@ class ProductService:
                 Inventory.product_id,
                 func.coalesce(func.sum(Inventory.quantity), 0).label("tot_qty"),
             )
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             inv_query = inv_query.filter(Inventory.store_id == store_id)
@@ -1726,7 +2043,11 @@ class ProductService:
             sell_p = float(p.selling_price) if p.selling_price is not None else 0.0
             mrp_val = float(p.mrp) if p.mrp is not None else sell_p
             tax_rate_val = f"{p.tax_rate}%" if p.tax_rate is not None else "0%"
-            exp_date = p.expiry_date.strftime("%Y-%m-%d") if p.expiry_date else ""
+            exp_date = (
+                p.expiry_date.strftime("%Y-%m-%d")
+                if (getattr(p, "track_expiry", False) and p.expiry_date)
+                else ""
+            )
             created_str = p.created_at.strftime("%Y-%m-%d %H:%M:%S") if p.created_at else ""
 
             rows.append([

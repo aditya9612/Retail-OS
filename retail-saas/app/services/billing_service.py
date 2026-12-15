@@ -9,12 +9,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 import boto3
 from sqlalchemy import and_, func, or_, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 logger = logging.getLogger(__name__)
 
 from app.core.config import get_settings
-from app.core.exceptions import AppException, ForbiddenException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
 from app.core.security import (
     enforce_single_store_access,
     is_tenant_wide_authorized,
@@ -66,6 +67,7 @@ from app.utils.constants import InvoiceStatus, OrderStatus, PaymentStatus, Refun
 from app.utils.gst_engine import aggregate_taxes, calculate_line_tax, resolve_gst_rate
 from app.utils.pdf_generator import generate_invoice_pdf
 from app.utils.thermal_printer import generate_thermal_payload
+from app.utils.validators import validate_quantity_for_uom
 
 settings = get_settings()
 
@@ -446,7 +448,12 @@ class BillingService:
                 raise NotFoundException(f"Product ID {item.product_id} not found")
             if hasattr(prod, "is_active") and not prod.is_active:
                 raise AppException(f"Product {prod.id} is inactive")
-            if getattr(prod, "expiry_date", None) and prod.expiry_date < date.today():
+            if (
+                getattr(prod, "track_expiry", False)
+                and not getattr(prod, "track_batch", False)
+                and getattr(prod, "expiry_date", None)
+                and prod.expiry_date < date.today()
+            ):
                 raise AppException(f"Product {prod.id} has expired")
 
             variant = None
@@ -693,7 +700,12 @@ class BillingService:
                     raise NotFoundException(f"Product ID {item.product_id} not found")
                 if hasattr(prod, "is_active") and not prod.is_active:
                     raise AppException(f"Product {prod.id} is inactive")
-                if getattr(prod, "expiry_date", None) and prod.expiry_date < date.today():
+                if (
+                    getattr(prod, "track_expiry", False)
+                    and not getattr(prod, "track_batch", False)
+                    and getattr(prod, "expiry_date", None)
+                    and prod.expiry_date < date.today()
+                ):
                     raise AppException(f"Product {prod.id} has expired")
 
                 variant = None
@@ -751,16 +763,38 @@ class BillingService:
             if cart.get("store_id") != data.store_id:
                 raise AppException("Cart store does not match request")
 
-            items = [
-                OrderItemCreate(
-                    product_id=item["product_id"],
-                    variant_id=item.get("variant_id"),
-                    quantity=int(Decimal(item["quantity"])),
-                    unit_price=Decimal(item["unit_price"]),
-                    discount=Decimal(item.get("discount", "0")),
+            cart_pids = [int(item["product_id"]) for item in cart["items"]]
+            prod_rows = (
+                self.db.query(Product)
+                .filter(Product.tenant_id == tenant_id, Product.id.in_(cart_pids))
+                .all()
+            ) if cart_pids else []
+            prod_map = {p.id: p for p in prod_rows}
+
+            items = []
+            for item in cart["items"]:
+                prod = prod_map.get(int(item["product_id"]))
+                prod_unit = getattr(prod, "unit", "pcs") if prod else "pcs"
+                try:
+                    qty_dec = validate_quantity_for_uom(
+                        item["quantity"],
+                        unit=prod_unit,
+                        field_name=f"Cart item quantity (product {item['product_id']})",
+                        allow_zero=False,
+                        max_value=Decimal("10000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
+
+                items.append(
+                    OrderItemCreate(
+                        product_id=item["product_id"],
+                        variant_id=item.get("variant_id"),
+                        quantity=qty_dec,
+                        unit_price=Decimal(item["unit_price"]),
+                        discount=Decimal(item.get("discount", "0")),
+                    )
                 )
-                for item in cart["items"]
-            ]
 
             order_create_payload = OrderCreate(
                 store_id=data.store_id,
@@ -830,6 +864,7 @@ class BillingService:
             order = order_svc.confirm_order(
                 tenant_id,
                 order.id,
+                user=user,
                 commit=False,
             )
 
@@ -2925,6 +2960,23 @@ class BillingService:
             if not invoice_item:
                 raise NotFoundException("Product not found on invoice")
 
+            ret_prod = (
+                self.db.query(Product)
+                .filter(Product.id == product_id, Product.tenant_id == tenant_id)
+                .first()
+            )
+            try:
+                return_quantity = validate_quantity_for_uom(
+                    return_quantity,
+                    unit=getattr(ret_prod, "unit", "pcs") if ret_prod else "pcs",
+                    field_name="Return quantity",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("10000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+
             current_returned = getattr(invoice_item, "returned_quantity", None) or Decimal("0.00")
             remaining_returnable = invoice_item.quantity - current_returned
 
@@ -2964,6 +3016,8 @@ class BillingService:
                 batch_allocations = (
                     self.db.query(OrderItemBatchAllocation)
                     .filter(OrderItemBatchAllocation.order_item_id == order_item.id)
+                    .order_by(OrderItemBatchAllocation.id.asc())
+                    .with_for_update()
                     .all()
                 )
 
@@ -2981,22 +3035,35 @@ class BillingService:
                     commit=False,
                 )
             else:
-                product = self.db.query(Product).filter(Product.id == product_id).first()
+                product = (
+                    self.db.query(Product)
+                    .filter(
+                        Product.id == product_id,
+                        Product.tenant_id == tenant_id,
+                    )
+                    .first()
+                )
                 is_batch_tracked = product and getattr(product, "track_batch", False)
 
                 if cond == "sellable":
+                    if is_batch_tracked:
+                        raise ConflictException(
+                            f"Cannot safely restore stock for batch-tracked product #{product_id} "
+                            f"on invoice #{invoice.invoice_number} without batch allocation records."
+                        )
                     InventoryService(self.db).stock_in(
                         tenant_id,
                         StockInRequest(
                             store_id=store_id,
                             product_id=product_id,
                             quantity=return_quantity,
-                            notes=reason or f"Return for invoice {invoice.invoice_number}" + (" (historical unbatched)" if is_batch_tracked else ""),
+                            notes=reason or f"Return for invoice {invoice.invoice_number}",
                         ),
                         commit=False,
                         movement_type=StockMovementType.RETURN.value,
                         reference_id=invoice.id,
                         reference_type="INVOICE_RETURN",
+                        created_by=getattr(user, "id", None) if user else None,
                     )
                 else:
                     inv = InventoryService(self.db)._get_or_create_inventory(tenant_id, store_id, product_id)
@@ -5334,151 +5401,223 @@ class BillingService:
         reason: Optional[str] = None,
         user: Optional[User] = None,
     ) -> Invoice:
-        invoice = self.get_invoice(
+        self.get_invoice(
             tenant_id,
             invoice_id,
             user=user,
         )
 
-        invoice = (
-            self.db.query(Invoice)
-            .filter(
-                Invoice.id == invoice_id,
-                Invoice.tenant_id == tenant_id,
-            )
-            .with_for_update()
-            .first()
-        )
-        if not invoice:
-            raise NotFoundException("Invoice not found")
-
-        from app.core.exceptions import ConflictException
-        if invoice.status in ["void", "cancelled"]:
-            raise ConflictException(f"Invoice {invoice.invoice_number} is already {invoice.status}")
-
-        if invoice.credit_notes:
-            raise ConflictException("Cannot void invoice with existing credit notes; process via refunds")
-
         from app.models.invoice_item_return import InvoiceItemReturn
-        existing_returns = (
-            self.db.query(InvoiceItemReturn)
-            .filter(InvoiceItemReturn.invoice_id == invoice.id)
-            .first()
-        )
-        if existing_returns:
-            raise ConflictException("Cannot void invoice with existing item returns")
-
-        order = (
-            self.db.query(Order)
-            .filter(Order.id == invoice.order_id)
-            .with_for_update()
-            .first()
-        )
-        store_id = invoice.store_id or (order.store_id if order else None)
-        if not store_id:
-            raise AppException("Invoice has no associated store")
-
-        from app.models.inventory import Inventory, StockMovement
+        from app.models.inventory import Inventory
         from app.models.order_item import OrderItem
         from app.models.order_item_batch_allocation import OrderItemBatchAllocation
+        from app.schemas.inventory import StockInRequest
 
-        for item in invoice.items:
-            order_item = None
-            if order:
-                order_item = (
-                    self.db.query(OrderItem)
-                    .filter(
-                        OrderItem.order_id == order.id,
-                        OrderItem.product_id == item.product_id,
-                    )
-                    .first()
+        try:
+            invoice = (
+                self.db.query(Invoice)
+                .filter(
+                    Invoice.id == invoice_id,
+                    Invoice.tenant_id == tenant_id,
                 )
+                .with_for_update()
+                .first()
+            )
+            if not invoice:
+                raise NotFoundException("Invoice not found")
 
-            batch_allocs = []
-            if order_item:
-                batch_allocs = (
-                    self.db.query(OrderItemBatchAllocation)
-                    .filter(OrderItemBatchAllocation.order_item_id == order_item.id)
-                    .all()
+            if invoice.status in ["void", "cancelled"]:
+                raise ConflictException(f"Invoice {invoice.invoice_number} is already {invoice.status}")
+
+            if invoice.credit_notes:
+                raise ConflictException("Cannot void invoice with existing credit notes; process via refunds")
+
+            existing_returns = (
+                self.db.query(InvoiceItemReturn)
+                .filter(InvoiceItemReturn.invoice_id == invoice.id)
+                .first()
+            )
+            if existing_returns:
+                raise ConflictException("Cannot void invoice with existing item returns")
+
+            claimed = (
+                self.db.query(Invoice)
+                .filter(
+                    Invoice.id == invoice.id,
+                    Invoice.tenant_id == tenant_id,
+                    Invoice.status.notin_(["void", "cancelled"]),
                 )
+                .update({Invoice.status: "cancelled"}, synchronize_session=False)
+            )
+            if claimed == 0:
+                raise ConflictException(f"Invoice {invoice.invoice_number} is already cancelled")
 
-            restored_via_batch = False
-            if batch_allocs:
-                try:
-                    BatchAllocationService(self.db, user=user).restore_batch_allocation(
-                        tenant_id=tenant_id,
-                        store_id=store_id,
-                        order_item_id=order_item.id,
-                        quantity_to_restore=Decimal(str(item.quantity)),
-                        condition="sellable",
-                        reference_id=invoice.id,
-                        reference_type="INVOICE_VOID",
-                        notes=reason or f"Restored from voided invoice {invoice.invoice_number}",
-                        commit=False,
-                    )
-                    restored_via_batch = True
-                except Exception:
-                    restored_via_batch = False
-
-            if not restored_via_batch:
-                inv = (
-                    self.db.query(Inventory)
+            order = None
+            if invoice.order_id is not None:
+                order = (
+                    self.db.query(Order)
                     .filter(
-                        Inventory.tenant_id == tenant_id,
-                        Inventory.store_id == store_id,
-                        Inventory.product_id == item.product_id,
+                        Order.id == invoice.order_id,
+                        Order.tenant_id == tenant_id,
                     )
                     .with_for_update()
                     .first()
                 )
-                if inv:
-                    prev_stock = inv.quantity
-                    inv.quantity += int(item.quantity)
-                    new_stock = inv.quantity
-                    mv = StockMovement(
-                        tenant_id=tenant_id,
-                        store_id=store_id,
-                        product_id=item.product_id,
-                        quantity=Decimal(str(item.quantity)),
-                        previous_stock=Decimal(str(prev_stock)),
-                        new_stock=Decimal(str(new_stock)),
-                        movement_type="RETURN",
-                        reference_id=invoice.id,
-                        reference_type="INVOICE_VOID",
-                        notes=reason or f"Voided invoice {invoice.invoice_number}",
-                        created_by=user.id if user else None,
+
+            store_id = invoice.store_id or (order.store_id if order else None)
+            if not store_id:
+                raise AppException("Invoice has no associated store")
+
+            sorted_product_ids = sorted({int(it.product_id) for it in invoice.items})
+            prod_map: dict[int, Product] = {}
+            if sorted_product_ids:
+                # Global lock order: Invoice -> Order -> Product -> Canonical Inventory -> Allocations/Batches
+                locked_products = (
+                    self.db.query(Product)
+                    .filter(
+                        Product.tenant_id == tenant_id,
+                        Product.id.in_(sorted_product_ids),
                     )
-                    self.db.add(mv)
+                    .order_by(Product.id.asc())
+                    .with_for_update()
+                    .all()
+                )
+                prod_map = {p.id: p for p in locked_products}
+                (
+                    self.db.query(Inventory)
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == store_id,
+                        Inventory.product_id.in_(sorted_product_ids),
+                        Inventory.batch_id.is_(None),
+                    )
+                    .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                    .with_for_update()
+                    .all()
+                )
 
-        if order:
-            order.status = "cancelled"
-
-        payments = (
-            self.db.query(Payment)
-            .filter(
-                Payment.tenant_id == tenant_id,
-                Payment.invoice_id == invoice.id,
+            inv_svc = InventoryService(self.db)
+            alloc_svc = BatchAllocationService(self.db, user=user)
+            matched_order_item_ids: set[int] = set()
+            sorted_items = sorted(
+                invoice.items,
+                key=lambda it: (store_id, it.product_id, getattr(it, "variant_id", None) or 0, it.id),
             )
-            .all()
-        )
-        for p in payments:
-            p.status = "cancelled"
 
-        invoice.status = "cancelled"
+            for item in sorted_items:
+                order_item = None
+                if order:
+                    oi_query = self.db.query(OrderItem).filter(
+                        OrderItem.order_id == order.id,
+                        OrderItem.product_id == item.product_id,
+                    )
+                    item_variant_id = getattr(item, "variant_id", None)
+                    if item_variant_id is not None:
+                        oi_query = oi_query.filter(OrderItem.variant_id == item_variant_id)
+                    else:
+                        oi_query = oi_query.filter(OrderItem.variant_id.is_(None))
+                    if matched_order_item_ids:
+                        oi_query = oi_query.filter(~OrderItem.id.in_(matched_order_item_ids))
+                    order_item = oi_query.order_by(OrderItem.id.asc()).with_for_update().first()
+                    if order_item:
+                        matched_order_item_ids.add(order_item.id)
 
-        AuditService(self.db).log(
-            tenant_id,
-            user.id if user else 0,
-            "invoice_voided",
-            "invoice",
-            invoice.id,
-            {
-                "invoice_number": invoice.invoice_number,
-                "reason": reason or "Voided at counter",
-                "total_amount": str(invoice.total_amount),
-            },
-        )
+                batch_allocs = []
+                if order_item:
+                    batch_allocs = (
+                        self.db.query(OrderItemBatchAllocation)
+                        .filter(OrderItemBatchAllocation.order_item_id == order_item.id)
+                        .order_by(OrderItemBatchAllocation.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
 
-        self.db.commit()
-        self.db.refresh(invoice)
-        return invoice
+                restored_via_batch = False
+                if batch_allocs:
+                    unreturned_qty = sum(
+                        (
+                            max(Decimal("0"), a.quantity - (getattr(a, "returned_quantity", None) or Decimal("0")))
+                            for a in batch_allocs
+                        ),
+                        Decimal("0"),
+                    )
+                    restore_qty = min(Decimal(str(item.quantity)), unreturned_qty)
+                    if restore_qty > Decimal("0"):
+                        alloc_svc.restore_batch_allocation(
+                            tenant_id=tenant_id,
+                            store_id=store_id,
+                            order_item_id=order_item.id,
+                            quantity_to_restore=restore_qty,
+                            condition="sellable",
+                            reference_id=invoice.id,
+                            reference_type="INVOICE_VOID",
+                            notes=reason or f"Restored from voided invoice {invoice.invoice_number}",
+                            commit=False,
+                        )
+                    restored_via_batch = True
+
+                if not restored_via_batch:
+                    item_qty = Decimal(str(item.quantity or 0))
+                    prod = prod_map.get(item.product_id)
+                    if item_qty > Decimal("0") and prod is not None:
+                        is_batch_tracked = bool(getattr(prod, "track_batch", False))
+                        if is_batch_tracked:
+                            raise ConflictException(
+                                f"Cannot safely void invoice #{invoice.invoice_number}: batch-tracked product "
+                                f"#{item.product_id} has no batch allocation records."
+                            )
+                        inv_svc.stock_in(
+                            tenant_id,
+                            StockInRequest(
+                                store_id=store_id,
+                                product_id=item.product_id,
+                                quantity=1,
+                                notes=reason or f"Voided invoice {invoice.invoice_number}",
+                            ),
+                            quantity_override=item_qty,
+                            commit=False,
+                            movement_type=StockMovementType.RETURN.value,
+                            reference_id=invoice.id,
+                            reference_type="INVOICE_VOID",
+                            created_by=user.id if user else None,
+                        )
+
+            if order:
+                order.status = "cancelled"
+
+            payments = (
+                self.db.query(Payment)
+                .filter(
+                    Payment.tenant_id == tenant_id,
+                    Payment.invoice_id == invoice.id,
+                )
+                .all()
+            )
+            for p in payments:
+                p.status = "cancelled"
+
+            invoice.status = "cancelled"
+
+            AuditService(self.db).log(
+                tenant_id,
+                user.id if user else 0,
+                "invoice_voided",
+                "invoice",
+                invoice.id,
+                {
+                    "invoice_number": invoice.invoice_number,
+                    "reason": reason or "Voided at counter",
+                    "total_amount": str(invoice.total_amount),
+                },
+            )
+
+            self.db.commit()
+            self.db.refresh(invoice)
+            return invoice
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise

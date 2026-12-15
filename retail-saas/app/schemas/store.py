@@ -8,6 +8,7 @@ from email_validator import (
     EmailNotValidError,
 )
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator, EmailStr
+from app.schemas._decimal import QuantityDecimal
 from app.utils.location_verifier import (
     validate_store_name,
     validate_complete_store_address,
@@ -626,7 +627,7 @@ class StoreInventorySummaryResponse(BaseModel):
     store_id: int = Field(..., examples=[2])
     store_name: str = Field(..., examples=["Main Retail Store"])
     total_skus: int = Field(default=0, examples=[150])
-    total_stock_quantity: Decimal = Field(default=Decimal("0.00"), examples=[Decimal("1250.00")])
+    total_stock_quantity: QuantityDecimal = Field(default=Decimal("0.00"), examples=[Decimal("1250.00")])
     total_stock_value: Decimal = Field(default=Decimal("0.00"), examples=[Decimal("450000.00")])
     in_stock_skus: int = Field(default=0, examples=[139])
     low_stock_skus: int = Field(default=0, examples=[8])

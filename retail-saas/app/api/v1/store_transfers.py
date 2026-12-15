@@ -374,6 +374,7 @@ def dispatch_transfer(
             db=db,
             transfer_id=transfer_id,
             tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
         )
     except ValueError as e:
         if "not found" in str(e).lower():
@@ -418,6 +419,7 @@ def receive_transfer(
             db=db,
             transfer_id=transfer_id,
             tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
         )
     except ValueError as e:
         if "not found" in str(e).lower():
@@ -466,6 +468,7 @@ def receive_transfer_with_discrepancy(
             transfer_id=transfer_id,
             discrepancy_data=data,
             tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
         )
     except ValueError as e:
         if "not found" in str(e).lower():

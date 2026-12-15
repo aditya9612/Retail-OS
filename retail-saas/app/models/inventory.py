@@ -1,8 +1,8 @@
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Optional, TYPE_CHECKING
 
-from sqlalchemy import Date, ForeignKey, Integer, Numeric, String
+from sqlalchemy import Date, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin
@@ -202,3 +202,21 @@ class StockMovement(Base, TimestampMixin):
     @property
     def supplier_name(self) -> str | None:
         return self.supplier.name if getattr(self, "supplier", None) else None
+
+
+class InventoryIdempotencyRecord(Base, TimestampMixin):
+    __tablename__ = "inventory_idempotency_records"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "endpoint", "idempotency_key", name="uq_inv_idempotency_tenant_ep_key"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), nullable=False, index=True)
+    store_id: Mapped[int | None] = mapped_column(ForeignKey("stores.id"), nullable=True, index=True)
+    endpoint: Mapped[str] = mapped_column(String(80), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="in_progress")
+    response_status_code: Mapped[int] = mapped_column(Integer, nullable=False, default=201)
+    response_payload: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

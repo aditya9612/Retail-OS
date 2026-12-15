@@ -137,7 +137,9 @@ DEFAULT_ROLE_PERMISSIONS = {
         "stores:read", "users:read",
         "store_expenses:create", "store_expenses:read", "store_expenses:update",
         "dashboard:read", "dashboard:view", "reports:read", "analytics:read", "ai:read",
-        "pos:shift_manage"
+        "pos:shift_manage",
+        "notifications:read", "notifications:create", "notifications:update",
+        "notifications:delete", "notifications:logs"
     ],
     UserRole.ACCOUNTANT: [
         "billing:read", "invoices:read", "credit_notes:create", "credit_notes:read", "credit_notes:update",

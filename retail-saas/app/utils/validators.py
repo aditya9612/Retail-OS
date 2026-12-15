@@ -1,5 +1,5 @@
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 
@@ -1468,3 +1468,274 @@ def validate_website_url(
         raise ValueError(f"Invalid {field_name.lower()} format")
 
     return v
+
+
+CANONICAL_DISCRETE_UOMS: frozenset[str] = frozenset({
+    "pcs",
+    "box",
+    "pack",
+    "dozen",
+    "strip",
+    "bottle",
+    "carton",
+    "set",
+    "pair",
+    "roll",
+    "tin",
+    "can",
+    "jar",
+    "bag",
+    "pouch",
+})
+
+CANONICAL_FRACTIONAL_UOMS: frozenset[str] = frozenset({
+    "kg",
+    "g",
+    "l",
+    "ml",
+    "meter",
+    "cm",
+})
+
+CANONICAL_UOMS: frozenset[str] = CANONICAL_DISCRETE_UOMS | CANONICAL_FRACTIONAL_UOMS
+
+UOM_ALIASES: dict[str, str] = {
+    # Discrete aliases
+    "pc": "pcs",
+    "piece": "pcs",
+    "pieces": "pcs",
+    "unit": "pcs",
+    "units": "pcs",
+    "ea": "pcs",
+    "each": "pcs",
+    "boxes": "box",
+    "packs": "pack",
+    "packet": "pack",
+    "packets": "pack",
+    "pkt": "pack",
+    "pkts": "pack",
+    "doz": "dozen",
+    "dz": "dozen",
+    "dozens": "dozen",
+    "strips": "strip",
+    "bottles": "bottle",
+    "btl": "bottle",
+    "cartons": "carton",
+    "ctn": "carton",
+    "case": "carton",
+    "cases": "carton",
+    "sets": "set",
+    "pairs": "pair",
+    "rolls": "roll",
+    "tins": "tin",
+    "cans": "can",
+    "jars": "jar",
+    "bags": "bag",
+    "pouches": "pouch",
+    # Fractional aliases
+    "kgs": "kg",
+    "kilo": "kg",
+    "kilos": "kg",
+    "kilogram": "kg",
+    "kilograms": "kg",
+    "gm": "g",
+    "gms": "g",
+    "gram": "g",
+    "grams": "g",
+    "ltr": "l",
+    "ltrs": "l",
+    "liter": "l",
+    "liters": "l",
+    "litre": "l",
+    "litres": "l",
+    "mls": "ml",
+    "milliliter": "ml",
+    "millilitre": "ml",
+    "milliliters": "ml",
+    "millilitres": "ml",
+    "m": "meter",
+    "mtr": "meter",
+    "mtrs": "meter",
+    "metre": "meter",
+    "meters": "meter",
+    "metres": "meter",
+    "cms": "cm",
+    "centimeter": "cm",
+    "centimetre": "cm",
+    "centimeters": "cm",
+    "centimetres": "cm",
+}
+
+DISCRETE_UOMS: frozenset[str] = CANONICAL_DISCRETE_UOMS | frozenset(
+    alias for alias, canonical in UOM_ALIASES.items() if canonical in CANONICAL_DISCRETE_UOMS
+)
+
+FRACTIONAL_UOMS: frozenset[str] = CANONICAL_FRACTIONAL_UOMS | frozenset(
+    alias for alias, canonical in UOM_ALIASES.items() if canonical in CANONICAL_FRACTIONAL_UOMS
+)
+
+
+def normalize_uom(
+    unit: Optional[str],
+    *,
+    allow_unknown: bool = True,
+) -> str:
+    """
+    Normalize a unit-of-measure string to its canonical lowercase token without
+    performing any numeric unit conversion (e.g., g <-> kg or ml <-> l).
+    """
+    if unit is None:
+        return "pcs"
+
+    if not isinstance(unit, str):
+        raise ValueError("Unit of measure must be a string")
+
+    cleaned = unit.strip().lower()
+    if not cleaned:
+        return "pcs"
+
+    canonical = UOM_ALIASES.get(cleaned, cleaned)
+    if (
+        not allow_unknown
+        and canonical not in DISCRETE_UOMS
+        and canonical not in FRACTIONAL_UOMS
+    ):
+        raise ValueError(f"Unsupported unit of measure '{unit}'")
+
+    return canonical
+
+
+def _parse_finite_decimal(value: Any, field_name: str) -> Decimal:
+    """Parse int, float, str, or Decimal into a finite Decimal; reject bool and placeholders."""
+    if value is None:
+        raise ValueError(f"{field_name} cannot be null")
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} cannot be a boolean")
+
+    if isinstance(value, Decimal):
+        parsed = value
+    elif isinstance(value, (int, float)):
+        parsed = Decimal(str(value))
+    elif isinstance(value, str):
+        v_str = value.strip()
+        if not v_str or v_str.lower() in (
+            "string",
+            "null",
+            "none",
+            "undefined",
+            "nan",
+            "inf",
+            "+inf",
+            "-inf",
+        ):
+            raise ValueError(f"{field_name} must be a valid decimal number")
+        try:
+            parsed = Decimal(v_str)
+        except InvalidOperation as exc:
+            raise ValueError(f"{field_name} must be a valid decimal number") from exc
+    else:
+        raise ValueError(f"{field_name} must be a valid numeric quantity")
+
+    if not parsed.is_finite():
+        raise ValueError(f"{field_name} must be a finite number")
+    return parsed
+
+
+def validate_quantity_for_uom(
+    value: Any,
+    *,
+    unit: Optional[str] = "pcs",
+    field_name: str = "Quantity",
+    allow_zero: bool = False,
+    max_decimal_places: int = 3,
+    max_value: Optional[Decimal] = None,
+) -> Decimal:
+    """
+    Validate a quantity against a product's unit of measure.
+
+    - Discrete and unrecognized units require whole numbers.
+    - Fractional units (kg/g/l/ml) permit fractional quantities up to `max_decimal_places`.
+    - Never performs automatic unit conversion across UOMs.
+    """
+    if max_decimal_places < 0:
+        raise ValueError("max_decimal_places cannot be negative")
+
+    d = _parse_finite_decimal(value, field_name)
+
+    if allow_zero:
+        if d < Decimal("0"):
+            raise ValueError(f"{field_name} cannot be negative")
+    elif d <= Decimal("0"):
+        raise ValueError(f"{field_name} must be greater than zero")
+
+    if max_value is not None and d > Decimal(str(max_value)):
+        raise ValueError(f"{field_name} cannot exceed {max_value}")
+
+    normalized = d.normalize()
+    exp = normalized.as_tuple().exponent
+    frac_places = -exp if isinstance(exp, int) and exp < 0 else 0
+    if frac_places > max_decimal_places:
+        raise ValueError(
+            f"{field_name} cannot have more than {max_decimal_places} decimal places"
+        )
+
+    canonical_unit = normalize_uom(unit, allow_unknown=True)
+    if canonical_unit not in FRACTIONAL_UOMS and d != d.to_integral_value():
+        raise ValueError(
+            f"{field_name} must be a whole number for unit '{unit or canonical_unit}'"
+        )
+
+    return Decimal(f"{normalized:f}")
+
+
+def validate_decimal_quantity_input(
+    value: Any,
+    *,
+    field_name: str = "Quantity",
+    allow_zero: bool = False,
+    max_decimal_places: int = 3,
+    max_value: Optional[Decimal] = Decimal("100000"),
+) -> Decimal:
+    """Validate finite numeric/Decimal quantity input without product-UOM context."""
+    d = _parse_finite_decimal(value, field_name)
+    if allow_zero:
+        if d < Decimal("0"):
+            raise ValueError(f"{field_name} cannot be negative")
+    elif d <= Decimal("0"):
+        raise ValueError(f"{field_name} must be greater than zero")
+
+    if max_value is not None and d > Decimal(str(max_value)):
+        raise ValueError(f"{field_name} cannot exceed {max_value}")
+
+    normalized = d.normalize()
+    exp = normalized.as_tuple().exponent
+    frac_places = -exp if isinstance(exp, int) and exp < 0 else 0
+    if frac_places > max_decimal_places:
+        raise ValueError(
+            f"{field_name} cannot have more than {max_decimal_places} decimal places"
+        )
+    return Decimal(f"{normalized:f}")
+
+
+def validate_product_uom(
+    unit: Optional[str],
+    *,
+    allow_unknown: bool = False,
+    field_name: str = "Unit of measure",
+) -> str:
+    """Validate a product/PO unit of measure explicitly, rejecting empty strings and >20 chars."""
+    if unit is None:
+        raise ValueError(f"{field_name} cannot be null")
+    if not isinstance(unit, str):
+        raise ValueError(f"{field_name} must be a string")
+
+    cleaned = unit.strip().lower()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be empty or whitespace")
+    if len(cleaned) > 20:
+        raise ValueError(f"{field_name} cannot exceed 20 characters")
+
+    canonical = UOM_ALIASES.get(cleaned, cleaned)
+    if not allow_unknown and canonical not in CANONICAL_UOMS:
+        raise ValueError(f"Unsupported unit of measure '{unit}'")
+    return canonical

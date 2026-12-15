@@ -211,16 +211,20 @@ class PurchaseOrder(Base, TimestampMixin):
         return None
 
     @property
-    def total_quantity(self) -> int:
-        return sum(item.quantity for item in self.items) if self.items else 0
+    def total_quantity(self) -> Decimal:
+        if not self.items:
+            return Decimal("0")
+        return sum((Decimal(str(item.quantity or 0)) for item in self.items), Decimal("0"))
 
     @property
-    def total_received_quantity(self) -> int:
-        return sum(item.received_quantity or 0 for item in self.items) if self.items else 0
+    def total_received_quantity(self) -> Decimal:
+        if not self.items:
+            return Decimal("0")
+        return sum((Decimal(str(item.received_quantity or 0)) for item in self.items), Decimal("0"))
 
     @property
-    def remaining_quantity(self) -> int:
-        return max(0, self.total_quantity - self.total_received_quantity)
+    def remaining_quantity(self) -> Decimal:
+        return max(Decimal("0"), self.total_quantity - self.total_received_quantity)
 
 
 class PurchaseOrderItem(Base):
@@ -243,8 +247,8 @@ class PurchaseOrderItem(Base):
         index=True,
     )
 
-    quantity: Mapped[int] = mapped_column(
-        Integer,
+    quantity: Mapped[Decimal] = mapped_column(
+        Numeric(12, 4),
         nullable=False,
     )
 
@@ -281,9 +285,9 @@ class PurchaseOrderItem(Base):
         nullable=True,
     )
 
-    received_quantity: Mapped[int] = mapped_column(
-        Integer,
-        default=0,
+    received_quantity: Mapped[Decimal] = mapped_column(
+        Numeric(12, 4),
+        default=Decimal("0"),
         nullable=False,
     )
 
@@ -343,5 +347,7 @@ class PurchaseOrderItem(Base):
         return self.product.sku if getattr(self, "product", None) else None
 
     @property
-    def remaining_quantity(self) -> int:
-        return max(0, self.quantity - (self.received_quantity or 0))
+    def remaining_quantity(self) -> Decimal:
+        qty = Decimal(str(self.quantity or 0))
+        rec = Decimal(str(self.received_quantity or 0))
+        return max(Decimal("0"), qty - rec)
