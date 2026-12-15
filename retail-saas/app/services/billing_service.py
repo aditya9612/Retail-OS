@@ -62,6 +62,7 @@ from app.utils.constants import InvoiceStatus, OrderStatus, PaymentStatus, Refun
 from app.utils.gst_engine import aggregate_taxes, calculate_line_tax, resolve_gst_rate
 from app.utils.pdf_generator import generate_invoice_pdf
 from app.utils.thermal_printer import generate_thermal_payload
+from app.utils.validators import validate_quantity_for_uom
 
 settings = get_settings()
 
@@ -675,16 +676,28 @@ class BillingService:
             if cart.get("store_id") != data.store_id:
                 raise AppException("Cart store does not match request")
 
-            items = [
-                OrderItemCreate(
-                    product_id=item["product_id"],
-                    variant_id=item.get("variant_id"),
-                    quantity=int(Decimal(item["quantity"])),
-                    unit_price=Decimal(item["unit_price"]),
-                    discount=Decimal(item.get("discount", "0")),
+            items = []
+            for item in cart["items"]:
+                try:
+                    whole_qty = validate_quantity_for_uom(
+                        item["quantity"],
+                        unit="pcs",
+                        field_name=f"Cart item quantity (product {item['product_id']})",
+                        allow_zero=False,
+                        max_value=Decimal("10000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
+
+                items.append(
+                    OrderItemCreate(
+                        product_id=item["product_id"],
+                        variant_id=item.get("variant_id"),
+                        quantity=int(whole_qty),
+                        unit_price=Decimal(item["unit_price"]),
+                        discount=Decimal(item.get("discount", "0")),
+                    )
                 )
-                for item in cart["items"]
-            ]
 
             order_create_payload = OrderCreate(
                 store_id=data.store_id,

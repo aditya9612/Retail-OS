@@ -2391,7 +2391,7 @@ class InventoryService:
         inventories = query.all()
 
         total_items = len(inventories)
-        total_quantity = 0
+        total_quantity_dec = Decimal("0")
         total_cost_val = Decimal("0.00")
         total_retail_val = Decimal("0.00")
 
@@ -2402,14 +2402,14 @@ class InventoryService:
 
         for inv in inventories:
             prod = inv.product
-            qty = int(inv.quantity)
-            total_quantity += qty
+            qty_dec = Decimal(str(inv.quantity or 0))
+            total_quantity_dec += qty_dec
 
             cost = prod.cost_price if prod.cost_price and prod.cost_price > Decimal("0.00") else Decimal("0.00")
             retail = prod.mrp if prod.mrp and prod.mrp > Decimal("0.00") else (prod.selling_price if prod.selling_price and prod.selling_price > Decimal("0.00") else cost)
 
-            item_cost = qty * cost
-            item_retail = qty * retail
+            item_cost = qty_dec * cost
+            item_retail = qty_dec * retail
 
             total_cost_val += item_cost
             total_retail_val += item_retail
@@ -2422,12 +2422,12 @@ class InventoryService:
                     "store_id": s_id,
                     "store_name": s_name,
                     "item_count": 0,
-                    "total_quantity": 0,
+                    "total_quantity": Decimal("0"),
                     "total_cost_value": Decimal("0.00"),
                     "total_retail_value": Decimal("0.00"),
                 }
             store_stats[s_id]["item_count"] += 1
-            store_stats[s_id]["total_quantity"] += qty
+            store_stats[s_id]["total_quantity"] += qty_dec
             store_stats[s_id]["total_cost_value"] += item_cost
             store_stats[s_id]["total_retail_value"] += item_retail
 
@@ -2439,12 +2439,12 @@ class InventoryService:
                     "category_id": c_id,
                     "category_name": c_name,
                     "item_count": 0,
-                    "total_quantity": 0,
+                    "total_quantity": Decimal("0"),
                     "total_cost_value": Decimal("0.00"),
                     "total_retail_value": Decimal("0.00"),
                 }
             cat_stats[c_id]["item_count"] += 1
-            cat_stats[c_id]["total_quantity"] += qty
+            cat_stats[c_id]["total_quantity"] += qty_dec
             cat_stats[c_id]["total_cost_value"] += item_cost
             cat_stats[c_id]["total_retail_value"] += item_retail
 
@@ -2457,18 +2457,25 @@ class InventoryService:
             margin = float(round((profit / s["total_retail_value"]) * 100, 2)) if s["total_retail_value"] > 0 else 0.0
             stores_breakdown.append({
                 **s,
+                "total_quantity": int(s["total_quantity"]),
                 "potential_gross_profit": profit,
                 "potential_margin_percentage": margin,
             })
 
-        categories_breakdown = list(cat_stats.values())
+        categories_breakdown = [
+            {
+                **c,
+                "total_quantity": int(c["total_quantity"]),
+            }
+            for c in cat_stats.values()
+        ]
 
         return {
             "success": True,
             "message": "Inventory valuation breakdown retrieved successfully",
             "summary": {
                 "total_items": total_items,
-                "total_quantity": total_quantity,
+                "total_quantity": int(total_quantity_dec),
                 "total_cost_value": total_cost_val,
                 "total_retail_value": total_retail_val,
                 "potential_gross_profit": potential_profit,
@@ -2807,10 +2814,10 @@ class InventoryService:
                             "movement_reference": last_ref_str,
                         })
                 else:
-                    prev_stock = int(inventory.quantity)
-                    diff = counted - prev_stock
+                    prev_stock_dec = Decimal(str(inventory.quantity or 0))
+                    diff_dec = counted_dec - prev_stock_dec
 
-                    if diff == 0:
+                    if diff_dec == Decimal("0"):
                         unchanged_count += 1
                         processed_items.append({
                             "product_id": product.id,
@@ -2818,7 +2825,7 @@ class InventoryService:
                             "product_sku": product.sku,
                             "batch_id": None,
                             "batch_number": None,
-                            "previous_stock": prev_stock,
+                            "previous_stock": int(prev_stock_dec),
                             "counted_stock": counted,
                             "difference": 0,
                             "movement_type": None,
@@ -2827,11 +2834,11 @@ class InventoryService:
                         continue
 
                     adjusted_count += 1
-                    net_quantity_change += diff
+                    net_quantity_change += int(diff_dec)
                     inventory.quantity = counted_dec
 
                     ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
-                    m_type = "increase" if diff > 0 else "decrease"
+                    m_type = "increase" if diff_dec > Decimal("0") else "decrease"
                     reason_str = item.reason or f"Bulk stocktaking adjustment ({m_type})"
                     if data.audit_reference:
                         reason_str = f"[{data.audit_reference}] {reason_str}"
@@ -2841,9 +2848,9 @@ class InventoryService:
                         store_id=data.store_id,
                         product_id=product.id,
                         movement_type=StockMovementType.ADJUSTMENT.value,
-                        quantity=abs(diff),
-                        previous_stock=prev_stock,
-                        new_stock=counted,
+                        quantity=abs(diff_dec),
+                        previous_stock=prev_stock_dec,
+                        new_stock=counted_dec,
                         reference_id=ref_id,
                         reference_type=ref_str,
                         notes=reason_str[:255],
@@ -2857,9 +2864,9 @@ class InventoryService:
                         "product_sku": product.sku,
                         "batch_id": None,
                         "batch_number": None,
-                        "previous_stock": prev_stock,
+                        "previous_stock": int(prev_stock_dec),
                         "counted_stock": counted,
-                        "difference": diff,
+                        "difference": int(diff_dec),
                         "movement_type": m_type,
                         "movement_reference": ref_str,
                     })
