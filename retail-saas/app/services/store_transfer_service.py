@@ -415,6 +415,7 @@ class StoreTransferService:
                         )
                         running_prev = running_new
                 else:
+                    inv_svc._assert_no_residual_active_batches(tenant_id, transfer.source_store_id, product)
                     src_inv.quantity -= qty_dec
                     new_stock = src_inv.quantity
                     db.add(
@@ -566,6 +567,7 @@ class StoreTransferService:
 
                     dst_inv.quantity += total_inward
                 else:
+                    inv_svc._assert_no_residual_active_batches(tenant_id, transfer.destination_store_id, product)
                     dst_inv.quantity += qty_dec
                     db.add(
                         StockMovement(
@@ -853,6 +855,7 @@ class StoreTransferService:
                             item.product_id,
                             for_update=True,
                         )
+                        inv_svc._assert_no_residual_active_batches(tenant_id, transfer.destination_store_id, product)
                         rcv_dec = Decimal(str(rcv_qty))
                         prev_stock = dst_inv.quantity
                         dst_inv.quantity += rcv_dec

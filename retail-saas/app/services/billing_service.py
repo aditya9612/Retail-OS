@@ -2516,20 +2516,24 @@ class BillingService:
                 is_batch_tracked = product and getattr(product, "track_batch", False)
 
                 if cond == "sellable":
+                    if is_batch_tracked:
+                        raise ConflictException(
+                            f"Cannot safely restore stock for batch-tracked product #{product_id} "
+                            f"on invoice #{invoice.invoice_number} without batch allocation records."
+                        )
                     InventoryService(self.db).stock_in(
                         tenant_id,
                         StockInRequest(
                             store_id=store_id,
                             product_id=product_id,
                             quantity=return_quantity,
-                            notes=reason or f"Return for invoice {invoice.invoice_number}" + (" (historical unbatched)" if is_batch_tracked else ""),
+                            notes=reason or f"Return for invoice {invoice.invoice_number}",
                         ),
                         commit=False,
                         movement_type=StockMovementType.RETURN.value,
                         reference_id=invoice.id,
                         reference_type="INVOICE_RETURN",
                         created_by=getattr(user, "id", None) if user else None,
-                        allow_historical_unbatched_return=bool(is_batch_tracked),
                     )
                 else:
                     inv = InventoryService(self.db)._get_or_create_inventory(tenant_id, store_id, product_id)
@@ -4981,16 +4985,18 @@ class BillingService:
                     prod = prod_map.get(item.product_id)
                     if item_qty > Decimal("0") and prod is not None:
                         is_batch_tracked = bool(getattr(prod, "track_batch", False))
+                        if is_batch_tracked:
+                            raise ConflictException(
+                                f"Cannot safely void invoice #{invoice.invoice_number}: batch-tracked product "
+                                f"#{item.product_id} has no batch allocation records."
+                            )
                         inv_svc.stock_in(
                             tenant_id,
                             StockInRequest(
                                 store_id=store_id,
                                 product_id=item.product_id,
                                 quantity=1,
-                                notes=(
-                                    (reason or f"Voided invoice {invoice.invoice_number}")
-                                    + (" (historical unbatched)" if is_batch_tracked else "")
-                                ),
+                                notes=reason or f"Voided invoice {invoice.invoice_number}",
                             ),
                             quantity_override=item_qty,
                             commit=False,
@@ -4998,7 +5004,6 @@ class BillingService:
                             reference_id=invoice.id,
                             reference_type="INVOICE_VOID",
                             created_by=user.id if user else None,
-                            allow_historical_unbatched_return=is_batch_tracked,
                         )
 
             if order:

@@ -8,7 +8,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import AppException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.core.logger import logger
 from app.core.redis_client import get_redis
 from app.models.category import Category
@@ -1389,6 +1389,11 @@ class StorefrontService:
                         .with_for_update()
                         .first()
                     )
+                    if prod and bool(getattr(prod, "track_batch", False)):
+                        raise ConflictException(
+                            f"Cannot safely restore stock for batch-tracked product #{it.product_id} "
+                            f"on storefront order #{order.order_number} without batch allocation records."
+                        )
                     inv = (
                         self.db.query(Inventory)
                         .filter(
@@ -1401,6 +1406,8 @@ class StorefrontService:
                         .with_for_update()
                         .first()
                     )
+                    if prod is not None:
+                        InventoryService(self.db)._assert_no_residual_active_batches(tenant_id, order.store_id, prod)
                     if inv:
                         qty_dec = Decimal(str(it.quantity))
                         prev_stock = inv.quantity

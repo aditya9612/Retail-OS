@@ -1420,23 +1420,24 @@ class OrderService:
                             )
                     else:
                         is_batch_tracked = bool(getattr(product, "track_batch", False))
+                        if is_batch_tracked:
+                            raise ConflictException(
+                                f"Cannot safely cancel order #{order.order_number}: batch-tracked product "
+                                f"#{item.product_id} has no batch allocation records."
+                            )
                         self.inventory_service.stock_in(
                             tenant_id,
                             StockInRequest(
                                 store_id=order.store_id,
                                 product_id=item.product_id,
                                 quantity=item.quantity,
-                                notes=(
-                                    f"Order {order.order_number} cancelled (stock restored)"
-                                    + (" [historical unbatched]" if is_batch_tracked else "")
-                                ),
+                                notes=f"Order {order.order_number} cancelled (stock restored)",
                             ),
                             commit=False,
                             movement_type=StockMovementType.RETURN.value,
                             reference_id=order.id,
                             reference_type="ORDER_CANCEL",
                             created_by=actor_id,
-                            allow_historical_unbatched_return=is_batch_tracked,
                         )
 
             tracking = OrderTracking(

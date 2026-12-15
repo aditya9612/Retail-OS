@@ -146,6 +146,7 @@ class SaleService:
                     .with_for_update()
                     .first()
                 )
+                inv_svc._assert_no_residual_active_batches(tenant_id, store_id, product)
                 if not inventory:
                     raise ValueError(
                         f"Product {product.id} is not available in this store inventory"
@@ -308,6 +309,8 @@ class SaleService:
                     .with_for_update()
                     .first()
                 )
+                if product is not None:
+                    InventoryService(db)._assert_no_residual_active_batches(tenant_id, sale.store_id, product)
                 qty_dec = Decimal(str(item.quantity))
                 if inventory:
                     prev_stock = inventory.quantity

@@ -631,6 +631,7 @@ class PurchaseOrderReturnService:
                             ProductBatch.tenant_id == tenant_id,
                             ProductBatch.store_id == target_store_id,
                             ProductBatch.product_id == item.product_id,
+                            ProductBatch.variant_id.is_(None),
                             ProductBatch.batch_number == cleaned_batch,
                         )
                         .order_by(ProductBatch.id.asc())
@@ -667,6 +668,7 @@ class PurchaseOrderReturnService:
                             ProductBatch.tenant_id == tenant_id,
                             ProductBatch.store_id == target_store_id,
                             ProductBatch.product_id == item.product_id,
+                            ProductBatch.variant_id.is_(None),
                             ProductBatch.is_active.is_(True),
                             ProductBatch.remaining_quantity > 0,
                         )

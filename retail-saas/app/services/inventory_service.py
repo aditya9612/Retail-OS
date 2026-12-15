@@ -367,6 +367,46 @@ class InventoryService:
             for_update=True,
         )
 
+    def _assert_no_residual_active_batches(
+        self,
+        tenant_id: int,
+        store_id: int,
+        product: Product,
+    ) -> None:
+        """
+        Fail closed when a non-batch-tracked product (track_batch=False) still has
+        active ProductBatch rows with remaining_quantity > 0, preventing silent
+        divergence between canonical Inventory and ProductBatch records.
+        Caller must already hold Product -> Canonical Inventory row locks.
+        """
+        if getattr(product, "track_batch", False):
+            return
+        from app.models.product_batch import ProductBatch
+
+        residual_batches = (
+            self.db.query(ProductBatch)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.store_id == store_id,
+                ProductBatch.product_id == product.id,
+                ProductBatch.is_active.is_(True),
+                ProductBatch.remaining_quantity > 0,
+            )
+            .order_by(ProductBatch.id.asc())
+            .with_for_update()
+            .all()
+        )
+        if residual_batches:
+            residual_total = sum(
+                (Decimal(str(b.remaining_quantity or 0)) for b in residual_batches),
+                Decimal("0"),
+            )
+            raise ConflictException(
+                f"Product '{product.name}' has track_batch=False but {len(residual_batches)} residual active "
+                f"ProductBatch record(s) with remaining quantity {residual_total} in store #{store_id}. "
+                "Reconcile or promote legacy batch state before performing stock operations."
+            )
+
     def _deduct_product_batches(
         self,
         *,
@@ -701,7 +741,12 @@ class InventoryService:
             if isinstance(data.batch_number, str) and data.batch_number.strip()
             else None
         )
-        if is_batch_tracked and not cleaned_batch_number and not allow_historical_unbatched_return:
+        if is_batch_tracked and not cleaned_batch_number:
+            if allow_historical_unbatched_return:
+                raise ConflictException(
+                    f"Cannot add unbatched return stock for batch-tracked product '{product.name}' "
+                    "without batch allocation or batch number."
+                )
             raise AppException(
                 f"Batch number is required when adding stock for batch-tracked product '{product.name}'.",
                 status_code=422,
@@ -738,8 +783,16 @@ class InventoryService:
                 data.product_id,
                 for_update=True,
             )
+            if not is_batch_tracked:
+                self._assert_no_residual_active_batches(tenant_id, data.store_id, product)
         except OperationalError as exc:
+            if commit:
+                self.db.rollback()
             self._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            if commit:
+                self.db.rollback()
             raise
 
         if supplier is not None:
@@ -933,6 +986,7 @@ class InventoryService:
                     movements_to_add.append(mv)
                     running_prev = running_new
             else:
+                self._assert_no_residual_active_batches(tenant_id, data.store_id, product)
                 updated = (
                     self.db.query(Inventory)
                     .filter(
@@ -1061,6 +1115,9 @@ class InventoryService:
         movements_to_add: list[StockMovement] = []
 
         try:
+            if not is_batch_tracked:
+                self._assert_no_residual_active_batches(tenant_id, data.from_store_id, product)
+                self._assert_no_residual_active_batches(tenant_id, data.to_store_id, product)
             if is_batch_tracked:
                 batch_chunks = self._deduct_product_batches(
                     tenant_id=tenant_id,
@@ -2000,6 +2057,7 @@ class InventoryService:
                 else:
                     raise AppException("Adjustment type must be increase or decrease")
             else:
+                self._assert_no_residual_active_batches(tenant_id, data.store_id, product)
                 if data.adjustment_type == "increase":
                     inventory.quantity += qty_dec
                     new_stock = inventory.quantity
@@ -2855,6 +2913,7 @@ class InventoryService:
                             "movement_reference": last_ref_str,
                         })
                 else:
+                    self._assert_no_residual_active_batches(tenant_id, data.store_id, product)
                     prev_stock_dec = Decimal(str(inventory.quantity or 0))
                     diff_dec = counted_dec - prev_stock_dec
 

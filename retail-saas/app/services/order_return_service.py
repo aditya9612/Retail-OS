@@ -827,12 +827,25 @@ class OrderReturnService:
                             created_by=actor_id,
                         )
                     elif item_cond == "sellable":
+                        prod = (
+                            db.query(Product)
+                            .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                            .with_for_update()
+                            .first()
+                        )
+                        if prod and getattr(prod, "track_batch", False):
+                            raise ConflictException(
+                                f"Cannot safely restore stock for batch-tracked product #{item.product_id} "
+                                f"on return #{order_return.return_number} without batch allocation records."
+                            )
                         inventory = inv_svc._get_or_create_inventory(
                             tenant_id,
                             store_id,
                             item.product_id,
                             for_update=True,
                         )
+                        if prod is not None:
+                            inv_svc._assert_no_residual_active_batches(tenant_id, store_id, prod)
                         qty_dec = Decimal(str(item.quantity))
                         prev_stock = Decimal(str(inventory.quantity or 0))
                         inventory.quantity = prev_stock + qty_dec
