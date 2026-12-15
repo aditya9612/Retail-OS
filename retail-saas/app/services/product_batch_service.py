@@ -97,9 +97,9 @@ class ProductBatchService:
             if existing_batch is None:
                 raise ValueError("unit_cost must be at least 1.00 when creating a new batch")
 
-        qty_int = int(quantity)
-        if Decimal(qty_int) != Decimal(str(quantity)):
-            raise ValueError("quantity must be a whole number for synchronized stock-in")
+        qty_dec = Decimal(str(quantity))
+        if qty_dec <= Decimal("0"):
+            raise ValueError("quantity must be greater than zero")
 
         # Omit expiry_date / unit_cost keys when None so StockInRequest's API-null validators
         # do not reject valid track_expiry=False or existing-batch restocks while InventoryService.stock_in()
@@ -107,7 +107,7 @@ class ProductBatchService:
         stock_in_kwargs = {
             "store_id": store_id,
             "product_id": product_id,
-            "quantity": qty_int,
+            "quantity": qty_dec,
             "batch_number": batch_number,
             "notes": notes,
         }

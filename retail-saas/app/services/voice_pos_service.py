@@ -173,7 +173,7 @@ class VoicePOSService:
 
             if match_a:
                 qty_str, word1, rest = match_a.groups()
-                qty = float(qty_str)
+                qty_dec = Decimal(qty_str)
                 word1 = (word1 or "").strip()
                 rest = (rest or "").strip()
 
@@ -197,16 +197,16 @@ class VoicePOSService:
                     flags=re.IGNORECASE,
                 ).strip()
 
-                if item_name:
+                if item_name and qty_dec > Decimal("0"):
                     items.append({
                         "item_name": item_name,
-                        "quantity": max(1, int(round(qty))),
+                        "quantity": qty_dec,
                         "unit": matched_unit,
                     })
 
             elif match_b:
                 name_cand, qty_str, unit_cand = match_b.groups()
-                qty = float(qty_str)
+                qty_dec = Decimal(qty_str)
                 name = name_cand.strip()
                 unit = (unit_cand or "pcs").strip()
                 matched_unit = "pcs"
@@ -222,10 +222,10 @@ class VoicePOSService:
                     flags=re.IGNORECASE,
                 ).strip()
 
-                if name:
+                if name and qty_dec > Decimal("0"):
                     items.append({
                         "item_name": name,
-                        "quantity": max(1, int(round(qty))),
+                        "quantity": qty_dec,
                         "unit": matched_unit,
                     })
 

@@ -14,6 +14,8 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas._decimal import QuantityDecimal
+
 
 DISALLOWED_WAREHOUSE_PLACEHOLDERS = {
     "string",
@@ -336,7 +338,7 @@ class WarehouseDashboardResponse(BaseModel):
     total_warehouses: int = Field(ge=0)
     active_warehouses: int = Field(ge=0)
     inactive_warehouses: int = Field(ge=0)
-    total_stock_units: Decimal = Field(default=Decimal("0.0000"))
+    total_stock_units: QuantityDecimal = Field(default=Decimal("0.0000"))
     total_stock_value: Decimal = Field(default=Decimal("0.00"))
 
 
@@ -351,7 +353,7 @@ class WarehouseStockItem(BaseModel):
     product_name: str
     sku: str
     category_name: Optional[str] = None
-    quantity: Decimal
+    quantity: QuantityDecimal
     cost_price: Optional[Decimal] = None
     unit_cost: Optional[Decimal] = None
     total_value: Optional[Decimal] = None
@@ -382,7 +384,7 @@ class WarehouseStockResponse(BaseModel):
     store_id: Optional[int] = None
     store_name: Optional[str] = None
     total_items: int
-    total_quantity: Decimal
+    total_quantity: QuantityDecimal
     total_stock_value: Decimal
     data: list[WarehouseStockItem] = Field(default_factory=list)
 

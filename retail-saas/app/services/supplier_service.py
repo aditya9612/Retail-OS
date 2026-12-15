@@ -559,7 +559,7 @@ class SupplierService:
                 "product_id": r.product_id,
                 "product_name": r.product_name,
                 "sku": r.sku,
-                "total_quantity_purchased": int(r.total_quantity_purchased or 0),
+                "total_quantity_purchased": Decimal(str(r.total_quantity_purchased or 0)),
                 "last_purchase_price": Decimal(str(r.last_purchase_price or 0)),
                 "last_purchased_at": r.last_purchased_at,
             }

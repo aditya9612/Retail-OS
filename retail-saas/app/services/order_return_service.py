@@ -29,6 +29,7 @@ from app.schemas.order_return import (
     OrderReturnUpdate,
 )
 from app.utils.constants import StockMovementType
+from app.utils.validators import validate_quantity_for_uom
 
 
 class OrderReturnService:
@@ -61,6 +62,23 @@ class OrderReturnService:
                 )
 
             order_item = order_items_map[item_in.order_item_id]
+            prod_obj = order_item.product or db.scalar(
+                select(Product).where(Product.id == order_item.product_id, Product.tenant_id == tenant_id)
+            )
+            try:
+                ret_qty_dec = validate_quantity_for_uom(
+                    item_in.quantity,
+                    unit=getattr(prod_obj, "unit", "pcs") if prod_obj else "pcs",
+                    field_name=f"Return quantity (product {order_item.product_id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
 
             ret_qty_query = (
                 select(func.coalesce(func.sum(OrderReturnItem.quantity), 0))
@@ -74,18 +92,18 @@ class OrderReturnService:
             if exclude_return_id is not None:
                 ret_qty_query = ret_qty_query.where(OrderReturn.id != exclude_return_id)
 
-            already_returned = db.scalar(ret_qty_query) or 0
-            available_qty = order_item.quantity - already_returned
-            if item_in.quantity > available_qty:
+            already_returned = Decimal(str(db.scalar(ret_qty_query) or 0))
+            available_qty = Decimal(str(order_item.quantity or 0)) - already_returned
+            if ret_qty_dec > available_qty:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=(
-                        f"Cannot return {item_in.quantity} units for order item {item_in.order_item_id}. "
-                        f"Only {max(0, available_qty)} units available for return."
+                        f"Cannot return {ret_qty_dec} units for order item {item_in.order_item_id}. "
+                        f"Only {max(Decimal('0'), available_qty)} units available for return."
                     ),
                 )
 
-            item_total = Decimal(str(order_item.unit_price)) * Decimal(str(item_in.quantity))
+            item_total = Decimal(str(order_item.unit_price)) * ret_qty_dec
             total_amount += item_total
 
             return_items.append(
@@ -93,7 +111,7 @@ class OrderReturnService:
                     tenant_id=tenant_id,
                     order_item_id=order_item.id,
                     product_id=order_item.product_id,
-                    quantity=item_in.quantity,
+                    quantity=ret_qty_dec,
                     unit_price=order_item.unit_price,
                     total_amount=item_total,
                     condition=item_in.condition or "sellable",
@@ -958,15 +976,30 @@ class OrderReturnService:
                     detail=f"Exchange product ID {ex_item.product_id} not found",
                 )
 
+            try:
+                ex_qty_dec = validate_quantity_for_uom(
+                    ex_item.quantity,
+                    unit=getattr(product, "unit", None) or "pcs",
+                    field_name=f"Exchange quantity (product {product.id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+
             unit_price = ex_item.unit_price if ex_item.unit_price is not None else product.selling_price
-            item_total = Decimal(str(unit_price)) * Decimal(str(ex_item.quantity))
+            item_total = Decimal(str(unit_price)) * ex_qty_dec
             exchange_total += item_total
 
             exchange_order_items.append(
                 OrderItem(
                     product_id=product.id,
                     variant_id=ex_item.variant_id,
-                    quantity=ex_item.quantity,
+                    quantity=ex_qty_dec,
                     unit_price=unit_price,
                     total_amount=item_total,
                 )

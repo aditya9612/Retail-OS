@@ -34,6 +34,7 @@ from app.services.receiving_validation import (
 )
 from app.schemas.inventory import StockInRequest
 from app.utils.gst_engine import resolve_gst_rate
+from app.utils.validators import normalize_uom, validate_quantity_for_uom
 
 from app.schemas.purchase_order import (
     PurchaseOrderApproveRequest,
@@ -270,11 +271,35 @@ class PurchaseOrderService:
                     f"Product #{item.product_id} not found"
                 )
 
+            product_uom = normalize_uom(getattr(product, "unit", None) or "pcs", allow_unknown=True)
+            if "unit_of_measure" in item.model_fields_set and item.unit_of_measure is not None:
+                req_uom = normalize_uom(item.unit_of_measure, allow_unknown=False)
+                if req_uom != product_uom:
+                    raise AppException(
+                        f"Purchase order item unit_of_measure '{req_uom}' does not match product '{product.name}' unit '{product_uom}'",
+                        status_code=422,
+                    )
+                resolved_uom = req_uom
+            else:
+                resolved_uom = product_uom
+
+            try:
+                validated_qty = validate_quantity_for_uom(
+                    item.quantity,
+                    unit=product_uom,
+                    field_name=f"Quantity (product {item.product_id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+
             unit_cost = item.unit_cost if item.unit_cost is not None else item.unit_price
             if unit_cost is None:
                 unit_cost = product.cost_price or Decimal("0.00")
 
-            line_cost = Decimal(str(item.quantity)) * unit_cost
+            line_cost = validated_qty * unit_cost
             if "tax_rate" in item.model_fields_set and item.tax_rate is not None:
                 tax_rate = Decimal(str(item.tax_rate))
             else:
@@ -283,15 +308,11 @@ class PurchaseOrderService:
             line_total = line_cost + line_tax
 
             resolved_hsn = item.hsn_code if item.hsn_code else getattr(product, "hsn_code", None)
-            if "unit_of_measure" in item.model_fields_set and item.unit_of_measure:
-                resolved_uom = item.unit_of_measure
-            else:
-                resolved_uom = getattr(product, "unit", None) or "pcs"
 
             po.items.append(
                 PurchaseOrderItem(
                     product_id=item.product_id,
-                    quantity=item.quantity,
+                    quantity=validated_qty,
                     unit_cost=unit_cost,
                     total_cost=line_total,
                     tax_rate=tax_rate,
@@ -481,7 +502,7 @@ class PurchaseOrderService:
             batches_by_product.setdefault(mv.product_id, []).append({
                 "batch_number": b_no,
                 "expiry_date": mv.expiry_date,
-                "quantity": int(mv.quantity or 0),
+                "quantity": Decimal(str(mv.quantity or 0)),
             })
 
         for item in po.items:
@@ -661,11 +682,35 @@ class PurchaseOrderService:
                 if not prod:
                     raise NotFoundException(f"Product #{item.product_id} not found")
 
+                product_uom = normalize_uom(getattr(prod, "unit", None) or "pcs", allow_unknown=True)
+                if "unit_of_measure" in item.model_fields_set and item.unit_of_measure is not None:
+                    req_uom = normalize_uom(item.unit_of_measure, allow_unknown=False)
+                    if req_uom != product_uom:
+                        raise AppException(
+                            f"Purchase order item unit_of_measure '{req_uom}' does not match product '{prod.name}' unit '{product_uom}'",
+                            status_code=422,
+                        )
+                    resolved_uom = req_uom
+                else:
+                    resolved_uom = product_uom
+
+                try:
+                    validated_qty = validate_quantity_for_uom(
+                        item.quantity,
+                        unit=product_uom,
+                        field_name=f"Quantity (product {item.product_id})",
+                        allow_zero=False,
+                        max_decimal_places=3,
+                        max_value=Decimal("100000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
+
                 cost = item.unit_cost if item.unit_cost is not None else item.unit_price
                 if cost is None:
                     cost = prod.cost_price or Decimal("0.00")
 
-                line_cost = Decimal(str(item.quantity)) * cost
+                line_cost = validated_qty * cost
                 rate = item.tax_rate if item.tax_rate is not None else Decimal("0.00")
                 line_tax = (line_cost * rate / Decimal("100.00")).quantize(Decimal("0.01"))
                 line_tot = line_cost + line_tax
@@ -673,13 +718,13 @@ class PurchaseOrderService:
                 purchase_order.items.append(
                     PurchaseOrderItem(
                         product_id=item.product_id,
-                        quantity=item.quantity,
+                        quantity=validated_qty,
                         unit_cost=cost,
                         total_cost=line_tot,
                         tax_rate=rate,
                         tax_amount=line_tax,
                         hsn_code=item.hsn_code,
-                        unit_of_measure=item.unit_of_measure or "pcs",
+                        unit_of_measure=resolved_uom,
                     )
                 )
 
@@ -815,10 +860,27 @@ class PurchaseOrderService:
 
             # 4. Perform atomic stock-in and update PO item received_quantity
             for po_item, qty_dec, validated_item in items_to_receive:
+                prod_obj = po_item.product or (
+                    self.db.query(Product)
+                    .filter(Product.id == po_item.product_id, Product.tenant_id == tenant_id)
+                    .first()
+                )
+                try:
+                    qty_dec = validate_quantity_for_uom(
+                        qty_dec,
+                        unit=getattr(prod_obj, "unit", "pcs") if prod_obj else "pcs",
+                        field_name=f"Receive quantity (product {po_item.product_id})",
+                        allow_zero=False,
+                        max_decimal_places=3,
+                        max_value=Decimal("100000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
+
                 stock_req_data = {
                     "store_id": target_store_id,
                     "product_id": po_item.product_id,
-                    "quantity": int(qty_dec),
+                    "quantity": qty_dec,
                     "supplier_id": purchase_order.supplier_id,
                     "unit_cost": validated_item.unit_cost,
                     "notes": resolved_notes or f"PO Received: {purchase_order.order_number}",
@@ -839,7 +901,7 @@ class PurchaseOrderService:
                 )
 
                 updated_received = to_decimal(po_item.received_quantity) + qty_dec
-                po_item.received_quantity = int(updated_received)
+                po_item.received_quantity = updated_received
 
             # 5. Synchronize PO status strictly from accepted/received quantities
             purchase_order.status = ReceivingValidationService.compute_po_status(purchase_order)
@@ -1481,7 +1543,7 @@ class PurchaseOrderService:
                 idx,
                 p_name,
                 sku,
-                int(item.quantity),
+                float(Decimal(str(item.quantity or 0))),
                 item.unit_of_measure or "pcs",
                 unit_cost,
                 tax_rate,

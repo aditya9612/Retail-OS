@@ -764,7 +764,7 @@ class DashboardRepository:
             "top_products": [
                 {
                     "product_name": row.product_name,
-                    "quantity_sold": int(row.quantity_sold or 0),
+                    "quantity_sold": Decimal(str(row.quantity_sold or 0)),
                     "revenue": round(float(row.revenue or 0), 2),
                 }
                 for row in rows

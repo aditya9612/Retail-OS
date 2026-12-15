@@ -305,6 +305,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Literal
 from pydantic import ConfigDict
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
 
 
 class StorefrontCategoryItem(BaseModel):
@@ -325,7 +327,7 @@ class StorefrontProductItem(BaseModel):
     category_id: Optional[int] = None
     category_name: Optional[str] = None
     in_stock: bool = True
-    stock_quantity: int = 0
+    stock_quantity: QuantityDecimal = Decimal("0")
     image_url: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
@@ -343,7 +345,7 @@ class StorefrontProductDetailResponse(BaseModel):
     category_id: Optional[int] = None
     category_name: Optional[str] = None
     in_stock: bool = True
-    stock_quantity: int = 0
+    stock_quantity: QuantityDecimal = Decimal("0")
     image_url: Optional[str] = None
     images: List[str] = []
 
@@ -367,18 +369,40 @@ class StorefrontProductListResponse(BaseModel):
 
 class StorefrontCartItemRequest(BaseModel):
     product_id: int = Field(..., gt=0, description="Product ID to add")
-    quantity: int = Field(default=1, ge=1, le=100, description="Quantity")
+    quantity: Decimal = Field(default=Decimal("1"), gt=0, le=100, description="Quantity")
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100"),
+        )
 
 
 class StorefrontCartItemUpdate(BaseModel):
-    quantity: int = Field(..., ge=0, le=100, description="New quantity (0 removes item)")
+    quantity: Decimal = Field(..., ge=0, le=100, description="New quantity (0 removes item)")
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100"),
+        )
 
 
 class StorefrontCartItemResponse(BaseModel):
     product_id: int
     name: str
     unit_price: Decimal
-    quantity: int
+    quantity: QuantityDecimal
     total_price: Decimal
     unit: str = "pcs"
     image_url: Optional[str] = None
@@ -390,7 +414,7 @@ class StorefrontCartResponse(BaseModel):
     discount_amount: Decimal = Decimal("0.00")
     tax_amount: Decimal = Decimal("0.00")
     total_amount: Decimal = Decimal("0.00")
-    total_items: int = 0
+    total_items: QuantityDecimal = Decimal("0")
 
 
 class StorefrontCheckoutRequest(BaseModel):

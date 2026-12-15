@@ -14,6 +14,13 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas._decimal import OptionalQuantityDecimal, QuantityDecimal
+from app.utils.validators import (
+    validate_decimal_quantity_input,
+    validate_product_uom,
+    validate_quantity_for_uom,
+)
+
 
 VALID_GST_SLABS = [
     Decimal("0"),
@@ -668,7 +675,7 @@ class ProductBase(BaseModel):
 
     unit: str = Field(
         default="pcs",
-        max_length=50,
+        max_length=20,
     )
 
     is_active: bool = True
@@ -736,7 +743,7 @@ class ProductBase(BaseModel):
         description="Optional store ID to seed opening stock when creating the product",
     )
 
-    opening_stock: Optional[int] = Field(
+    opening_stock: Optional[Decimal] = Field(
         default=None,
         ge=0,
         le=100000,
@@ -786,6 +793,24 @@ class ProductBase(BaseModel):
     @classmethod
     def validate_sku(cls, v: str) -> str:
         return validate_product_sku(v)
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def validate_unit(cls, v: Any) -> str:
+        return validate_product_uom(v, allow_unknown=False, field_name="Unit")
+
+    @field_validator("opening_stock", mode="before")
+    @classmethod
+    def validate_opening_stock(cls, v: Any) -> Optional[Decimal]:
+        if v is None:
+            return None
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Opening stock",
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("barcode")
     @classmethod
@@ -1012,6 +1037,16 @@ class ProductBase(BaseModel):
                 "expiry_date cannot be in the past"
             )
 
+        if self.opening_stock is not None:
+            self.opening_stock = validate_quantity_for_uom(
+                self.opening_stock,
+                unit=self.unit,
+                field_name="Opening stock",
+                allow_zero=True,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+
         return self
 
 
@@ -1098,7 +1133,7 @@ class ProductUpdate(BaseModel):
 
     min_stock_alert: Optional[int] = Field(default=None, ge=0, le=999999, description="Minimum stock threshold for low stock alert")
     stock_status: Optional[str] = None
-    unit: Optional[str] = None
+    unit: Optional[str] = Field(default=None, max_length=20)
     is_active: Optional[bool] = None
 
     price: Optional[Decimal] = Field(
@@ -1188,6 +1223,13 @@ class ProductUpdate(BaseModel):
                 data["gst_rate"] = data["tax_rate"]
 
         return data
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def validate_update_unit(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        return validate_product_uom(v, allow_unknown=True, field_name="Unit")
 
     @field_validator("name")
     @classmethod
@@ -1485,7 +1527,7 @@ class ProductResponse(BaseModel):
     expiry_date: Optional[date] = None
     image_url: Optional[str] = None
     is_active: bool
-    available_stock: Optional[Decimal] = None
+    available_stock: OptionalQuantityDecimal = None
     effective_gst_rate: Optional[Decimal] = None
     created_at: datetime
     updated_at: datetime
@@ -1539,7 +1581,6 @@ class ProductResponse(BaseModel):
         return float(v) if v is not None else 0.0
 
     @field_serializer(
-        "available_stock",
         "effective_gst_rate",
         mode="plain",
         check_fields=False,
@@ -1560,13 +1601,13 @@ class ProductLowStockResponse(ProductResponse):
         description="Store ID where stock is low"
     )
 
-    current_stock: int = Field(
-        default=0,
+    current_stock: QuantityDecimal = Field(
+        default=Decimal("0"),
         description="Current quantity in store",
     )
 
-    quantity: int = Field(
-        default=0,
+    quantity: QuantityDecimal = Field(
+        default=Decimal("0"),
         description="Current quantity in store (alias)",
     )
 

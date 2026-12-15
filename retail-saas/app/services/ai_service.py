@@ -99,13 +99,13 @@ class AIService:
         if store_id is not None:
             po_q = po_q.filter(PurchaseOrder.store_id == store_id)
 
-        pending_po_map = {r[0]: int(r[1]) for r in po_q.group_by(PurchaseOrderItem.product_id).all()}
+        pending_po_map = {r[0]: Decimal(str(r[1] or 0)) for r in po_q.group_by(PurchaseOrderItem.product_id).all()}
 
         results = []
         for i in items:
             p_id = i[0]
             st_id = i[1]
-            curr_stock = int(i[2])
+            curr_stock = Decimal(str(i[2] or 0))
             min_level = int(i[3])
             max_level = int(i[4])
             reorder_pt = int(i[5])
@@ -118,10 +118,10 @@ class AIService:
                 round(float(curr_stock) / daily_run_rate, 1) if daily_run_rate > 0 and curr_stock > 0 else (0.0 if curr_stock <= 0 else None)
             )
 
-            pending_qty = pending_po_map.get(p_id, 0)
-            target_stock = max_level if max_level > min_level else (min_level * 2 if min_level > 0 else 20)
-            net_needed = max(target_stock - curr_stock - pending_qty, 0)
-            recommended_order = max(net_needed, 10 if curr_stock <= 0 else 5) if net_needed > 0 else 0
+            pending_qty = pending_po_map.get(p_id, Decimal("0"))
+            target_stock = Decimal(str(max_level if max_level > min_level else (min_level * 2 if min_level > 0 else 20)))
+            net_needed = max(target_stock - curr_stock - pending_qty, Decimal("0"))
+            recommended_order = max(net_needed, Decimal("10") if curr_stock <= 0 else Decimal("5")) if net_needed > 0 else Decimal("0")
 
             # Determine urgency based on stockout risk, runout days, and safety stock
             if curr_stock <= 0:
@@ -221,7 +221,7 @@ class AIService:
             "product_name": product.name,
             "sku": product.sku,
             "period_days": effective_days,
-            "total_sold": int(total_sold),
+            "total_sold": Decimal(str(total_sold)),
             "daily_average": daily_avg,
             "forecast_next_7_days": round(daily_avg * 7, 0),
             "forecast_next_30_days": round(daily_avg * 30, 0),
@@ -292,16 +292,16 @@ class AIService:
             )
             if store_id is not None:
                 inv_stock_q = inv_stock_q.filter(Inventory.store_id == store_id)
-            stock_map = {r[0]: int(r[1]) for r in inv_stock_q.group_by(Inventory.product_id).all()}
+            stock_map = {r[0]: Decimal(str(r[1] or 0)) for r in inv_stock_q.group_by(Inventory.product_id).all()}
 
         return [
             {
                 "product_id": r[0],
                 "product_name": r[1],
                 "sku": r[2],
-                "quantity_sold": int(r[3]),
+                "quantity_sold": Decimal(str(r[3] or 0)),
                 "total_revenue": round(float(r[4] or 0), 2),
-                "current_stock": stock_map.get(r[0], 0),
+                "current_stock": stock_map.get(r[0], Decimal("0")),
             }
             for r in rows
         ]
@@ -674,21 +674,21 @@ class AIService:
         if store_id is not None:
             sales_q = sales_q.filter(Order.store_id == store_id)
 
-        sales_map = {r[0]: (int(r[1]), r[2]) for r in sales_q.group_by(OrderItem.product_id).all()}
+        sales_map = {r[0]: (Decimal(str(r[1] or 0)), r[2]) for r in sales_q.group_by(OrderItem.product_id).all()}
 
         slow_items = []
         now = datetime.utcnow()
         for i in inv_items:
             p_id = i[0]
             st_id = i[1]
-            stock = int(i[2])
+            stock = Decimal(str(i[2] or 0))
             p_name = i[3]
             sku = i[4]
             cost = float(i[5] or 0)
             selling = float(i[6] or 0)
             unit_val = cost if cost > 0 else (selling * 0.7 if selling > 0 else 0)
 
-            sold_info = sales_map.get(p_id, (0, None))
+            sold_info = sales_map.get(p_id, (Decimal("0"), None))
             qty_sold = sold_info[0]
             last_sold = sold_info[1]
 

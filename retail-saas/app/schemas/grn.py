@@ -5,6 +5,9 @@ from typing import Any, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
+from app.schemas._decimal import OptionalQuantityDecimal, QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
+
 
 DISALLOWED_DAMAGE_REASON_PLACEHOLDERS = {
     "string",
@@ -345,10 +348,10 @@ def validate_grn_invoice_date(v: Optional[date]) -> Optional[date]:
 
 class GRNItemCreate(BaseModel):
     product_id: int = Field(gt=0, description="Product ID must be positive")
-    ordered_quantity: Optional[int] = Field(default=None, gt=0, description="Ordered quantity must be greater than 0")
-    received_quantity: int = Field(default=1, ge=0, description="Received quantity")
-    accepted_quantity: Optional[int] = Field(default=None, ge=0, description="Accepted quantity")
-    rejected_quantity: Optional[int] = Field(default=0, ge=0, description="Rejected quantity")
+    ordered_quantity: Optional[Decimal] = Field(default=None, gt=0, description="Ordered quantity must be greater than 0")
+    received_quantity: Decimal = Field(default=Decimal("1"), ge=0, description="Received quantity")
+    accepted_quantity: Optional[Decimal] = Field(default=None, ge=0, description="Accepted quantity")
+    rejected_quantity: Optional[Decimal] = Field(default=Decimal("0"), ge=0, description="Rejected quantity")
     damage_reason: Optional[str] = Field(
         default=None,
         max_length=255,
@@ -358,6 +361,25 @@ class GRNItemCreate(BaseModel):
     batch_number: Optional[str] = Field(default=None, max_length=100)
     expiry_date: Optional[date] = None
     remarks: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("ordered_quantity", mode="before")
+    @classmethod
+    def validate_ordered_quantity(cls, v: Any) -> Optional[Decimal]:
+        if v is None:
+            return None
+        return validate_decimal_quantity_input(v, field_name="Ordered quantity", allow_zero=False, max_decimal_places=3, max_value=Decimal("100000"))
+
+    @field_validator("received_quantity", mode="before")
+    @classmethod
+    def validate_received_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(v, field_name="Received quantity", allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
+
+    @field_validator("accepted_quantity", "rejected_quantity", mode="before")
+    @classmethod
+    def validate_optional_item_quantities(cls, v: Any, info) -> Optional[Decimal]:
+        if v is None:
+            return None
+        return validate_decimal_quantity_input(v, field_name=info.field_name, allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
 
     @field_validator("batch_number")
     @classmethod
@@ -465,9 +487,9 @@ class GRNItemUpdate(BaseModel):
         validation_alias=AliasChoices("grn_item_id", "id", "item_id"),
         description="GRN Item ID must be positive",
     )
-    received_quantity: Optional[int] = Field(default=None, ge=0, description="Received quantity")
-    accepted_quantity: Optional[int] = Field(default=None, ge=0, description="Accepted quantity")
-    rejected_quantity: Optional[int] = Field(default=None, ge=0, description="Rejected quantity")
+    received_quantity: Optional[Decimal] = Field(default=None, ge=0, description="Received quantity")
+    accepted_quantity: Optional[Decimal] = Field(default=None, ge=0, description="Accepted quantity")
+    rejected_quantity: Optional[Decimal] = Field(default=None, ge=0, description="Rejected quantity")
     damage_reason: Optional[str] = Field(
         default=None,
         max_length=255,
@@ -477,6 +499,13 @@ class GRNItemUpdate(BaseModel):
     batch_number: Optional[str] = Field(default=None, max_length=100)
     expiry_date: Optional[date] = None
     remarks: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("received_quantity", "accepted_quantity", "rejected_quantity", mode="before")
+    @classmethod
+    def validate_update_quantities(cls, v: Any, info) -> Optional[Decimal]:
+        if v is None:
+            return None
+        return validate_decimal_quantity_input(v, field_name=info.field_name, allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
 
     @property
     def id(self) -> int:
@@ -570,10 +599,10 @@ class GRNItemResponse(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
-    ordered_quantity: int
-    received_quantity: int
-    accepted_quantity: Optional[int] = None
-    rejected_quantity: Optional[int] = 0
+    ordered_quantity: QuantityDecimal
+    received_quantity: QuantityDecimal
+    accepted_quantity: OptionalQuantityDecimal = None
+    rejected_quantity: OptionalQuantityDecimal = Decimal("0")
     damage_reason: Optional[str] = None
     batch_number: Optional[str] = None
     expiry_date: Optional[date] = None
@@ -626,10 +655,10 @@ class GRNResponse(BaseModel):
 
     # Aggregated metrics
     total_items_count: int = 0
-    total_ordered_quantity: int = 0
-    total_received_quantity: int = 0
-    total_accepted_quantity: int = 0
-    total_rejected_quantity: int = 0
+    total_ordered_quantity: QuantityDecimal = Decimal("0")
+    total_received_quantity: QuantityDecimal = Decimal("0")
+    total_accepted_quantity: QuantityDecimal = Decimal("0")
+    total_rejected_quantity: QuantityDecimal = Decimal("0")
     total_cost_value: Decimal = Decimal("0.00")
 
     created_at: datetime
@@ -664,12 +693,17 @@ class GRNItemQCUpdate(BaseModel):
         validation_alias=AliasChoices("grn_item_id", "item_id", "id"),
         description="GRN item ID (matches 'grn_item_id' in GET /api/v1/grn/{grn_id} response)",
     )
-    accepted_quantity: int = Field(ge=0, description="Quantity accepted into stock")
-    rejected_quantity: int = Field(default=0, ge=0, description="Quantity rejected / damaged")
+    accepted_quantity: Decimal = Field(ge=0, description="Quantity accepted into stock")
+    rejected_quantity: Decimal = Field(default=Decimal("0"), ge=0, description="Quantity rejected / damaged")
     damage_reason: Optional[str] = Field(default=None, max_length=255)
     batch_number: Optional[str] = Field(default=None, max_length=100)
     expiry_date: Optional[date] = None
     remarks: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("accepted_quantity", "rejected_quantity", mode="before")
+    @classmethod
+    def validate_qc_item_quantities(cls, v: Any, info) -> Decimal:
+        return validate_decimal_quantity_input(v, field_name=info.field_name, allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
 
     @property
     def item_id(self) -> int:
@@ -799,10 +833,10 @@ class GRNPrintResponse(BaseModel):
     received_by_name: Optional[str] = None
 
     total_items_count: int = 0
-    total_ordered_quantity: int = 0
-    total_received_quantity: int = 0
-    total_accepted_quantity: int = 0
-    total_rejected_quantity: int = 0
+    total_ordered_quantity: QuantityDecimal = Decimal("0")
+    total_received_quantity: QuantityDecimal = Decimal("0")
+    total_accepted_quantity: QuantityDecimal = Decimal("0")
+    total_rejected_quantity: QuantityDecimal = Decimal("0")
     total_cost_value: Decimal = Decimal("0.00")
 
     created_at: datetime

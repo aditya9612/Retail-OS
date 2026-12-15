@@ -2,13 +2,15 @@ from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas._decimal import QuantityDecimal
+
 
 class ProductPerformanceItem(BaseModel):
     product_id: int
     product_name: str
     sku: Optional[str] = None
     category_name: Optional[str] = None
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: float
     cost_price: float = 0.0
     cogs: float = 0.0
@@ -37,7 +39,7 @@ class DeadStockItem(BaseModel):
     product_name: str
     sku: Optional[str] = None
     category_name: Optional[str] = None
-    current_stock: int
+    current_stock: QuantityDecimal
     cost_price: float
     stock_value: float
     days_inactive: int

@@ -2,9 +2,12 @@ import re
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
 
 
 class OrderReturnSlipMode(str, Enum):
@@ -37,11 +40,23 @@ class OrderReturnItemCreate(BaseModel):
         gt=0,
         description="Order item ID must be a positive integer",
     )
-    quantity: StrictInt = Field(
+    quantity: Decimal = Field(
         ...,
         gt=0,
+        le=100000,
         description="Quantity to return must be greater than zero",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
     condition: Optional[str] = Field(
         default="sellable",
         description="Condition of returned item: sellable, damaged, defective",
@@ -69,7 +84,7 @@ class OrderReturnItemResponse(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     sku: Optional[str] = None
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal
     total_amount: Decimal
     condition: str
@@ -392,9 +407,20 @@ class OrderReturnStatsResponse(BaseModel):
 
 class OrderReturnExchangeItem(BaseModel):
     product_id: int = Field(..., gt=0, description="Product ID for exchange")
-    quantity: int = Field(..., gt=0, description="Quantity for exchange")
+    quantity: Decimal = Field(..., gt=0, le=100000, description="Quantity for exchange")
     variant_id: Optional[int] = Field(default=None, description="Optional product variant ID")
     unit_price: Optional[Decimal] = Field(default=None, description="Optional override unit price")
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
 
 class OrderReturnExchangeRequest(BaseModel):
@@ -416,7 +442,7 @@ class OrderReturnSlipItem(BaseModel):
     product_id: int
     product_name: str
     sku: Optional[str] = None
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal
     total_amount: Decimal
     condition: str

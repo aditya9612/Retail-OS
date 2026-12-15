@@ -12,6 +12,7 @@ from app.models.product_variant import ProductVariant
 from app.services.audit_service import AuditService
 from app.services.coupon_service import CouponService
 from app.utils.gst_engine import aggregate_taxes, calculate_line_tax, resolve_gst_rate
+from app.utils.validators import validate_quantity_for_uom
 
 
 CART_TTL_SECONDS = 3600
@@ -425,6 +426,17 @@ class CartService:
             tenant_id,
             product_id,
         )
+        try:
+            quantity = validate_quantity_for_uom(
+                quantity,
+                unit=getattr(product, "unit", "pcs"),
+                field_name="Quantity",
+                allow_zero=True,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
         variant = self._get_variant(tenant_id, product_id, variant_id)
         default_price = (
             variant.selling_price
@@ -476,6 +488,17 @@ class CartService:
                 Decimal(str(existing["quantity"]))
                 + quantity
             )
+            try:
+                new_quantity = validate_quantity_for_uom(
+                    new_quantity,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name="Quantity",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
 
             existing_price = (
                 Decimal(str(existing["unit_price"]))
@@ -584,6 +607,17 @@ class CartService:
             tenant_id,
             product_id,
         )
+        try:
+            quantity = validate_quantity_for_uom(
+                quantity,
+                unit=getattr(product, "unit", "pcs"),
+                field_name="Quantity",
+                allow_zero=True,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
         eff_var_id = variant_id if variant_id is not None else item.get("variant_id")
         variant = self._get_variant(tenant_id, product_id, int(eff_var_id)) if eff_var_id is not None else None
         fallback_price = (
@@ -611,6 +645,18 @@ class CartService:
             if quantity is not None
             else current_quantity
         )
+        if quantity is not None:
+            try:
+                new_quantity = validate_quantity_for_uom(
+                    new_quantity,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name="Quantity",
+                    allow_zero=True,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
 
         new_price = (
             Decimal(str(unit_price))

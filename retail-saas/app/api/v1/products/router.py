@@ -864,7 +864,7 @@ async def create_product(
     opening_stock_raw = form.get("opening_stock")
     if opening_stock_raw is None:
         opening_stock_raw = form.get("initial_stock")
-    opening_stock_val = _clean_int(opening_stock_raw)
+    opening_stock_val = _clean_decimal(opening_stock_raw)
     if opening_stock_val is not None:
         payload["opening_stock"] = opening_stock_val
 
@@ -898,9 +898,14 @@ async def create_product(
     if desc_val is not None:
         payload["description"] = desc_val
 
-    unit_val = _clean_str(form.get("unit"))
-    if unit_val is not None:
-        payload["unit"] = unit_val
+    if "unit" in form:
+        raw_unit = form.get("unit")
+        if isinstance(raw_unit, str):
+            payload["unit"] = raw_unit
+        else:
+            unit_val = _clean_str(raw_unit)
+            if unit_val is not None:
+                payload["unit"] = unit_val
 
     stock_val = _clean_str(form.get("stock_status"))
     if stock_val is not None:
@@ -1468,9 +1473,14 @@ async def update_product(
     if barcode_val is not None:
         payload["barcode"] = barcode_val
 
-    unit_val = _clean_str(form.get("unit"))
-    if unit_val is not None:
-        payload["unit"] = unit_val
+    if "unit" in form:
+        raw_unit = form.get("unit")
+        if isinstance(raw_unit, str):
+            payload["unit"] = raw_unit
+        else:
+            unit_val = _clean_str(raw_unit)
+            if unit_val is not None:
+                payload["unit"] = unit_val
 
     hsn_val = _clean_str(form.get("hsn_code"))
     if hsn_val is not None:

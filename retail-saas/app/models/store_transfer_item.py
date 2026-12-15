@@ -22,7 +22,7 @@ class StoreTransferItem(Base):
     )
 
     quantity = Column(
-        Numeric(12, 2),
+        Numeric(12, 4),
         nullable=False
     )
 

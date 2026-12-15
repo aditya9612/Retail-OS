@@ -30,6 +30,7 @@ from app.services.receiving_validation import (
     validate_qc_quantities,
 )
 from app.utils.constants import StockMovementType
+from app.utils.validators import validate_quantity_for_uom
 
 
 class GRNNumberedCanvas(canvas.Canvas):
@@ -396,11 +397,20 @@ class GRNService:
                     raise NotFoundException(f"Product #{item.product_id} not found")
 
                 ordered_qty = item.ordered_quantity if item.ordered_quantity is not None else item.received_quantity
-                rejected_qty = item.rejected_quantity if item.rejected_quantity is not None else 0
+                rejected_qty = item.rejected_quantity if item.rejected_quantity is not None else Decimal("0")
                 if item.accepted_quantity is not None and not (item.accepted_quantity == 0 and rejected_qty == 0 and item.received_quantity > 0):
                     accepted_qty = item.accepted_quantity
                 else:
-                    accepted_qty = max(0, item.received_quantity - rejected_qty)
+                    accepted_qty = max(Decimal("0"), Decimal(str(item.received_quantity)) - Decimal(str(rejected_qty)))
+
+                prod_unit = getattr(product, "unit", "pcs")
+                try:
+                    ordered_qty = validate_quantity_for_uom(ordered_qty, unit=prod_unit, field_name="Ordered quantity", allow_zero=False, max_decimal_places=3, max_value=Decimal("100000"))
+                    item.received_quantity = validate_quantity_for_uom(item.received_quantity, unit=prod_unit, field_name="Received quantity", allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
+                    accepted_qty = validate_quantity_for_uom(accepted_qty, unit=prod_unit, field_name="Accepted quantity", allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
+                    rejected_qty = validate_quantity_for_uom(rejected_qty, unit=prod_unit, field_name="Rejected quantity", allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
 
                 # Resolve unit cost from request or linked PO only (never fabricate from product catalog)
                 cost = None
@@ -441,13 +451,12 @@ class GRNService:
                 breakdown = breakdown_map.get(po_item.product_id)
                 remaining = breakdown.remaining_quantity if breakdown else Decimal("0")
                 if remaining > Decimal("0"):
-                    qty_int = int(remaining)
                     grn_item = GRNItem(
                         product_id=po_item.product_id,
                         ordered_quantity=po_item.quantity,
-                        received_quantity=qty_int,
-                        accepted_quantity=qty_int,
-                        rejected_quantity=0,
+                        received_quantity=remaining,
+                        accepted_quantity=remaining,
+                        rejected_quantity=Decimal("0"),
                         remarks=f"Auto-generated from PO #{po.order_number}",
                     )
                     grn_item.unit_cost = po_item.unit_cost
@@ -785,10 +794,27 @@ class GRNService:
 
             # 4. Process stock-in for every validated accepted item
             for item, qty_to_inward, validated_item, po_item in validated_inwards:
+                prod_obj = item.product or (
+                    self.db.query(Product)
+                    .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                    .first()
+                )
+                try:
+                    qty_to_inward = validate_quantity_for_uom(
+                        qty_to_inward,
+                        unit=getattr(prod_obj, "unit", "pcs") if prod_obj else "pcs",
+                        field_name=f"Accepted quantity (product {item.product_id})",
+                        allow_zero=False,
+                        max_decimal_places=3,
+                        max_value=Decimal("100000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
+
                 stock_in_kwargs = {
                     "store_id": target_store_id,
                     "product_id": item.product_id,
-                    "quantity": int(qty_to_inward),
+                    "quantity": qty_to_inward,
                     "supplier_id": supplier_id,
                     "unit_cost": validated_item.unit_cost,
                     "notes": f"GRN Inward: {grn.grn_number}" + (f" (PO: {po.order_number})" if po else ""),
@@ -812,7 +838,7 @@ class GRNService:
 
                 if po_item is not None:
                     updated_po_rec = to_decimal(po_item.received_quantity) + qty_to_inward
-                    po_item.received_quantity = int(updated_po_rec)
+                    po_item.received_quantity = updated_po_rec
 
             # 5. If linked to PO, sync PO status strictly from accepted/received quantities
             if po is not None and po.items:
@@ -936,6 +962,18 @@ class GRNService:
                         breakdown_map[item.product_id],
                         qc_item.accepted_quantity,
                     )
+
+                qc_prod = item.product or (
+                    self.db.query(Product)
+                    .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                    .first()
+                )
+                qc_unit = getattr(qc_prod, "unit", "pcs") if qc_prod else "pcs"
+                try:
+                    qc_item.accepted_quantity = validate_quantity_for_uom(qc_item.accepted_quantity, unit=qc_unit, field_name="Accepted quantity", allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
+                    qc_item.rejected_quantity = validate_quantity_for_uom(qc_item.rejected_quantity, unit=qc_unit, field_name="Rejected quantity", allow_zero=True, max_decimal_places=3, max_value=Decimal("100000"))
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
 
                 item.accepted_quantity = qc_item.accepted_quantity
                 item.rejected_quantity = qc_item.rejected_quantity

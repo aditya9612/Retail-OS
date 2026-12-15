@@ -502,7 +502,7 @@ class ProductRepository:
             .order_by(func.coalesce(Inventory.quantity, 0).asc(), Product.id.asc())
             .all()
         )
-        return [(p, int(qty)) for p, qty in rows]
+        return [(p, Decimal(str(qty or 0))) for p, qty in rows]
 
     def list_expiring_soon(
         self,

@@ -3,19 +3,21 @@ from decimal import Decimal
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas._decimal import OptionalQuantityDecimal, QuantityDecimal
+
 
 class ReorderPredictionItem(BaseModel):
     product_id: int
     product_name: str
     sku: Optional[str] = None
     store_id: int
-    current_stock: int
+    current_stock: QuantityDecimal
     min_stock_level: int
     reorder_level: int
     daily_run_rate: float
     estimated_runout_days: Optional[float] = None
-    pending_order_qty: int = 0
-    recommended_order: int
+    pending_order_qty: QuantityDecimal = Decimal("0")
+    recommended_order: QuantityDecimal
     urgency: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 
     model_config = ConfigDict(from_attributes=True)
@@ -26,7 +28,7 @@ class DemandForecastResponse(BaseModel):
     product_name: str
     sku: Optional[str] = None
     period_days: int
-    total_sold: int
+    total_sold: QuantityDecimal
     daily_average: float
     forecast_next_7_days: float
     forecast_next_30_days: float
@@ -39,9 +41,9 @@ class BestSellerItem(BaseModel):
     product_id: int
     product_name: str
     sku: Optional[str] = None
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     total_revenue: float
-    current_stock: Optional[int] = None
+    current_stock: OptionalQuantityDecimal = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -101,9 +103,9 @@ class SlowMovingStockItem(BaseModel):
     product_name: str
     sku: Optional[str] = None
     store_id: int
-    current_stock: int
+    current_stock: QuantityDecimal
     stock_value: float
-    quantity_sold_in_period: int
+    quantity_sold_in_period: QuantityDecimal
     days_since_last_sold: Optional[int] = None
     recommended_discount_percent: int
 

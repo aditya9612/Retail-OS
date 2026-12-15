@@ -54,6 +54,7 @@ from app.schemas.customer_support import (
 )
 from app.services.whatsapp_service import normalize_whatsapp_phone
 from app.utils.constants import OrderStatus
+from app.utils.validators import validate_quantity_for_uom
 
 settings = get_settings()
 
@@ -730,7 +731,7 @@ class CustomerSupportService:
 
         return supplied_10
 
-    def _get_remaining_returnable_map(self, order: Order) -> Dict[int, int]:
+    def _get_remaining_returnable_map(self, order: Order) -> Dict[int, Decimal]:
         if not order.items:
             return {}
         item_ids = [oi.id for oi in order.items]
@@ -745,9 +746,9 @@ class CustomerSupportService:
             .group_by(OrderReturnItem.order_item_id)
             .all()
         )
-        returned_map = {int(oi_id): int(qty) for oi_id, qty in rows}
+        returned_map = {int(oi_id): Decimal(str(qty or 0)) for oi_id, qty in rows}
         return {
-            oi.id: max(0, int(oi.quantity) - returned_map.get(oi.id, 0))
+            oi.id: max(Decimal("0"), Decimal(str(oi.quantity or 0)) - returned_map.get(oi.id, Decimal("0")))
             for oi in order.items
         }
 
@@ -946,7 +947,7 @@ class CustomerSupportService:
                 order_item_id=it.id,
                 product_id=it.product_id,
                 product_name=it.product_name or (it.product.name if it.product else "Item"),
-                quantity=int(it.quantity),
+                quantity=Decimal(str(it.quantity or 0)),
                 unit_price=float(it.unit_price or 0.0),
                 total=float(it.total_amount if it.total_amount is not None else it.total or 0.0),
             )
@@ -1157,7 +1158,7 @@ class CustomerSupportService:
         remaining_map = self._get_remaining_returnable_map(order)
         total_refund = Decimal("0.00")
         items_to_create: List[Dict[str, Any]] = []
-        seen_item_ids: Dict[int, int] = {}
+        seen_item_ids: Dict[int, Decimal] = {}
 
         if items:
             for req_item in items:
@@ -1168,23 +1169,43 @@ class CustomerSupportService:
                         f"Requested return item '{label}' does not belong to order #{order.order_number}."
                     )
 
-                already_requested_in_payload = seen_item_ids.get(matched_oi.id, 0)
-                available_qty = remaining_map.get(matched_oi.id, 0) - already_requested_in_payload
-                if available_qty <= 0 or req_item.quantity > available_qty:
+                prod = matched_oi.product or (
+                    self.db.query(Product)
+                    .filter(
+                        Product.id == matched_oi.product_id,
+                        Product.tenant_id == self.tenant_id,
+                    )
+                    .first()
+                )
+                try:
+                    req_qty = validate_quantity_for_uom(
+                        req_item.quantity,
+                        unit=(getattr(prod, "unit", None) or "pcs") if prod else "pcs",
+                        field_name=f"Return quantity ({matched_oi.product_name or matched_oi.product_id})",
+                        allow_zero=False,
+                        max_decimal_places=3,
+                        max_value=Decimal("1000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
+
+                already_requested_in_payload = seen_item_ids.get(matched_oi.id, Decimal("0"))
+                available_qty = remaining_map.get(matched_oi.id, Decimal("0")) - already_requested_in_payload
+                if available_qty <= Decimal("0") or req_qty > available_qty:
                     raise BadRequestException(
-                        f"Cannot return {req_item.quantity} unit(s) of '{matched_oi.product_name}'. "
-                        f"Only {max(0, available_qty)} unit(s) remain returnable."
+                        f"Cannot return {req_qty} unit(s) of '{matched_oi.product_name}'. "
+                        f"Only {max(Decimal('0'), available_qty)} unit(s) remain returnable."
                     )
 
-                seen_item_ids[matched_oi.id] = already_requested_in_payload + req_item.quantity
-                unit_refund, sub = self._compute_item_refund(matched_oi, req_item.quantity)
+                seen_item_ids[matched_oi.id] = already_requested_in_payload + req_qty
+                unit_refund, sub = self._compute_item_refund(matched_oi, req_qty)
                 total_refund += sub
                 items_to_create.append(
                     {
                         "order_item_id": matched_oi.id,
                         "product_id": matched_oi.product_id,
                         "product_name": matched_oi.product_name or "Item",
-                        "quantity": int(req_item.quantity),
+                        "quantity": req_qty,
                         "unit_price": unit_refund,
                         "total_amount": sub,
                         "reason": (req_item.reason or reason)[:255],
@@ -1192,8 +1213,8 @@ class CustomerSupportService:
                 )
         else:
             for oi in order.items:
-                available_qty = remaining_map.get(oi.id, 0)
-                if available_qty <= 0:
+                available_qty = remaining_map.get(oi.id, Decimal("0"))
+                if available_qty <= Decimal("0"):
                     continue
                 unit_refund, sub = self._compute_item_refund(oi, available_qty)
                 total_refund += sub
@@ -1307,7 +1328,7 @@ class CustomerSupportService:
         return None
 
     @staticmethod
-    def _compute_item_refund(oi: OrderItem, qty: int) -> Tuple[Decimal, Decimal]:
+    def _compute_item_refund(oi: OrderItem, qty: Decimal) -> Tuple[Decimal, Decimal]:
         if oi.total_amount and oi.total_amount > Decimal("0.00") and oi.quantity > 0:
             per_unit = (Decimal(str(oi.total_amount)) / Decimal(str(oi.quantity))).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP

@@ -9,11 +9,13 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import ConflictException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.models.category import Category
 from app.models.inventory import Inventory
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
 from app.models.product_variant import ProductVariant
+from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.saas_plan_entitlement import EntitlementDimension
 from app.models.store import Store
 from app.repositories.product_repo import ProductRepository
@@ -32,6 +34,11 @@ from app.utils.barcode_generator import (
     generate_thermal_sticker_image,
 )
 from app.utils.gst_engine import resolve_gst_rate
+from app.utils.validators import (
+    CANONICAL_DISCRETE_UOMS,
+    CANONICAL_UOMS,
+    normalize_uom,
+)
 
 
 class ProductService:
@@ -561,6 +568,79 @@ class ProductService:
         update_data = data.model_dump(
             exclude_unset=True
         )
+
+        if "unit" in update_data:
+            requested_raw = update_data.get("unit")
+            if requested_raw is None:
+                update_data.pop("unit", None)
+            else:
+                current_raw = (product.unit or "pcs").strip() or "pcs"
+                current_norm = normalize_uom(current_raw, allow_unknown=True)
+                requested_norm = normalize_uom(requested_raw, allow_unknown=True)
+                if requested_norm == current_norm:
+                    if current_norm in CANONICAL_UOMS:
+                        update_data["unit"] = current_norm
+                    else:
+                        # Preserve unchanged legacy unknown UOMs during unrelated updates.
+                        update_data.pop("unit", None)
+                else:
+                    if requested_norm not in CANONICAL_UOMS:
+                        raise AppException(
+                            f"Unsupported unit of measure '{requested_raw}'",
+                            status_code=422,
+                        )
+                    if requested_norm in CANONICAL_DISCRETE_UOMS:
+                        inv_qtys = (
+                            self.db.query(Inventory.quantity)
+                            .filter(
+                                Inventory.tenant_id == tenant_id,
+                                Inventory.product_id == product.id,
+                                Inventory.quantity != 0,
+                            )
+                            .all()
+                        )
+                        for (q,) in inv_qtys:
+                            qd = Decimal(str(q or 0))
+                            if qd != qd.to_integral_value():
+                                raise ConflictException(
+                                    f"Cannot change product unit to discrete '{requested_norm}' while fractional inventory ({qd}) exists"
+                                )
+                        batch_qtys = (
+                            self.db.query(ProductBatch.remaining_quantity)
+                            .filter(
+                                ProductBatch.tenant_id == tenant_id,
+                                ProductBatch.product_id == product.id,
+                                ProductBatch.is_active.is_(True),
+                                ProductBatch.remaining_quantity > 0,
+                            )
+                            .all()
+                        )
+                        for (bq,) in batch_qtys:
+                            bqd = Decimal(str(bq or 0))
+                            if bqd != bqd.to_integral_value():
+                                raise ConflictException(
+                                    f"Cannot change product unit to discrete '{requested_norm}' while fractional active batch stock ({bqd}) exists"
+                                )
+                    open_po_uoms = (
+                        self.db.query(PurchaseOrder.order_number, PurchaseOrderItem.unit_of_measure)
+                        .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.po_id)
+                        .filter(
+                            PurchaseOrder.tenant_id == tenant_id,
+                            PurchaseOrder.is_deleted.is_(False),
+                            PurchaseOrderItem.product_id == product.id,
+                            PurchaseOrder.status.in_(
+                                ("draft", "pending", "approved", "sent", "ordered", "partially_received")
+                            ),
+                        )
+                        .all()
+                    )
+                    for order_num, po_uom in open_po_uoms:
+                        po_uom_norm = normalize_uom(po_uom or "pcs", allow_unknown=True)
+                        if po_uom_norm != requested_norm:
+                            raise ConflictException(
+                                f"Cannot change product unit to '{requested_norm}': open purchase order #{order_num} uses '{po_uom_norm}'"
+                            )
+                    update_data["unit"] = requested_norm
 
         if "category_id" in update_data and update_data["category_id"] is not None:
             cat = self.db.query(Category).filter(

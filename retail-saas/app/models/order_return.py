@@ -190,10 +190,10 @@ class OrderReturnItem(Base, TimestampMixin):
         index=True,
     )
 
-    quantity: Mapped[int] = mapped_column(
-        Integer,
+    quantity: Mapped[Decimal] = mapped_column(
+        Numeric(12, 4),
         nullable=False,
-        default=1,
+        default=Decimal("1"),
     )
 
     unit_price: Mapped[Decimal] = mapped_column(

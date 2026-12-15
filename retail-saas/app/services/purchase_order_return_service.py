@@ -36,6 +36,7 @@ from app.services.batch_allocation_service import BatchAllocationService
 from app.services.inventory_service import InventoryService
 from app.utils.constants import StockMovementType
 from app.utils.helpers import cache_delete_pattern
+from app.utils.validators import validate_quantity_for_uom
 
 
 class PurchaseOrderReturnService:
@@ -214,7 +215,7 @@ class PurchaseOrderReturnService:
         already_returned = {}
         for return_item in existing_return_items:
             already_returned[return_item.purchase_order_item_id] = (
-                already_returned.get(return_item.purchase_order_item_id, 0) + return_item.quantity
+                already_returned.get(return_item.purchase_order_item_id, Decimal("0")) + Decimal(str(return_item.quantity or 0))
             )
 
         # 3. Generate unique return number and debit note number
@@ -247,32 +248,48 @@ class PurchaseOrderReturnService:
         # 4. Check return quantities against received_quantity (NEVER unreceived order quantity)
         for data_item in data.items:
             po_item = po_item_map[data_item.purchase_order_item_id]
+            prod_obj = po_item.product or (
+                self.db.query(Product)
+                .filter(Product.id == po_item.product_id, Product.tenant_id == tenant_id)
+                .first()
+            )
+            try:
+                ret_qty_dec = validate_quantity_for_uom(
+                    data_item.quantity,
+                    unit=getattr(prod_obj, "unit", "pcs") if prod_obj else "pcs",
+                    field_name=f"Return quantity (product {po_item.product_id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
 
-            already_ret = already_returned.get(po_item.id, 0)
-            received_qty = po_item.received_quantity or 0
+            already_ret = already_returned.get(po_item.id, Decimal("0"))
+            received_qty = Decimal(str(po_item.received_quantity or 0))
 
-            remaining_returnable = max(0, received_qty - already_ret)
+            remaining_returnable = max(Decimal("0"), received_qty - already_ret)
 
-            if remaining_returnable <= 0:
+            if remaining_returnable <= Decimal("0"):
                 raise ConflictException(
                     f"Item #{po_item.id} (Product #{po_item.product_id}) has no returnable stock remaining. "
                     f"Total Received: {received_qty}, Already Returned: {already_ret}."
                 )
 
-            if data_item.quantity > remaining_returnable:
+            if ret_qty_dec > remaining_returnable:
                 raise ConflictException(
-                    f"Return quantity ({data_item.quantity}) for Purchase Order Item #{po_item.id} "
+                    f"Return quantity ({ret_qty_dec}) for Purchase Order Item #{po_item.id} "
                     f"cannot exceed remaining returnable quantity ({remaining_returnable})."
                 )
 
             unit_cost = po_item.unit_price or po_item.unit_cost or Decimal("0.00")
-            item_total = Decimal(data_item.quantity) * unit_cost
+            item_total = (ret_qty_dec * unit_cost).quantize(Decimal("0.01"))
 
             purchase_order_return.items.append(
                 PurchaseOrderReturnItem(
                     purchase_order_item_id=po_item.id,
                     product_id=po_item.product_id,
-                    quantity=data_item.quantity,
+                    quantity=ret_qty_dec,
                     unit_price=unit_cost,
                     total=item_total,
                     batch_number=data_item.batch_number,
@@ -1068,13 +1085,13 @@ class PurchaseOrderReturnService:
             "Total Amount (INR)",
         ])
 
-        total_qty = 0
+        total_qty = Decimal("0")
         for idx, item in enumerate(por.items, 1):
             p_name = item.product_name or f"Product #{item.product_id}"
             sku = item.product_sku or "-"
             batch = item.batch_number or "-"
             reason = item.item_reason or por.reason or "Return"
-            qty = int(item.quantity or 0)
+            qty = Decimal(str(item.quantity or 0))
             total_qty += qty
             unit_price = self._to_decimal(item.unit_price)
             total = self._to_decimal(item.total)
@@ -1255,14 +1272,15 @@ class PurchaseOrderReturnService:
         curr_row += 1
         ws.freeze_panes = f"A{curr_row}"
 
-        total_qty = 0
+        total_qty = Decimal("0")
         for idx, item in enumerate(por.items, 1):
             p_name = item.product_name or f"Product #{item.product_id}"
             sku = item.product_sku or "-"
             batch = item.batch_number or "-"
             reason = item.item_reason or por.reason or "Return"
-            qty = int(item.quantity or 0)
-            total_qty += qty
+            qty_dec = Decimal(str(item.quantity or 0))
+            qty = float(qty_dec)
+            total_qty += qty_dec
             unit_price = float(self._to_decimal(item.unit_price))
             total_amt = float(self._to_decimal(item.total))
 

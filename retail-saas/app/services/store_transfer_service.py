@@ -17,6 +17,7 @@ from app.repositories.store_transfer_repo import StoreTransferRepository
 from app.schemas.store_transfer import StoreTransferDiscrepancyRequest
 from app.services.inventory_service import InventoryService
 from app.utils.helpers import cache_delete_pattern
+from app.utils.validators import validate_quantity_for_uom
 
 
 class StoreTransferService:
@@ -98,8 +99,18 @@ class StoreTransferService:
                 raise ValueError(f"Product {p_id} does not belong to the user's tenant")
             if not product.is_active:
                 raise ValueError(f"Product {p_id} is inactive or deleted")
-            if qty <= 0:
-                raise ValueError(f"Quantity must be greater than 0 for product {p_id}")
+            qty_dec = validate_quantity_for_uom(
+                qty,
+                unit=getattr(product, "unit", "pcs"),
+                field_name=f"Quantity (product {p_id})",
+                allow_zero=False,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+            if isinstance(item, dict):
+                item["quantity"] = qty_dec
+            else:
+                setattr(item, "quantity", qty_dec)
 
         # Anti-double-click / duplicate transfer check (15 seconds window)
         recent_cutoff = datetime.utcnow() - timedelta(seconds=15)
@@ -121,7 +132,7 @@ class StoreTransferService:
                 )
                 for it in items
             }
-            if pending_map == curr_map:
+            if pending_map == {k: Decimal(str(v)) for k, v in curr_map.items()}:
                 raise ValueError(
                     f"Duplicate transfer submission detected. Identical pending transfer '{recent_pending.transfer_number}' was just created."
                 )
@@ -632,8 +643,12 @@ class StoreTransferService:
             for pid, d_item in req_items_map.items():
                 if pid not in transfer_items_map:
                     raise ValueError(f"Product {pid} was not part of this transfer")
-                orig_qty = int(transfer_items_map[pid].quantity)
-                total_accounted = d_item.received_quantity + d_item.damaged_quantity + d_item.missing_quantity
+                orig_qty = Decimal(str(transfer_items_map[pid].quantity or 0))
+                total_accounted = (
+                    Decimal(str(d_item.received_quantity))
+                    + Decimal(str(d_item.damaged_quantity))
+                    + Decimal(str(d_item.missing_quantity))
+                )
                 if total_accounted != orig_qty:
                     raise ValueError(
                         f"Product {pid}: sum of received ({d_item.received_quantity}), "
@@ -646,10 +661,10 @@ class StoreTransferService:
                     raise ValueError(f"Product {pid} is missing from the discrepancy receipt details")
 
             items_response_data = []
-            total_dispatched = 0
-            total_received = 0
-            total_damaged = 0
-            total_missing = 0
+            total_dispatched = Decimal("0")
+            total_received = Decimal("0")
+            total_damaged = Decimal("0")
+            total_missing = Decimal("0")
 
             sorted_items = sorted(
                 transfer.items,
@@ -657,10 +672,10 @@ class StoreTransferService:
             )
             for item in sorted_items:
                 d_item = req_items_map[item.product_id]
-                dispatched_qty = int(item.quantity)
-                rcv_qty = d_item.received_quantity
-                dmg_qty = d_item.damaged_quantity
-                miss_qty = d_item.missing_quantity
+                dispatched_qty = Decimal(str(item.quantity or 0))
+                rcv_qty = Decimal(str(d_item.received_quantity))
+                dmg_qty = Decimal(str(d_item.damaged_quantity))
+                miss_qty = Decimal(str(d_item.missing_quantity))
 
                 total_dispatched += dispatched_qty
                 total_received += rcv_qty
@@ -990,7 +1005,7 @@ class StoreTransferService:
                     store_names[t.destination_store_id] = t.destination_store.name
 
             for item in t.items:
-                qty = int(item.quantity)
+                qty = Decimal(str(item.quantity or 0))
                 total_units += qty
                 prod_quantities[item.product_id] += qty
                 if item.product and item.product_id not in prod_meta:

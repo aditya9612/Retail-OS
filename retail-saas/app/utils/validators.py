@@ -1470,39 +1470,109 @@ def validate_website_url(
     return v
 
 
-DISCRETE_UOMS: frozenset[str] = frozenset({
+CANONICAL_DISCRETE_UOMS: frozenset[str] = frozenset({
     "pcs",
-    "piece",
     "box",
     "pack",
-    "packet",
-    "pkt",
+    "dozen",
+    "strip",
+    "bottle",
+    "carton",
+    "set",
+    "pair",
+    "roll",
+    "tin",
+    "can",
+    "jar",
+    "bag",
+    "pouch",
 })
 
-FRACTIONAL_UOMS: frozenset[str] = frozenset({
+CANONICAL_FRACTIONAL_UOMS: frozenset[str] = frozenset({
     "kg",
-    "kilo",
     "g",
-    "gm",
-    "gram",
     "l",
-    "ltr",
-    "liter",
-    "litre",
     "ml",
+    "meter",
+    "cm",
 })
+
+CANONICAL_UOMS: frozenset[str] = CANONICAL_DISCRETE_UOMS | CANONICAL_FRACTIONAL_UOMS
 
 UOM_ALIASES: dict[str, str] = {
+    # Discrete aliases
+    "pc": "pcs",
     "piece": "pcs",
+    "pieces": "pcs",
+    "unit": "pcs",
+    "units": "pcs",
+    "ea": "pcs",
+    "each": "pcs",
+    "boxes": "box",
+    "packs": "pack",
     "packet": "pack",
+    "packets": "pack",
     "pkt": "pack",
+    "pkts": "pack",
+    "doz": "dozen",
+    "dz": "dozen",
+    "dozens": "dozen",
+    "strips": "strip",
+    "bottles": "bottle",
+    "btl": "bottle",
+    "cartons": "carton",
+    "ctn": "carton",
+    "case": "carton",
+    "cases": "carton",
+    "sets": "set",
+    "pairs": "pair",
+    "rolls": "roll",
+    "tins": "tin",
+    "cans": "can",
+    "jars": "jar",
+    "bags": "bag",
+    "pouches": "pouch",
+    # Fractional aliases
+    "kgs": "kg",
     "kilo": "kg",
+    "kilos": "kg",
+    "kilogram": "kg",
+    "kilograms": "kg",
     "gm": "g",
+    "gms": "g",
     "gram": "g",
+    "grams": "g",
     "ltr": "l",
+    "ltrs": "l",
     "liter": "l",
+    "liters": "l",
     "litre": "l",
+    "litres": "l",
+    "mls": "ml",
+    "milliliter": "ml",
+    "millilitre": "ml",
+    "milliliters": "ml",
+    "millilitres": "ml",
+    "m": "meter",
+    "mtr": "meter",
+    "mtrs": "meter",
+    "metre": "meter",
+    "meters": "meter",
+    "metres": "meter",
+    "cms": "cm",
+    "centimeter": "cm",
+    "centimetre": "cm",
+    "centimeters": "cm",
+    "centimetres": "cm",
 }
+
+DISCRETE_UOMS: frozenset[str] = CANONICAL_DISCRETE_UOMS | frozenset(
+    alias for alias, canonical in UOM_ALIASES.items() if canonical in CANONICAL_DISCRETE_UOMS
+)
+
+FRACTIONAL_UOMS: frozenset[str] = CANONICAL_FRACTIONAL_UOMS | frozenset(
+    alias for alias, canonical in UOM_ALIASES.items() if canonical in CANONICAL_FRACTIONAL_UOMS
+)
 
 
 def normalize_uom(
@@ -1616,3 +1686,56 @@ def validate_quantity_for_uom(
         )
 
     return Decimal(f"{normalized:f}")
+
+
+def validate_decimal_quantity_input(
+    value: Any,
+    *,
+    field_name: str = "Quantity",
+    allow_zero: bool = False,
+    max_decimal_places: int = 3,
+    max_value: Optional[Decimal] = Decimal("100000"),
+) -> Decimal:
+    """Validate finite numeric/Decimal quantity input without product-UOM context."""
+    d = _parse_finite_decimal(value, field_name)
+    if allow_zero:
+        if d < Decimal("0"):
+            raise ValueError(f"{field_name} cannot be negative")
+    elif d <= Decimal("0"):
+        raise ValueError(f"{field_name} must be greater than zero")
+
+    if max_value is not None and d > Decimal(str(max_value)):
+        raise ValueError(f"{field_name} cannot exceed {max_value}")
+
+    normalized = d.normalize()
+    exp = normalized.as_tuple().exponent
+    frac_places = -exp if isinstance(exp, int) and exp < 0 else 0
+    if frac_places > max_decimal_places:
+        raise ValueError(
+            f"{field_name} cannot have more than {max_decimal_places} decimal places"
+        )
+    return Decimal(f"{normalized:f}")
+
+
+def validate_product_uom(
+    unit: Optional[str],
+    *,
+    allow_unknown: bool = False,
+    field_name: str = "Unit of measure",
+) -> str:
+    """Validate a product/PO unit of measure explicitly, rejecting empty strings and >20 chars."""
+    if unit is None:
+        raise ValueError(f"{field_name} cannot be null")
+    if not isinstance(unit, str):
+        raise ValueError(f"{field_name} must be a string")
+
+    cleaned = unit.strip().lower()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be empty or whitespace")
+    if len(cleaned) > 20:
+        raise ValueError(f"{field_name} cannot exceed 20 characters")
+
+    canonical = UOM_ALIASES.get(cleaned, cleaned)
+    if not allow_unknown and canonical not in CANONICAL_UOMS:
+        raise ValueError(f"Unsupported unit of measure '{unit}'")
+    return canonical

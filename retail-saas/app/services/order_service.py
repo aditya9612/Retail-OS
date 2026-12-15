@@ -43,6 +43,7 @@ from app.models.order_item import OrderItem
 from app.models.order_return import OrderReturn
 from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 from app.models.product import Product
+from app.utils.validators import validate_quantity_for_uom
 from app.models.product_batch import ProductBatch
 from app.models.product_variant import ProductVariant
 from app.models.delivery import Delivery
@@ -521,6 +522,19 @@ class OrderService:
 
             if hasattr(product, "is_active") and not product.is_active:
                 raise AppException(f"Product {product.id} is inactive")
+
+            try:
+                validated_qty = validate_quantity_for_uom(
+                    item_data.quantity,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name=f"Quantity (product {product.id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("10000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+            item_data.quantity = validated_qty
 
             if (
                 getattr(product, "track_expiry", False)

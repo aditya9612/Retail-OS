@@ -16,6 +16,7 @@ from app.models.refund import Refund
 from app.models.store import Store
 from app.models.store_expense import StoreExpense
 from app.models.user import User
+from app.schemas._decimal import to_decimal_quantity
 from app.schemas.multi_store_analytics import (
     StoreCustomerComparisonItem,
     StoreCustomerComparisonResponse,
@@ -444,7 +445,7 @@ class MultiStoreAnalyticsService:
         if not stores:
             return StoreInventoryComparisonResponse(
                 as_of_date=today,
-                total_tenant_units=0,
+                total_tenant_units=Decimal("0"),
                 total_tenant_cost_valuation=Decimal("0.00"),
                 total_tenant_retail_valuation=Decimal("0.00"),
                 store_count=0,
@@ -501,7 +502,7 @@ class MultiStoreAnalyticsService:
         for s in stores:
             inv_data = inv_map.get(s.id)
             total_products = int(inv_data[1]) if inv_data else 0
-            total_units = int(inv_data[2]) if inv_data else 0
+            total_units = to_decimal_quantity(inv_data[2]) if inv_data else Decimal("0")
             cost_valuation = Decimal(str(inv_data[3])) if inv_data else Decimal("0.00")
             retail_valuation = Decimal(str(inv_data[4])) if inv_data else Decimal("0.00")
             low_stock_count = int(inv_data[5]) if inv_data else 0
@@ -523,7 +524,7 @@ class MultiStoreAnalyticsService:
                 )
             )
 
-        total_tenant_units = sum(it.total_units for it in store_items)
+        total_tenant_units = sum((it.total_units for it in store_items), Decimal("0"))
         total_tenant_cost_valuation = sum(it.cost_valuation for it in store_items)
         total_tenant_retail_valuation = sum(it.retail_valuation for it in store_items)
 

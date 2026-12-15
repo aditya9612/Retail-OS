@@ -676,12 +676,22 @@ class BillingService:
             if cart.get("store_id") != data.store_id:
                 raise AppException("Cart store does not match request")
 
+            cart_pids = [int(item["product_id"]) for item in cart["items"]]
+            prod_rows = (
+                self.db.query(Product)
+                .filter(Product.tenant_id == tenant_id, Product.id.in_(cart_pids))
+                .all()
+            ) if cart_pids else []
+            prod_map = {p.id: p for p in prod_rows}
+
             items = []
             for item in cart["items"]:
+                prod = prod_map.get(int(item["product_id"]))
+                prod_unit = getattr(prod, "unit", "pcs") if prod else "pcs"
                 try:
-                    whole_qty = validate_quantity_for_uom(
+                    qty_dec = validate_quantity_for_uom(
                         item["quantity"],
-                        unit="pcs",
+                        unit=prod_unit,
                         field_name=f"Cart item quantity (product {item['product_id']})",
                         allow_zero=False,
                         max_value=Decimal("10000"),
@@ -693,7 +703,7 @@ class BillingService:
                     OrderItemCreate(
                         product_id=item["product_id"],
                         variant_id=item.get("variant_id"),
-                        quantity=int(whole_qty),
+                        quantity=qty_dec,
                         unit_price=Decimal(item["unit_price"]),
                         discount=Decimal(item.get("discount", "0")),
                     )
@@ -2419,6 +2429,23 @@ class BillingService:
             )
             if not invoice_item:
                 raise NotFoundException("Product not found on invoice")
+
+            ret_prod = (
+                self.db.query(Product)
+                .filter(Product.id == product_id, Product.tenant_id == tenant_id)
+                .first()
+            )
+            try:
+                return_quantity = validate_quantity_for_uom(
+                    return_quantity,
+                    unit=getattr(ret_prod, "unit", "pcs") if ret_prod else "pcs",
+                    field_name="Return quantity",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("10000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
 
             current_returned = getattr(invoice_item, "returned_quantity", None) or Decimal("0.00")
             remaining_returnable = invoice_item.quantity - current_returned

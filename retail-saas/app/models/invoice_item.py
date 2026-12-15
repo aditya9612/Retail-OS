@@ -27,7 +27,7 @@ class InvoiceItem(Base, TimestampMixin):
     sku: Mapped[str | None] = mapped_column(String(100), nullable=True)
     hsn_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
     unit: Mapped[str | None] = mapped_column(String(20), nullable=True)
-    quantity: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     discount_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
     gst_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)

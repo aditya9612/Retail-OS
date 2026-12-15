@@ -24,6 +24,7 @@ from app.models.user import User
 from app.utils.constants import StockMovementType
 from app.utils.helpers import cache_delete_pattern
 from app.utils.gst_engine import calculate_line_tax, resolve_gst_rate
+from app.utils.validators import validate_quantity_for_uom
 from app.repositories.storefront_repo import StorefrontRepository
 from app.schemas.storefront import (
     StorefrontAdvancedSettingsResponse,
@@ -404,8 +405,8 @@ class StorefrontService:
                     unit=getattr(p, "unit", "pcs"),
                     category_id=p.category_id,
                     category_name=p.category.name if p.category else None,
-                    in_stock=(curr_stock > 0),
-                    stock_quantity=max(0, curr_stock),
+                    in_stock=(Decimal(str(curr_stock)) > Decimal("0")),
+                    stock_quantity=max(Decimal("0"), Decimal(str(curr_stock))),
                     image_url=p.image_url,
                 )
             )
@@ -500,8 +501,8 @@ class StorefrontService:
             unit=getattr(product, "unit", "pcs"),
             category_id=product.category_id,
             category_name=product.category.name if product.category else None,
-            in_stock=(curr_stock > 0),
-            stock_quantity=max(0, curr_stock),
+            in_stock=(Decimal(str(curr_stock)) > Decimal("0")),
+            stock_quantity=max(Decimal("0"), Decimal(str(curr_stock))),
             image_url=product.image_url,
             images=image_urls,
         )
@@ -517,7 +518,7 @@ class StorefrontService:
         cart_items: List[StorefrontCartItemResponse] = []
         subtotal = Decimal("0.00")
         tax_amount = Decimal("0.00")
-        total_items = 0
+        total_items = Decimal("0")
 
         if raw_items:
             product_ids = [int(pid) for pid in raw_items.keys()]
@@ -534,12 +535,12 @@ class StorefrontService:
                 if not product or not product.is_active:
                     continue
 
-                qty = int(item_info.get("quantity", 1))
+                qty = Decimal(str(item_info.get("quantity", 1)))
                 price = Decimal(str(product.selling_price))
-                item_total = price * qty
+                item_total = (price * qty).quantize(Decimal("0.01"))
                 gst_rate = resolve_gst_rate(self.db, tenant_id, product)
                 tax_info = calculate_line_tax(
-                    quantity=Decimal(qty),
+                    quantity=qty,
                     unit_price=price,
                     discount=Decimal("0.00"),
                     gst_rate=gst_rate,
@@ -577,7 +578,7 @@ class StorefrontService:
         tenant_id: int,
         customer_id: int,
         product_id: int,
-        quantity: int = 1,
+        quantity: Decimal | int = Decimal("1"),
     ) -> StorefrontCartResponse:
         product = (
             self.db.query(Product)
@@ -591,13 +592,37 @@ class StorefrontService:
         if not product:
             raise NotFoundException(f"Product {product_id} not found or inactive")
 
+        prod_unit = getattr(product, "unit", "pcs")
+        try:
+            qty_dec = validate_quantity_for_uom(
+                quantity,
+                unit=prod_unit,
+                field_name="Quantity",
+                allow_zero=False,
+                max_decimal_places=3,
+                max_value=Decimal("100"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
+
         cart_data = self._load_cart_data(tenant_id, customer_id)
         items = cart_data.setdefault("items", {})
 
         pid_str = str(product_id)
-        current_qty = items.get(pid_str, {}).get("quantity", 0)
-        new_qty = current_qty + quantity
-        items[pid_str] = {"quantity": new_qty}
+        current_qty = Decimal(str(items.get(pid_str, {}).get("quantity", 0)))
+        new_qty = current_qty + qty_dec
+        try:
+            new_qty = validate_quantity_for_uom(
+                new_qty,
+                unit=prod_unit,
+                field_name="Quantity",
+                allow_zero=False,
+                max_decimal_places=3,
+                max_value=Decimal("100"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
+        items[pid_str] = {"quantity": str(new_qty)}
 
         self._save_cart_data(tenant_id, customer_id, cart_data)
         return self.get_cart(tenant_id, customer_id)
@@ -607,16 +632,39 @@ class StorefrontService:
         tenant_id: int,
         customer_id: int,
         product_id: int,
-        quantity: int,
+        quantity: Decimal | int,
     ) -> StorefrontCartResponse:
         cart_data = self._load_cart_data(tenant_id, customer_id)
         items = cart_data.setdefault("items", {})
 
         pid_str = str(product_id)
-        if quantity <= 0:
+        qty_raw = Decimal(str(quantity))
+        if qty_raw <= Decimal("0"):
             items.pop(pid_str, None)
         else:
-            items[pid_str] = {"quantity": quantity}
+            product = (
+                self.db.query(Product)
+                .filter(
+                    Product.id == product_id,
+                    Product.tenant_id == tenant_id,
+                    Product.is_active.is_(True),
+                )
+                .first()
+            )
+            if not product:
+                raise NotFoundException(f"Product {product_id} not found or inactive")
+            try:
+                qty_dec = validate_quantity_for_uom(
+                    qty_raw,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name="Quantity",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+            items[pid_str] = {"quantity": str(qty_dec)}
 
         self._save_cart_data(tenant_id, customer_id, cart_data)
         return self.get_cart(tenant_id, customer_id)
@@ -723,6 +771,21 @@ class StorefrontService:
                         raise AppException(
                             f"Product '{item_name_by_product.get(pid, pid)}' has expired"
                         )
+
+            # Validate every cart item quantity against locked Product.unit before any stock/order/wallet mutations
+            for item in cart.items:
+                prod = prod_map.get(int(item.product_id))
+                try:
+                    validate_quantity_for_uom(
+                        item.quantity,
+                        unit=(getattr(prod, "unit", None) or "pcs") if prod else "pcs",
+                        field_name=f"Quantity for '{item.name}'",
+                        allow_zero=False,
+                        max_decimal_places=3,
+                        max_value=Decimal("100000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
 
             # 2. Lock canonical Inventory rows (batch_id IS NULL) sorted consistently by (store_id, product_id, id)
             canonical_invs = (

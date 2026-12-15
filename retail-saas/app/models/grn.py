@@ -182,33 +182,37 @@ class GRN(Base, TimestampMixin):
         return len(self.items) if self.items else 0
 
     @property
-    def total_ordered_quantity(self) -> int:
-        return sum(item.ordered_quantity for item in self.items) if self.items else 0
-
-    @property
-    def total_received_quantity(self) -> int:
-        return sum(item.received_quantity for item in self.items) if self.items else 0
-
-    @property
-    def total_accepted_quantity(self) -> int:
+    def total_ordered_quantity(self) -> Decimal:
         if not self.items:
-            return 0
-        total = 0
+            return Decimal("0")
+        return sum((Decimal(str(item.ordered_quantity or 0)) for item in self.items), Decimal("0"))
+
+    @property
+    def total_received_quantity(self) -> Decimal:
+        if not self.items:
+            return Decimal("0")
+        return sum((Decimal(str(item.received_quantity or 0)) for item in self.items), Decimal("0"))
+
+    @property
+    def total_accepted_quantity(self) -> Decimal:
+        if not self.items:
+            return Decimal("0")
+        total = Decimal("0")
         for item in self.items:
             acc = getattr(item, "accepted_quantity", None)
             rec = getattr(item, "received_quantity", 0) or 0
             rej = getattr(item, "rejected_quantity", 0) or 0
             if acc is not None and not (acc == 0 and rej == 0 and rec > 0):
-                total += acc
+                total += Decimal(str(acc))
             else:
-                total += rec
+                total += Decimal(str(rec))
         return total
 
     @property
-    def total_rejected_quantity(self) -> int:
+    def total_rejected_quantity(self) -> Decimal:
         if not self.items:
-            return 0
-        return sum(item.rejected_quantity or 0 for item in self.items)
+            return Decimal("0")
+        return sum((Decimal(str(item.rejected_quantity or 0)) for item in self.items), Decimal("0"))
 
     @property
     def total_cost_value(self) -> Decimal:
@@ -247,25 +251,25 @@ class GRNItem(Base):
         nullable=False,
     )
 
-    ordered_quantity: Mapped[int] = mapped_column(
-        Integer,
+    ordered_quantity: Mapped[Decimal] = mapped_column(
+        Numeric(12, 4),
         nullable=False,
     )
 
-    received_quantity: Mapped[int] = mapped_column(
-        Integer,
+    received_quantity: Mapped[Decimal] = mapped_column(
+        Numeric(12, 4),
         nullable=False,
     )
 
-    accepted_quantity: Mapped[int | None] = mapped_column(
-        Integer,
+    accepted_quantity: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 4),
         nullable=True,
     )
 
-    rejected_quantity: Mapped[int | None] = mapped_column(
-        Integer,
+    rejected_quantity: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 4),
         nullable=True,
-        default=0,
+        default=Decimal("0"),
     )
 
     damage_reason: Mapped[str | None] = mapped_column(

@@ -1,7 +1,10 @@
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator
+
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
 
 
 VALID_DISCOUNT_TYPES = {
@@ -31,12 +34,16 @@ class CartItemCreate(BaseModel):
     store_id: Optional[int] = Field(default=None, gt=0)
     same_state: bool = Field(default=True, description="Whether transaction is within the same state")
 
-    @field_validator("quantity")
+    @field_validator("quantity", mode="before")
     @classmethod
-    def validate_quantity(cls, value: Decimal) -> Decimal:
-        if value <= 0:
-            raise ValueError("Quantity must be greater than zero")
-        return value
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("unit_price")
     @classmethod
@@ -60,6 +67,17 @@ class CartScanRequest(BaseModel):
     discount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2)
     store_id: Optional[int] = Field(default=None, gt=0)
     same_state: Optional[bool] = Field(default=None)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("barcode")
     @classmethod
@@ -92,12 +110,18 @@ class CartItemUpdate(BaseModel):
         decimal_places=2,
     )
 
-    @field_validator("quantity")
+    @field_validator("quantity", mode="before")
     @classmethod
-    def validate_quantity(cls, value: Optional[Decimal]) -> Optional[Decimal]:
-        if value is not None and value < 0:
-            raise ValueError("Quantity cannot be negative")
-        return value
+    def validate_quantity(cls, value: Any) -> Optional[Decimal]:
+        if value is None:
+            return None
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("unit_price")
     @classmethod
@@ -126,7 +150,7 @@ class CartItemResponse(BaseModel):
     sku: str = ""
     hsn_code: Optional[str] = None
     unit: str = "pcs"
-    quantity: Decimal
+    quantity: QuantityDecimal
     unit_price: Decimal
     discount: Decimal
     gst_rate: Decimal
@@ -198,8 +222,8 @@ class CartStockValidationItem(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    requested_quantity: Decimal
-    available_quantity: Decimal
+    requested_quantity: QuantityDecimal
+    available_quantity: QuantityDecimal
     is_sufficient: bool
 
 

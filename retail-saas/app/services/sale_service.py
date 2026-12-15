@@ -26,6 +26,7 @@ from app.services.batch_allocation_service import BatchAllocationService
 from app.services.inventory_service import InventoryService
 from app.utils.constants import StockMovementType
 from app.utils.helpers import cache_delete_pattern
+from app.utils.validators import validate_quantity_for_uom
 
 
 class SaleService:
@@ -36,7 +37,7 @@ class SaleService:
         *,
         tenant_id: int,
         store_id: int,
-        item_entries: list[tuple[SaleItem, Any, Product, int]],
+        item_entries: list[tuple[SaleItem, Any, Product, Decimal]],
         reference_id: int,
         reference_type: str,
         notes: str,
@@ -397,7 +398,7 @@ class SaleService:
         total_discount = Decimal("0.00")
         tax_amount = Decimal("0.00")
 
-        sale_item_entries: list[tuple[SaleItem, Any, Product, int]] = []
+        sale_item_entries: list[tuple[SaleItem, Any, Product, Decimal]] = []
         sale_items = []
 
         try:
@@ -428,6 +429,15 @@ class SaleService:
 
                 if not product.is_active:
                     raise ValueError(f"Product {item.product_id} is inactive")
+
+                qty = validate_quantity_for_uom(
+                    qty,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name=f"Quantity (product {item.product_id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
 
                 unit_price = Decimal(str(item.unit_price)) if (item.unit_price is not None and item.unit_price > 0) else Decimal(str(product.selling_price))
                 item_gross = (unit_price * Decimal(str(qty))).quantize(Decimal("0.01"))

@@ -30,6 +30,7 @@ from app.schemas.inventory import (
 )
 from app.utils.constants import StockMovementType
 from app.utils.helpers import cache_delete_pattern
+from app.utils.validators import validate_quantity_for_uom
 
 
 class InventoryService:
@@ -671,7 +672,19 @@ class InventoryService:
             if quantity_override is not None
             else Decimal(str(data.quantity))
         )
-        if qty_dec <= Decimal("0"):
+        if quantity_override is None:
+            try:
+                qty_dec = validate_quantity_for_uom(
+                    qty_dec,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name="Quantity",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+        elif qty_dec <= Decimal("0"):
             raise AppException("quantity must be greater than 0")
 
         if data.unit_cost is not None and data.unit_cost < Decimal("1.00"):
@@ -834,8 +847,17 @@ class InventoryService:
         product = self._get_product(tenant_id, data.product_id)
         self._get_store(tenant_id, data.store_id)
 
-        if data.quantity <= 0:
-            raise AppException("quantity must be greater than 0")
+        try:
+            qty_dec = validate_quantity_for_uom(
+                data.quantity,
+                unit=getattr(product, "unit", "pcs"),
+                field_name="Quantity",
+                allow_zero=False,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
 
         try:
             product = self._get_product(tenant_id, data.product_id, for_update=True)
@@ -851,7 +873,6 @@ class InventoryService:
                 f"Inventory record for product with ID {data.product_id} in store with ID {data.store_id} not found"
             )
 
-        qty_dec = Decimal(str(data.quantity))
         if inventory.quantity < qty_dec:
             raise AppException(
                 f"Insufficient stock. Available: {inventory.quantity}, requested: {data.quantity}"
@@ -980,10 +1001,18 @@ class InventoryService:
         if data.from_store_id == data.to_store_id:
             raise AppException("from_store_id and to_store_id must be different")
 
-        if data.quantity <= 0:
-            raise AppException("quantity must be greater than 0")
-
-        self._get_product(tenant_id, data.product_id)
+        product = self._get_product(tenant_id, data.product_id)
+        try:
+            qty_dec = validate_quantity_for_uom(
+                data.quantity,
+                unit=getattr(product, "unit", "pcs"),
+                field_name="Quantity",
+                allow_zero=False,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
 
         self._get_store(
             tenant_id, data.from_store_id, f"Source store with ID {data.from_store_id} not found"
@@ -1020,7 +1049,6 @@ class InventoryService:
                 f"Source inventory not found for product with ID {data.product_id} in store with ID {data.from_store_id}"
             )
 
-        qty_dec = Decimal(str(data.quantity))
         if from_inventory.quantity < qty_dec:
             raise AppException(
                 f"Insufficient stock in source store. Available: {from_inventory.quantity}, requested: {data.quantity}"
@@ -1789,7 +1817,7 @@ class InventoryService:
                 store_id=batch.store_id,
                 product_id=batch.product_id,
                 supplier_id=base_inv.supplier_id,
-                quantity=int(batch.remaining_quantity),
+                quantity=Decimal(str(batch.remaining_quantity or 0)),
                 min_stock_level=base_inv.min_stock_level,
                 max_stock_level=base_inv.max_stock_level,
                 reorder_point=base_inv.reorder_point,
@@ -1866,11 +1894,20 @@ class InventoryService:
         commit: bool = True,
         created_by: Optional[int] = None,
     ):
-        self._get_product(tenant_id, data.product_id)
+        product = self._get_product(tenant_id, data.product_id)
         self._get_store(tenant_id, data.store_id)
 
-        if data.quantity <= 0:
-            raise AppException("quantity must be greater than 0")
+        try:
+            qty_dec = validate_quantity_for_uom(
+                data.quantity,
+                unit=getattr(product, "unit", "pcs"),
+                field_name="Quantity",
+                allow_zero=False,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
 
         try:
             product = self._get_product(tenant_id, data.product_id, for_update=True)
@@ -1885,7 +1922,6 @@ class InventoryService:
             self._raise_if_mysql_lock_conflict(exc)
             raise
 
-        qty_dec = Decimal(str(data.quantity))
         previous_stock = inventory.quantity
         is_batch_tracked = bool(getattr(product, "track_batch", False))
         movements_to_add: list[StockMovement] = []
@@ -2083,7 +2119,7 @@ class InventoryService:
         )
         if store_id is not None:
             stock_query = stock_query.filter(Inventory.store_id == store_id)
-        total_stock = int(stock_query.scalar() or 0)
+        total_stock = Decimal(str(stock_query.scalar() or 0))
 
         low_stock_threshold_expr = func.coalesce(
             func.nullif(Inventory.min_stock_level, 0),
@@ -2238,7 +2274,7 @@ class InventoryService:
                 "batch_number": inv.batch_number,
                 "expiry_date": exp,
                 "days_until_expiry": days_left,
-                "quantity": int(inv.quantity),
+                "quantity": Decimal(str(inv.quantity or 0)),
                 "min_stock_level": inv.min_stock_level,
             })
 
@@ -2283,7 +2319,7 @@ class InventoryService:
                 "batch_number": batch.batch_number,
                 "expiry_date": exp,
                 "days_until_expiry": (exp - today).days,
-                "quantity": int(batch.remaining_quantity),
+                "quantity": Decimal(str(batch.remaining_quantity or 0)),
                 "min_stock_level": int(inv_row.min_stock_level or 0) if inv_row else 0,
             })
 
@@ -2335,11 +2371,11 @@ class InventoryService:
         inv_map = {inv.store_id: inv for inv in inventories}
 
         store_positions = []
-        total_stock = 0
+        total_stock = Decimal("0")
 
         for st in stores:
             inv = inv_map.get(st.id)
-            qty = int(inv.quantity) if inv else 0
+            qty = Decimal(str(inv.quantity)) if inv else Decimal("0")
             min_stock = inv.min_stock_level if inv else 0
             max_stock = inv.max_stock_level if inv else 0
             reorder = inv.reorder_point if inv else 0
@@ -2457,7 +2493,7 @@ class InventoryService:
             margin = float(round((profit / s["total_retail_value"]) * 100, 2)) if s["total_retail_value"] > 0 else 0.0
             stores_breakdown.append({
                 **s,
-                "total_quantity": int(s["total_quantity"]),
+                "total_quantity": Decimal(str(s["total_quantity"])),
                 "potential_gross_profit": profit,
                 "potential_margin_percentage": margin,
             })
@@ -2465,7 +2501,7 @@ class InventoryService:
         categories_breakdown = [
             {
                 **c,
-                "total_quantity": int(c["total_quantity"]),
+                "total_quantity": Decimal(str(c["total_quantity"])),
             }
             for c in cat_stats.values()
         ]
@@ -2475,7 +2511,7 @@ class InventoryService:
             "message": "Inventory valuation breakdown retrieved successfully",
             "summary": {
                 "total_items": total_items,
-                "total_quantity": int(total_quantity_dec),
+                "total_quantity": Decimal(str(total_quantity_dec)),
                 "total_cost_value": total_cost_val,
                 "total_retail_value": total_retail_val,
                 "potential_gross_profit": potential_profit,
@@ -2528,7 +2564,7 @@ class InventoryService:
         processed_items = []
         adjusted_count = 0
         unchanged_count = 0
-        net_quantity_change = 0
+        net_quantity_change = Decimal("0")
 
         # Deterministic product_id lock ordering: Product -> Canonical Inventory
         unique_product_ids = sorted({item.product_id for item in data.items})
@@ -2554,12 +2590,17 @@ class InventoryService:
                 inventory = locked_inventories[item.product_id]
 
                 counted = item.counted_quantity
-                if counted < 0:
-                    raise AppException("Counted quantity cannot be negative")
-                if counted > 10000:
-                    raise AppException("Counted quantity cannot exceed 10,000 (extremely high stock quantity)")
-
-                counted_dec = Decimal(str(counted))
+                try:
+                    counted_dec = validate_quantity_for_uom(
+                        counted,
+                        unit=getattr(product, "unit", "pcs"),
+                        field_name="Counted quantity",
+                        allow_zero=True,
+                        max_decimal_places=3,
+                        max_value=Decimal("10000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
                 is_batch_tracked = bool(getattr(product, "track_batch", False))
                 req_batch_id = getattr(item, "batch_id", None)
                 req_batch_no = (
@@ -2595,9 +2636,9 @@ class InventoryService:
                                     "product_sku": product.sku,
                                     "batch_id": None,
                                     "batch_number": req_batch_no,
-                                    "previous_stock": 0,
-                                    "counted_stock": 0,
-                                    "difference": 0,
+                                    "previous_stock": Decimal("0"),
+                                    "counted_stock": Decimal("0"),
+                                    "difference": Decimal("0"),
                                     "movement_type": None,
                                     "movement_reference": None,
                                 })
@@ -2664,9 +2705,9 @@ class InventoryService:
                                 "product_sku": product.sku,
                                 "batch_id": target_batch.id,
                                 "batch_number": target_batch.batch_number,
-                                "previous_stock": int(prev_batch_rem),
-                                "counted_stock": counted,
-                                "difference": 0,
+                                "previous_stock": Decimal(str(prev_batch_rem)),
+                                "counted_stock": counted_dec,
+                                "difference": Decimal("0"),
                                 "movement_type": None,
                                 "movement_reference": None,
                             })
@@ -2727,16 +2768,16 @@ class InventoryService:
                         )
                         self.db.add(movement)
                         adjusted_count += 1
-                        net_quantity_change += int(diff_dec)
+                        net_quantity_change += diff_dec
                         processed_items.append({
                             "product_id": product.id,
                             "product_name": product.name,
                             "product_sku": product.sku,
                             "batch_id": batch.id,
                             "batch_number": batch.batch_number,
-                            "previous_stock": int(prev_batch_rem),
-                            "counted_stock": counted,
-                            "difference": int(diff_dec),
+                            "previous_stock": Decimal(str(prev_batch_rem)),
+                            "counted_stock": counted_dec,
+                            "difference": diff_dec,
                             "movement_type": m_type,
                             "movement_reference": ref_str,
                         })
@@ -2751,9 +2792,9 @@ class InventoryService:
                                 "product_sku": product.sku,
                                 "batch_id": None,
                                 "batch_number": None,
-                                "previous_stock": int(prev_stock_dec),
-                                "counted_stock": counted,
-                                "difference": 0,
+                                "previous_stock": Decimal(str(prev_stock_dec)),
+                                "counted_stock": counted_dec,
+                                "difference": Decimal("0"),
                                 "movement_type": None,
                                 "movement_reference": None,
                             })
@@ -2800,16 +2841,16 @@ class InventoryService:
                             running_prev = running_new
 
                         adjusted_count += 1
-                        net_quantity_change += int(diff_dec)
+                        net_quantity_change += diff_dec
                         processed_items.append({
                             "product_id": product.id,
                             "product_name": product.name,
                             "product_sku": product.sku,
                             "batch_id": deductions[-1][0].id if len(deductions) == 1 else None,
                             "batch_number": deductions[-1][0].batch_number if len(deductions) == 1 else None,
-                            "previous_stock": int(prev_stock_dec),
-                            "counted_stock": counted,
-                            "difference": int(diff_dec),
+                            "previous_stock": Decimal(str(prev_stock_dec)),
+                            "counted_stock": counted_dec,
+                            "difference": diff_dec,
                             "movement_type": "decrease",
                             "movement_reference": last_ref_str,
                         })
@@ -2825,16 +2866,16 @@ class InventoryService:
                             "product_sku": product.sku,
                             "batch_id": None,
                             "batch_number": None,
-                            "previous_stock": int(prev_stock_dec),
-                            "counted_stock": counted,
-                            "difference": 0,
+                            "previous_stock": Decimal(str(prev_stock_dec)),
+                            "counted_stock": counted_dec,
+                            "difference": Decimal("0"),
                             "movement_type": None,
                             "movement_reference": None,
                         })
                         continue
 
                     adjusted_count += 1
-                    net_quantity_change += int(diff_dec)
+                    net_quantity_change += diff_dec
                     inventory.quantity = counted_dec
 
                     ref_id, ref_str = self._generate_movement_reference(tenant_id, "ADJ")
@@ -2864,9 +2905,9 @@ class InventoryService:
                         "product_sku": product.sku,
                         "batch_id": None,
                         "batch_number": None,
-                        "previous_stock": int(prev_stock_dec),
-                        "counted_stock": counted,
-                        "difference": int(diff_dec),
+                        "previous_stock": Decimal(str(prev_stock_dec)),
+                        "counted_stock": counted_dec,
+                        "difference": diff_dec,
                         "movement_type": m_type,
                         "movement_reference": ref_str,
                     })

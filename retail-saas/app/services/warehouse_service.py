@@ -705,7 +705,7 @@ class WarehouseService:
             "total_warehouses": total,
             "active_warehouses": active,
             "inactive_warehouses": total - active,
-            "total_stock_units": int(total_stock_units),
+            "total_stock_units": Decimal(str(total_stock_units)),
             "total_stock_value": total_stock_value,
             "total_products_stored": total_products_stored,
         }

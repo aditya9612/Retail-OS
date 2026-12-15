@@ -157,7 +157,7 @@ class SaleItem(Base):
     )
 
     quantity = Column(
-        Integer,
+        Numeric(12, 4),
         nullable=False
     )
 
