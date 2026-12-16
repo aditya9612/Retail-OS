@@ -1134,7 +1134,7 @@ class DocumentRenderer:
         if not qr_data:
             return None
         try:
-            qr = qrcode.QRCode(box_size=box_size, border=1)
+            qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=box_size, border=4)
             qr.add_data(str(qr_data))
             qr.make(fit=True)
             img = qr.make_image(fill_color="black", back_color="white")

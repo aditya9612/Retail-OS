@@ -75,7 +75,7 @@ def _build_qr_payload(
 
 
 def _qr_image(qr_text: str) -> ImageReader:
-    qr = qrcode.QRCode(version=1, box_size=4, border=2)
+    qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=4, border=4)
     qr.add_data(qr_text)
     qr.make(fit=True)
     img = qr.make_image(fill_color="black", back_color="white")

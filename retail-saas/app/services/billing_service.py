@@ -1416,6 +1416,8 @@ class BillingService:
         customer_id: int | None = None,
         is_b2b: bool | None = None,
         order_type: str | None = None,
+        min_amount: Decimal | None = None,
+        max_amount: Decimal | None = None,
         user: Optional[User] = None,
         system_context: bool = False,
     ):
@@ -1441,6 +1443,12 @@ class BillingService:
 
         if is_b2b is not None:
             query = query.filter(Invoice.is_b2b.is_(is_b2b))
+
+        if min_amount is not None:
+            query = query.filter(Invoice.total_amount >= min_amount)
+
+        if max_amount is not None:
+            query = query.filter(Invoice.total_amount <= max_amount)
 
         if invoice_number:
             inv_pat = f"%{escape_like(invoice_number.strip())}%"
@@ -1484,6 +1492,7 @@ class BillingService:
                 query = query.filter(
                     or_(
                         Invoice.invoice_number.ilike(pattern, escape="\\"),
+                        Order.order_number.ilike(pattern, escape="\\"),
                         Customer.name.ilike(pattern, escape="\\"),
                         Customer.phone.ilike(pattern, escape="\\"),
                         Customer.gstin.ilike(pattern, escape="\\"),
@@ -1557,6 +1566,10 @@ class BillingService:
         customer_id: int | None = None,
         is_b2b: bool | None = None,
         order_type: str | None = None,
+        min_amount: Decimal | None = None,
+        max_amount: Decimal | None = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
         user: Optional[User] = None,
         system_context: bool = False,
         page: int = 1,
@@ -1577,9 +1590,17 @@ class BillingService:
             customer_id=customer_id,
             is_b2b=is_b2b,
             order_type=order_type,
+            min_amount=min_amount,
+            max_amount=max_amount,
             user=user,
             system_context=system_context,
         )
+        sort_col = {
+            "total_amount": Invoice.total_amount,
+            "invoice_number": Invoice.invoice_number,
+        }.get((sort_by or "created_at").lower(), Invoice.created_at)
+        order_expr = sort_col.asc() if (sort_order or "desc").lower() == "asc" else sort_col.desc()
+        id_tie = Invoice.id.asc() if (sort_order or "desc").lower() == "asc" else Invoice.id.desc()
         offset = max(0, (page - 1) * page_size)
         return (
             base_query.options(
@@ -1588,7 +1609,7 @@ class BillingService:
                 selectinload(Invoice.payments),
             )
             .distinct()
-            .order_by(Invoice.created_at.desc(), Invoice.id.desc())
+            .order_by(order_expr, id_tie)
             .offset(offset)
             .limit(page_size)
             .all()
@@ -1606,6 +1627,7 @@ class BillingService:
             func.count(case((func.lower(Invoice.status).in_(["unpaid", "pending", "issued"]), 1))).label("unpaid"),
             func.count(case((func.lower(Invoice.status) == "partial", 1))).label("partial"),
             func.count(case((func.lower(Invoice.status).in_(["cancelled", "void"]), 1))).label("cancelled"),
+            func.count(case((func.lower(Invoice.status).in_(["refunded", "partially_refunded"]), 1))).label("refunded"),
         ).filter(Invoice.tenant_id == tenant_id)
         if store_id is not None:
             q = q.filter(Invoice.store_id == store_id)
@@ -1616,6 +1638,7 @@ class BillingService:
             "unpaid": int(row.unpaid or 0),
             "partial": int(row.partial or 0),
             "cancelled": int(row.cancelled or 0),
+            "refunded": int(row.refunded or 0),
         }
 
     def list_invoices_with_counts(
@@ -1634,6 +1657,10 @@ class BillingService:
         customer_id: int | None = None,
         is_b2b: bool | None = None,
         order_type: str | None = None,
+        min_amount: Decimal | None = None,
+        max_amount: Decimal | None = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
         user: Optional[User] = None,
         system_context: bool = False,
         page: int = 1,
@@ -1655,10 +1682,18 @@ class BillingService:
             customer_id=customer_id,
             is_b2b=is_b2b,
             order_type=order_type,
+            min_amount=min_amount,
+            max_amount=max_amount,
             user=user,
             system_context=system_context,
         )
         total = int(base_query.with_entities(func.count(func.distinct(Invoice.id))).scalar() or 0)
+        sort_col = {
+            "total_amount": Invoice.total_amount,
+            "invoice_number": Invoice.invoice_number,
+        }.get((sort_by or "created_at").lower(), Invoice.created_at)
+        order_expr = sort_col.asc() if (sort_order or "desc").lower() == "asc" else sort_col.desc()
+        id_tie = Invoice.id.asc() if (sort_order or "desc").lower() == "asc" else Invoice.id.desc()
         offset = max(0, (page - 1) * page_size)
         items = (
             base_query.options(
@@ -1667,7 +1702,7 @@ class BillingService:
                 selectinload(Invoice.payments),
             )
             .distinct()
-            .order_by(Invoice.created_at.desc(), Invoice.id.desc())
+            .order_by(order_expr, id_tie)
             .offset(offset)
             .limit(page_size)
             .all()
@@ -1683,6 +1718,350 @@ class BillingService:
             "total_pages": compute_total_pages(total, page_size),
             "counts": counts,
         }
+
+    def list_pending_orders(
+        self,
+        tenant_id: int,
+        store_id: int | None = None,
+        search: str | None = None,
+        date_from=None,
+        date_to=None,
+        page: int = 1,
+        page_size: int = 20,
+        user: Optional[User] = None,
+    ) -> dict:
+        """List unpaid/pending POS orders awaiting UPI or card completion."""
+        from app.utils.pagination import compute_total_pages, escape_like, normalize_date_bounds
+
+        effective_store_id = resolve_effective_store_id(
+            self.db,
+            user,
+            store_id,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot view pending orders for another store",
+        )
+        q = (
+            self.db.query(Order)
+            .outerjoin(Customer, Order.customer_id == Customer.id)
+            .filter(
+                Order.tenant_id == tenant_id,
+                func.lower(Order.status) == "pending",
+                func.lower(func.coalesce(Order.order_type, "pos")) == "pos",
+            )
+        )
+        if effective_store_id is not None:
+            q = q.filter(Order.store_id == effective_store_id)
+
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            q = q.filter(Order.created_at >= start_dt)
+        if end_dt is not None:
+            q = q.filter(Order.created_at <= end_dt)
+
+        if search and search.strip():
+            pat = f"%{escape_like(search.strip())}%"
+            q = q.filter(
+                or_(
+                    Order.order_number.ilike(pat, escape="\\"),
+                    Customer.name.ilike(pat, escape="\\"),
+                    Customer.phone.ilike(pat, escape="\\"),
+                )
+            )
+
+        total = int(q.count())
+        offset = max(0, (page - 1) * page_size)
+        orders = (
+            q.options(selectinload(Order.items), joinedload(Order.customer))
+            .order_by(Order.created_at.desc(), Order.id.desc())
+            .offset(offset)
+            .limit(page_size)
+            .all()
+        )
+        items = [
+            {
+                "order_id": o.id,
+                "order_number": o.order_number,
+                "store_id": o.store_id,
+                "customer_id": o.customer_id,
+                "customer_name": o.customer.name if o.customer else None,
+                "customer_phone": o.customer.phone if o.customer else None,
+                "status": o.status,
+                "payment_status": o.payment_status,
+                "payment_method": o.payment_method,
+                "items_count": len(o.items or []),
+                "total_amount": o.total_amount,
+                "created_at": o.created_at,
+            }
+            for o in orders
+        ]
+        return {
+            "success": True,
+            "message": "Pending POS orders retrieved successfully" if items else "No pending POS orders found",
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
+        }
+
+    def pay_invoice(
+        self,
+        tenant_id: int,
+        user_id: int,
+        invoice_id: int,
+        payload,
+        user: Optional[User] = None,
+    ) -> Invoice:
+        """Record one or more completed payments against an unpaid/partial invoice."""
+        from app.core.exceptions import ConflictException
+
+        self.get_invoice(tenant_id, invoice_id, user=user)
+        invoice = (
+            self.db.query(Invoice)
+            .filter(Invoice.id == invoice_id, Invoice.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not invoice:
+            raise NotFoundException("Invoice not found")
+
+        inv_st = (invoice.status or "").strip().lower()
+        if inv_st in {"void", "cancelled", "refunded"}:
+            raise ConflictException(f"Cannot collect payment for {inv_st} invoice")
+        if inv_st == "paid":
+            raise ConflictException("Invoice is already fully paid")
+
+        order = (
+            self.db.query(Order)
+            .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        existing_paid = sum(
+            (
+                Decimal(str(p.amount or 0))
+                for p in self.db.query(Payment)
+                .filter(
+                    Payment.tenant_id == tenant_id,
+                    or_(
+                        Payment.invoice_id == invoice.id,
+                        Payment.order_id == invoice.order_id,
+                    ),
+                    Payment.status.in_(["completed", "success", "paid"]),
+                )
+                .all()
+            ),
+            Decimal("0.00"),
+        )
+        remaining = max(Decimal("0.00"), Decimal(str(invoice.total_amount or 0)) - existing_paid)
+        if remaining <= Decimal("0.00"):
+            invoice.status = "paid"
+            if order:
+                order.payment_status = "paid"
+            self.db.commit()
+            return self.get_invoice(tenant_id, invoice.id, user=user)
+
+        collect_total = sum((Decimal(str(p.amount)) for p in payload.payments), Decimal("0.00"))
+        if collect_total > remaining + Decimal("0.01"):
+            raise AppException(
+                f"Collected amount ({collect_total:.2f}) exceeds remaining balance ({remaining:.2f})"
+            )
+
+        customer_id = order.customer_id if order else None
+        for ps in payload.payments:
+            pm_val = str(ps.payment_mode).strip().lower()
+            tx_ref = ps.transaction_reference
+            if tx_ref:
+                dup = (
+                    self.db.query(Payment)
+                    .filter(
+                        Payment.tenant_id == tenant_id,
+                        Payment.transaction_id == tx_ref,
+                        Payment.status.in_(["completed", "success", "paid"]),
+                    )
+                    .first()
+                )
+                if dup:
+                    raise AppException("Transaction reference is already linked to another payment")
+
+            pmt = Payment(
+                tenant_id=tenant_id,
+                order_id=invoice.order_id,
+                invoice_id=invoice.id,
+                customer_id=customer_id,
+                payment_method=pm_val,
+                amount=Decimal(str(ps.amount)).quantize(Decimal("0.01")),
+                amount_tendered=ps.amount_tendered,
+                change_due=ps.change_due,
+                transaction_id=tx_ref,
+                gateway_response=payload.notes or "Collected against invoice",
+                status=PaymentStatus.COMPLETED.value,
+                paid_at=datetime.utcnow(),
+                shift_id=payload.shift_id,
+            )
+            self.db.add(pmt)
+
+        new_paid_total = existing_paid + collect_total
+        is_fully_paid = new_paid_total + Decimal("0.01") >= Decimal(str(invoice.total_amount or 0))
+        invoice.status = "paid" if is_fully_paid else "partial"
+        if order:
+            order.payment_status = "paid" if is_fully_paid else "partial"
+            order.payment_method = str(payload.payments[0].payment_mode).strip().lower()
+
+        self.db.flush()
+        AuditService(self.db).log(
+            tenant_id,
+            user_id,
+            "invoice_payment_collected",
+            "invoice",
+            invoice.id,
+            {
+                "invoice_number": invoice.invoice_number,
+                "collected_amount": str(collect_total),
+                "new_status": invoice.status,
+            },
+        )
+        self.db.commit()
+        return self.get_invoice(tenant_id, invoice.id, user=user)
+
+    def export_invoices(
+        self,
+        tenant_id: int,
+        format: str = "excel",
+        store_id: int | None = None,
+        status: str | None = None,
+        payment_status: str | None = None,
+        customer_id: int | None = None,
+        is_b2b: bool | None = None,
+        order_type: str | None = None,
+        search: str | None = None,
+        min_amount: Decimal | None = None,
+        max_amount: Decimal | None = None,
+        date_from=None,
+        date_to=None,
+        user: Optional[User] = None,
+    ):
+        """Export filtered invoices / GST register to Excel or CSV."""
+        from app.core.export_utils import build_csv_bytes
+        from app.services.document_settings_service import DocumentSettingsService
+        from app.services.excel_export_service import ExcelExportService
+
+        f_clean = (format or "excel").strip().lower()
+        if f_clean not in {"excel", "csv"}:
+            raise AppException(f"Unsupported export format: '{format}'", status_code=422)
+
+        base_query, effective_store_id = self._build_invoice_list_query(
+            tenant_id=tenant_id,
+            payment_status=payment_status,
+            date_from=date_from,
+            date_to=date_to,
+            store_id=store_id,
+            search=search,
+            status=status,
+            customer_id=customer_id,
+            is_b2b=is_b2b,
+            order_type=order_type,
+            min_amount=min_amount,
+            max_amount=max_amount,
+            user=user,
+        )
+        invoices = (
+            base_query.options(
+                joinedload(Invoice.order).joinedload(Order.customer),
+                selectinload(Invoice.payments),
+            )
+            .distinct()
+            .order_by(Invoice.created_at.desc(), Invoice.id.desc())
+            .limit(10000)
+            .all()
+        )
+        store_ids = {inv.store_id for inv in invoices if inv.store_id is not None}
+        store_names: dict[int, str] = {}
+        if store_ids:
+            store_rows = (
+                self.db.query(Store.id, Store.name)
+                .filter(Store.tenant_id == tenant_id, Store.id.in_(store_ids))
+                .all()
+            )
+            store_names = {sid: sname for sid, sname in store_rows if sname}
+
+        headers = [
+            "Invoice ID",
+            "Invoice Number",
+            "Store Name",
+            "Order Number",
+            "B2B",
+            "Customer Name",
+            "Customer Phone",
+            "Customer GSTIN",
+            "Status",
+            "Taxable Subtotal",
+            "Discount Amount",
+            "CGST",
+            "SGST",
+            "IGST",
+            "Total Amount",
+            "Created At",
+        ]
+        rows = []
+        for inv in invoices:
+            ord_obj = inv.order
+            cust_obj = ord_obj.customer if ord_obj else None
+            rows.append([
+                inv.id,
+                inv.invoice_number,
+                store_names.get(inv.store_id) or "-",
+                ord_obj.order_number if ord_obj else "-",
+                "Yes" if inv.is_b2b else "No",
+                cust_obj.name if cust_obj else "Walk-in",
+                (cust_obj.phone if cust_obj and cust_obj.phone else "-"),
+                (cust_obj.gstin if cust_obj and getattr(cust_obj, "gstin", None) else "-"),
+                inv.status,
+                float(inv.subtotal or 0),
+                float(inv.discount_amount or 0),
+                float(inv.cgst_amount or 0),
+                float(inv.sgst_amount or 0),
+                float(inv.igst_amount or 0),
+                float(inv.total_amount or 0),
+                inv.created_at.strftime("%Y-%m-%d %H:%M:%S") if inv.created_at else "-",
+            ])
+
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=effective_store_id,
+        )
+        ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        if f_clean == "excel":
+            buf = ExcelExportService().export_to_stream(
+                sheet_title="Invoices",
+                headers=headers,
+                rows=rows,
+                branding=branding,
+                metadata={
+                    "Store": store_names.get(effective_store_id) if effective_store_id else "All Stores",
+                    "Status": status or "All",
+                    "Total Records": len(rows),
+                },
+            )
+            return buf, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"invoices_{ts}.xlsx"
+        clean_rows = [
+            [c.replace("\x00", "") if isinstance(c, str) else c for c in r]
+            for r in rows
+        ]
+        csv_bytes = build_csv_bytes(
+            headers=headers,
+            rows=clean_rows,
+            branding=branding,
+            title="Invoices Export",
+            metadata={
+                "Store": store_names.get(effective_store_id) if effective_store_id else "All Stores",
+                "Status": status or "All",
+                "Total Records": len(rows),
+            },
+        )
+        csv_buf = io.BytesIO(csv_bytes)
+        csv_buf.seek(0)
+        return csv_buf, "text/csv; charset=utf-8", f"invoices_{ts}.csv"
 
     # Backward-compatible aliases for internal/test callers
     def search_invoices(
@@ -1756,6 +2135,8 @@ class BillingService:
         printer_type: str = "generic",
         user: Optional[User] = None,
         system_context: bool = False,
+        paper_width: Optional[str] = None,
+        open_cash_drawer: bool = False,
     ) -> dict:
         invoice = self.get_invoice(
             tenant_id,
@@ -1771,6 +2152,8 @@ class BillingService:
             user=user,
             system_context=system_context,
             is_reprint=True,
+            paper_width=paper_width,
+            open_cash_drawer=open_cash_drawer,
         )
 
         AuditService(self.db).log(
@@ -1799,6 +2182,8 @@ class BillingService:
         user: Optional[User] = None,
         system_context: bool = False,
         is_reprint: bool = False,
+        paper_width: Optional[str] = None,
+        open_cash_drawer: bool = False,
     ) -> dict:
         invoice = self.get_invoice(
             tenant_id,
@@ -1880,6 +2265,30 @@ class BillingService:
             store_id=_store_id,
         )
 
+        from app.utils.pdf_generator import _build_qr_payload
+        from app.utils.thermal_printer import resolve_paper_width
+
+        eff_pw = resolve_paper_width(paper_width, branding.document_template)
+        qr_data = (
+            _build_qr_payload(
+                invoice,
+                store,
+                customer,
+                seller_gstin=(branding.gstin if branding.show_gstin else ""),
+                upi_id=branding.upi_id,
+                upi_payee_name=branding.upi_payee_name,
+                payment_status=invoice.status,
+            )
+            if branding.show_qr
+            else None
+        )
+        cashier = self.db.query(User).filter(User.id == order.user_id).first() if order and order.user_id else user
+        cashier_name = (
+            cashier.full_name.strip()
+            if cashier and getattr(cashier, "full_name", None) and cashier.full_name.strip()
+            else (cashier.email if cashier and getattr(cashier, "email", None) else None)
+        )
+
         return generate_thermal_payload(
             invoice_number=invoice.invoice_number,
             store_name=(
@@ -1915,6 +2324,12 @@ class BillingService:
             store_phone=branding.phone or (store.phone if store and store.phone else (tenant.phone if tenant else None)),
             footer_text=branding.footer_text,
             terms_and_conditions=branding.terms_and_conditions,
+            paper_width=eff_pw,
+            qr_data=qr_data,
+            branch_name=branding.branch_name,
+            cashier_name=cashier_name,
+            round_off=getattr(order, "round_off", Decimal("0.00")) if order else Decimal("0.00"),
+            open_cash_drawer=open_cash_drawer,
         )
 
     def _find_logo_file(self, logo_url: Optional[str]):
@@ -1942,563 +2357,20 @@ class BillingService:
         return None
 
     def _generate_thermal_image(self, ctx: Dict[str, Any]) -> bytes:
-        from PIL import Image, ImageDraw, ImageFont
-
-        width = 576  # Standard 80mm printable width at 203 DPI
-        items = ctx.get("items", [])
-        num_items = len(items)
-
-        _terms_str = str(ctx.get("terms_and_conditions") or "Retain this bill for exchange / returns\nExchange within 7 days in original condition")
-        _terms_lines = [ln.strip() for ln in _terms_str.split("\n") if ln.strip()]
-        est_height = 1040 + (num_items * 52) + (len(_terms_lines) * 22)
-        if ctx.get("logo_url"):
-            est_height += 80
-        if ctx.get("branch_name") and str(ctx.get("branch_name")).lower() != str(ctx.get("store_name", "")).lower():
-            est_height += 24
-        if ctx.get("is_reprint"):
-            est_height += 40
-        if ctx.get("store_address"):
-            est_height += 24
-        if ctx.get("store_phone"):
-            est_height += 24
-        if ctx.get("gstin"):
-            est_height += 24
-        if ctx.get("customer_name"):
-            est_height += 24
-        if ctx.get("customer_mobile"):
-            est_height += 24
-        if ctx.get("show_qr", True) and ctx.get("qr_data"):
-            est_height += 180
-
-        img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
-        draw = ImageDraw.Draw(img)
-
-        try:
-            font_title = ImageFont.truetype("arialbd.ttf", 22)
-            font_head = ImageFont.truetype("arialbd.ttf", 16)
-            font_bold = ImageFont.truetype("arialbd.ttf", 14)
-            font_regular = ImageFont.truetype("arial.ttf", 13)
-            font_small = ImageFont.truetype("arial.ttf", 11)
-        except Exception:
-            font_title = font_head = font_bold = font_regular = font_small = ImageFont.load_default()
-
-        y = 20
-
-        # Logo rendering from DocumentSettings
-        logo_url = ctx.get("logo_url")
-        if logo_url:
-            try:
-                logo_file = self._find_logo_file(logo_url)
-                if logo_file and logo_file.is_file():
-                    raw_logo = Image.open(str(logo_file))
-                    if raw_logo.mode in ("RGBA", "LA") or (raw_logo.mode == "P" and "transparency" in raw_logo.info):
-                        rgba = raw_logo.convert("RGBA")
-                        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                        flat = Image.alpha_composite(bg, rgba).convert("RGB")
-                    else:
-                        flat = raw_logo.convert("RGB")
-                    max_w, max_h = 240.0, 60.0
-                    aspect = flat.width / float(flat.height)
-                    if (max_w / aspect) <= max_h:
-                        logo_draw_w = int(max_w)
-                        logo_draw_h = int(max_w / aspect)
-                    else:
-                        logo_draw_h = int(max_h)
-                        logo_draw_w = int(max_h * aspect)
-                    logo_img = flat.resize((logo_draw_w, logo_draw_h), Image.LANCZOS)
-                    logo_x = (width - logo_draw_w) // 2
-                    img.paste(logo_img, (logo_x, y))
-                    y += logo_draw_h + 8
-            except Exception:
-                pass  # Gracefully skip logo on error
-
-        # Store Title centered
-        store_txt = str(ctx.get("store_name", "RETAIL STORE")).upper()
-        bbox = draw.textbbox((0, 0), store_txt, font=font_title)
-        draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
-        y += 28
-
-        if ctx.get("branch_name") and str(ctx.get("branch_name")).strip().lower() != store_txt.lower():
-            br_txt = f"Branch: {ctx.get('branch_name')}"
-            bbbox = draw.textbbox((0, 0), br_txt, font=font_small)
-            draw.text(((width - (bbbox[2] - bbbox[0])) // 2, y), br_txt, font=font_small, fill=(60, 60, 60))
-            y += 18
-
-        # Store Address & Contact
-        if ctx.get("store_address"):
-            addr_txt = str(ctx.get("store_address"))[:65]
-            abbox = draw.textbbox((0, 0), addr_txt, font=font_small)
-            draw.text(((width - (abbox[2] - abbox[0])) // 2, y), addr_txt, font=font_small, fill=(100, 100, 100))
-            y += 18
-        if ctx.get("store_phone"):
-            phone_txt = f"Tel: {ctx.get('store_phone')}"
-            pbbox = draw.textbbox((0, 0), phone_txt, font=font_small)
-            draw.text(((width - (pbbox[2] - pbbox[0])) // 2, y), phone_txt, font=font_small, fill=(100, 100, 100))
-            y += 18
-        if ctx.get("gstin"):
-            gst_txt = f"GSTIN: {ctx.get('gstin')}"
-            gbbox = draw.textbbox((0, 0), gst_txt, font=font_small)
-            draw.text(((width - (gbbox[2] - gbbox[0])) // 2, y), gst_txt, font=font_small, fill=(50, 50, 50))
-            y += 18
-
-        # DUPLICATE / REPRINT banner
-        if ctx.get("is_reprint"):
-            y += 4
-            rep_banner = "*** DUPLICATE / REPRINT ***"
-            rep_bbox = draw.textbbox((0, 0), rep_banner, font=font_bold)
-            banner_w = rep_bbox[2] - rep_bbox[0] + 20
-            bx0 = (width - banner_w) // 2
-            draw.rectangle([(bx0, y), (bx0 + banner_w, y + 22)], fill=(254, 226, 226), outline=(153, 27, 27), width=1)
-            draw.text(((width - (rep_bbox[2] - rep_bbox[0])) // 2, y + 3), rep_banner, font=font_bold, fill=(153, 27, 27))
-            y += 30
-
-        def draw_dashed_line(draw_ctx, cur_y, w):
-            for x in range(20, w - 20, 10):
-                draw_ctx.line([(x, cur_y), (x + 5, cur_y)], fill=(80, 80, 80), width=1)
-
-        draw_dashed_line(draw, y, width)
-        y += 12
-
-        def draw_kv(label: str, val: str, font_l=font_regular, font_r=font_bold, fill_l=(70, 70, 70), fill_r=(0, 0, 0)):
-            nonlocal y
-            draw.text((24, y), label, font=font_l, fill=fill_l)
-            r_bbox = draw.textbbox((0, 0), val, font=font_r)
-            r_w = r_bbox[2] - r_bbox[0]
-            draw.text((width - 24 - r_w, y), val, font=font_r, fill=fill_r)
-            y += 22
-
-        # Invoice details
-        draw_kv("Invoice No", str(ctx.get("invoice_number", "")))
-        created_at = ctx.get("created_at")
-        dt_str = created_at.strftime("%Y-%m-%d %H:%M:%S") if isinstance(created_at, datetime) else str(created_at or "")
-        draw_kv("Date & Time", dt_str)
-        if ctx.get("cashier_name"):
-            draw_kv("Cashier", str(ctx.get("cashier_name")))
-        if ctx.get("customer_name"):
-            draw_kv("Customer", str(ctx.get("customer_name")))
-        if ctx.get("customer_mobile"):
-            draw_kv("Mobile", str(ctx.get("customer_mobile")))
-
-        y += 6
-        draw_dashed_line(draw, y, width)
-        y += 10
-
-        # Items Table Header
-        draw.text((24, y), "ITEM", font=font_bold, fill=(0, 0, 0))
-        h_qty = "QTY x MRP / RATE"
-        draw.text((255, y), h_qty, font=font_bold, fill=(0, 0, 0))
-        h_tot = "TOTAL"
-        h_tbbox = draw.textbbox((0, 0), h_tot, font=font_bold)
-        draw.text((width - 24 - (h_tbbox[2] - h_tbbox[0]), y), h_tot, font=font_bold, fill=(0, 0, 0))
-        y += 20
-        draw_dashed_line(draw, y, width)
-        y += 10
-
-        # Items Table Rows
-        for itm in items:
-            p_name = str(itm.get("product_name", "Item"))
-            qty = itm.get("quantity", 1)
-            u_price = Decimal(str(itm.get("unit_price", 0)))
-            mrp_v = Decimal(str(itm.get("mrp") or u_price))
-            t_amt = Decimal(str(itm.get("total_amount", 0)))
-
-            draw.text((24, y), p_name[:36], font=font_bold, fill=(20, 20, 20))
-            y += 18
-            mrp_part = f"MRP {mrp_v:.2f} | " if mrp_v > u_price else ""
-            qty_price_str = f"  {qty} x {mrp_part}Rs. {u_price:.2f}"
-            draw.text((24, y), qty_price_str, font=font_regular, fill=(80, 80, 80))
-            tot_str = f"Rs. {t_amt:.2f}"
-            t_bbox = draw.textbbox((0, 0), tot_str, font=font_bold)
-            draw.text((width - 24 - (t_bbox[2] - t_bbox[0]), y), tot_str, font=font_bold, fill=(0, 0, 0))
-            y += 20
-
-        y += 4
-        draw_dashed_line(draw, y, width)
-        y += 10
-
-        # Financial Summary
-        subtotal = Decimal(str(ctx.get("subtotal", 0)))
-        draw_kv("Subtotal", f"Rs. {subtotal:.2f}")
-
-        discount = Decimal(str(ctx.get("discount_amount", 0)))
-        if discount > 0:
-            draw_kv("Discount (-)", f"-Rs. {discount:.2f}", fill_r=(180, 0, 0))
-
-        cgst = Decimal(str(ctx.get("cgst_amount", 0)))
-        if cgst > 0:
-            draw_kv("CGST (+)", f"Rs. {cgst:.2f}")
-
-        sgst = Decimal(str(ctx.get("sgst_amount", 0)))
-        if sgst > 0:
-            draw_kv("SGST (+)", f"Rs. {sgst:.2f}")
-
-        igst = Decimal(str(ctx.get("igst_amount", 0)))
-        if igst > 0:
-            draw_kv("IGST (+)", f"Rs. {igst:.2f}")
-
-        round_off_v = Decimal(str(ctx.get("round_off") or 0))
-        if round_off_v != Decimal("0.00"):
-            draw_kv("Round Off", f"Rs. {round_off_v:+.2f}")
-
-        y += 4
-        draw.line([(24, y), (width - 24, y)], fill=(0, 0, 0), width=2)
-        y += 10
-
-        grand_total = Decimal(str(ctx.get("total_amount", 0)))
-        draw_kv("NET PAYABLE", f"Rs. {grand_total:.2f}", font_l=font_head, font_r=font_head, fill_r=(22, 101, 52))
-        y += 4
-        draw.line([(24, y), (width - 24, y)], fill=(0, 0, 0), width=2)
-        y += 10
-
-        mrp_savings = Decimal(str(ctx.get("total_mrp_savings") or 0))
-        if mrp_savings > Decimal("0.00"):
-            sav_txt = f"YOU SAVED: Rs. {mrp_savings:.2f} ON MRP!"
-            sbbox = draw.textbbox((0, 0), sav_txt, font=font_bold)
-            sw = sbbox[2] - sbbox[0]
-            draw.rectangle([(24, y), (width - 24, y + 26)], fill=(240, 253, 244), outline=(22, 101, 52), width=1)
-            draw.text(((width - sw) // 2, y + 5), sav_txt, font=font_bold, fill=(22, 101, 52))
-            y += 34
-
-        # Payment details
-        p_modes = ctx.get("payment_modes", [])
-        if p_modes:
-            pm_str = ", ".join([str(p).upper() for p in p_modes])
-            draw_kv("Paid via", pm_str, font_r=font_regular)
-        if ctx.get("amount_tendered") is not None:
-            paid_v = Decimal(str(ctx.get("amount_tendered")))
-            chg_v = Decimal(str(ctx.get("change_due") or 0))
-            draw_kv("Paid / Change", f"Rs. {paid_v:.2f} / Rs. {chg_v:.2f}", font_r=font_regular)
-        if ctx.get("transaction_id"):
-            draw_kv("Txn Ref", str(ctx.get("transaction_id"))[:26], font_r=font_small)
-
-        y += 6
-        draw_dashed_line(draw, y, width)
-        y += 12
-
-        # Scannable QR Code (UPI / Digital Invoice)
-        if ctx.get("show_qr", True) and ctx.get("qr_data"):
-            try:
-                import qrcode as _qr_mod
-                qr_obj = _qr_mod.QRCode(box_size=4, border=1)
-                qr_obj.add_data(str(ctx["qr_data"]))
-                qr_obj.make(fit=True)
-                qr_pil = qr_obj.make_image(fill_color="black", back_color="white").convert("RGB")
-                qr_pil = qr_pil.resize((126, 126), Image.NEAREST)
-                img.paste(qr_pil, ((width - 126) // 2, y))
-                y += 132
-                qr_cap = "Scan to Pay via UPI" if str(ctx["qr_data"]).startswith("upi://") else "Scan for Digital Invoice"
-                cbbox = draw.textbbox((0, 0), qr_cap, font=font_small)
-                draw.text(((width - (cbbox[2] - cbbox[0])) // 2, y), qr_cap, font=font_small, fill=(50, 50, 50))
-                y += 20
-            except Exception:
-                pass
-
-        # Footer - Dynamic from DocumentSettings or defaults
-        _footer = ctx.get("footer_text") or "*** THANK YOU FOR YOUR VISIT ***"
-        _terms = ctx.get("terms_and_conditions") or "Retain this bill for exchange / returns\nExchange within 7 days in original condition"
-
-        foot1 = _footer
-        f1_bbox = draw.textbbox((0, 0), foot1, font=font_bold)
-        draw.text(((width - (f1_bbox[2] - f1_bbox[0])) // 2, y), foot1, font=font_bold, fill=(0, 0, 0))
-        y += 20
-
-        for _term_line in _terms.split("\n"):
-            _term_line = _term_line.strip()
-            if not _term_line:
-                continue
-            _tl_bbox = draw.textbbox((0, 0), _term_line, font=font_small)
-            draw.text(((width - (_tl_bbox[2] - _tl_bbox[0])) // 2, y), _term_line[:65], font=font_small, fill=(100, 100, 100))
-            y += 18
-
-        y += 10
-
-        actual_height = min(est_height, y + 10)
-        cropped = img.crop((0, 0, width, actual_height))
-        draw_final = ImageDraw.Draw(cropped)
-        draw_final.rectangle([(6, 6), (width - 7, actual_height - 7)], outline=(200, 200, 200), width=1)
-
-        out = io.BytesIO()
-        cropped.save(out, format="PNG")
-        out.seek(0)
-        return out.read()
+        from app.utils.thermal_printer import render_thermal_png
+        return render_thermal_png(ctx, logo_finder=self._find_logo_file, paper_width=ctx.get("paper_width"))
 
     def _generate_thermal_html(self, ctx: Dict[str, Any], auto_print: bool = False) -> str:
-        created_at = ctx.get("created_at")
-        dt_str = created_at.strftime("%Y-%m-%d %H:%M:%S") if isinstance(created_at, datetime) else str(created_at or "")
-        
-        auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
-        
-        reprint_html = '<div class="reprint-badge">*** DUPLICATE / REPRINT ***</div>' if ctx.get("is_reprint") else ""
-        
-        addr_html = f'<div class="store-meta">{html.escape(str(ctx["store_address"]))}</div>' if ctx.get("store_address") else ""
-        phone_html = f'<div class="store-meta">Tel: {html.escape(str(ctx["store_phone"]))}</div>' if ctx.get("store_phone") else ""
-        gstin_html = f'<div class="store-meta">GSTIN: {html.escape(str(ctx["gstin"]))}</div>' if ctx.get("gstin") else ""
-        cust_name_html = f'<div class="line-row"><span class="line-label">Customer</span><span class="line-val">{html.escape(str(ctx["customer_name"]))}</span></div>' if ctx.get("customer_name") else ""
-        cust_phone_html = f'<div class="line-row"><span class="line-label">Mobile</span><span class="line-val">{html.escape(str(ctx["customer_mobile"]))}</span></div>' if ctx.get("customer_mobile") else ""
-        cashier_html = f'<div class="line-row"><span class="line-label">Cashier</span><span class="line-val">{html.escape(str(ctx["cashier_name"]))}</span></div>' if ctx.get("cashier_name") else ""
-
-        logo_html = ""
-        logo_url = ctx.get("logo_url")
-        if logo_url:
-            logo_file = self._find_logo_file(logo_url)
-            if logo_file and logo_file.is_file():
-                try:
-                    import base64
-                    ext = logo_file.suffix.lower().replace(".", "")
-                    mime = "image/png" if ext == "png" else "image/jpeg"
-                    with open(logo_file, "rb") as _f:
-                        b64_data = base64.b64encode(_f.read()).decode("utf-8")
-                    logo_html = f'<div style="text-align: center; margin-bottom: 8px;"><img src="data:{mime};base64,{b64_data}" alt="Logo" style="max-height: 55px; max-width: 200px; object-fit: contain; " /></div>'
-                except Exception:
-                    logo_html = f'<div style="text-align: center; margin-bottom: 8px;"><img src="{logo_url}" alt="Logo" style="max-height: 55px; max-width: 200px; object-fit: contain; " /></div>'
-            else:
-                logo_html = f'<div style="text-align: center; margin-bottom: 8px;"><img src="{logo_url}" alt="Logo" style="max-height: 55px; max-width: 200px; object-fit: contain; " /></div>'
-
-        footer_val = html.escape(str(ctx.get("footer_text") or "*** THANK YOU FOR SHOPPING! ***"))
-        raw_terms = ctx.get("terms_and_conditions") or "Retain this bill for returns / exchange\nExchange within 7 days in original condition"
-        terms_html = "<br>".join([html.escape(t.strip()) for t in str(raw_terms).split("\n") if t.strip()])
-
-        items_html = ""
-        for itm in ctx.get("items", []):
-            p_name = html.escape(str(itm.get("product_name", "Item")))
-            qty = itm.get("quantity", 1)
-            u_price = Decimal(str(itm.get("unit_price", 0)))
-            mrp_v = Decimal(str(itm.get("mrp") or u_price))
-            mrp_span = f"MRP {mrp_v:.2f} | " if mrp_v > u_price else ""
-            t_amt = Decimal(str(itm.get("total_amount", 0)))
-            items_html += f"""
-            <div class="item-row">
-                <div class="item-name">{p_name}</div>
-                <div class="item-sub">
-                    <span>{qty} x {mrp_span}Rs. {u_price:.2f}</span>
-                    <span class="item-total">Rs. {t_amt:.2f}</span>
-                </div>
-            </div>"""
-
-        subtotal = Decimal(str(ctx.get("subtotal", 0)))
-        discount = Decimal(str(ctx.get("discount_amount", 0)))
-        cgst = Decimal(str(ctx.get("cgst_amount", 0)))
-        sgst = Decimal(str(ctx.get("sgst_amount", 0)))
-        igst = Decimal(str(ctx.get("igst_amount", 0)))
-        round_off_v = Decimal(str(ctx.get("round_off") or 0))
-        mrp_savings = Decimal(str(ctx.get("total_mrp_savings") or 0))
-        grand_total = Decimal(str(ctx.get("total_amount", 0)))
-
-        discount_html = f'<div class="line-row" style="color: #dc2626;"><span class="line-label">Discount (-)</span><span class="line-val">-Rs. {discount:.2f}</span></div>' if discount > 0 else ""
-        cgst_html = f'<div class="line-row"><span class="line-label">CGST (+)</span><span class="line-val">Rs. {cgst:.2f}</span></div>' if cgst > 0 else ""
-        sgst_html = f'<div class="line-row"><span class="line-label">SGST (+)</span><span class="line-val">Rs. {sgst:.2f}</span></div>' if sgst > 0 else ""
-        igst_html = f'<div class="line-row"><span class="line-label">IGST (+)</span><span class="line-val">Rs. {igst:.2f}</span></div>' if igst > 0 else ""
-        round_off_html = f'<div class="line-row"><span class="line-label">Round Off</span><span class="line-val">Rs. {round_off_v:+.2f}</span></div>' if round_off_v != Decimal("0.00") else ""
-        savings_html = f'<div style="border: 1px dashed #15803d; background: #f0fdf4; color: #166534; text-align: center; font-weight: 800; padding: 5px; margin: 8px 0; font-size: 11px;">YOU SAVED: Rs. {mrp_savings:.2f} ON MRP!</div>' if mrp_savings > Decimal("0.00") else ""
-
-        pm_list = ctx.get("payment_modes", [])
-        pm_str = ", ".join([str(p).upper() for p in pm_list]) if pm_list else "CASH"
-        tendered_html = ""
-        if ctx.get("amount_tendered") is not None:
-            paid_v = Decimal(str(ctx.get("amount_tendered")))
-            chg_v = Decimal(str(ctx.get("change_due") or 0))
-            tendered_html = f'<div class="line-row"><span class="line-label">Paid / Change</span><span class="line-val">Rs. {paid_v:.2f} / Rs. {chg_v:.2f}</span></div>'
-        txn_html = f'<div class="line-row"><span class="line-label">Txn Ref</span><span class="line-val">{html.escape(str(ctx["transaction_id"])[:24])}</span></div>' if ctx.get("transaction_id") else ""
-        branch_html = (
-            f'<div class="store-meta">Branch: {html.escape(str(ctx["branch_name"]))}</div>'
-            if ctx.get("branch_name") and str(ctx.get("branch_name")).strip().lower() != str(ctx.get("store_name", "")).strip().lower()
-            else ""
-        )
-
-        qr_html = ""
-        if ctx.get("show_qr", True) and ctx.get("qr_data"):
-            try:
-                import base64
-                import qrcode as _qr_mod
-                qr_obj = _qr_mod.QRCode(box_size=4, border=1)
-                qr_obj.add_data(str(ctx["qr_data"]))
-                qr_obj.make(fit=True)
-                qr_img = qr_obj.make_image(fill_color="black", back_color="white")
-                qbuf = io.BytesIO()
-                qr_img.save(qbuf, format="PNG")
-                qb64 = base64.b64encode(qbuf.getvalue()).decode("utf-8")
-                qr_cap = "Scan to Pay via UPI" if str(ctx["qr_data"]).startswith("upi://") else "Scan for Digital Invoice"
-                qr_html = f'<div style="text-align: center; margin: 10px 0 4px;"><img src="data:image/png;base64,{qb64}" alt="QR Code" style="width: 112px; height: 112px;" /><div style="font-size: 10px; color: #444; margin-top: 2px;">{qr_cap}</div></div>'
-            except Exception:
-                qr_html = ""
-
-        return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Tax Invoice #{ctx.get("invoice_number", "")} - Thermal Receipt</title>
-<style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Courier New', Courier, monospace; }}
-  body {{ background: #f1f5f9; display: flex; flex-direction: column; align-items: center; padding: 24px 12px; min-height: 100vh; }}
-  .actions-bar {{ margin-bottom: 16px; display: flex; gap: 10px; }}
-  .btn-print {{ background: #0f172a; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; font-weight: bold; font-size: 13px; cursor: pointer; }}
-  .btn-print:hover {{ background: #334155; }}
-  .receipt-box {{ background: #ffffff; width: 340px; padding: 20px 18px; box-shadow: 0 4px 16px rgba(0,0,0,0.1); border-radius: 4px; color: #000; font-size: 12px; line-height: 1.4; }}
-  .header {{ text-align: center; border-bottom: 2px dashed #000; padding-bottom: 10px; margin-bottom: 10px; }}
-  .store-title {{ font-size: 16px; font-weight: 900; text-transform: uppercase; }}
-  .store-meta {{ font-size: 11px; color: #555; margin-top: 1px; }}
-  .reprint-badge {{ display: inline-block; margin-top: 6px; padding: 2px 8px; border: 1px solid #000; font-weight: 800; font-size: 11px; background: #fee2e2; color: #991b1b; text-transform: uppercase; }}
-  .receipt-type {{ font-size: 12px; font-weight: 800; margin-top: 4px; letter-spacing: 0.5px; }}
-  .divider {{ border-top: 1px dashed #444; margin: 8px 0; }}
-  .solid-divider {{ border-top: 2px solid #000; margin: 8px 0; }}
-  .line-row {{ display: flex; justify-content: space-between; margin-bottom: 3px; }}
-  .line-label {{ color: #333; }}
-  .line-val {{ font-weight: 700; text-align: right; }}
-  .item-row {{ margin-bottom: 6px; }}
-  .item-name {{ font-weight: 700; color: #111; }}
-  .item-sub {{ display: flex; justify-content: space-between; color: #555; font-size: 11px; padding-left: 8px; }}
-  .item-total {{ font-weight: 700; color: #000; }}
-  .total-row {{ display: flex; justify-content: space-between; font-size: 14px; font-weight: 900; margin: 6px 0; }}
-  .footer {{ text-align: center; border-top: 2px dashed #000; margin-top: 12px; padding-top: 8px; font-size: 11px; color: #555; }}
-  @media print {{
-    body {{ background: #fff; padding: 0; }}
-    .actions-bar {{ display: none !important; }}
-    .receipt-box {{ box-shadow: none; width: 100%; max-width: 300px; padding: 4px; margin: 0; border: none; }}
-  }}
-</style>
-{auto_print_script}
-</head>
-<body>
-<div class="actions-bar">
-  <button class="btn-print" onclick="window.print()">Print Receipt</button>
-</div>
-<div class="receipt-box">
-  <div class="header">
-    {logo_html}
-    <div class="store-title">{html.escape(str(ctx.get("store_name", "RETAIL STORE")))}</div>
-    {branch_html}
-    {addr_html}
-    {phone_html}
-    {gstin_html}
-    {reprint_html}
-    <div class="receipt-type">TAX INVOICE / CASH BILL</div>
-  </div>
-  
-  <div class="line-row"><span class="line-label">Invoice No</span><span class="line-val">{html.escape(str(ctx.get("invoice_number", "")))}</span></div>
-  <div class="line-row"><span class="line-label">Date & Time</span><span class="line-val">{dt_str}</span></div>
-  {cashier_html}
-  {cust_name_html}
-  {cust_phone_html}
-
-  <div class="divider"></div>
-  <div class="line-row" style="font-weight: 800; font-size: 11px;">
-    <span>ITEM</span>
-    <span>QTY x PRICE &nbsp;&nbsp;&nbsp; TOTAL</span>
-  </div>
-  <div class="divider"></div>
-
-  {items_html}
-
-  <div class="divider"></div>
-  <div class="line-row"><span class="line-label">Subtotal</span><span class="line-val">Rs. {subtotal:.2f}</span></div>
-  {discount_html}
-  {cgst_html}
-  {sgst_html}
-  {igst_html}
-  {round_off_html}
-
-  <div class="solid-divider"></div>
-  <div class="total-row">
-    <span>NET PAYABLE</span>
-    <span style="color: #15803d;">Rs. {grand_total:.2f}</span>
-  </div>
-  <div class="solid-divider"></div>
-  {savings_html}
-
-  <div class="line-row"><span class="line-label">Paid via</span><span class="line-val">{pm_str}</span></div>
-  {tendered_html}
-  {txn_html}
-  {qr_html}
-
-  <div class="footer">
-    {footer_val}<br>
-    {terms_html}
-  </div>
-</div>
-</body>
-</html>"""
+        from app.utils.thermal_printer import render_thermal_html
+        return render_thermal_html(ctx, auto_print=auto_print, logo_finder=self._find_logo_file, paper_width=ctx.get("paper_width"))
 
     def _generate_thermal_text(self, ctx: Dict[str, Any], printer_type: str = "generic") -> str:
-        width = 42 if printer_type == "tvs" else 32
-        lines: list[str] = []
-        if ctx.get("is_reprint"):
-            lines.append("*** DUPLICATE / REPRINT ***".center(width))
-        lines.append(str(ctx.get("store_name", "RETAIL STORE")).upper().center(width))
-        if ctx.get("store_address"):
-            lines.append(str(ctx.get("store_address"))[:width].center(width))
-        if ctx.get("store_phone"):
-            lines.append(f"Tel: {ctx.get('store_phone')}"[:width].center(width))
-        if ctx.get("gstin"):
-            lines.append(f"GSTIN: {ctx.get('gstin')}".center(width))
-        lines.append("=" * width)
-        lines.append(f"Invoice : {ctx.get('invoice_number', '')}")
-        created_at = ctx.get("created_at")
-        dt_str = created_at.strftime("%Y-%m-%d %H:%M:%S") if isinstance(created_at, datetime) else str(created_at or "")
-        lines.append(f"Date    : {dt_str}")
-        if ctx.get("customer_name"):
-            lines.append(f"Customer: {ctx.get('customer_name')}")
-        if ctx.get("customer_mobile"):
-            lines.append(f"Mobile  : {ctx.get('customer_mobile')}")
-        lines.append("-" * width)
-        lines.append(f"{'ITEM':<16}{'QTY':>4} {'TOTAL':>10}")
-        lines.append("-" * width)
-        for itm in ctx.get("items", []):
-            name = str(itm.get("product_name", "Item"))[:width]
-            lines.append(name)
-            qty = itm.get("quantity", 1)
-            price = Decimal(str(itm.get("unit_price", 0)))
-            total = Decimal(str(itm.get("total_amount", 0)))
-            lines.append(f"  {qty} x {price:.2f}{'':>{max(1, width - 20)}}Rs. {total:.2f}")
-
-        lines.append("-" * width)
-        subtotal = Decimal(str(ctx.get("subtotal", 0)))
-        lines.append(f"Subtotal:{'':>{max(1, width - 20)}}Rs. {subtotal:>8.2f}")
-        discount = Decimal(str(ctx.get("discount_amount", 0)))
-        if discount > 0:
-            lines.append(f"Discount:{'':>{max(1, width - 20)}}-Rs.{discount:>8.2f}")
-        cgst = Decimal(str(ctx.get("cgst_amount", 0)))
-        if cgst > 0:
-            lines.append(f"CGST:{'':>{max(1, width - 16)}}Rs. {cgst:>8.2f}")
-        sgst = Decimal(str(ctx.get("sgst_amount", 0)))
-        if sgst > 0:
-            lines.append(f"SGST:{'':>{max(1, width - 16)}}Rs. {sgst:>8.2f}")
-        igst = Decimal(str(ctx.get("igst_amount", 0)))
-        if igst > 0:
-            lines.append(f"IGST:{'':>{max(1, width - 16)}}Rs. {igst:>8.2f}")
-        lines.append("=" * width)
-        grand_total = Decimal(str(ctx.get("total_amount", 0)))
-        lines.append(f"TOTAL AMOUNT:{'':>{max(1, width - 24)}}Rs. {grand_total:>8.2f}")
-        lines.append("=" * width)
-        mrp_savings = Decimal(str(ctx.get("total_mrp_savings") or 0))
-        if mrp_savings > Decimal("0.00"):
-            lines.append(f"YOU SAVED: Rs. {mrp_savings:.2f} ON MRP!".center(width))
-            lines.append("=" * width)
-        p_modes = ctx.get("payment_modes", [])
-        if p_modes:
-            lines.append(f"Paid via: {', '.join([str(p).upper() for p in p_modes])}")
-        if ctx.get("amount_tendered") is not None:
-            paid_v = Decimal(str(ctx.get("amount_tendered")))
-            chg_v = Decimal(str(ctx.get("change_due") or 0))
-            lines.append(f"Paid: Rs. {paid_v:.2f} | Change: Rs. {chg_v:.2f}")
-        if ctx.get("transaction_id"):
-            lines.append(f"Txn Ref: {ctx.get('transaction_id')}")
-        if ctx.get("show_qr", True) and ctx.get("qr_data"):
-            lines.append(f"Digital Link/QR: {str(ctx.get('qr_data'))}")
-        _footer = ctx.get("footer_text") or "THANK YOU FOR YOUR VISIT!"
-        _terms = ctx.get("terms_and_conditions")
-        lines.append("-" * width)
-        lines.append(_footer[:width].center(width))
-        if _terms:
-            for _tl in _terms.split("\n"):
-                _tl = _tl.strip()
-                if _tl:
-                    lines.append(_tl[:width].center(width))
-        lines.append("=" * width)
-        lines.append("\n\n\n\x1b\x69")  # ESC/POS cut paper
-        return "\n".join(lines)
+        from app.utils.thermal_printer import render_thermal_text_from_ctx
+        body = render_thermal_text_from_ctx(ctx, printer_type=printer_type, paper_width=ctx.get("paper_width"))
+        return body + "\n\n\n\x1b\x69"
 
     def _generate_thermal_pdf(self, ctx: Dict[str, Any]) -> bytes:
+        from app.utils.thermal_printer import resolve_paper_width
         img_bytes = self._generate_thermal_image(ctx)
         from PIL import Image
         from reportlab.lib.utils import ImageReader
@@ -2507,8 +2379,9 @@ class BillingService:
         pil_img = Image.open(io.BytesIO(img_bytes))
         img_w, img_h = pil_img.size
 
-        # 80mm in points = 80 / 25.4 * 72 = 226.77 points
-        page_width = 80.0 / 25.4 * 72.0
+        eff_pw = resolve_paper_width(ctx.get("paper_width"), ctx.get("document_template"))
+        mm_width = 58.0 if eff_pw == "58mm" else 80.0
+        page_width = mm_width / 25.4 * 72.0
         page_height = page_width * (img_h / img_w)
 
         pdf_buf = io.BytesIO()
@@ -2526,6 +2399,9 @@ class BillingService:
         printer_type: str = "generic",
         is_reprint: bool = False,
         base_url: Optional[str] = None,
+        paper_width: Optional[str] = None,
+        open_cash_drawer: bool = False,
+        raster: bool = True,
     ) -> Response:
         invoice = self.get_invoice(
             user.tenant_id,
@@ -2537,7 +2413,8 @@ class BillingService:
         tenant = self.db.query(Tenant).filter(Tenant.id == user.tenant_id).first()
         _resolved_store_id = (order.store_id if order and order.store_id else None) or getattr(invoice, "store_id", None)
         store = self.db.query(Store).filter(Store.id == _resolved_store_id).first() if _resolved_store_id else None
-        customer = self.db.query(Customer).filter(Customer.id == order.customer_id).first() if order and order.customer_id else None
+        _resolved_customer_id = getattr(invoice, "customer_id", None) or (order.customer_id if order else None)
+        customer = self.db.query(Customer).filter(Customer.id == _resolved_customer_id).first() if _resolved_customer_id else None
         payments = self.db.query(Payment).filter(Payment.order_id == invoice.order_id).all() if invoice.order_id else []
         cashier = self.db.query(User).filter(User.id == order.user_id).first() if order and order.user_id else user
 
@@ -2622,34 +2499,78 @@ class BillingService:
         change_vals = [Decimal(str(p.change_due)) for p in payments if getattr(p, "change_due", None) is not None]
         txn_ids = [str(p.transaction_id) for p in payments if getattr(p, "transaction_id", None)]
 
+        from app.utils.thermal_printer import resolve_paper_width
+        eff_pw = resolve_paper_width(paper_width, branding.document_template)
+
         receipt_context = {
             "invoice_id": invoice.id,
             "invoice_number": invoice.invoice_number,
+            "doc_number_label": "Bill No",
+            "document_template": branding.document_template,
+            "paper_width": eff_pw,
             "store_name": branding.business_name or (store.name if store else (tenant.name if tenant else "Retail Store")),
             "branch_name": branding.branch_name or (store.name if store else ""),
             "store_address": branding.address or (store.address if store and store.address else (tenant.address if tenant else None)),
+            "store_city": branding.city or (store.city if store else None),
+            "store_state": branding.state or (store.state if store else None),
+            "store_pincode": branding.pincode or (store.pincode if store else None),
             "store_phone": branding.phone or (store.phone if store and store.phone else (tenant.phone if tenant else None)),
             "gstin": branding.gstin if branding.show_gstin else None,
             "logo_url": branding.logo_url,
+            "currency_symbol": branding.currency_symbol or "₹",
+            "date_format": branding.date_format or "DD/MM/YYYY",
+            "time_format": branding.time_format or "12h",
             "footer_text": branding.footer_text,
             "terms_and_conditions": branding.terms_and_conditions,
             "created_at": invoice.created_at,
-            "cashier_name": cashier.full_name if cashier and hasattr(cashier, "full_name") and cashier.full_name else (getattr(cashier, "email", None) or "Staff"),
+            "cashier_name": (
+                cashier.full_name.strip()
+                if cashier and getattr(cashier, "full_name", None) and cashier.full_name.strip()
+                else (cashier.email if cashier and getattr(cashier, "email", None) else None)
+            ),
             "customer_name": customer.name if customer else None,
             "customer_mobile": customer.phone if customer else None,
             "items": item_list,
             "subtotal": invoice.subtotal,
             "discount_amount": invoice.discount_amount or Decimal("0.00"),
             "total_mrp_savings": total_mrp_savings,
-            "round_off": getattr(order, "round_off", Decimal("0.00")) if order else Decimal("0.00"),
+            "round_off": (
+                getattr(order, "round_off", None)
+                if order and getattr(order, "round_off", None) is not None
+                else (
+                    (
+                        Decimal(str(invoice.total_amount or 0))
+                        - (
+                            Decimal(str(invoice.subtotal or 0))
+                            - Decimal(str(invoice.discount_amount or 0))
+                            + Decimal(str(invoice.cgst_amount or 0))
+                            + Decimal(str(invoice.sgst_amount or 0))
+                            + Decimal(str(invoice.igst_amount or 0))
+                        )
+                    )
+                    if abs(
+                        Decimal(str(invoice.total_amount or 0))
+                        - (
+                            Decimal(str(invoice.subtotal or 0))
+                            - Decimal(str(invoice.discount_amount or 0))
+                            + Decimal(str(invoice.cgst_amount or 0))
+                            + Decimal(str(invoice.sgst_amount or 0))
+                            + Decimal(str(invoice.igst_amount or 0))
+                        )
+                    ) <= Decimal("1.00")
+                    else Decimal("0.00")
+                )
+            ),
+            "gst_amount": getattr(invoice, "gst_amount", Decimal("0.00")) or Decimal("0.00"),
             "cgst_amount": invoice.cgst_amount or Decimal("0.00"),
             "sgst_amount": invoice.sgst_amount or Decimal("0.00"),
             "igst_amount": invoice.igst_amount or Decimal("0.00"),
             "total_amount": invoice.total_amount,
-            "payment_modes": [p.payment_method for p in payments] if payments else ["UNPAID"],
+            "payment_modes": [p.payment_method for p in payments] if payments else (["UNPAID"] if eff_pay_status != "PAID" else ["CASH"]),
+            "paid_amount": paid_sum,
             "amount_tendered": sum(tendered_vals) if tendered_vals else None,
             "change_due": sum(change_vals) if change_vals else None,
-            "transaction_id": txn_ids[0] if txn_ids else None,
+            "transaction_id": " / ".join(dict.fromkeys(txn_ids)) if txn_ids else None,
             "show_qr": branding.show_qr,
             "qr_data": qr_data,
             "is_reprint": is_reprint,
@@ -2705,7 +2626,7 @@ class BillingService:
                 },
             )
 
-        # 4. PDF mode -> 80mm Thermal Receipt PDF download
+        # 4. PDF mode -> 80mm/58mm Thermal Receipt PDF download
         if mode_val == InvoiceThermalMode.pdf.value:
             pdf_bytes = self._generate_thermal_pdf(receipt_context)
             return Response(
@@ -2713,7 +2634,7 @@ class BillingService:
                 media_type="application/pdf",
                 headers={
                     "Content-Disposition": f"attachment; filename=invoice_{invoice.invoice_number}_thermal.pdf",
-                    "X-Invoice-Print-Type": "80mm-PDF",
+                    "X-Invoice-Print-Type": f"{eff_pw}-PDF",
                 },
             )
 
@@ -2726,10 +2647,51 @@ class BillingService:
                 headers={"Content-Disposition": f"inline; filename=invoice_{invoice.invoice_number}_thermal.html"},
             )
 
-        # 6. JSON mode -> Structured JSON payload
+        # 5b. Binary ESC/POS mode -> Ready-to-print raw ESC/POS stream (Epson TM-T82X / USB / LAN Port 9100 / QZ Tray)
+        if mode_val == InvoiceThermalMode.escpos.value:
+            from app.utils.thermal_printer import build_escpos_binary_from_ctx, render_escpos_raster_bytes
+            if raster:
+                png_bytes = self._generate_thermal_image(receipt_context)
+                raw_bin = render_escpos_raster_bytes(
+                    png_bytes,
+                    cut=True,
+                    open_cash_drawer=open_cash_drawer,
+                )
+            else:
+                raw_bin = build_escpos_binary_from_ctx(
+                    receipt_context,
+                    printer_type=printer_type,
+                    paper_width=eff_pw,
+                    open_cash_drawer=open_cash_drawer,
+                )
+            return Response(
+                content=raw_bin,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f"attachment; filename=invoice_{invoice.invoice_number}_escpos.bin",
+                    "X-Invoice-Print-Type": f"ESC/POS-{'Raster' if raster else 'Native'}-{eff_pw}",
+                },
+            )
+
+        # 6. JSON mode -> Structured JSON payload with HTML, text & ready ESC/POS byte streams
         if mode_val == InvoiceThermalMode.json.value:
+            import base64 as _b64
+            from app.utils.thermal_printer import build_escpos_binary_from_ctx, render_escpos_raster_bytes
+
             text_payload = self._generate_thermal_text(receipt_context, printer_type=printer_type)
             html_content = self._generate_thermal_html(receipt_context, auto_print=False)
+            native_bin = build_escpos_binary_from_ctx(
+                receipt_context,
+                printer_type=printer_type,
+                paper_width=eff_pw,
+                open_cash_drawer=open_cash_drawer,
+            )
+            png_bytes = self._generate_thermal_image(receipt_context)
+            raster_bin = render_escpos_raster_bytes(
+                png_bytes,
+                cut=True,
+                open_cash_drawer=open_cash_drawer,
+            )
             response_data = InvoiceThermalResponse(
                 success=True,
                 message="Invoice thermal receipt generated successfully",
@@ -2738,8 +2700,13 @@ class BillingService:
                 store_name=receipt_context["store_name"],
                 grand_total=invoice.total_amount,
                 is_reprint=is_reprint,
+                printer_type=printer_type,
+                paper_width_mm=58 if eff_pw == "58mm" else 80,
                 text_payload=text_payload,
                 html=html_content,
+                escpos_base64=_b64.b64encode(native_bin).decode("ascii"),
+                escpos_hex=native_bin.hex(),
+                raster_escpos_base64=_b64.b64encode(raster_bin).decode("ascii"),
             )
             return JSONResponse(content=response_data.model_dump(mode="json"))
 
@@ -4001,7 +3968,8 @@ class BillingService:
 
         order = self.db.query(Order).filter(Order.id == invoice.order_id).first()
         store = self.db.query(Store).filter(Store.id == invoice.store_id).first() if invoice.store_id else None
-        customer = self.db.query(Customer).filter(Customer.id == order.customer_id).first() if order and order.customer_id else None
+        _resolved_customer_id = getattr(invoice, "customer_id", None) or (order.customer_id if order else None)
+        customer = self.db.query(Customer).filter(Customer.id == _resolved_customer_id).first() if _resolved_customer_id else None
         credit_note = self.db.query(CreditNote).filter(CreditNote.refund_id == refund.id).first()
         approver = self.db.query(User).filter(User.id == refund.approved_by).first() if refund.approved_by else None
 

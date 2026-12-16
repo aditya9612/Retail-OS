@@ -1,9 +1,10 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional, Literal
 
 from celery.exceptions import CeleryError
 from fastapi import APIRouter, Depends, Query, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -16,6 +17,7 @@ from app.schemas.common import ListWithCountsResponse
 from app.schemas.billing import (
     InvoiceCounts,
     InvoiceCreate,
+    InvoicePayRequest,
     InvoicePdfStatusResponse,
     InvoiceReprintRequest,
     InvoiceThermalMode,
@@ -32,7 +34,7 @@ from app.utils.public_links import verify_public_invoice_token
 router = APIRouter(prefix="/invoices", tags=["invoices"])
 
 
-@router.post("", response_model=InvoiceResponse, status_code=201)
+@router.post("", response_model=InvoiceResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def create_invoice(
     payload: InvoiceCreate,
     user: User = Depends(require_permission("invoices:create")),
@@ -72,7 +74,7 @@ def list_invoices(
         description="Search by invoice number, customer name, mobile, or GSTIN",
     ),
     status: Optional[
-        Literal["issued", "paid", "unpaid", "partial", "cancelled", "void"]
+        Literal["issued", "paid", "unpaid", "partial", "cancelled", "void", "refunded", "partially_refunded"]
     ] = Query(default=None, description="Filter by invoice status"),
     payment_status: Optional[
         Literal["paid", "unpaid", "partial", "cancelled", "completed", "pending", "failed"]
@@ -95,9 +97,10 @@ def list_invoices(
     ),
     mobile: Optional[str] = Query(
         default=None,
-        min_length=10,
-        max_length=10,
-        pattern=r"^\d{10}$",
+        min_length=2,
+        max_length=15,
+        pattern=r"^\+?\d{2,15}$",
+        description="Filter by full or partial customer mobile number",
     ),
     gstin: Optional[str] = Query(
         default=None,
@@ -105,6 +108,10 @@ def list_invoices(
         max_length=15,
         pattern=r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$",
     ),
+    min_amount: Optional[Decimal] = Query(default=None, ge=0, description="Minimum invoice total amount"),
+    max_amount: Optional[Decimal] = Query(default=None, ge=0, description="Maximum invoice total amount"),
+    sort_by: Literal["created_at", "total_amount", "invoice_number"] = Query(default="created_at", description="Sort field"),
+    sort_order: Literal["asc", "desc"] = Query(default="desc", description="Sort direction"),
     date_from: Optional[datetime] = Query(default=None),
     date_to: Optional[datetime] = Query(default=None),
     page: int = Query(default=1, ge=1, description="Page number"),
@@ -137,11 +144,18 @@ def list_invoices(
         )
 
     if mobile is not None:
-        if not mobile.isdigit() or len(mobile) != 10:
+        clean_digits = mobile.lstrip("+")
+        if not clean_digits.isdigit() or len(clean_digits) < 2:
             raise HTTPException(
                 status_code=422,
-                detail="mobile must be exactly 10 digits",
+                detail="mobile must contain at least 2 digits",
             )
+
+    if min_amount is not None and max_amount is not None and min_amount > max_amount:
+        raise HTTPException(
+            status_code=422,
+            detail="min_amount must be less than or equal to max_amount",
+        )
 
     if gstin is not None:
         import re
@@ -183,9 +197,92 @@ def list_invoices(
         customer_id=customer_id,
         is_b2b=is_b2b,
         order_type=order_type,
+        min_amount=min_amount,
+        max_amount=max_amount,
+        sort_by=sort_by,
+        sort_order=sort_order,
         user=user,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get(
+    "/export",
+    summary="Export Invoices / GST Register to Excel or CSV",
+)
+def export_invoices(
+    format: Literal["excel", "csv"] = Query(default="excel", description="Export format: excel or csv"),
+    search: Optional[str] = Query(default=None, min_length=1, max_length=100),
+    status: Optional[
+        Literal["issued", "paid", "unpaid", "partial", "cancelled", "void", "refunded", "partially_refunded"]
+    ] = Query(default=None),
+    payment_status: Optional[
+        Literal["paid", "unpaid", "partial", "cancelled", "completed", "pending", "failed"]
+    ] = Query(default=None),
+    store_id: Optional[int] = Query(default=None, gt=0),
+    customer_id: Optional[int] = Query(default=None, gt=0),
+    is_b2b: Optional[bool] = Query(default=None),
+    order_type: Optional[Literal["pos", "ecommerce", "online"]] = Query(default=None),
+    min_amount: Optional[Decimal] = Query(default=None, ge=0),
+    max_amount: Optional[Decimal] = Query(default=None, ge=0),
+    date_from: Optional[datetime] = Query(default=None),
+    date_to: Optional[datetime] = Query(default=None),
+    user: User = Depends(require_permission("invoices:read")),
+    db: Session = Depends(get_db),
+):
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=422, detail="date_from must be earlier than or equal to date_to")
+    if min_amount is not None and max_amount is not None and min_amount > max_amount:
+        raise HTTPException(status_code=422, detail="min_amount must be less than or equal to max_amount")
+
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: store staff cannot export other stores' invoices",
+    )
+    buf, media_type, filename = BillingService(db).export_invoices(
+        tenant_id=user.tenant_id,
+        format=format,
+        store_id=effective_store_id,
+        status=status,
+        payment_status=payment_status,
+        customer_id=customer_id,
+        is_b2b=is_b2b,
+        order_type=order_type,
+        search=search,
+        min_amount=min_amount,
+        max_amount=max_amount,
+        date_from=date_from,
+        date_to=date_to,
+        user=user,
+    )
+    return StreamingResponse(
+        buf,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get(
+    "/by-number/{invoice_number}",
+    response_model=InvoiceResponse,
+    summary="Lookup Invoice by Invoice Number",
+    description="Retrieves a tax invoice directly by its official invoice number (useful for barcode scanning).",
+)
+def get_invoice_by_number(
+    invoice_number: str,
+    user: User = Depends(require_permission("invoices:read")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).get_invoice_by_number(
+        user.tenant_id,
+        invoice_number,
+        user=user,
     )
 
 
@@ -333,11 +430,23 @@ def export_invoice_thermal(
     request: Request,
     mode: InvoiceThermalMode = Query(
         default=InvoiceThermalMode.preview,
-        description="Thermal receipt output mode: preview (visual image in Swagger UI), view (browser preview with print), download (ESC/POS text file), pdf (80mm PDF), html (raw HTML), json (structured JSON), text (raw ESC/POS text)",
+        description="Thermal receipt output mode: preview, view, download, pdf, html, json, text, escpos (raw ESC/POS binary for Epson TM-T82X & all thermal printers)",
     ),
     printer_type: Literal["generic", "epson", "tvs"] = Query(
         default="generic",
-        description="Target thermal printer type",
+        description="Target thermal printer type: generic, epson (TM-T82X / 48-col CP437), tvs (42-col)",
+    ),
+    paper_width: Optional[Literal["80mm", "58mm"]] = Query(
+        default=None,
+        description="Roll paper width ('80mm' default for TM-T82X or '58mm' compact). Overrides store DocumentTemplate if provided.",
+    ),
+    open_cash_drawer: bool = Query(
+        default=False,
+        description="Send ESC/POS cash drawer kick pulse in ESC/POS / JSON output",
+    ),
+    raster: bool = Query(
+        default=True,
+        description="For mode=escpos: true sends GS v 0 1-bit pixel raster (universal Logo+Rupee+QR+Barcode), false sends native ESC/POS text+GS(k) QR+Code128",
     ),
     is_reprint: bool = Query(
         default=False,
@@ -354,13 +463,16 @@ def export_invoice_thermal(
         printer_type=printer_type,
         is_reprint=is_reprint,
         base_url=base_url,
+        paper_width=paper_width,
+        open_cash_drawer=open_cash_drawer,
+        raster=raster,
     )
 
 
 @router.post(
     "/{invoice_id}/reprint",
     summary="Reprint Invoice Thermal Receipt",
-    description="Reprint an invoice thermal slip with '*** DUPLICATE / REPRINT ***' header. Supports optional 'mode' query parameter (preview, view, download, pdf, html, json, text).",
+    description="Reprint an invoice thermal slip with '*** DUPLICATE / REPRINT ***' header. Supports optional 'mode' query parameter (preview, view, download, pdf, html, json, text, escpos).",
 )
 def reprint_invoice(
     invoice_id: int,
@@ -368,13 +480,27 @@ def reprint_invoice(
     data: Optional[InvoiceReprintRequest] = None,
     mode: Optional[InvoiceThermalMode] = Query(
         default=None,
-        description="Optional thermal output mode: preview, view, download, pdf, html, json, text. Defaults to structured JSON reprint response if omitted.",
+        description="Optional thermal output mode: preview, view, download, pdf, html, json, text, escpos. Defaults to structured JSON reprint response if omitted.",
+    ),
+    paper_width: Optional[Literal["80mm", "58mm"]] = Query(
+        default=None,
+        description="Optional roll paper width override ('80mm' or '58mm')",
+    ),
+    open_cash_drawer: bool = Query(
+        default=False,
+        description="Send ESC/POS cash drawer kick pulse",
+    ),
+    raster: bool = Query(
+        default=True,
+        description="For mode=escpos: true sends GS v 0 raster bitmap, false sends native ESC/POS text+QR+Code128",
     ),
     user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
     printer_type = data.printer_type if data and data.printer_type else "generic"
     selected_mode = mode or (data.mode if data else None)
+    eff_paper_width = paper_width or (data.paper_width if data else None)
+    eff_drawer = open_cash_drawer or (data.open_cash_drawer if data else False)
     base_url = str(request.base_url).rstrip("/") if request is not None else None
 
     if selected_mode:
@@ -385,6 +511,9 @@ def reprint_invoice(
             printer_type=printer_type,
             is_reprint=True,
             base_url=base_url,
+            paper_width=eff_paper_width,
+            open_cash_drawer=eff_drawer,
+            raster=raster,
         )
 
     result = BillingService(db).reprint_invoice(
@@ -392,6 +521,8 @@ def reprint_invoice(
         invoice_id,
         printer_type=printer_type,
         user=user,
+        paper_width=eff_paper_width,
+        open_cash_drawer=eff_drawer,
     )
 
     return {
@@ -435,31 +566,14 @@ def generate_invoice_async(
     }
 
 @router.get(
-    "/by-number/{invoice_number}",
-    response_model=InvoiceResponse,
-    summary="Lookup Invoice by Invoice Number",
-    description="Retrieves a tax invoice directly by its official invoice number (useful for barcode scanning).",
-)
-def get_invoice_by_number(
-    invoice_number: str,
-    user: User = Depends(require_permission("invoices:read")),
-    db: Session = Depends(get_db),
-):
-    return BillingService(db).get_invoice_by_number(
-        user.tenant_id,
-        invoice_number,
-        user=user,
-    )
-
-
-@router.get(
     "/{invoice_id}/pdf-status",
     response_model=InvoicePdfStatusResponse,
     summary="Check Invoice PDF Readiness Status",
-    description="Returns the PDF generation status and URL for an invoice.",
+    description="Returns the PDF generation status and URL for an invoice (optionally checks Celery task status if task_id is passed).",
 )
 def get_invoice_pdf_status(
     invoice_id: int,
+    task_id: Optional[str] = Query(default=None, description="Optional async Celery task ID from /generate-async"),
     user: User = Depends(require_permission("invoices:read")),
     db: Session = Depends(get_db),
 ):
@@ -469,11 +583,44 @@ def get_invoice_pdf_status(
         user=user,
     )
     pdf_url = invoice.pdf_url or f"/api/v1/invoices/{invoice.id}/pdf"
+    status_val = "ready"
+    if task_id:
+        try:
+            from celery.result import AsyncResult
+            state = str(AsyncResult(task_id).state or "").upper()
+            if state in {"PENDING", "RECEIVED", "STARTED", "RETRY"}:
+                status_val = "pending"
+            elif state == "FAILURE":
+                status_val = "failed"
+        except Exception:
+            pass
     return InvoicePdfStatusResponse(
         invoice_id=invoice.id,
         invoice_number=invoice.invoice_number,
-        status="ready",
+        status=status_val,
         pdf_url=pdf_url,
+    )
+
+
+@router.post(
+    "/{invoice_id}/pay",
+    response_model=InvoiceResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Collect Payment Against Unpaid / Partial Invoice",
+    description="Records payment(s) directly against an unpaid or partially paid invoice and syncs invoice/order statuses.",
+)
+def collect_invoice_payment(
+    invoice_id: int,
+    payload: InvoicePayRequest,
+    user: User = Depends(require_permission("payments:create", "billing:create")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).pay_invoice(
+        user.tenant_id,
+        user.id,
+        invoice_id,
+        payload,
+        user=user,
     )
 
 

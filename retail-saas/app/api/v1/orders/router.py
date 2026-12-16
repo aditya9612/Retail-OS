@@ -272,6 +272,10 @@ def get_order_receipt(
         default=None,
         description="Optional thermal output mode: preview, view, download, pdf, html, json, text. Defaults to structured JSON receipt if omitted.",
     ),
+    paper_width: Optional[str] = Query(
+        default=None,
+        description="Optional roll paper width override ('80mm' or '58mm')",
+    ),
     user: User = Depends(require_permission("orders:read")),
     db: Session = Depends(get_db),
 ):
@@ -283,6 +287,7 @@ def get_order_receipt(
             mode=mode,
             user=user,
             base_url=base_url,
+            paper_width=paper_width,
         )
     return OrderService(db).get_order_receipt(user.tenant_id, order_id, user=user, base_url=base_url)
 

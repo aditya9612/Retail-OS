@@ -129,13 +129,18 @@ class POSHeldCartService:
         store_id: Optional[int] = None,
         status: Optional[str] = "held",
         search: Optional[str] = None,
+        user_id: Optional[int] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
         page: int = 1,
         page_size: int = 20,
     ) -> POSHeldCartListResponse:
         if user.tenant_id is None:
             raise AppException("Tenant context required")
 
+        from sqlalchemy import and_, func
         from app.core.security import resolve_effective_store_id
+        from app.utils.pagination import escape_like, normalize_date_bounds
 
         effective_store_id = resolve_effective_store_id(
             self.db,
@@ -151,19 +156,42 @@ class POSHeldCartService:
         if effective_store_id is not None:
             query = query.filter(POSHeldCart.store_id == effective_store_id)
 
+        # Cashier filter
+        if user_id is not None:
+            query = query.filter(POSHeldCart.user_id == user_id)
+
         # Status filter
-        if status:
-            query = query.filter(POSHeldCart.status == status.lower())
+        if status and status.strip().lower() != "all":
+            st = status.strip().lower()
+            if st == "expired":
+                now = datetime.utcnow()
+                query = query.filter(
+                    or_(
+                        func.lower(POSHeldCart.status) == "expired",
+                        and_(
+                            func.lower(POSHeldCart.status) == "held",
+                            POSHeldCart.expires_at < now,
+                        ),
+                    )
+                )
+            else:
+                query = query.filter(func.lower(POSHeldCart.status) == st)
+
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            query = query.filter(POSHeldCart.held_at >= start_dt)
+        if end_dt is not None:
+            query = query.filter(POSHeldCart.held_at <= end_dt)
 
         # Search filter
-        if search:
-            search_pattern = f"%{search.strip()}%"
+        if search and search.strip():
+            search_pattern = f"%{escape_like(search.strip())}%"
             query = query.filter(
                 or_(
-                    POSHeldCart.hold_reference.ilike(search_pattern),
-                    POSHeldCart.customer_name.ilike(search_pattern),
-                    POSHeldCart.customer_phone.ilike(search_pattern),
-                    POSHeldCart.notes.ilike(search_pattern),
+                    POSHeldCart.hold_reference.ilike(search_pattern, escape="\\"),
+                    POSHeldCart.customer_name.ilike(search_pattern, escape="\\"),
+                    POSHeldCart.customer_phone.ilike(search_pattern, escape="\\"),
+                    POSHeldCart.notes.ilike(search_pattern, escape="\\"),
                 )
             )
 

@@ -1381,12 +1381,17 @@ class CartService:
         user_id: int,
         cancel_pending: bool = True,
         store_id: int | None = None,
+        force: bool = False,
     ) -> None:
         target_sid = (
             int(store_id)
             if store_id is not None and int(store_id) > 0
             else self._get_active_store_id(tenant_id, user_id)
         )
+        active_sid = self._get_active_store_id(tenant_id, user_id)
+        if force and active_sid and target_sid != active_sid:
+            self.clear_cart(tenant_id, user_id, cancel_pending=cancel_pending, store_id=active_sid, force=False)
+
         if cancel_pending:
             self.fail_cart_pending_order_if_any(tenant_id, user_id, store_id=target_sid)
 
@@ -1453,6 +1458,7 @@ class CartService:
         unit_price: Decimal | None = None,
         discount: Decimal = ZERO,
         same_state: bool = True,
+        price_override_validator=None,
     ) -> dict:
         if store_id <= 0:
             raise AppException("Store ID must be greater than zero")
@@ -1508,6 +1514,9 @@ class CartService:
 
         if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
             raise AppException(f"Product '{product.name}' has expired")
+
+        if price_override_validator is not None and unit_price is not None:
+            price_override_validator(product.id, unit_price, matched_variant_id)
 
         return self.add_item(
             tenant_id=tenant_id,
@@ -1578,7 +1587,12 @@ class CartService:
         tenant_id: int,
         user_id: int,
         store_id: int | None = None,
+        force: bool = False,
     ) -> dict:
+        if force and store_id is not None:
+            active_sid = self._get_active_store_id(tenant_id, user_id)
+            if active_sid and int(active_sid) != int(store_id):
+                self.clear_cart(tenant_id, user_id, cancel_pending=True, store_id=active_sid, force=False)
         cart = self._load_cart(tenant_id, user_id, store_id=store_id)
         resolved_store_id = store_id or cart.get("store_id")
         cart["_tenant_id"] = tenant_id

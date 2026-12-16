@@ -1,6 +1,6 @@
 from datetime import date
 from typing import List, Optional, Union
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -258,6 +258,7 @@ def export_sale_thermal(
         gt=0,
         description="Sale ID must be a positive integer",
     ),
+    request: Request = None,
     mode: SaleThermalMode = Query(
         default=SaleThermalMode.preview,
         description="Thermal receipt output mode: preview (visual image in Swagger UI), view (browser preview with print), download (ESC/POS text file), pdf (80mm PDF), html (raw HTML), json (structured JSON), text (raw ESC/POS text)",
@@ -266,12 +267,14 @@ def export_sale_thermal(
     db: Session = Depends(get_db),
 ):
     try:
+        base_url = str(request.base_url).rstrip("/") if request is not None else None
         return SaleService.export_sale_thermal(
             db=db,
             sale_id=sale_id,
             tenant_id=user.tenant_id,
             mode=mode,
             user=user,
+            base_url=base_url,
         )
     except HTTPException:
         raise

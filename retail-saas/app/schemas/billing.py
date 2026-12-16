@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator
 
@@ -47,6 +47,7 @@ class InvoiceThermalMode(str, Enum):
     html = "html"
     json = "json"
     text = "text"
+    escpos = "escpos"
 
     @classmethod
     def _missing_(cls, value):
@@ -115,15 +116,28 @@ class InvoiceThermalResponse(BaseModel):
     store_name: str
     grand_total: Decimal
     is_reprint: bool = False
+    printer_type: str = "generic"
+    paper_width_mm: int = 80
     text_payload: str
     html: str
+    escpos_base64: Optional[str] = None
+    escpos_hex: Optional[str] = None
+    raster_escpos_base64: Optional[str] = None
 
 
 class InvoiceReprintRequest(BaseModel):
     printer_type: str = Field(default="generic", min_length=1, max_length=50)
     mode: Optional[InvoiceThermalMode] = Field(
         default=None,
-        description="Optional thermal output mode: preview, view, download, pdf, html, json, text",
+        description="Optional thermal output mode: preview, view, download, pdf, html, json, text, escpos",
+    )
+    paper_width: Optional[Literal["80mm", "58mm"]] = Field(
+        default=None,
+        description="Optional thermal roll width ('80mm' for Epson TM-T82X / TVS, '58mm' for compact printers)",
+    )
+    open_cash_drawer: bool = Field(
+        default=False,
+        description="Whether to prepend standard ESC/POS cash drawer kick pulse",
     )
 
 
@@ -800,6 +814,49 @@ class ThermalPrintResponse(BaseModel):
     byte_payload: str
 
 
+class PendingOrderSummaryItem(BaseModel):
+    order_id: int
+    order_number: str
+    store_id: int
+    customer_id: Optional[int] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    status: str
+    payment_status: str
+    payment_method: Optional[str] = None
+    items_count: int = 0
+    total_amount: Decimal
+    created_at: datetime
+
+
+class PendingOrderListResponse(BaseModel):
+    success: bool = True
+    message: str
+    items: list[PendingOrderSummaryItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class InvoicePayRequest(BaseModel):
+    payments: list["PaymentSplit"] = Field(
+        min_length=1,
+        max_length=5,
+        description="One or more payment entries to collect against this invoice",
+    )
+    shift_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional active POS Shift ID to link payment collection",
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        max_length=255,
+        description="Optional payment collection note",
+    )
+
+
 class InvoiceCounts(BaseModel):
     """Invoice status summary counts for list view display."""
 
@@ -808,6 +865,7 @@ class InvoiceCounts(BaseModel):
     unpaid: int = 0
     partial: int = 0
     cancelled: int = 0
+    refunded: int = 0
 
 
 class CreditNoteCounts(BaseModel):
