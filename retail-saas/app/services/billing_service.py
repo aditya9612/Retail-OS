@@ -1,5 +1,6 @@
 import html
 import io
+import re
 from datetime import date, datetime
 from decimal import Decimal
 import logging
@@ -52,6 +53,7 @@ from app.schemas.billing import (
     PendingOrderCompleteRequest,
     PendingOrderFailRequest,
     PendingOrderFailResponse,
+    PendingOrderStatusResponse,
     RefundThermalMode,
     RefundReceiptPdfMode,
     RefundThermalResponse,
@@ -421,6 +423,218 @@ class BillingService:
         )
         return user
 
+    def _resolve_checkout_benefits(
+        self,
+        tenant_id: int,
+        store_id: int,
+        customer_id: Optional[int],
+        gross_payable: Decimal,
+        loyalty_points_requested: Optional[int] = None,
+        credit_note_no: Optional[str] = None,
+        credit_note_amount: Optional[Decimal] = None,
+        user: Optional[User] = None,
+    ) -> dict:
+        from app.services.customer_service import CustomerService
+
+        cust_svc = CustomerService(self.db)
+        settings = cust_svc.get_loyalty_settings(tenant_id, store_id=store_id, user=user)
+
+        loyalty_points_applied = 0
+        loyalty_discount = Decimal("0.00")
+        requested_pts = int(loyalty_points_requested or 0)
+
+        if requested_pts > 0:
+            if customer_id is None:
+                raise AppException("Customer must be selected to redeem loyalty points", status_code=422)
+            if not settings["enabled"]:
+                raise AppException("Loyalty program is currently disabled", status_code=422)
+            if requested_pts < int(settings["min_redeem_points"]):
+                raise AppException(
+                    f"Minimum {settings['min_redeem_points']} loyalty points required for redemption",
+                    status_code=422,
+                )
+            customer = cust_svc.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
+            available_pts = int(customer.loyalty_points or 0)
+            if available_pts < requested_pts:
+                raise AppException("Insufficient loyalty points", status_code=422)
+
+            raw_disc = (Decimal(requested_pts) * Decimal(str(settings["redeem_value_per_point"]))).quantize(Decimal("0.01"))
+            max_allowed_disc = (
+                (gross_payable * Decimal(str(settings["max_redeem_percent"])) / Decimal("100.00"))
+                .quantize(Decimal("0.01"))
+            )
+            loyalty_discount = min(raw_disc, max_allowed_disc, gross_payable)
+            if loyalty_discount > Decimal("0.00"):
+                redeem_unit = Decimal(str(settings["redeem_value_per_point"]))
+                loyalty_points_applied = (
+                    min(requested_pts, int((loyalty_discount / redeem_unit).to_integral_value()))
+                    if redeem_unit > Decimal("0.00")
+                    else requested_pts
+                )
+
+        remaining_after_loyalty = max(Decimal("0.00"), (gross_payable - loyalty_discount).quantize(Decimal("0.01")))
+        cn_clean = credit_note_no.strip() if isinstance(credit_note_no, str) and credit_note_no.strip() else None
+        cn_applied = Decimal("0.00")
+
+        if cn_clean:
+            cn_info = self.validate_credit_note(
+                tenant_id,
+                cn_clean,
+                bill_amount=remaining_after_loyalty,
+                user=user,
+            )
+            if not cn_info["valid"]:
+                raise AppException(cn_info["message"], status_code=422)
+            if cn_info.get("customer_id") is not None and customer_id is not None and cn_info["customer_id"] != customer_id:
+                raise AppException("Credit note belongs to a different customer", status_code=422)
+
+            max_cn = min(Decimal(str(cn_info["applicable_amount"])), remaining_after_loyalty)
+            if credit_note_amount is not None:
+                if credit_note_amount <= Decimal("0.00"):
+                    raise AppException("credit_note_amount must be greater than zero", status_code=422)
+                if credit_note_amount > Decimal(str(cn_info["balance_amount"])):
+                    raise AppException("Requested credit_note_amount exceeds available credit note balance", status_code=422)
+                cn_applied = min(Decimal(str(credit_note_amount)), remaining_after_loyalty).quantize(Decimal("0.01"))
+            else:
+                cn_applied = max_cn.quantize(Decimal("0.01"))
+
+        net_payable = max(Decimal("0.00"), (remaining_after_loyalty - cn_applied).quantize(Decimal("0.01")))
+        earn_per_pt = Decimal(str(settings["earn_amount_per_point"]))
+        points_to_earn = (
+            int(net_payable // earn_per_pt)
+            if (customer_id is not None and settings["enabled"] and earn_per_pt > Decimal("0.00"))
+            else 0
+        )
+
+        return {
+            "loyalty_points_applied": loyalty_points_applied,
+            "loyalty_discount": loyalty_discount,
+            "credit_note_no": cn_clean,
+            "credit_note_applied": cn_applied,
+            "net_payable": net_payable,
+            "loyalty_points_to_earn": points_to_earn,
+        }
+
+    def _apply_atomic_checkout_benefits(
+        self,
+        tenant_id: int,
+        store_id: int,
+        customer_id: Optional[int],
+        invoice: Invoice,
+        order_id: int,
+        benefits: dict,
+        user: Optional[User] = None,
+    ) -> tuple[int, int, Decimal]:
+        from types import SimpleNamespace
+        from app.services.customer_service import CustomerService
+
+        cust_svc = CustomerService(self.db)
+        redeemed_pts = int(benefits.get("loyalty_points_applied") or 0)
+        earned_pts = int(benefits.get("loyalty_points_to_earn") or 0)
+        cn_no = benefits.get("credit_note_no")
+        cn_applied = Decimal(str(benefits.get("credit_note_applied") or "0.00"))
+
+        if redeemed_pts > 0 and customer_id is not None:
+            cust_svc.redeem_loyalty_points(
+                tenant_id,
+                SimpleNamespace(
+                    customer_id=customer_id,
+                    points=redeemed_pts,
+                    reason=f"POS checkout loyalty redemption for invoice {invoice.invoice_number}",
+                ),
+                user=user,
+                store_id=store_id,
+                invoice_id=invoice.id,
+                commit=False,
+            )
+
+        if cn_no and cn_applied > Decimal("0.00"):
+            self.redeem_credit_note(
+                tenant_id,
+                cn_no,
+                cn_applied,
+                invoice_id=invoice.id,
+                order_id=order_id,
+                notes=f"Redeemed on Invoice {invoice.invoice_number}",
+                user=user,
+                commit=False,
+            )
+
+        if earned_pts > 0 and customer_id is not None:
+            cust_svc.earn_loyalty_points(
+                tenant_id,
+                SimpleNamespace(
+                    customer_id=customer_id,
+                    invoice_id=invoice.id,
+                    points=earned_pts,
+                    reason=f"POS checkout loyalty reward for invoice {invoice.invoice_number}",
+                ),
+                user=user,
+                store_id=store_id,
+                commit=False,
+            )
+
+        return redeemed_pts, earned_pts, cn_applied
+
+    def _find_verified_webhook(
+        self,
+        tenant_id: int,
+        order: Order,
+        payment_rec: Optional[Payment],
+        tx_ref: Optional[str] = None,
+    ):
+        from app.models.payment import PaymentWebhookLog
+
+        candidates = [c for c in [tx_ref, getattr(payment_rec, "transaction_id", None), getattr(payment_rec, "gateway_transaction_id", None)] if c]
+        logs = (
+            self.db.query(PaymentWebhookLog)
+            .filter(PaymentWebhookLog.tenant_id == tenant_id)
+            .order_by(PaymentWebhookLog.id.desc())
+            .limit(50)
+            .all()
+        )
+        verified_statuses = {"processed", "verified", "captured", "paid", "success"}
+        for log in logs:
+            st = (log.status or "").strip().lower()
+            ev = (log.event_type or "").strip().lower()
+            is_success_event = st in verified_statuses or any(k in ev for k in ("captured", "paid", "succeeded", "verified"))
+            if not is_success_event:
+                continue
+            if log.transaction_id and log.transaction_id in candidates:
+                return log
+            if order.order_number and log.payload and order.order_number in log.payload:
+                return log
+        return None
+
+    def _validate_non_cash_completion_proof(
+        self,
+        tenant_id: int,
+        order: Order,
+        payment_rec: Optional[Payment],
+        payment_method: str,
+        tx_ref: Optional[str],
+        verified_webhook: Optional[Any],
+    ) -> None:
+        method = (payment_method or "upi").strip().lower()
+        if method == "cash":
+            return
+        if verified_webhook is not None or (payment_rec is not None and (payment_rec.status or "").lower() == "completed"):
+            return
+
+        effective_ref = (tx_ref or (getattr(payment_rec, "transaction_id", None) if payment_rec else None) or "").strip()
+        if not effective_ref:
+            raise AppException(
+                "UPI/Card payment verification required: provide a valid UTR/transaction reference or wait for webhook settlement confirmation",
+                status_code=422,
+            )
+        if len(effective_ref) < 6 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", effective_ref):
+            raise AppException("Invalid UPI/Card transaction reference format", status_code=422)
+        if effective_ref.lower() in {"test", "dummy", "string", "sample", "verified", "pending"} or re.fullmatch(r"POS-UPI-\d{1,6}", effective_ref, re.IGNORECASE):
+            raise AppException(
+                "Client placeholder transaction reference is not accepted; provide an authentic UTR/RRN or verify via gateway",
+                status_code=422,
+            )
+
     def preview_invoice(
         self,
         tenant_id: int,
@@ -482,7 +696,11 @@ class BillingService:
                 unit_price = getattr(prod, "selling_price", None) or getattr(prod, "price", Decimal("0.00"))
 
             discount = item.discount or Decimal("0.00")
-            gst_rate = resolve_gst_rate(self.db, tenant_id, prod)
+            gst_rate = (
+                Decimal(str(data.gst_rate_override))
+                if getattr(data, "gst_rate_override", None) is not None
+                else resolve_gst_rate(self.db, tenant_id, prod)
+            )
             try:
                 tax = calculate_line_tax(
                     Decimal(str(item.quantity)),
@@ -552,6 +770,16 @@ class BillingService:
 
         grand_total = max(Decimal("0.00"), (totals["grand_total"] - order_discount).quantize(Decimal("0.01")))
 
+        benefits = self._resolve_checkout_benefits(
+            tenant_id=tenant_id,
+            store_id=data.store_id,
+            customer_id=data.customer_id,
+            gross_payable=grand_total,
+            loyalty_points_requested=getattr(data, "loyalty_points", 0),
+            credit_note_no=getattr(data, "credit_note_no", None),
+            user=user,
+        )
+
         addr_parts = [p for p in [store_obj.address, store_obj.city, store_obj.state, store_obj.pincode] if p]
         store_upi_id = (getattr(store_obj, "upi_id", None) or "").strip() or None
         store_payee = (getattr(store_obj, "upi_payee_name", None) or "").strip() or store_obj.name
@@ -602,6 +830,12 @@ class BillingService:
             customer_address=cust_obj.address if cust_obj else None,
             place_of_supply=store_obj.state,
             bill_date=date.today().isoformat(),
+            loyalty_points_applied=benefits["loyalty_points_applied"],
+            loyalty_discount=benefits["loyalty_discount"],
+            credit_note_no=benefits["credit_note_no"],
+            credit_note_applied=benefits["credit_note_applied"],
+            net_payable=benefits["net_payable"],
+            loyalty_points_to_earn=benefits["loyalty_points_to_earn"],
         )
 
     def create_invoice_from_cart(
@@ -772,7 +1006,23 @@ class BillingService:
                 commit=False,
             )
 
-            # Step 2: Validate payment tender BEFORE irreversible inventory mutations!
+            # Step 2: Resolve atomic checkout benefits (loyalty + credit note) and validate tender BEFORE inventory mutations!
+            has_benefit_params = bool(
+                getattr(data, "loyalty_points_redeemed", None)
+                or getattr(data, "credit_note_no", None)
+            )
+            benefits = self._resolve_checkout_benefits(
+                tenant_id=tenant_id,
+                store_id=data.store_id,
+                customer_id=order.customer_id,
+                gross_payable=order.total_amount,
+                loyalty_points_requested=getattr(data, "loyalty_points_redeemed", None),
+                credit_note_no=getattr(data, "credit_note_no", None),
+                credit_note_amount=getattr(data, "credit_note_amount", None),
+                user=user,
+            )
+            expected_payable = benefits["net_payable"]
+
             payment_records: list[Payment] = []
             if data.payments:
                 total_paid = sum(
@@ -780,9 +1030,15 @@ class BillingService:
                     Decimal("0"),
                 )
 
-                if total_paid != order.total_amount:
+                valid_match = (
+                    total_paid == expected_payable
+                    if has_benefit_params
+                    else total_paid == order.total_amount
+                )
+                if not valid_match:
+                    target_amt = expected_payable if has_benefit_params else order.total_amount
                     raise AppException(
-                        f"Payment total ({total_paid}) must match order total ({order.total_amount})"
+                        f"Payment total ({total_paid}) must match order total ({target_amt})"
                     )
 
                 for payment in data.payments:
@@ -831,15 +1087,21 @@ class BillingService:
                 commit=False,
             )
 
-            # Step 5: Update invoice status and link payments to invoice
-            if data.payments:
+            # Step 5: Update invoice status, link payments, and apply atomic credit-note & loyalty operations
+            if data.payments or (has_benefit_params and expected_payable == Decimal("0.00")):
                 invoice.status = "paid"
                 order.payment_status = "paid"
-                order.payment_method = (
-                    data.payments[0].payment_mode
-                    if len(data.payments) == 1
-                    else "split"
-                )
+                if data.payments:
+                    order.payment_method = (
+                        data.payments[0].payment_mode
+                        if len(data.payments) == 1
+                        else "split"
+                    )
+                elif benefits["credit_note_applied"] > Decimal("0.00"):
+                    order.payment_method = "store_credit"
+                else:
+                    order.payment_method = "loyalty"
+
                 for p_rec in payment_records:
                     p_rec.invoice_id = invoice.id
                     self.db.add(p_rec)
@@ -854,7 +1116,17 @@ class BillingService:
                             invoice_number=invoice.invoice_number,
                             commit=False,
                         )
-                self.db.flush()
+
+            redeemed_pts, earned_pts, cn_applied = self._apply_atomic_checkout_benefits(
+                tenant_id=tenant_id,
+                store_id=data.store_id,
+                customer_id=order.customer_id,
+                invoice=invoice,
+                order_id=order.id,
+                benefits=benefits,
+                user=user,
+            )
+            self.db.flush()
 
             # Step 6: Audit log
             audit_meta = {
@@ -904,7 +1176,7 @@ class BillingService:
                 except Exception:
                     pass
 
-            return (
+            result_inv = (
                 self.db.query(Invoice)
                 .options(
                     selectinload(Invoice.items).joinedload(InvoiceItem.product),
@@ -915,6 +1187,10 @@ class BillingService:
                 .first()
                 or invoice
             )
+            result_inv.loyalty_points_redeemed = redeemed_pts
+            result_inv.loyalty_points_earned = earned_pts
+            result_inv.credit_note_applied_amount = cn_applied
+            return result_inv
 
         except Exception:
             self.db.rollback()
@@ -1161,6 +1437,362 @@ class BillingService:
             self.db.rollback()
             raise
 
+    def _prepare_pending_order_payload(
+        self,
+        tenant_id: int,
+        user_id: int,
+        data: PendingCartOrderRequest,
+        cart_svc: CartService,
+    ) -> tuple[OrderCreate, str]:
+        if data.items:
+            items = []
+            for item in data.items:
+                prod = (
+                    self.db.query(Product)
+                    .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
+                    .first()
+                )
+                if not prod:
+                    raise NotFoundException(f"Product ID {item.product_id} not found")
+                if hasattr(prod, "is_active") and not prod.is_active:
+                    raise AppException(f"Product {prod.id} is inactive")
+                unit_price = item.unit_price
+                if unit_price is None:
+                    unit_price = getattr(prod, "selling_price", None) or getattr(prod, "price", Decimal("0.00"))
+                items.append(
+                    OrderItemCreate(
+                        product_id=item.product_id,
+                        variant_id=getattr(item, "variant_id", None),
+                        quantity=item.quantity,
+                        unit_price=unit_price,
+                        discount=item.discount or Decimal("0.00"),
+                    )
+                )
+            order_payload = OrderCreate(
+                store_id=data.store_id,
+                customer_id=data.customer_id,
+                order_type="pos",
+                discount_amount=data.discount_amount or Decimal("0.00"),
+                coupon_code=data.coupon_code,
+                same_state=data.same_state,
+                items=items,
+            )
+            notes_prefix = data.notes or "POS pending order"
+        else:
+            cart = cart_svc.get_cart(tenant_id, user_id, store_id=data.store_id)
+            if not cart.get("items"):
+                raise AppException("Cart is empty. Add items to cart or provide items in request.")
+            if cart.get("store_id") != data.store_id:
+                raise AppException("Cart store does not match request")
+
+            stock_check = cart_svc.validate_stock(tenant_id, user_id, store_id=data.store_id)
+            if not stock_check.get("is_valid"):
+                bad = [i for i in stock_check.get("items", []) if not i.get("is_sufficient")]
+                first_bad = bad[0] if bad else {}
+                raise AppException(
+                    f"Insufficient stock for product '{first_bad.get('product_name', 'Item')}' in selected store"
+                )
+
+            items = [
+                OrderItemCreate(
+                    product_id=item["product_id"],
+                    variant_id=item.get("variant_id"),
+                    quantity=int(Decimal(item["quantity"])),
+                    unit_price=Decimal(item["unit_price"]),
+                    discount=Decimal(item.get("discount", "0")),
+                )
+                for item in cart["items"]
+            ]
+            order_payload = OrderCreate(
+                store_id=data.store_id,
+                customer_id=data.customer_id or cart.get("customer_id"),
+                order_type="pos",
+                discount_amount=Decimal(cart.get("discount_amount", "0")),
+                coupon_code=cart.get("coupon_code"),
+                same_state=data.same_state if data.same_state is not None else bool(cart.get("same_state", True)),
+                items=items,
+            )
+            notes_prefix = data.notes or cart.get("notes") or "POS cart pending payment"
+
+        from app.services.product_service import get_pos_sellable_stock
+
+        for oi in order_payload.items:
+            prod_row = (
+                self.db.query(Product)
+                .filter(Product.id == oi.product_id, Product.tenant_id == tenant_id)
+                .first()
+            )
+            avail = (
+                get_pos_sellable_stock(
+                    self.db,
+                    tenant_id=tenant_id,
+                    store_id=data.store_id,
+                    product=prod_row,
+                    variant_id=getattr(oi, "variant_id", None),
+                )
+                if prod_row
+                else Decimal("0")
+            )
+            if avail < Decimal(str(oi.quantity)):
+                raise AppException(f"Insufficient stock for product ID {oi.product_id} in store #{data.store_id}")
+
+        return order_payload, notes_prefix
+
+    def update_pending_order(
+        self,
+        tenant_id: int,
+        user_id: int,
+        order_id: int,
+        data: PendingCartOrderRequest,
+        user: Optional[User] = None,
+    ) -> PendingCartOrderResponse:
+        """Updates an existing unpaid pending POS order's items, discounts, and QR payload in place."""
+        order = (
+            self.db.query(Order)
+            .filter(Order.id == order_id, Order.tenant_id == tenant_id)
+            .first()
+        )
+        if not order:
+            raise NotFoundException("Order not found")
+
+        user = self._resolve_authorized_store(tenant_id, user_id, order.store_id, user=user)
+        if data.store_id is not None and data.store_id != order.store_id:
+            raise ForbiddenException("Access denied: cannot change store on pending order")
+        data.store_id = order.store_id
+
+        if order.status != OrderStatus.PENDING.value or order.payment_status == "paid":
+            raise AppException(f"Only unpaid pending orders can be updated in place (current status: {order.status})")
+
+        existing_inv = self.db.query(Invoice.id).filter(Invoice.order_id == order.id, Invoice.tenant_id == tenant_id).first()
+        if existing_inv:
+            raise AppException("Invoice already issued for this order")
+
+        cart_svc = CartService(self.db)
+        order_svc = OrderService(self.db)
+        order_payload, notes_prefix = self._prepare_pending_order_payload(tenant_id, user_id, data, cart_svc)
+
+        try:
+            line_taxes: list[dict] = []
+            new_items: list[OrderItem] = []
+            for oi in order_payload.items:
+                prod = self.db.query(Product).filter(Product.id == oi.product_id, Product.tenant_id == tenant_id).first()
+                if not prod:
+                    raise NotFoundException(f"Product ID {oi.product_id} not found")
+                variant = None
+                if oi.variant_id is not None:
+                    variant = (
+                        self.db.query(ProductVariant)
+                        .filter(ProductVariant.id == oi.variant_id, ProductVariant.tenant_id == tenant_id)
+                        .first()
+                    )
+                unit_price = oi.unit_price
+                if unit_price is None:
+                    unit_price = (
+                        variant.selling_price
+                        if (variant is not None and variant.selling_price is not None)
+                        else (getattr(prod, "selling_price", None) or getattr(prod, "price", Decimal("0.00")))
+                    )
+                gst_rate = resolve_gst_rate(self.db, tenant_id, prod)
+                tax = calculate_line_tax(
+                    Decimal(str(oi.quantity)),
+                    unit_price,
+                    oi.discount or Decimal("0.00"),
+                    gst_rate,
+                    order_payload.same_state,
+                )
+                line_taxes.append(tax)
+                new_items.append(
+                    OrderItem(
+                        order_id=order.id,
+                        product_id=prod.id,
+                        variant_id=oi.variant_id,
+                        product_name=prod.name,
+                        sku=(variant.sku if variant else prod.sku) or "",
+                        quantity=int(oi.quantity),
+                        unit_price=unit_price,
+                        discount_amount=oi.discount or Decimal("0.00"),
+                        tax_amount=tax["gst_amount"],
+                        cgst_amount=tax["cgst_amount"],
+                        sgst_amount=tax["sgst_amount"],
+                        igst_amount=tax["igst_amount"],
+                        total_amount=tax["total_amount"],
+                    )
+                )
+
+            totals = aggregate_taxes(line_taxes)
+            subtotal = totals["subtotal"]
+            order_discount = Decimal("0.00")
+            resolved_coupon = None
+            if order_payload.coupon_code:
+                coupon = order_svc._validate_coupon(tenant_id=tenant_id, coupon_code=order_payload.coupon_code, order_amount=subtotal)
+                order_discount = order_svc._calculate_coupon_discount(coupon, subtotal)
+                resolved_coupon = coupon.code
+            elif order_payload.discount_amount:
+                order_discount = order_svc._calculate_order_discount(subtotal, order_payload.discount_amount)
+
+            grand_total = max(Decimal("0.00"), (totals["grand_total"] - order_discount).quantize(Decimal("0.01")))
+
+            self.db.query(OrderItem).filter(OrderItem.order_id == order.id).delete()
+            for ni in new_items:
+                self.db.add(ni)
+
+            order.customer_id = order_payload.customer_id
+            order.coupon_code = resolved_coupon
+            order.subtotal = subtotal
+            order.discount_amount = order_discount
+            order.tax_amount = totals["gst_amount"]
+            order.cgst_amount = totals["cgst_amount"]
+            order.sgst_amount = totals["sgst_amount"]
+            order.igst_amount = totals["igst_amount"]
+            order.total_amount = grand_total
+            order.payment_method = (data.payment_method or order.payment_method or "upi").lower()
+            order.notes = notes_prefix
+
+            payment = (
+                self.db.query(Payment)
+                .filter(Payment.order_id == order.id, Payment.tenant_id == tenant_id, Payment.status == PaymentStatus.PENDING.value)
+                .order_by(Payment.id.desc())
+                .first()
+            )
+            if payment is None:
+                payment = Payment(
+                    tenant_id=tenant_id,
+                    order_id=order.id,
+                    customer_id=order.customer_id,
+                    payment_method=order.payment_method,
+                    amount=order.total_amount,
+                    status=PaymentStatus.PENDING.value,
+                )
+                self.db.add(payment)
+            else:
+                payment.customer_id = order.customer_id
+                payment.payment_method = order.payment_method
+                payment.amount = order.total_amount
+
+            self.db.commit()
+            self.db.refresh(order)
+            self.db.refresh(payment)
+
+            from app.services.payment_service import PaymentService
+            qr_info = PaymentService(self.db, tenant_id).generate_qr_payload(
+                order.id,
+                upi_id=data.upi_id,
+                user=user,
+            )
+            cart_svc.set_pending_order(
+                tenant_id,
+                user_id,
+                order.store_id,
+                order.id,
+                order.order_number,
+                payment.id,
+            )
+            return PendingCartOrderResponse(
+                order_id=order.id,
+                order_number=order.order_number,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                status=order.status,
+                payment_status=order.payment_status,
+                payment_id=payment.id,
+                payment_method=order.payment_method,
+                subtotal=order.subtotal,
+                discount_amount=order.discount_amount,
+                tax_amount=order.tax_amount,
+                total_amount=order.total_amount,
+                upi_id=qr_info["upi_id"],
+                payee_name=qr_info.get("payee_name") or "Retail Store",
+                qr_payload=qr_info["qr_payload"],
+                qr_code_base64=qr_info["qr_code_base64"],
+                qr_url=f"/api/v1/payments/qr/{order.id}?mode=preview",
+            )
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def get_pending_order_status(
+        self,
+        tenant_id: int,
+        user_id: int,
+        order_id: int,
+        force_check: bool = False,
+        user: Optional[User] = None,
+    ) -> PendingOrderStatusResponse:
+        order = (
+            self.db.query(Order)
+            .filter(Order.id == order_id, Order.tenant_id == tenant_id)
+            .first()
+        )
+        if not order:
+            raise NotFoundException("Order not found")
+
+        self._resolve_authorized_store(tenant_id, user_id, order.store_id, user=user)
+
+        payment_rec = (
+            self.db.query(Payment)
+            .filter(Payment.order_id == order.id, Payment.tenant_id == tenant_id)
+            .order_by(Payment.id.desc())
+            .first()
+        )
+        invoice = (
+            self.db.query(Invoice)
+            .filter(Invoice.order_id == order.id, Invoice.tenant_id == tenant_id)
+            .first()
+        )
+        verified_webhook = self._find_verified_webhook(tenant_id, order, payment_rec)
+
+        gateway_name = None
+        if verified_webhook and verified_webhook.gateway_name:
+            gateway_name = verified_webhook.gateway_name
+        elif payment_rec and getattr(payment_rec, "gateway_id", None):
+            from app.models.payment import PaymentGateway
+            gw = self.db.query(PaymentGateway).filter(PaymentGateway.id == payment_rec.gateway_id).first()
+            gateway_name = gw.gateway_name if gw else None
+
+        if force_check and verified_webhook and payment_rec and payment_rec.status == PaymentStatus.PENDING.value:
+            payment_rec.status = PaymentStatus.COMPLETED.value
+            payment_rec.paid_at = payment_rec.paid_at or datetime.utcnow()
+            if verified_webhook.transaction_id and not payment_rec.transaction_id:
+                payment_rec.transaction_id = verified_webhook.transaction_id
+            payment_rec.gateway_response = f"Verified via webhook ({verified_webhook.event_type})"
+            self.db.commit()
+            self.db.refresh(payment_rec)
+
+        pmt_status = (payment_rec.status if payment_rec else order.payment_status or "pending").lower()
+        ord_status = (order.status or "pending").lower()
+        if ord_status == OrderStatus.CANCELLED.value or pmt_status == PaymentStatus.FAILED.value:
+            poll_status = "failed"
+        elif invoice is not None or (order.payment_status or "").lower() == "paid" or pmt_status in ("completed", "paid", "success"):
+            poll_status = "paid"
+        else:
+            poll_status = "pending"
+
+        tx_ref = (
+            (verified_webhook.transaction_id if verified_webhook else None)
+            or (payment_rec.gateway_transaction_id if payment_rec else None)
+            or (payment_rec.transaction_id if payment_rec else None)
+        )
+        amount_paid = (
+            payment_rec.amount
+            if (payment_rec and poll_status == "paid")
+            else Decimal("0.00")
+        )
+        return PendingOrderStatusResponse(
+            order_id=order.id,
+            order_number=order.order_number,
+            payment_id=payment_rec.id if payment_rec else None,
+            status=poll_status,
+            payment_status=pmt_status,
+            order_status=ord_status,
+            amount_paid=amount_paid,
+            utr=tx_ref,
+            transaction_reference=tx_ref,
+            gateway_name=gateway_name,
+            verified_at=(payment_rec.paid_at if payment_rec else None),
+            verified_by_webhook=verified_webhook is not None,
+            invoice_id=invoice.id if invoice else None,
+        )
+
     def complete_pending_order(
         self,
         tenant_id: int,
@@ -1236,21 +1868,65 @@ class BillingService:
                 self.db.add(payment_rec)
                 self.db.flush()
 
-            payment_rec.payment_method = (data.payment_method or payment_rec.payment_method or "upi").lower()
+            verified_webhook = self._find_verified_webhook(tenant_id, order, payment_rec, tx_ref=tx_ref)
+            target_method = (data.payment_method or payment_rec.payment_method or "upi").lower()
+            self._validate_non_cash_completion_proof(
+                tenant_id=tenant_id,
+                order=order,
+                payment_rec=payment_rec,
+                payment_method=target_method,
+                tx_ref=tx_ref,
+                verified_webhook=verified_webhook,
+            )
+
+            benefits = self._resolve_checkout_benefits(
+                tenant_id=tenant_id,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                gross_payable=order.total_amount,
+                loyalty_points_requested=getattr(data, "loyalty_points_redeemed", None),
+                credit_note_no=getattr(data, "credit_note_no", None),
+                credit_note_amount=getattr(data, "credit_note_amount", None),
+                user=user,
+            )
+
+            if data.payments:
+                split_sum = sum((p.amount for p in data.payments), Decimal("0"))
+                if split_sum != benefits["net_payable"]:
+                    raise AppException(
+                        f"Split payment total ({split_sum}) must match net payable ({benefits['net_payable']})"
+                    )
+                payment_rec.payment_method = data.payments[0].payment_mode.lower()
+                payment_rec.amount = data.payments[0].amount
+                payment_rec.amount_tendered = data.payments[0].amount_tendered
+                payment_rec.change_due = data.payments[0].change_due
+                if data.payments[0].transaction_reference:
+                    payment_rec.transaction_id = data.payments[0].transaction_reference
+            else:
+                payment_rec.payment_method = target_method
+                payment_rec.amount = benefits["net_payable"]
+
             payment_rec.status = PaymentStatus.COMPLETED.value
             payment_rec.paid_at = payment_rec.paid_at or datetime.utcnow()
-            payment_rec.gateway_response = data.gateway_response or "POS payment verified"
+            payment_rec.gateway_response = (
+                data.gateway_response
+                or (f"Verified via webhook ({verified_webhook.event_type})" if verified_webhook else "Verified via UTR/reference")
+            )
             if data.shift_id is not None:
                 payment_rec.shift_id = data.shift_id
             if data.amount_tendered is not None:
                 payment_rec.amount_tendered = data.amount_tendered
             if tx_ref:
                 payment_rec.transaction_id = tx_ref
-            elif not payment_rec.transaction_id and payment_rec.payment_method != "cash":
-                payment_rec.transaction_id = f"POS-UPI-{order.id}-{int(datetime.utcnow().timestamp())}"
+            elif verified_webhook and verified_webhook.transaction_id and not payment_rec.transaction_id:
+                payment_rec.transaction_id = verified_webhook.transaction_id
 
             order.payment_status = "paid"
-            order.payment_method = payment_rec.payment_method
+            order.payment_method = (
+                "split"
+                if (data.payments and len(data.payments) > 1)
+                else payment_rec.payment_method
+            )
 
             if order.status == OrderStatus.PENDING.value:
                 order.status = OrderStatus.DRAFT.value
@@ -1266,6 +1942,34 @@ class BillingService:
             )
             invoice.status = "paid"
             payment_rec.invoice_id = invoice.id
+            if data.payments and len(data.payments) > 1:
+                for extra_p in data.payments[1:]:
+                    self.db.add(
+                        Payment(
+                            tenant_id=tenant_id,
+                            order_id=order.id,
+                            invoice_id=invoice.id,
+                            shift_id=data.shift_id,
+                            customer_id=order.customer_id,
+                            payment_method=extra_p.payment_mode,
+                            amount=extra_p.amount,
+                            amount_tendered=extra_p.amount_tendered,
+                            change_due=extra_p.change_due,
+                            transaction_id=extra_p.transaction_reference,
+                            status=PaymentStatus.COMPLETED.value,
+                            paid_at=datetime.utcnow(),
+                        )
+                    )
+
+            redeemed_pts, earned_pts, cn_applied = self._apply_atomic_checkout_benefits(
+                tenant_id=tenant_id,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                invoice=invoice,
+                order_id=order.id,
+                benefits=benefits,
+                user=user,
+            )
             self.db.flush()
 
             AuditService(self.db).log(
@@ -1291,7 +1995,7 @@ class BillingService:
                 cart_svc.clear_pending_order(tenant_id, user_id, order_id=order.id, store_id=order.store_id)
 
             self.db.commit()
-            return (
+            result_inv = (
                 self.db.query(Invoice)
                 .options(
                     selectinload(Invoice.items).joinedload(InvoiceItem.product),
@@ -1302,6 +2006,10 @@ class BillingService:
                 .first()
                 or invoice
             )
+            result_inv.loyalty_points_redeemed = redeemed_pts
+            result_inv.loyalty_points_earned = earned_pts
+            result_inv.credit_note_applied_amount = cn_applied
+            return result_inv
         except Exception:
             self.db.rollback()
             raise
@@ -1414,6 +2122,7 @@ class BillingService:
         search: str | None = None,
         status: str | None = None,
         customer_id: int | None = None,
+        order_id: int | None = None,
         is_b2b: bool | None = None,
         order_type: str | None = None,
         min_amount: Decimal | None = None,
@@ -1440,6 +2149,9 @@ class BillingService:
 
         if effective_store_id is not None:
             query = query.filter(Invoice.store_id == effective_store_id)
+
+        if order_id is not None:
+            query = query.filter(Invoice.order_id == order_id)
 
         if is_b2b is not None:
             query = query.filter(Invoice.is_b2b.is_(is_b2b))
@@ -1564,6 +2276,7 @@ class BillingService:
         search: str | None = None,
         status: str | None = None,
         customer_id: int | None = None,
+        order_id: int | None = None,
         is_b2b: bool | None = None,
         order_type: str | None = None,
         min_amount: Decimal | None = None,
@@ -1588,6 +2301,7 @@ class BillingService:
             search=search,
             status=status,
             customer_id=customer_id,
+            order_id=order_id,
             is_b2b=is_b2b,
             order_type=order_type,
             min_amount=min_amount,
@@ -1655,6 +2369,7 @@ class BillingService:
         search: str | None = None,
         status: str | None = None,
         customer_id: int | None = None,
+        order_id: int | None = None,
         is_b2b: bool | None = None,
         order_type: str | None = None,
         min_amount: Decimal | None = None,
@@ -1680,6 +2395,7 @@ class BillingService:
             search=search,
             status=status,
             customer_id=customer_id,
+            order_id=order_id,
             is_b2b=is_b2b,
             order_type=order_type,
             min_amount=min_amount,
@@ -2229,33 +2945,62 @@ class BillingService:
 
         items = invoice.items or []
 
-        item_payload = [
-            {
-                "product_name": self.db.query(Product.name)
-                .filter(Product.id == i.product_id)
-                .scalar()
-                or "Item",
+        item_payload = []
+        mrp_savings_total = Decimal("0.00")
+        for i in items:
+            prod = self.db.query(Product).filter(Product.id == i.product_id).first() if getattr(i, "product_id", None) else None
+            u_price = Decimal(str(i.unit_price or 0))
+            qty_d = Decimal(str(i.quantity or 1))
+            mrp_val = Decimal(str(prod.mrp)) if (prod and getattr(prod, "mrp", None) is not None) else u_price
+            if mrp_val < u_price:
+                mrp_val = u_price
+            mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
+            i_gst_amt = Decimal(str(getattr(i, "gst_amount", 0) or 0))
+            i_disc_amt = Decimal(str(getattr(i, "discount_amount", 0) or 0))
+            i_gst_rate = getattr(i, "gst_rate", None)
+            if i_gst_rate is None and prod is not None:
+                i_gst_rate = getattr(prod, "tax_rate", None)
+            item_payload.append({
+                "product_name": getattr(i, "product_name", None) or (prod.name if prod else "Item"),
                 "quantity": i.quantity,
-                "unit_price": i.unit_price,
-                "total_amount": i.total_amount - i.gst_amount,
-            }
-            for i in items
-        ]
+                "gst_rate": i_gst_rate if i_gst_rate is not None else Decimal("0.00"),
+                "gst_amount": i_gst_amt,
+                "mrp": mrp_val,
+                "unit_price": u_price,
+                "discount_amount": i_disc_amt,
+                "line_amount": max(Decimal("0.00"), Decimal(str(i.total_amount or 0)) - i_gst_amt),
+                "total_amount": i.total_amount,
+            })
 
         if not item_payload and order:
-            item_payload = [
-                {
+            for i in order.items:
+                prod = self.db.query(Product).filter(Product.id == i.product_id).first() if getattr(i, "product_id", None) else None
+                u_price = Decimal(str(i.unit_price or 0))
+                qty_d = Decimal(str(i.quantity or 1))
+                mrp_val = Decimal(str(prod.mrp)) if (prod and getattr(prod, "mrp", None) is not None) else u_price
+                if mrp_val < u_price:
+                    mrp_val = u_price
+                mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
+                i_tax_amt = Decimal(str(getattr(i, "tax_amount", 0) or 0))
+                i_disc_amt = Decimal(str(getattr(i, "discount_amount", 0) or 0))
+                i_gst_rate = getattr(i, "tax_rate", None)
+                if i_gst_rate is None and prod is not None:
+                    i_gst_rate = getattr(prod, "tax_rate", None)
+                item_payload.append({
                     "product_name": i.product_name,
                     "quantity": i.quantity,
-                    "unit_price": i.unit_price,
+                    "gst_rate": i_gst_rate if i_gst_rate is not None else Decimal("0.00"),
+                    "gst_amount": i_tax_amt,
+                    "mrp": mrp_val,
+                    "unit_price": u_price,
+                    "discount_amount": i_disc_amt,
+                    "line_amount": max(Decimal("0.00"), (qty_d * u_price - i_disc_amt)).quantize(Decimal("0.01")),
                     "total_amount": (
                         getattr(i, "total", None)
                         if getattr(i, "total", None) is not None
-                        else (getattr(i, "total_amount", Decimal("0.00")) - getattr(i, "tax_amount", Decimal("0.00")))
+                        else max(Decimal("0.00"), getattr(i, "total_amount", Decimal("0.00")) - i_tax_amt)
                     ),
-                }
-                for i in order.items
-            ]
+                })
 
         # Resolve branding from DocumentSettings hierarchy
         from app.services.document_settings_service import DocumentSettingsService
@@ -2288,6 +3033,19 @@ class BillingService:
             if cashier and getattr(cashier, "full_name", None) and cashier.full_name.strip()
             else (cashier.email if cashier and getattr(cashier, "email", None) else None)
         )
+
+        completed_pmts = [
+            p for p in payments
+            if str(getattr(p, "status", "") or "").lower() in ("completed", "paid", "captured", "success")
+        ]
+        paid_sum = sum(Decimal(str(p.amount or 0)) for p in completed_pmts)
+        tendered_vals = [Decimal(str(p.amount_tendered)) for p in payments if getattr(p, "amount_tendered", None) is not None]
+        change_vals = [Decimal(str(p.change_due)) for p in payments if getattr(p, "change_due", None) is not None]
+        txn_ids = [
+            str(getattr(p, "transaction_id", None) or getattr(p, "gateway_transaction_id", None))
+            for p in payments
+            if getattr(p, "transaction_id", None) or getattr(p, "gateway_transaction_id", None)
+        ]
 
         return generate_thermal_payload(
             invoice_number=invoice.invoice_number,
@@ -2329,6 +3087,10 @@ class BillingService:
             branch_name=branding.branch_name,
             cashier_name=cashier_name,
             round_off=getattr(order, "round_off", Decimal("0.00")) if order else Decimal("0.00"),
+            paid_amount=paid_sum,
+            amount_tendered=sum(tendered_vals) if tendered_vals else None,
+            change_due=sum(change_vals) if change_vals else None,
+            transaction_id=" / ".join(dict.fromkeys(txn_ids)) if txn_ids else None,
             open_cash_drawer=open_cash_drawer,
         )
 
@@ -2429,11 +3191,20 @@ class BillingService:
             if mrp_val < u_price:
                 mrp_val = u_price
             mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
+            i_gst_amt = Decimal(str(getattr(itm, "gst_amount", 0) or 0))
+            i_disc_amt = Decimal(str(getattr(itm, "discount_amount", 0) or 0))
+            i_gst_rate = getattr(itm, "gst_rate", None)
+            if i_gst_rate is None and prod is not None:
+                i_gst_rate = getattr(prod, "tax_rate", None)
             item_list.append({
                 "product_name": p_name,
                 "quantity": itm.quantity,
+                "gst_rate": i_gst_rate if i_gst_rate is not None else Decimal("0.00"),
+                "gst_amount": i_gst_amt,
                 "mrp": mrp_val,
                 "unit_price": u_price,
+                "discount_amount": i_disc_amt,
+                "line_amount": max(Decimal("0.00"), Decimal(str(itm.total_amount or 0)) - i_gst_amt),
                 "total_amount": itm.total_amount,
             })
         if not item_list and order and order.items:
@@ -2445,11 +3216,20 @@ class BillingService:
                 if mrp_val < u_price:
                     mrp_val = u_price
                 mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
+                i_tax_amt = Decimal(str(getattr(itm, "tax_amount", 0) or 0))
+                i_disc_amt = Decimal(str(getattr(itm, "discount_amount", 0) or 0))
+                i_gst_rate = getattr(itm, "tax_rate", None)
+                if i_gst_rate is None and prod is not None:
+                    i_gst_rate = getattr(prod, "tax_rate", None)
                 item_list.append({
                     "product_name": itm.product_name,
                     "quantity": itm.quantity,
+                    "gst_rate": i_gst_rate if i_gst_rate is not None else Decimal("0.00"),
+                    "gst_amount": i_tax_amt,
                     "mrp": mrp_val,
                     "unit_price": u_price,
+                    "discount_amount": i_disc_amt,
+                    "line_amount": max(Decimal("0.00"), (qty_d * u_price - i_disc_amt)).quantize(Decimal("0.01")),
                     "total_amount": itm.total,
                 })
 
@@ -2497,7 +3277,11 @@ class BillingService:
 
         tendered_vals = [Decimal(str(p.amount_tendered)) for p in payments if getattr(p, "amount_tendered", None) is not None]
         change_vals = [Decimal(str(p.change_due)) for p in payments if getattr(p, "change_due", None) is not None]
-        txn_ids = [str(p.transaction_id) for p in payments if getattr(p, "transaction_id", None)]
+        txn_ids = [
+            str(getattr(p, "transaction_id", None) or getattr(p, "gateway_transaction_id", None))
+            for p in payments
+            if getattr(p, "transaction_id", None) or getattr(p, "gateway_transaction_id", None)
+        ]
 
         from app.utils.thermal_printer import resolve_paper_width
         eff_pw = resolve_paper_width(paper_width, branding.document_template)
@@ -4860,6 +5644,7 @@ class BillingService:
         order_id: Optional[int] = None,
         notes: Optional[str] = None,
         user: Optional[User] = None,
+        commit: bool = True,
     ) -> dict:
         from app.models.credit_note_redemption import CreditNoteRedemption
 
@@ -4989,8 +5774,11 @@ class BillingService:
             },
         )
 
-        self.db.commit()
-        self.db.refresh(cn)
+        if commit:
+            self.db.commit()
+            self.db.refresh(cn)
+        else:
+            self.db.flush()
 
         return {
             "success": True,
@@ -5751,3 +6539,64 @@ class BillingService:
         self.db.commit()
         self.db.refresh(invoice)
         return invoice
+
+    def update_invoice_customer(
+        self,
+        tenant_id: int,
+        user_id: int,
+        invoice_id: int,
+        customer_id: Optional[int] = None,
+        user: Optional[User] = None,
+    ) -> Invoice:
+        invoice = self.get_invoice(tenant_id, invoice_id, user=user)
+        if (invoice.status or "").strip().lower() in ("cancelled", "void"):
+            raise AppException("Cannot modify customer on a cancelled/void invoice", status_code=422)
+
+        order = (
+            self.db.query(Order)
+            .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
+            .first()
+        )
+        if not order:
+            raise NotFoundException("Linked order not found for invoice")
+
+        customer = None
+        if customer_id is not None:
+            from app.services.customer_service import CustomerService
+            customer = CustomerService(self.db).get_customer(
+                tenant_id,
+                customer_id,
+                user=user,
+                store_id=invoice.store_id,
+            )
+
+        previous_customer_id = order.customer_id
+        order.customer_id = customer.id if customer else None
+        invoice.is_b2b = bool(customer and getattr(customer, "gstin", None))
+
+        AuditService(self.db).log(
+            tenant_id,
+            user_id,
+            "invoice_customer_updated",
+            "invoice",
+            invoice.id,
+            {
+                "invoice_number": invoice.invoice_number,
+                "previous_customer_id": previous_customer_id,
+                "customer_id": order.customer_id,
+                "is_b2b": invoice.is_b2b,
+            },
+        )
+
+        self.db.commit()
+        return (
+            self.db.query(Invoice)
+            .options(
+                selectinload(Invoice.items).joinedload(InvoiceItem.product),
+                selectinload(Invoice.items).joinedload(InvoiceItem.variant_rel),
+                selectinload(Invoice.payments),
+            )
+            .filter(Invoice.id == invoice.id)
+            .first()
+            or invoice
+        )

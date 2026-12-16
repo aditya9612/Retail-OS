@@ -613,6 +613,35 @@ class InvoiceCreate(BaseModel):
         max_length=100,
         description="Optional idempotency key to prevent duplicate checkouts",
     )
+    credit_note_no: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        description="Optional Credit Note number to redeem atomically during checkout",
+    )
+    credit_note_amount: Optional[Decimal] = Field(
+        default=None,
+        ge=0,
+        description="Optional amount to redeem from Credit Note (defaults to applicable balance)",
+    )
+    loyalty_points_redeemed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Optional loyalty points to redeem atomically during checkout",
+    )
+    gst_rate_override: Optional[Decimal] = Field(
+        default=None,
+        ge=0,
+        le=Decimal("100"),
+        description="Optional manual GST rate override percentage",
+    )
+
+
+class InvoiceCustomerUpdateRequest(BaseModel):
+    customer_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Customer ID to attach to the invoice (set null to detach)",
+    )
 
 
 class InvoicePreviewRequest(BaseModel):
@@ -621,6 +650,9 @@ class InvoicePreviewRequest(BaseModel):
     same_state: bool = True
     discount_amount: Decimal = Field(default=Decimal("0.00"), ge=0, le=Decimal("100"))
     coupon_code: Optional[str] = Field(default=None, min_length=3, max_length=50)
+    loyalty_points: int = Field(default=0, ge=0, description="Optional loyalty points to preview redemption")
+    credit_note_no: Optional[str] = Field(default=None, max_length=50, description="Optional credit note to preview deduction")
+    gst_rate_override: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("100"), description="Optional manual GST slab override")
     items: list[InvoiceItemCreate] = Field(min_length=1, max_length=500)
 
 
@@ -675,6 +707,12 @@ class InvoicePreviewResponse(BaseModel):
     customer_address: Optional[str] = None
     place_of_supply: Optional[str] = None
     bill_date: Optional[str] = None
+    loyalty_points_applied: int = 0
+    loyalty_discount: Decimal = Decimal("0.00")
+    credit_note_no: Optional[str] = None
+    credit_note_applied: Decimal = Decimal("0.00")
+    net_payable: Optional[Decimal] = None
+    loyalty_points_to_earn: int = 0
 
 
 class PendingCartOrderRequest(BaseModel):
@@ -710,14 +748,38 @@ class PendingCartOrderResponse(BaseModel):
     qr_url: str
 
 
+class PendingOrderStatusResponse(BaseModel):
+    order_id: int
+    order_number: str
+    payment_id: Optional[int] = None
+    status: Literal["pending", "paid", "failed", "expired"]
+    payment_status: str
+    order_status: str
+    amount_paid: Decimal = Decimal("0.00")
+    utr: Optional[str] = None
+    transaction_reference: Optional[str] = None
+    gateway_name: Optional[str] = None
+    verified_at: Optional[datetime] = None
+    verified_by_webhook: bool = False
+    invoice_id: Optional[int] = None
+
+
 class PendingOrderCompleteRequest(BaseModel):
     payment_id: Optional[int] = Field(default=None, gt=0)
-    payment_method: str = Field(default="upi", max_length=30)
+    payment_method: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("payment_method", "payment_mode"),
+        max_length=30,
+    )
     transaction_reference: Optional[str] = Field(default=None, max_length=100)
-    gateway_response: Optional[str] = Field(default="POS UPI payment verified", max_length=500)
+    gateway_response: Optional[str] = Field(default=None, max_length=500)
     same_state: bool = True
     shift_id: Optional[int] = Field(default=None, gt=0)
     amount_tendered: Optional[Decimal] = Field(default=None, ge=0)
+    credit_note_no: Optional[str] = Field(default=None, max_length=50)
+    credit_note_amount: Optional[Decimal] = Field(default=None, ge=0)
+    loyalty_points_redeemed: Optional[int] = Field(default=None, ge=0)
+    payments: Optional[list["PaymentSplit"]] = Field(default=None, max_length=5)
 
 
 class PendingOrderFailRequest(BaseModel):

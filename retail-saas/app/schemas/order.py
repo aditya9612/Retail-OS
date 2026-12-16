@@ -974,6 +974,9 @@ class InvoiceResponse(BaseModel):
     igst_amount: Decimal = Decimal("0.00")
     total_amount: Decimal = Decimal("0.00")
     pdf_url: Optional[str] = None
+    loyalty_points_redeemed: int = 0
+    loyalty_points_earned: int = 0
+    credit_note_applied_amount: Decimal = Decimal("0.00")
     items: List[InvoiceItemResponse] = Field(default_factory=list)
     payments: List[PaymentResponse] = Field(default_factory=list)
     created_at: datetime

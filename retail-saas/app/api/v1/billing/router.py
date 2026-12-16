@@ -29,6 +29,7 @@ from app.schemas.billing import (
     PendingOrderFailRequest,
     PendingOrderFailResponse,
     PendingOrderListResponse,
+    PendingOrderStatusResponse,
     ReturnItemRequest,
     TenderChangeRequest,
     TenderChangeResponse,
@@ -840,6 +841,59 @@ def billing_create_pending_order(
         user.tenant_id,
         user.id,
         payload,
+        user=user,
+    )
+
+
+@router.put(
+    "/cart/pending-order/{order_id}",
+    response_model=PendingCartOrderResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Update Pending POS Order & Refresh UPI QR",
+    description="Updates an existing unpaid pending POS order's items, customer, discount, and QR payload in place.",
+)
+def billing_update_pending_order(
+    order_id: int,
+    payload: PendingCartOrderRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    cart_svc = CartService(db)
+    scoped_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        payload.store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot update pending order for another store",
+    )
+    payload.store_id = scoped_store_id
+    return BillingService(db).update_pending_order(
+        user.tenant_id,
+        user.id,
+        order_id,
+        payload,
+        user=user,
+    )
+
+
+@router.get(
+    "/pending-orders/{order_id}/status",
+    response_model=PendingOrderStatusResponse,
+    summary="Poll Pending Order / UPI Payment Verification Status",
+    description="Checks live payment settlement and webhook verification status for a pending POS order.",
+)
+def billing_get_pending_order_status(
+    order_id: int,
+    force_check: bool = Query(default=False, description="Force reconciliation against gateway webhook logs"),
+    user: User = Depends(require_permission("billing:read")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).get_pending_order_status(
+        user.tenant_id,
+        user.id,
+        order_id,
+        force_check=force_check,
         user=user,
     )
 

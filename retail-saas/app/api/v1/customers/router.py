@@ -38,6 +38,8 @@ from app.schemas.customer import (
     LoyaltyDeleteResponse,
     LoyaltyStatsResponse,
     LoyaltyCustomerListResponse,
+    LoyaltySettingsResponse,
+    LoyaltySettingsUpdate,
     CUSTOMER_FORBIDDEN_TEXT_SYMBOLS,
     CommunicationCreate,
     CommunicationResponse,
@@ -591,6 +593,42 @@ def list_loyalty_customers(
         user=user,
     )
     return LoyaltyCustomerListResponse(**res)
+
+
+@router.get(
+    "/loyalty/settings",
+    response_model=LoyaltySettingsResponse,
+    summary="Get Loyalty Settings",
+    description="Returns store/tenant loyalty earn and redemption conversion rules.",
+)
+def get_loyalty_settings(
+    store_id: Optional[int] = Query(None, gt=0, description="Optional Store ID for store-level overrides"),
+    user: User = Depends(require_permission("customers:read")),
+    db: Session = Depends(get_db),
+):
+    return CustomerService(db).get_loyalty_settings(
+        user.tenant_id,
+        store_id=store_id,
+        user=user,
+    )
+
+
+@router.put(
+    "/loyalty/settings",
+    response_model=LoyaltySettingsResponse,
+    summary="Update Loyalty Settings",
+    description="Configures loyalty earn/redeem conversion rules for the tenant or a specific store.",
+)
+def update_loyalty_settings(
+    data: LoyaltySettingsUpdate,
+    user: User = Depends(require_permission("customers:update")),
+    db: Session = Depends(get_db),
+):
+    return CustomerService(db).update_loyalty_settings(
+        user.tenant_id,
+        data=data,
+        user=user,
+    )
 
 
 @router.get("/{customer_id}", response_model=CustomerResponse)

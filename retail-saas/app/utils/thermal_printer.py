@@ -254,6 +254,15 @@ def _fmt_pct_label(tax_amt: Decimal, taxable_amt: Decimal) -> str:
     return f" ({s}%)"
 
 
+def _fmt_item_gst_pct(rate: Decimal) -> str:
+    r = Decimal(str(rate or 0)).quantize(Decimal("0.01"))
+    if r <= Decimal("0.00"):
+        return "0%"
+    if r == r.to_integral_value():
+        return f"{int(r)}%"
+    return f"{f'{r:.2f}'.rstrip('0').rstrip('.')}%"
+
+
 def _format_thermal_datetime(
     dt_val: Any,
     date_format: str = "DD/MM/YYYY",
@@ -390,7 +399,7 @@ def _cart_icon_svg() -> str:
 
 
 def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Compute consistent dynamic MRP, item discount, taxable value, tax rates, and payment figures."""
+    """Compute consistent dynamic MRP, GST%, item discount, taxable value, tax rates, and payment figures."""
     items_norm: list[dict[str, Any]] = []
     gross_mrp_total = Decimal("0.00")
     selling_total = Decimal("0.00")
@@ -403,17 +412,33 @@ def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
         mrp = Decimal(str(raw.get("mrp") if raw.get("mrp") is not None else rate))
         if mrp < rate:
             mrp = rate
+        item_disc = Decimal(str(raw.get("discount_amount") or 0)).quantize(Decimal("0.01"))
         line_amt = raw.get("line_amount")
         if line_amt is not None:
-            amt = Decimal(str(line_amt))
+            amt = Decimal(str(line_amt)).quantize(Decimal("0.01"))
         else:
-            amt = (qty * rate).quantize(Decimal("0.01"))
+            amt = max(Decimal("0.00"), (qty * rate - item_disc)).quantize(Decimal("0.01"))
+
+        raw_gst_rate = raw.get("gst_rate")
+        if raw_gst_rate is None:
+            raw_gst_rate = raw.get("tax_rate")
+        if raw_gst_rate is not None:
+            gst_rate = Decimal(str(raw_gst_rate)).quantize(Decimal("0.01"))
+        else:
+            item_tax_amt = Decimal(str(raw.get("gst_amount") or raw.get("tax_amount") or 0))
+            if item_tax_amt > Decimal("0.00") and amt > Decimal("0.00"):
+                gst_rate = ((item_tax_amt / amt) * Decimal("100")).quantize(Decimal("0.01"))
+            else:
+                gst_rate = Decimal("0.00")
+
         gross_mrp_total += (qty * mrp).quantize(Decimal("0.01"))
         selling_total += amt
         mrp_savings_items += max(Decimal("0.00"), ((mrp - rate) * qty).quantize(Decimal("0.01")))
         items_norm.append({
             "name": name,
             "qty": qty,
+            "gst_rate": gst_rate,
+            "gst_label": _fmt_item_gst_pct(gst_rate),
             "mrp": mrp,
             "rate": rate,
             "amt": amt,
@@ -432,6 +457,7 @@ def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
         else:
             cgst = (raw_tax_total / Decimal("2")).quantize(Decimal("0.01"))
             sgst = (raw_tax_total - cgst).quantize(Decimal("0.01"))
+    total_gst = (cgst + sgst + igst).quantize(Decimal("0.01"))
     round_off = Decimal(str(ctx.get("round_off") or 0)).quantize(Decimal("0.01"))
     grand_total = Decimal(str(ctx.get("total_amount") or 0)).quantize(Decimal("0.01"))
 
@@ -446,7 +472,7 @@ def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
     else:
         total_mrp_savings_dec = Decimal(str(total_mrp_savings)).quantize(Decimal("0.01"))
 
-    has_gst = bool(ctx.get("gstin")) or (cgst + sgst + igst) > Decimal("0.00")
+    has_gst = bool(ctx.get("gstin")) or total_gst > Decimal("0.00")
     doc_title = str(ctx.get("doc_title") or ("TAX INVOICE / CASH RECEIPT" if has_gst else "CASH RECEIPT / RETAIL BILL"))
 
     # Payment modes & tendered/change
@@ -466,6 +492,19 @@ def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
         paid_val = Decimal("0.00") if mode_str == "UNPAID" else grand_total
     change_val = Decimal(str(ctx.get("change_due") or 0)).quantize(Decimal("0.01"))
 
+    phone_s = str(ctx.get("store_phone") or "").strip()
+    gstin_s = str(ctx.get("gstin") or "").strip()
+    header_parts = []
+    if phone_s:
+        header_parts.append(f"Ph: {phone_s}")
+    if gstin_s:
+        header_parts.append(f"GSTIN: {gstin_s}")
+    contact_gstin_line = " | ".join(header_parts)
+
+    store_name_s = str(ctx.get("store_name") or "Retail Store").strip()
+    raw_footer = str(ctx.get("footer_text") or "").strip()
+    footer_note = raw_footer if raw_footer else f"Thank you for shopping with {store_name_s}."
+
     return {
         "items": items_norm,
         "has_mrp_savings": has_mrp_savings,
@@ -475,6 +514,7 @@ def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
         "cgst": cgst,
         "sgst": sgst,
         "igst": igst,
+        "total_gst": total_gst,
         "round_off": round_off,
         "grand_total": grand_total,
         "total_mrp_savings": total_mrp_savings_dec,
@@ -483,6 +523,8 @@ def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
         "mode_str": mode_str,
         "paid_val": paid_val,
         "change_val": change_val,
+        "contact_gstin_line": contact_gstin_line,
+        "footer_note": footer_note,
         "store_address_line": format_store_address_line(
             ctx.get("store_address"),
             ctx.get("store_city"),
@@ -517,9 +559,9 @@ def render_thermal_png(
             if ln_clean:
                 terms_lines.extend(_wrap_text_lines(ln_clean, 48))
 
-    item_row_lines = sum(max(1, len(_wrap_text_lines(it["name"], 21))) for it in items)
+    item_row_lines = sum(max(1, len(_wrap_text_lines(it["name"], 16))) for it in items)
     est_height = (
-        980
+        1040
         + len(addr_lines) * 20
         + item_row_lines * 24
         + len(terms_lines) * 20
@@ -573,6 +615,13 @@ def render_thermal_png(
         bb = draw.textbbox((0, 0), val, font=fnt)
         draw.text((x_right - (bb[2] - bb[0]), top_y), val, font=fnt, fill=fill)
 
+    def draw_meta_colon(label: str, val: str, colon_x: int = 104, step: int = 20) -> None:
+        nonlocal y
+        draw.text((24, y), label, font=font_regular, fill=(25, 25, 25))
+        draw.text((colon_x, y), ":", font=font_regular, fill=(25, 25, 25))
+        draw.text((colon_x + 12, y), val, font=font_regular, fill=(15, 15, 15))
+        y += step
+
     y = 22
 
     # 1. Store Logo (uploaded) OR Cart Outline Icon (photo style)
@@ -617,11 +666,8 @@ def render_thermal_png(
     for aln in addr_lines:
         draw_center(aln, font_small, fill=(55, 55, 55), step=18)
 
-    if ctx.get("store_phone"):
-        draw_center(f"Ph: {ctx['store_phone']}", font_small, fill=(45, 45, 45), step=18)
-
-    if ctx.get("gstin"):
-        draw_center(f"GSTIN: {ctx['gstin']}", font_small, fill=(35, 35, 35), step=20)
+    if bd["contact_gstin_line"]:
+        draw_center(bd["contact_gstin_line"], font_small, fill=(40, 40, 40), step=19)
 
     y += 4
     draw_center(bd["doc_title"], font_subhead, fill=(0, 0, 0), step=22)
@@ -637,50 +683,49 @@ def render_thermal_png(
 
     draw_dashed(10)
 
-    # 3. Transaction Metadata (left-aligned Label: Value matching photo)
-    draw.text((24, y), f"{doc_label}: {doc_num}", font=font_regular, fill=(20, 20, 20))
-    y += 20
+    # 3. Transaction Metadata (aligned colons matching photo)
+    draw_meta_colon(doc_label, doc_num)
     dt_str = _format_thermal_datetime(
         ctx.get("created_at"),
         date_format=str(ctx.get("date_format") or "DD-MM-YYYY"),
         time_format=str(ctx.get("time_format") or "12h"),
     )
     if dt_str:
-        draw.text((24, y), f"Date: {dt_str}", font=font_regular, fill=(20, 20, 20))
-        y += 20
+        draw_meta_colon("Date", dt_str)
     if ctx.get("cashier_name"):
-        draw.text((24, y), f"Cashier: {ctx['cashier_name']}", font=font_regular, fill=(20, 20, 20))
-        y += 20
+        draw_meta_colon("Cashier", str(ctx["cashier_name"]))
     c_name = str(ctx.get("customer_name") or "Walk-in").strip()
     c_mob = str(ctx.get("customer_mobile") or "").strip()
     cust_disp = f"{c_name} / {c_mob}" if c_mob else c_name
-    draw.text((24, y), f"Customer: {cust_disp}", font=font_regular, fill=(20, 20, 20))
-    y += 24
+    draw_meta_colon("Customer", cust_disp, step=24)
 
     draw_dashed(10)
 
-    # 4. 5-Column Item Table (Item | Qty | MRP | Rate | Amt)
-    col_qty_r = 308
-    col_mrp_r = 388
+    # 4. 6-Column Item Table (Item | Qty | GST | MRP | Rate | Amount)
+    col_qty_r = 258
+    col_gst_r = 314
+    col_mrp_r = 390
     col_rate_r = 470
     col_amt_r = width - 24
 
     draw.text((24, y), "Item", font=font_bold, fill=(0, 0, 0))
     draw_right_at(col_qty_r, y, "Qty", fnt=font_bold, fill=(0, 0, 0))
+    draw_right_at(col_gst_r, y, "GST", fnt=font_bold, fill=(0, 0, 0))
     draw_right_at(col_mrp_r, y, "MRP", fnt=font_bold, fill=(0, 0, 0))
     draw_right_at(col_rate_r, y, "Rate", fnt=font_bold, fill=(0, 0, 0))
-    draw_right_at(col_amt_r, y, "Amt", fnt=font_bold, fill=(0, 0, 0))
+    draw_right_at(col_amt_r, y, "Amount", fnt=font_bold, fill=(0, 0, 0))
     y += 20
     draw_dashed(10)
 
     for it in items:
-        wrapped_name = _wrap_text_lines(it["name"], 21) or ["Item"]
+        wrapped_name = _wrap_text_lines(it["name"], 16) or ["Item"]
         first_y = y
         draw.text((24, first_y), wrapped_name[0], font=font_regular, fill=(20, 20, 20))
         draw_right_at(col_qty_r, first_y, _fmt_qty(it["qty"]), fnt=font_regular)
-        draw_right_at(col_mrp_r, first_y, f"{it['mrp']:.2f}", fnt=font_regular)
-        draw_right_at(col_rate_r, first_y, f"{it['rate']:.2f}", fnt=font_regular)
-        draw_right_at(col_amt_r, first_y, f"{it['amt']:.2f}", fnt=font_regular)
+        draw_right_at(col_gst_r, first_y, it["gst_label"], fnt=font_regular)
+        draw_right_at(col_mrp_r, first_y, _fmt_indian_number(it["mrp"]), fnt=font_regular)
+        draw_right_at(col_rate_r, first_y, _fmt_indian_number(it["rate"]), fnt=font_regular)
+        draw_right_at(col_amt_r, first_y, _fmt_indian_number(it["amt"]), fnt=font_regular)
         y += 20
         for extra_ln in wrapped_name[1:3]:
             draw.text((24, y), extra_ln, font=font_small, fill=(50, 50, 50))
@@ -694,7 +739,7 @@ def render_thermal_png(
     if bd["display_discount"] > Decimal("0.00"):
         disc_lbl = "Item Discount:" if bd["has_mrp_savings"] else "Discount:"
         draw_kv_right(disc_lbl, f"-{curr}{_fmt_indian_number(bd['display_discount'])}")
-    if bd["cgst"] > 0 or bd["sgst"] > 0 or bd["igst"] > 0:
+    if bd["total_gst"] > Decimal("0.00"):
         draw_kv_right("Taxable Value:", _fmt_curr(bd["taxable_value"], curr))
 
     if bd["cgst"] > Decimal("0.00"):
@@ -706,44 +751,31 @@ def render_thermal_png(
     if bd["igst"] > Decimal("0.00"):
         pct = _fmt_pct_label(bd["igst"], bd["taxable_value"])
         draw_kv_right(f"IGST{pct}:", _fmt_curr(bd["igst"], curr))
+    if bd["total_gst"] > Decimal("0.00"):
+        draw_kv_right("Total GST:", _fmt_curr(bd["total_gst"], curr), fl=font_bold, fr=font_bold)
 
-    draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=(bd["round_off"] != 0)))
+    if bd["round_off"] != Decimal("0.00"):
+        draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=True))
 
     y += 4
     draw.text((24, y + 1), "GRAND TOTAL:", font=font_gt, fill=(0, 0, 0))
     draw_right_at(width - 24, y, _fmt_curr(bd["grand_total"], curr), fnt=font_gt, fill=(0, 0, 0))
     y += 34
 
-    # 6. Bracketed Savings Box (Photo style)
+    # 6. Rounded Pill Savings Box (Photo style)
     if bd["total_mrp_savings"] > Decimal("0.00"):
         sav_txt = f"YOU SAVED: {curr}{_fmt_indian_number(bd['total_mrp_savings'])} ON MRP!"
         bx0, bx1, by0, by1 = 24, width - 24, y, y + 34
-        # Full subtle horizontal border + sharp dark corner brackets matching mockup
-        draw.line([(bx0, by0), (bx1, by0)], fill=(195, 195, 195), width=1)
-        draw.line([(bx0, by1), (bx1, by1)], fill=(195, 195, 195), width=1)
-        draw.line([(bx0, by0), (bx0, by1)], fill=(30, 30, 30), width=2)
-        draw.line([(bx1, by0), (bx1, by1)], fill=(30, 30, 30), width=2)
-        draw.line([(bx0, by0), (bx0 + 20, by0)], fill=(30, 30, 30), width=2)
-        draw.line([(bx1 - 20, by0), (bx1, by0)], fill=(30, 30, 30), width=2)
-        draw.line([(bx0, by1), (bx0 + 20, by1)], fill=(30, 30, 30), width=2)
-        draw.line([(bx1 - 20, by1), (bx1, by1)], fill=(30, 30, 30), width=2)
+        draw.rounded_rectangle([(bx0, by0), (bx1, by1)], radius=8, fill=(250, 250, 250), outline=(30, 30, 30), width=2)
         sbb = draw.textbbox((0, 0), sav_txt, font=font_subhead)
         draw.text(((width - (sbb[2] - sbb[0])) // 2, by0 + 9), sav_txt, font=font_subhead, fill=(10, 10, 10))
         y += 44
 
-    # 7. Payment Details (Left-aligned)
-    draw.text((24, y), f"Mode: {bd['mode_str']}", font=font_regular, fill=(20, 20, 20))
-    y += 20
-    draw.text(
-        (24, y),
-        f"Paid: {_fmt_curr(bd['paid_val'], curr)} | Change: {_fmt_curr(bd['change_val'], curr)}",
-        font=font_regular,
-        fill=(20, 20, 20),
-    )
-    y += 20
+    # 7. Payment Details (aligned colons matching photo)
+    draw_meta_colon("Mode", bd["mode_str"], colon_x=86)
+    draw_meta_colon("Paid", f"{_fmt_curr(bd['paid_val'], curr)} | Change : {_fmt_curr(bd['change_val'], curr)}", colon_x=86)
     if ctx.get("transaction_id"):
-        draw.text((24, y), f"Txn ID: {str(ctx['transaction_id'])[:34]}", font=font_regular, fill=(20, 20, 20))
-        y += 20
+        draw_meta_colon("Txn ID", str(ctx["transaction_id"])[:34], colon_x=86)
 
     y += 4
     draw_dashed(12)
@@ -765,11 +797,11 @@ def render_thermal_png(
         except Exception:
             pass
 
-    # 9. Dynamic Footer & Terms
-    foot_txt = str(ctx.get("footer_text") or "Thank you for shopping!").strip()
+    # 9. Dynamic Bold Footer & Terms
+    foot_txt = bd["footer_note"]
     if foot_txt:
         for fln in _wrap_text_lines(foot_txt, 46):
-            draw_center(fln, font_regular, fill=(25, 25, 25), step=20)
+            draw_center(fln, font_bold, fill=(15, 15, 15), step=20)
     for tln in terms_lines:
         draw_center(tln, font_small, fill=(65, 65, 65), step=18)
 
@@ -852,11 +884,14 @@ def render_thermal_html(
         else ""
     )
     addr_html = f'<div class="store-meta">{_html.escape(bd["store_address_line"])}</div>' if bd["store_address_line"] else ""
-    phone_html = f'<div class="store-meta">Ph: {_html.escape(str(ctx["store_phone"]))}</div>' if ctx.get("store_phone") else ""
-    gstin_html = f'<div class="store-meta">GSTIN: {_html.escape(str(ctx["gstin"]))}</div>' if ctx.get("gstin") else ""
+    contact_gstin_html = f'<div class="store-meta">{_html.escape(bd["contact_gstin_line"])}</div>' if bd["contact_gstin_line"] else ""
     reprint_html = '<div class="reprint-badge">*** DUPLICATE / REPRINT ***</div>' if ctx.get("is_reprint") else ""
 
-    cashier_html = f'<div class="meta-line">Cashier: {_html.escape(str(ctx["cashier_name"]))}</div>' if ctx.get("cashier_name") else ""
+    cashier_html = (
+        f'<div class="meta-row"><span class="m-lbl">Cashier</span><span class="m-col">:</span><span class="m-val">{_html.escape(str(ctx["cashier_name"]))}</span></div>'
+        if ctx.get("cashier_name")
+        else ""
+    )
     c_name = str(ctx.get("customer_name") or "Walk-in").strip()
     c_mob = str(ctx.get("customer_mobile") or "").strip()
     cust_disp = f"{c_name} / {c_mob}" if c_mob else c_name
@@ -867,9 +902,10 @@ def render_thermal_html(
             f'<tr>'
             f'<td class="c-item">{_html.escape(it["name"])}</td>'
             f'<td class="c-num">{_fmt_qty(it["qty"])}</td>'
-            f'<td class="c-num">{it["mrp"]:.2f}</td>'
-            f'<td class="c-num">{it["rate"]:.2f}</td>'
-            f'<td class="c-num">{it["amt"]:.2f}</td>'
+            f'<td class="c-num">{_html.escape(it["gst_label"])}</td>'
+            f'<td class="c-num">{_fmt_indian_number(it["mrp"])}</td>'
+            f'<td class="c-num">{_fmt_indian_number(it["rate"])}</td>'
+            f'<td class="c-num">{_fmt_indian_number(it["amt"])}</td>'
             f'</tr>'
         )
 
@@ -879,7 +915,7 @@ def render_thermal_html(
         disc_row = f'<div class="sum-row"><span>{dlbl}</span><span>-{curr}{_fmt_indian_number(bd["display_discount"])}</span></div>'
 
     taxable_row = ""
-    if bd["cgst"] > 0 or bd["sgst"] > 0 or bd["igst"] > 0:
+    if bd["total_gst"] > Decimal("0.00"):
         taxable_row = f'<div class="sum-row"><span>Taxable Value:</span><span>{_html.escape(_fmt_curr(bd["taxable_value"], curr_raw))}</span></div>'
 
     cgst_row = (
@@ -897,7 +933,16 @@ def render_thermal_html(
         if bd["igst"] > 0
         else ""
     )
-    round_row = f'<div class="sum-row"><span>Round Off:</span><span>{_html.escape(_fmt_curr(bd["round_off"], curr_raw, signed=(bd["round_off"] != 0)))}</span></div>'
+    total_gst_row = (
+        f'<div class="sum-row" style="font-weight:700;"><span>Total GST:</span><span>{_html.escape(_fmt_curr(bd["total_gst"], curr_raw))}</span></div>'
+        if bd["total_gst"] > 0
+        else ""
+    )
+    round_row = (
+        f'<div class="sum-row"><span>Round Off:</span><span>{_html.escape(_fmt_curr(bd["round_off"], curr_raw, signed=True))}</span></div>'
+        if bd["round_off"] != Decimal("0.00")
+        else ""
+    )
 
     savings_html = ""
     if bd["total_mrp_savings"] > Decimal("0.00"):
@@ -932,7 +977,7 @@ def render_thermal_html(
         except Exception:
             qr_html = ""
 
-    footer_val = _html.escape(str(ctx.get("footer_text") or "Thank you for shopping!"))
+    footer_val = _html.escape(bd["footer_note"])
     terms_html = ""
     if ctx.get("terms_and_conditions"):
         lines = [_html.escape(t.strip()) for t in str(ctx["terms_and_conditions"]).splitlines() if t.strip()]
@@ -974,13 +1019,17 @@ def render_thermal_html(
   .reprint-badge {{ display: inline-block; margin-top: 6px; padding: 2px 8px; border: 1px solid #991b1b; font-weight: 800; font-size: 10.5px; background: #fee2e2; color: #991b1b; text-transform: uppercase; }}
   .divider {{ border-top: 1.5px dashed #444; margin: 8px 0; }}
   .meta-block {{ margin: 4px 0; }}
-  .meta-line {{ font-size: 11.5px; color: #111; margin-bottom: 2px; }}
-  .items-table {{ width: 100%; border-collapse: collapse; font-size: 11px; }}
+  .meta-row {{ display: grid; grid-template-columns: 68px 10px 1fr; font-size: 11px; color: #111; margin-bottom: 2px; align-items: baseline; }}
+  .m-lbl {{ color: #222; }}
+  .m-col {{ text-align: center; }}
+  .m-val {{ word-break: break-word; }}
+  .meta-line {{ font-size: 11px; color: #111; margin-bottom: 2px; }}
+  .items-table {{ width: 100%; border-collapse: collapse; font-size: 10.5px; }}
   .items-table th {{ text-align: right; font-weight: 800; padding: 2px 0 4px; border-bottom: 1.5px dashed #444; font-family: Arial, Helvetica, sans-serif; }}
   .items-table th:first-child {{ text-align: left; }}
   .items-table td {{ padding: 4px 0 2px; vertical-align: top; }}
-  .c-item {{ text-align: left; width: 40%; word-break: break-word; padding-right: 4px !important; }}
-  .c-num {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 4px !important; }}
+  .c-item {{ text-align: left; width: 32%; word-break: break-word; padding-right: 4px !important; }}
+  .c-num {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 3px !important; }}
   .sum-row {{ display: flex; justify-content: space-between; margin-bottom: 2px; font-size: 11.5px; }}
   .grand-row {{ display: flex; justify-content: space-between; font-size: 15.5px; font-weight: 900; margin: 8px 0 6px; font-family: Arial, Helvetica, sans-serif; }}
   .savings-box {{
@@ -990,16 +1039,14 @@ def render_thermal_html(
     font-weight: 800;
     font-size: 11.5px;
     font-family: Arial, Helvetica, sans-serif;
-    border-left: 2px solid #222;
-    border-right: 2px solid #222;
-    border-top: 1px solid #bbb;
-    border-bottom: 1px solid #bbb;
+    border: 1.5px solid #222;
+    border-radius: 8px;
     background: #fafafa;
   }}
   .qr-wrap {{ text-align: center; margin: 10px 0 4px; }}
   .qr-wrap img {{ max-width: 180px; height: auto; image-rendering: pixelated; }}
   .qr-cap {{ font-size: 11px; color: #222; margin-top: 3px; }}
-  .footer-note {{ text-align: center; margin-top: 8px; font-size: 11px; color: #222; }}
+  .footer-note {{ text-align: center; margin-top: 8px; font-size: 11px; font-weight: 800; color: #111; font-family: Arial, Helvetica, sans-serif; }}
   .terms {{ text-align: center; font-size: 10.5px; color: #444; margin-top: 2px; }}
   .barcode-wrap {{ text-align: center; margin-top: 10px; }}
   .barcode-wrap img {{ width: 84%; max-width: 260px; height: 40px; }}
@@ -1040,18 +1087,17 @@ def render_thermal_html(
     <div class="store-title">{_html.escape(store_name)}</div>
     {branch_html}
     {addr_html}
-    {phone_html}
-    {gstin_html}
+    {contact_gstin_html}
     <div class="receipt-type">{_html.escape(bd["doc_title"])}</div>
     {reprint_html}
   </div>
 
   <div class="divider"></div>
   <div class="meta-block">
-    <div class="meta-line">{_html.escape(doc_label)}: {_html.escape(doc_num)}</div>
-    <div class="meta-line">Date: {_html.escape(dt_str)}</div>
+    <div class="meta-row"><span class="m-lbl">{_html.escape(doc_label)}</span><span class="m-col">:</span><span class="m-val">{_html.escape(doc_num)}</span></div>
+    <div class="meta-row"><span class="m-lbl">Date</span><span class="m-col">:</span><span class="m-val">{_html.escape(dt_str)}</span></div>
     {cashier_html}
-    <div class="meta-line">Customer: {_html.escape(cust_disp)}</div>
+    <div class="meta-row"><span class="m-lbl">Customer</span><span class="m-col">:</span><span class="m-val">{_html.escape(cust_disp)}</span></div>
   </div>
 
   <div class="divider"></div>
@@ -1060,9 +1106,10 @@ def render_thermal_html(
       <tr>
         <th>Item</th>
         <th>Qty</th>
+        <th>GST</th>
         <th>MRP</th>
         <th>Rate</th>
-        <th>Amt</th>
+        <th>Amount</th>
       </tr>
     </thead>
     <tbody>
@@ -1077,6 +1124,7 @@ def render_thermal_html(
   {cgst_row}
   {sgst_row}
   {igst_row}
+  {total_gst_row}
   {round_row}
 
   <div class="grand-row">
@@ -1135,24 +1183,33 @@ def render_thermal_text_from_ctx(
         lines.append(f"Branch: {branch_name}"[:width].center(width))
     for aln in _wrap_text_lines(bd["store_address_line"], width):
         lines.append(aln.center(width))
-    if ctx.get("store_phone"):
-        lines.append(f"Ph: {ctx['store_phone']}"[:width].center(width))
-    if ctx.get("gstin"):
-        lines.append(f"GSTIN: {ctx['gstin']}"[:width].center(width))
+    if bd["contact_gstin_line"]:
+        for cln in _wrap_text_lines(bd["contact_gstin_line"], width):
+            lines.append(cln.center(width))
     lines.append(bd["doc_title"][:width].center(width))
     lines.append("-" * width)
 
-    lines.append(f"{doc_label}: {doc_num}"[:width])
+    lines.append(f"{doc_label:<9}: {doc_num}"[:width])
     if dt_str:
-        lines.append(f"Date: {dt_str}"[:width])
+        lines.append(f"{'Date':<9}: {dt_str}"[:width])
     if ctx.get("cashier_name"):
-        lines.append(f"Cashier: {ctx['cashier_name']}"[:width])
+        lines.append(f"{'Cashier':<9}: {ctx['cashier_name']}"[:width])
     c_name = str(ctx.get("customer_name") or "Walk-in").strip()
     c_mob = str(ctx.get("customer_mobile") or "").strip()
-    lines.append(f"Customer: {c_name + (' / ' + c_mob if c_mob else '')}"[:width])
+    lines.append(f"{'Customer':<9}: {c_name + (' / ' + c_mob if c_mob else '')}"[:width])
     lines.append("-" * width)
 
-    if width >= 42:
+    if width >= 48:
+        item_w = 13
+        lines.append(f"{'Item':<{item_w}}{'Qty':>3} {'GST':>4} {'MRP':>8} {'Rate':>8} {'Amount':>8}"[:width])
+        lines.append("-" * width)
+        for it in bd["items"]:
+            wrapped = _wrap_text_lines(it["name"], item_w - 1) or ["Item"]
+            first_row = f"{wrapped[0]:<{item_w}}{_fmt_qty(it['qty']):>3} {it['gst_label']:>4} {it['mrp']:>8.2f} {it['rate']:>8.2f} {it['amt']:>8.2f}"
+            lines.append(first_row[:width])
+            for extra in wrapped[1:3]:
+                lines.append(f"  {extra}"[:width])
+    elif width >= 42:
         item_w = width - 26
         lines.append(f"{'Item':<{item_w}}{'Qty':>4} {'MRP':>7} {'Rate':>7} {'Amt':>7}"[:width])
         lines.append("-" * width)
@@ -1169,15 +1226,16 @@ def render_thermal_text_from_ctx(
             wrapped = _wrap_text_lines(it["name"], width) or ["Item"]
             lines.append(wrapped[0][:width])
             qty_s = _fmt_qty(it["qty"])
+            gst_note = f" [{it['gst_label']}]" if it["gst_rate"] > 0 else ""
             mrp_note = f" (MRP {it['mrp']:.2f})" if it["mrp"] > it["rate"] else ""
-            lines.append(kv_row(f"  {qty_s} x {it['rate']:.2f}{mrp_note}", f"{it['amt']:.2f}")[:width])
+            lines.append(kv_row(f"  {qty_s} x {it['rate']:.2f}{gst_note}{mrp_note}", f"{it['amt']:.2f}")[:width])
 
     lines.append("-" * width)
     lines.append(kv_row("Subtotal:", f"Rs. {bd['display_subtotal']:.2f}"))
     if bd["display_discount"] > Decimal("0.00"):
         dlbl = "Item Discount:" if bd["has_mrp_savings"] else "Discount:"
         lines.append(kv_row(dlbl, f"-Rs. {bd['display_discount']:.2f}"))
-    if bd["cgst"] > 0 or bd["sgst"] > 0 or bd["igst"] > 0:
+    if bd["total_gst"] > Decimal("0.00"):
         lines.append(kv_row("Taxable Value:", f"Rs. {bd['taxable_value']:.2f}"))
     if bd["cgst"] > Decimal("0.00"):
         lines.append(kv_row(f"CGST{_fmt_pct_label(bd['cgst'], bd['taxable_value'])}:", f"Rs. {bd['cgst']:.2f}"))
@@ -1185,8 +1243,11 @@ def render_thermal_text_from_ctx(
         lines.append(kv_row(f"SGST{_fmt_pct_label(bd['sgst'], bd['taxable_value'])}:", f"Rs. {bd['sgst']:.2f}"))
     if bd["igst"] > Decimal("0.00"):
         lines.append(kv_row(f"IGST{_fmt_pct_label(bd['igst'], bd['taxable_value'])}:", f"Rs. {bd['igst']:.2f}"))
-    round_sgn = "+" if bd["round_off"] > 0 else ("-" if bd["round_off"] < 0 else "")
-    lines.append(kv_row("Round Off:", f"{round_sgn}Rs. {abs(bd['round_off']):.2f}"))
+    if bd["total_gst"] > Decimal("0.00"):
+        lines.append(kv_row("Total GST:", f"Rs. {bd['total_gst']:.2f}"))
+    if bd["round_off"] != Decimal("0.00"):
+        round_sgn = "+" if bd["round_off"] > 0 else "-"
+        lines.append(kv_row("Round Off:", f"{round_sgn}Rs. {abs(bd['round_off']):.2f}"))
     lines.append("=" * width)
     lines.append(kv_row("GRAND TOTAL:", f"Rs. {bd['grand_total']:.2f}"))
     lines.append("=" * width)
@@ -1203,7 +1264,7 @@ def render_thermal_text_from_ctx(
         lines.append(f"QR Link: {ctx['qr_data']}")
     lines.append("-" * width)
 
-    foot_txt = str(ctx.get("footer_text") or "Thank you for shopping!").strip()
+    foot_txt = bd["footer_note"]
     for fln in _wrap_text_lines(foot_txt, width):
         lines.append(fln.center(width))
     if ctx.get("terms_and_conditions"):

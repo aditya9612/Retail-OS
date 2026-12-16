@@ -2040,7 +2040,7 @@ class OrderService:
         )
         store_phone = branding.phone or (store.phone if store else None)
         gstin = branding.gstin if branding.show_gstin else None
-        footer_text = branding.footer_text or "Thank you for shopping with us!"
+        footer_text = branding.footer_text or f"Thank you for shopping with {store_name}."
 
         customer_name = None
         customer_phone = None
@@ -2062,13 +2062,21 @@ class OrderService:
             if mrp_val < u_price:
                 mrp_val = u_price
             mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
+            disc_d = Decimal(str(it.discount_amount or 0))
+            tax_amt_d = Decimal(str(it.tax_amount or 0))
+            item_gst_rate = getattr(it, "tax_rate", None)
+            if item_gst_rate is None and prod is not None:
+                item_gst_rate = getattr(prod, "tax_rate", None)
             items_receipt.append({
                 "name": p_name,
                 "quantity": it.quantity,
+                "gst_rate": item_gst_rate if item_gst_rate is not None else Decimal("0.00"),
+                "gst_amount": tax_amt_d,
                 "mrp": mrp_val,
                 "unit_price": u_price,
                 "tax_amount": it.tax_amount,
                 "discount_amount": it.discount_amount,
+                "line_amount": max(Decimal("0.00"), (qty_d * u_price - disc_d)).quantize(Decimal("0.01")),
                 "total_amount": it.total_amount,
             })
 

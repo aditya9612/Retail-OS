@@ -912,12 +912,102 @@ class CustomerService:
             }
         return transactions
 
+    def get_loyalty_settings(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+    ) -> dict:
+        from app.models.tenant import Tenant
+
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view loyalty settings for another store",
+            )
+            if user is not None
+            else store_id
+        )
+
+        tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        if not tenant:
+            raise NotFoundException("Tenant not found")
+
+        raw_settings = tenant.settings if isinstance(tenant.settings, dict) else {}
+        loyalty_cfg = dict(raw_settings.get("loyalty") or {})
+        if effective_store_id is not None:
+            by_store = raw_settings.get("loyalty_by_store") or {}
+            if isinstance(by_store, dict) and str(effective_store_id) in by_store:
+                loyalty_cfg.update(by_store[str(effective_store_id)] or {})
+
+        return {
+            "enabled": bool(loyalty_cfg.get("enabled", True)),
+            "earn_amount_per_point": Decimal(str(loyalty_cfg.get("earn_amount_per_point", "100.00"))),
+            "redeem_value_per_point": Decimal(str(loyalty_cfg.get("redeem_value_per_point", "0.10"))),
+            "min_redeem_points": int(loyalty_cfg.get("min_redeem_points", 10)),
+            "max_redeem_percent": Decimal(str(loyalty_cfg.get("max_redeem_percent", "100.00"))),
+            "expiry_days": loyalty_cfg.get("expiry_days"),
+            "store_id": effective_store_id,
+        }
+
+    def update_loyalty_settings(
+        self,
+        tenant_id: int,
+        data: Any,
+        user: Optional[Any] = None,
+    ) -> dict:
+        from sqlalchemy.orm.attributes import flag_modified
+        from app.models.tenant import Tenant
+
+        target_store_id = getattr(data, "store_id", None)
+        if user is not None and target_store_id is not None:
+            target_store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                target_store_id,
+                allow_tenant_default=False,
+                cross_store_msg="Access denied: cannot update loyalty settings for another store",
+            )
+
+        tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        if not tenant:
+            raise NotFoundException("Tenant not found")
+
+        settings_dict = dict(tenant.settings) if isinstance(tenant.settings, dict) else {}
+        payload = data.model_dump(exclude_unset=True)
+        payload.pop("store_id", None)
+
+        serializable = {
+            k: (str(v) if isinstance(v, Decimal) else v)
+            for k, v in payload.items()
+        }
+
+        if target_store_id is not None:
+            by_store = dict(settings_dict.get("loyalty_by_store") or {})
+            store_cfg = dict(by_store.get(str(target_store_id)) or {})
+            store_cfg.update(serializable)
+            by_store[str(target_store_id)] = store_cfg
+            settings_dict["loyalty_by_store"] = by_store
+        else:
+            global_cfg = dict(settings_dict.get("loyalty") or {})
+            global_cfg.update(serializable)
+            settings_dict["loyalty"] = global_cfg
+
+        tenant.settings = settings_dict
+        flag_modified(tenant, "settings")
+        self.db.commit()
+        self.db.refresh(tenant)
+        return self.get_loyalty_settings(tenant_id, store_id=target_store_id, user=user)
+
     def earn_loyalty_points(
         self,
         tenant_id: int,
         data,
         user: Optional[Any] = None,
         store_id: Optional[int] = None,
+        commit: bool = True,
     ):
         customer = self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
 
@@ -962,10 +1052,14 @@ class CustomerService:
 
         try:
             self.db.add(loyalty)
-            self.db.commit()
-            self.db.refresh(loyalty)
+            if commit:
+                self.db.commit()
+                self.db.refresh(loyalty)
+            else:
+                self.db.flush()
         except IntegrityError:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             raise
 
         return loyalty
@@ -976,6 +1070,8 @@ class CustomerService:
         data,
         user: Optional[Any] = None,
         store_id: Optional[int] = None,
+        invoice_id: Optional[int] = None,
+        commit: bool = True,
     ):
         customer = self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
         current_points = customer.loyalty_points or 0
@@ -988,6 +1084,7 @@ class CustomerService:
 
         loyalty = LoyaltyPoint(
             customer_id=data.customer_id,
+            invoice_id=invoice_id,
             points_earned=0,
             points_redeemed=data.points,
             balance_points=new_balance,
@@ -996,10 +1093,14 @@ class CustomerService:
 
         try:
             self.db.add(loyalty)
-            self.db.commit()
-            self.db.refresh(loyalty)
+            if commit:
+                self.db.commit()
+                self.db.refresh(loyalty)
+            else:
+                self.db.flush()
         except IntegrityError:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             raise
 
         return loyalty

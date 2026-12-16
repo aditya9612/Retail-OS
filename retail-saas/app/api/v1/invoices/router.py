@@ -17,6 +17,7 @@ from app.schemas.common import ListWithCountsResponse
 from app.schemas.billing import (
     InvoiceCounts,
     InvoiceCreate,
+    InvoiceCustomerUpdateRequest,
     InvoicePayRequest,
     InvoicePdfStatusResponse,
     InvoiceReprintRequest,
@@ -81,6 +82,7 @@ def list_invoices(
     ] = Query(default=None, description="Filter by payment status"),
     store_id: Optional[int] = Query(default=None, gt=0, description="Filter by store ID"),
     customer_id: Optional[int] = Query(default=None, gt=0, description="Filter by customer ID"),
+    order_id: Optional[int] = Query(default=None, gt=0, description="Filter by order ID"),
     is_b2b: Optional[bool] = Query(default=None, description="Filter B2B (true) or B2C (false) invoices"),
     order_type: Optional[Literal["pos", "ecommerce", "online"]] = Query(
         default=None, description="Filter by originating order type (pos, ecommerce, online)"
@@ -195,6 +197,7 @@ def list_invoices(
         search=search,
         status=status,
         customer_id=customer_id,
+        order_id=order_id,
         is_b2b=is_b2b,
         order_type=order_type,
         min_amount=min_amount,
@@ -620,6 +623,28 @@ def collect_invoice_payment(
         user.id,
         invoice_id,
         payload,
+        user=user,
+    )
+
+
+@router.patch(
+    "/{invoice_id}/customer",
+    response_model=InvoiceResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Attach or Update Customer on Invoice",
+    description="Attaches, replaces, or detaches a customer on an existing invoice and updates B2B classification.",
+)
+def update_invoice_customer(
+    invoice_id: int,
+    payload: InvoiceCustomerUpdateRequest,
+    user: User = Depends(require_permission("invoices:create", "invoices:update")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).update_invoice_customer(
+        user.tenant_id,
+        user.id,
+        invoice_id,
+        customer_id=payload.customer_id,
         user=user,
     )
 

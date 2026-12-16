@@ -811,7 +811,7 @@ class SaleService:
         )
         store_phone = branding.phone or (store.phone if store else None)
         gstin = branding.gstin if branding.show_gstin else None
-        footer_text = branding.footer_text or "Thank you for shopping!"
+        footer_text = branding.footer_text or f"Thank you for shopping with {store_name}."
 
         customer_name = getattr(sale, "customer_name", None)
         customer_phone = getattr(sale, "customer_phone", None)
@@ -846,11 +846,17 @@ class SaleService:
                 if getattr(it, "total_price", None) is not None
                 else (u_price * qty_d)
             )
+            it_gst_rate = getattr(it, "tax_rate", None)
+            if it_gst_rate is None and prod is not None:
+                it_gst_rate = getattr(prod, "tax_rate", None)
             items_data.append({
                 "name": p_name,
                 "quantity": it.quantity,
+                "gst_rate": it_gst_rate if it_gst_rate is not None else Decimal("0.00"),
+                "gst_amount": Decimal(str(getattr(it, "tax_amount", 0) or 0)),
                 "mrp": mrp_val,
                 "unit_price": u_price,
+                "line_amount": (u_price * qty_d).quantize(Decimal("0.01")),
                 "total_amount": line_tot,
             })
 

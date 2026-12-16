@@ -110,7 +110,7 @@ def generate_store_payment_qr_preview(
     service: PaymentService = Depends(get_payment_service),
 ):
     cart_svc = CartService(db)
-    cart = cart_svc.get_cart(user.tenant_id, user.id)
+    cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=store_id)
     cart_store_id = cart.get("store_id") or None
     effective_store_id = resolve_authorized_store_id(
         db,
