@@ -642,3 +642,26 @@ def gst_report_async(
         "end_date": str(data.end_date),
         "store_id": resolved_store_id,
     }
+
+
+@router.get(
+    "/cashier-performance",
+    summary="Cashier Productivity & Cash Variance Report",
+    description="Aggregates POS shifts, payment collections, refunds, and cash variance per cashier within the authorized store.",
+)
+def get_cashier_performance(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
+    user: User = Depends(require_permission("reports:read")),
+    db: Session = Depends(get_db),
+):
+    tenant_id, resolved_store_id = ReportService(db)._resolve_tenant_and_store(
+        user, store_id
+    )
+    return ReportService(db).cashier_performance(
+        tenant_id=tenant_id,
+        store_id=resolved_store_id,
+        start_date=start_date,
+        end_date=end_date,
+    )

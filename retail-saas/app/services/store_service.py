@@ -697,3 +697,223 @@ class StoreService:
             "low_stock_skus": low_stock_count,
             "out_of_stock_skus": out_of_stock_count,
         }
+
+    def close_store_eod(
+        self,
+        tenant_id: int,
+        store_id: int,
+        data,
+        user=None,
+    ):
+        from datetime import date, datetime, time, timedelta
+        from sqlalchemy import func
+        from app.models.invoice import Invoice
+        from app.models.order import Order
+        from app.models.payment import Payment
+        from app.models.pos_shift import POSShift
+        from app.models.refund import Refund
+        from app.models.store_eod_report import StoreEODReport
+        from app.models.store_expense import StoreExpense
+        from app.services.audit_service import AuditService
+
+        store = self.get_store(tenant_id, store_id)
+
+        if data.business_date:
+            try:
+                biz_date = date.fromisoformat(data.business_date)
+            except ValueError as exc:
+                raise AppException("business_date must be in YYYY-MM-DD format", status_code=422) from exc
+        else:
+            biz_date = datetime.utcnow().date()
+
+        existing = (
+            self.db.query(StoreEODReport)
+            .filter(
+                StoreEODReport.tenant_id == tenant_id,
+                StoreEODReport.store_id == store.id,
+                StoreEODReport.business_date == biz_date,
+            )
+            .first()
+        )
+        if existing is not None:
+            raise ConflictException(
+                f"End-of-Day report already closed for store {store.id} on {biz_date.isoformat()}"
+            )
+
+        open_shift = (
+            self.db.query(POSShift.id)
+            .filter(
+                POSShift.tenant_id == tenant_id,
+                POSShift.store_id == store.id,
+                POSShift.status == "open",
+            )
+            .first()
+        )
+        if open_shift is not None:
+            raise ConflictException(
+                "Cannot perform Store EOD close while POS shifts are still open. Close or force-close all open shifts first."
+            )
+
+        day_start = datetime.combine(biz_date, time.min)
+        day_end = day_start + timedelta(days=1)
+
+        closed_shifts = (
+            self.db.query(POSShift)
+            .filter(
+                POSShift.tenant_id == tenant_id,
+                POSShift.store_id == store.id,
+                POSShift.status == "closed",
+                POSShift.closed_at >= day_start,
+                POSShift.closed_at < day_end,
+            )
+            .all()
+        )
+
+        payments = (
+            self.db.query(Payment)
+            .join(Order, Order.id == Payment.order_id)
+            .filter(
+                Payment.tenant_id == tenant_id,
+                Order.store_id == store.id,
+                Payment.status == "completed",
+                Payment.created_at >= day_start,
+                Payment.created_at < day_end,
+            )
+            .all()
+        )
+
+        cash_sales = Decimal("0.00")
+        upi_sales = Decimal("0.00")
+        card_sales = Decimal("0.00")
+        other_sales = Decimal("0.00")
+        for p in payments:
+            amt = Decimal(str(p.amount or 0))
+            method = (p.payment_method or "").strip().lower()
+            if method == "cash":
+                cash_sales += amt
+            elif method == "upi":
+                upi_sales += amt
+            elif method in {"card", "credit_card", "debit_card"}:
+                card_sales += amt
+            else:
+                other_sales += amt
+
+        total_sales = cash_sales + upi_sales + card_sales + other_sales
+
+        refunds_total = Decimal(
+            str(
+                self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0))
+                .join(Invoice, Invoice.id == Refund.invoice_id)
+                .filter(
+                    Refund.tenant_id == tenant_id,
+                    Invoice.store_id == store.id,
+                    Refund.status.in_(["approved", "completed"]),
+                    Refund.created_at >= day_start,
+                    Refund.created_at < day_end,
+                )
+                .scalar()
+                or 0
+            )
+        )
+
+        expenses_total = Decimal(
+            str(
+                self.db.query(func.coalesce(func.sum(StoreExpense.amount), 0))
+                .filter(
+                    StoreExpense.store_id == store.id,
+                    StoreExpense.status == "active",
+                    StoreExpense.expense_date == biz_date,
+                )
+                .scalar()
+                or 0
+            )
+        )
+
+        shift_expected_cash = sum(
+            (Decimal(str(s.expected_cash or 0)) for s in closed_shifts),
+            Decimal("0.00"),
+        )
+        shift_counted_cash = sum(
+            (Decimal(str(s.closing_cash_counted or 0)) for s in closed_shifts),
+            Decimal("0.00"),
+        )
+        counted_cash = (
+            Decimal(str(data.counted_cash))
+            if data.counted_cash is not None
+            else shift_counted_cash
+        )
+        expected_cash = shift_expected_cash if closed_shifts else (cash_sales - expenses_total)
+        cash_variance = counted_cash - expected_cash
+
+        report = StoreEODReport(
+            tenant_id=tenant_id,
+            store_id=store.id,
+            business_date=biz_date,
+            closed_by_user_id=user.id,
+            closed_at=datetime.utcnow(),
+            closed_shifts_count=len(closed_shifts),
+            total_sales=total_sales,
+            cash_sales=cash_sales,
+            upi_sales=upi_sales,
+            card_sales=card_sales,
+            other_sales=other_sales,
+            refunds_total=refunds_total,
+            expenses_total=expenses_total,
+            expected_cash=expected_cash,
+            counted_cash=counted_cash,
+            cash_variance=cash_variance,
+            safe_deposit_amount=Decimal(str(data.safe_deposit_amount or 0)),
+            bank_deposit_ref=data.bank_deposit_ref,
+            notes=data.notes,
+        )
+        self.db.add(report)
+        self.db.commit()
+        self.db.refresh(report)
+
+        AuditService(self.db).log(
+            tenant_id=tenant_id,
+            user_id=user.id,
+            store_id=store.id,
+            action="store_eod_close",
+            resource="store_eod_report",
+            resource_id=report.id,
+            details={
+                "store_id": store.id,
+                "business_date": biz_date.isoformat(),
+                "total_sales": str(total_sales),
+                "cash_variance": str(cash_variance),
+            },
+            commit=True,
+        )
+        return report
+
+    def list_store_eod_reports(
+        self,
+        tenant_id: int,
+        store_id: int,
+        user=None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        from app.models.store_eod_report import StoreEODReport
+        from app.utils.pagination import compute_total_pages
+
+        store = self.get_store(tenant_id, store_id)
+        query = self.db.query(StoreEODReport).filter(
+            StoreEODReport.tenant_id == tenant_id,
+            StoreEODReport.store_id == store.id,
+        )
+        total = query.count()
+        items = (
+            query.order_by(StoreEODReport.business_date.desc(), StoreEODReport.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .all()
+        )
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
+        }

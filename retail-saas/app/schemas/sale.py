@@ -771,6 +771,12 @@ class SaleVoidRequest(BaseModel):
         max_length=500,
         description="Reason for voiding the sale",
     )
+    supervisor_override_token: Optional[str] = Field(
+        default=None,
+        min_length=16,
+        max_length=200,
+        description="Single-use supervisor override token from POST /auth/verify-supervisor-pin",
+    )
 
 
 # ============================================================

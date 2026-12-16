@@ -9,6 +9,7 @@ from app.core.exceptions import ForbiddenException
 from app.core.security import (
     enforce_single_store_access,
     is_tenant_wide_authorized,
+    require_operational_write,
     require_permission,
 )
 from app.models.user import User
@@ -17,6 +18,9 @@ from app.schemas.store import (
     StoreCounts,
     StoreCreate,
     StoreDeleteResponse,
+    StoreEODCloseRequest,
+    StoreEODReportListResponse,
+    StoreEODReportResponse,
     StoreInventorySummaryResponse,
     StoreResponse,
     StoreSetMainResponse,
@@ -480,4 +484,49 @@ def get_store_share_link(
     return PublicStorefrontService(service.db).get_store_share_link(
         user.tenant_id,
         store_id,
+    )
+
+
+@router.post(
+    "/{store_id}/eod-close",
+    response_model=StoreEODReportResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
+    summary="Perform Store End-of-Day (EOD) Financial Close",
+    description="Verifies all POS shifts are closed, sums tender totals, refunds, expenses, and cash variance, and creates a StoreEODReport.",
+)
+def close_store_eod(
+    store_id: Annotated[int, Path(gt=0, le=999999)],
+    payload: StoreEODCloseRequest = StoreEODCloseRequest(),
+    user: User = Depends(require_permission("pos:shift_manage", "reports:read")),
+    service: StoreService = Depends(get_store_service),
+):
+    _ensure_store_access(user, service.db, store_id)
+    return service.close_store_eod(
+        user.tenant_id,
+        store_id,
+        payload,
+        user=user,
+    )
+
+
+@router.get(
+    "/{store_id}/eod-reports",
+    response_model=StoreEODReportListResponse,
+    summary="List Store End-of-Day (EOD) Reports",
+)
+def list_store_eod_reports(
+    store_id: Annotated[int, Path(gt=0, le=999999)],
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    user: User = Depends(require_permission("reports:read", "pos:shift_manage")),
+    service: StoreService = Depends(get_store_service),
+):
+    _ensure_store_access(user, service.db, store_id)
+    return service.list_store_eod_reports(
+        user.tenant_id,
+        store_id,
+        user=user,
+        page=page,
+        page_size=page_size,
     )

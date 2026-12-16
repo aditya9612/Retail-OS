@@ -34,6 +34,8 @@ from app.schemas.auth import (
     ResetPINRequest,
     TokenResponse,
     VerifyOTPRequest,
+    SupervisorPINVerifyRequest,
+    SupervisorPINVerifyResponse,
 )
 from app.services.auth_service import AuthService
 
@@ -351,6 +353,47 @@ def mobile_pin_login(
         ip_address=_get_client_ip(request),
         user_agent=_get_user_agent(request),
     )
+
+
+@router.post(
+    "/verify-supervisor-pin",
+    response_model=SupervisorPINVerifyResponse,
+    summary="Verify Supervisor PIN",
+    description=(
+        "Verifies an eligible same-store Manager/Admin PIN "
+        "and issues a short-lived action-bound override token."
+    ),
+)
+def verify_supervisor_pin(
+    data: SupervisorPINVerifyRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return AuthService(db).verify_supervisor_pin(
+        requester=current_user,
+        data=data,
+        ip_address=_get_client_ip(request),
+    )
+
+
+# EXISTING PIN SETUP ENDPOINT — KEEP UNCHANGED
+@router.post(
+    "/pin/setup",
+    response_model=AuthMessageResponse,
+    summary="Setup Initial Security PIN",
+    description="Sets the initial 4-digit PIN for the authenticated user. Fails if PIN is already set.",
+)
+def pin_setup(
+    data: PINSetupRequest,
+    current_entity = Depends(get_authenticated_entity),
+    db: Session = Depends(get_db),
+):
+    message = AuthService(db).pin_setup(current_entity, data)
+    return {
+        "success": True,
+        "message": message,
+    }
 
 
 @router.post(

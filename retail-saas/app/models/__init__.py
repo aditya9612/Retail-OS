@@ -33,6 +33,8 @@ from app.models.store_transfer_batch_allocation import StoreTransferBatchAllocat
 from app.models.refund import Refund
 from app.models.role import Role
 from app.models.store import Store
+from app.models.staff_attendance import ShiftSchedule, StaffAttendance
+from app.models.store_eod_report import StoreEODReport
 from app.models.storefront_custom_page import StorefrontCustomPage
 from app.models.storefront_setting import StorefrontSetting
 from app.models.store_transfer import StoreTransfer
@@ -112,6 +114,9 @@ __all__ = [
     "Refund",
     "Role",
     "Store",
+    "ShiftSchedule",
+    "StaffAttendance",
+    "StoreEODReport",
     "StorefrontCustomPage",
     "StorefrontSetting",
     "StoreTarget",

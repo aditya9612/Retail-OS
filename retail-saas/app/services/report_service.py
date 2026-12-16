@@ -3203,3 +3203,124 @@ class ReportService:
         self.db.commit()
         self.db.refresh(log)
         return log
+
+    def cashier_performance(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+    ) -> dict:
+        from datetime import time, timedelta
+        from app.models.pos_shift import POSShift
+        from app.models.refund import Refund
+        from app.models.user import User
+
+        if start_date and end_date:
+            self._validate_date_range(start_date, end_date)
+
+        shift_query = self.db.query(POSShift).filter(POSShift.tenant_id == tenant_id)
+        if store_id is not None:
+            shift_query = shift_query.filter(POSShift.store_id == store_id)
+        if start_date is not None:
+            shift_query = shift_query.filter(POSShift.opened_at >= datetime.combine(start_date, time.min))
+        if end_date is not None:
+            shift_query = shift_query.filter(
+                POSShift.opened_at < datetime.combine(end_date + timedelta(days=1), time.min)
+            )
+
+        shifts = shift_query.all()
+        if not shifts:
+            return {
+                "store_id": store_id,
+                "start_date": str(start_date) if start_date else None,
+                "end_date": str(end_date) if end_date else None,
+                "items": [],
+            }
+
+        shift_to_cashier = {s.id: s.cashier_id for s in shifts}
+        shift_ids = list(shift_to_cashier.keys())
+        cashier_ids = sorted({s.cashier_id for s in shifts})
+
+        users = self.db.query(User).filter(User.id.in_(cashier_ids)).all()
+        user_map = {u.id: u for u in users}
+
+        payments = (
+            self.db.query(Payment)
+            .filter(
+                Payment.tenant_id == tenant_id,
+                Payment.shift_id.in_(shift_ids),
+                Payment.status == "completed",
+            )
+            .all()
+        )
+        refunds = (
+            self.db.query(Refund)
+            .filter(
+                Refund.tenant_id == tenant_id,
+                Refund.shift_id.in_(shift_ids),
+                Refund.status.in_(["approved", "completed"]),
+            )
+            .all()
+        )
+
+        metrics: dict[int, dict] = {}
+        for cid in cashier_ids:
+            u = user_map.get(cid)
+            metrics[cid] = {
+                "cashier_id": cid,
+                "cashier_name": u.full_name if u else f"Cashier #{cid}",
+                "cashier_email": u.email if u else None,
+                "shifts_count": 0,
+                "open_shifts_count": 0,
+                "closed_shifts_count": 0,
+                "transactions_count": 0,
+                "total_sales": Decimal("0.00"),
+                "refunds_count": 0,
+                "refunds_amount": Decimal("0.00"),
+                "net_sales": Decimal("0.00"),
+                "total_cash_variance": Decimal("0.00"),
+            }
+
+        for s in shifts:
+            row = metrics[s.cashier_id]
+            row["shifts_count"] += 1
+            if (s.status or "").lower() == "open":
+                row["open_shifts_count"] += 1
+            else:
+                row["closed_shifts_count"] += 1
+            if s.cash_variance is not None:
+                row["total_cash_variance"] += Decimal(str(s.cash_variance))
+
+        for p in payments:
+            cid = shift_to_cashier.get(p.shift_id)
+            if cid is not None and cid in metrics:
+                metrics[cid]["transactions_count"] += 1
+                metrics[cid]["total_sales"] += Decimal(str(p.amount or 0))
+
+        for r in refunds:
+            cid = shift_to_cashier.get(r.shift_id)
+            if cid is not None and cid in metrics:
+                metrics[cid]["refunds_count"] += 1
+                metrics[cid]["refunds_amount"] += Decimal(str(r.refund_amount or 0))
+
+        items = []
+        for row in metrics.values():
+            net = row["total_sales"] - row["refunds_amount"]
+            items.append(
+                {
+                    **row,
+                    "total_sales": float(row["total_sales"]),
+                    "refunds_amount": float(row["refunds_amount"]),
+                    "net_sales": float(net),
+                    "total_cash_variance": float(row["total_cash_variance"]),
+                }
+            )
+        items.sort(key=lambda x: x["total_sales"], reverse=True)
+
+        return {
+            "store_id": store_id,
+            "start_date": str(start_date) if start_date else None,
+            "end_date": str(end_date) if end_date else None,
+            "items": items,
+        }

@@ -1,5 +1,6 @@
 
 import re
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -646,3 +647,49 @@ class StoreShareLinkResponse(BaseModel):
     guest_checkout: bool = True
     upi_id: str | None = None
     upi_configured: bool = False
+
+
+class StoreEODCloseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    business_date: Optional[str] = Field(
+        default=None,
+        description="YYYY-MM-DD business date (defaults to today UTC)",
+    )
+    counted_cash: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("99999999.99"))
+    safe_deposit_amount: Decimal = Field(default=Decimal("0.00"), ge=0, le=Decimal("99999999.99"))
+    bank_deposit_ref: Optional[str] = Field(default=None, max_length=100)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class StoreEODReportResponse(BaseModel):
+    id: int
+    tenant_id: int
+    store_id: int
+    business_date: date
+    closed_by_user_id: int
+    closed_at: datetime
+    closed_shifts_count: int
+    total_sales: Decimal
+    cash_sales: Decimal
+    upi_sales: Decimal
+    card_sales: Decimal
+    other_sales: Decimal
+    refunds_total: Decimal
+    expenses_total: Decimal
+    expected_cash: Decimal
+    counted_cash: Decimal
+    cash_variance: Decimal
+    safe_deposit_amount: Decimal
+    bank_deposit_ref: Optional[str] = None
+    notes: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class StoreEODReportListResponse(BaseModel):
+    items: list[StoreEODReportResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int = 0

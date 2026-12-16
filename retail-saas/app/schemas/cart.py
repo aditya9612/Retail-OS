@@ -1,3 +1,4 @@
+
 import re
 from decimal import Decimal
 from typing import Any, Optional
@@ -28,6 +29,12 @@ class CartItemCreate(BaseModel):
         max_digits=12,
         decimal_places=2,
     )
+    supervisor_override_token: Optional[str] = Field(
+        default=None,
+        min_length=20,
+        max_length=512,
+        description="Single-use supervisor approval token for price override",
+    )
     discount: Decimal = Field(
         default=Decimal("0.00"),
         ge=0,
@@ -35,7 +42,10 @@ class CartItemCreate(BaseModel):
         decimal_places=2,
     )
     store_id: Optional[int] = Field(default=None, gt=0)
-    same_state: bool = Field(default=True, description="Whether transaction is within the same state")
+    same_state: bool = Field(
+        default=True,
+        description="Whether transaction is within the same state",
+    )
 
     @field_validator("quantity", mode="before")
     @classmethod
@@ -64,11 +74,40 @@ class CartItemCreate(BaseModel):
 
 
 class CartScanRequest(BaseModel):
-    barcode: Optional[str] = Field(default=None, max_length=100, description="Numeric barcode of the product or variant")
-    sku: Optional[str] = Field(default=None, max_length=100, description="SKU code of the product or variant")
-    quantity: Decimal = Field(default=Decimal("1.000"), gt=0, max_digits=12, decimal_places=3)
-    unit_price: Optional[Decimal] = Field(default=None, gt=0, max_digits=12, decimal_places=2)
-    discount: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2)
+    barcode: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Numeric barcode of the product or variant",
+    )
+    sku: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="SKU code of the product or variant",
+    )
+    quantity: Decimal = Field(
+        default=Decimal("1.000"),
+        gt=0,
+        max_digits=12,
+        decimal_places=3,
+    )
+    unit_price: Optional[Decimal] = Field(
+        default=None,
+        gt=0,
+        max_digits=12,
+        decimal_places=2,
+    )
+    supervisor_override_token: Optional[str] = Field(
+        default=None,
+        min_length=20,
+        max_length=512,
+        description="Single-use supervisor approval token for price override",
+    )
+    discount: Decimal = Field(
+        default=Decimal("0.00"),
+        ge=0,
+        max_digits=12,
+        decimal_places=2,
+    )
     store_id: Optional[int] = Field(default=None, gt=0)
     same_state: Optional[bool] = Field(default=None)
 
@@ -92,7 +131,9 @@ class CartScanRequest(BaseModel):
         if not value:
             return None
         if not CART_BARCODE_PATTERN.fullmatch(value):
-            raise ValueError("Barcode must contain 8 to 50 digits only; use the 'sku' field for SKU codes")
+            raise ValueError(
+                "Barcode must contain 8 to 50 digits only; use the 'sku' field for SKU codes"
+            )
         return value
 
     @field_validator("sku")
@@ -129,6 +170,12 @@ class CartItemUpdate(BaseModel):
         max_digits=12,
         decimal_places=2,
     )
+    supervisor_override_token: Optional[str] = Field(
+        default=None,
+        min_length=20,
+        max_length=512,
+        description="Single-use supervisor approval token for price override",
+    )
     discount: Optional[Decimal] = Field(
         default=None,
         ge=0,
@@ -136,7 +183,10 @@ class CartItemUpdate(BaseModel):
         decimal_places=2,
     )
     store_id: Optional[int] = Field(default=None, gt=0)
-    same_state: Optional[bool] = Field(default=None, description="Whether transaction is within the same state")
+    same_state: Optional[bool] = Field(
+        default=None,
+        description="Whether transaction is within the same state",
+    )
 
     @field_validator("quantity", mode="before")
     @classmethod
@@ -292,7 +342,12 @@ class CartBillInfoUpdate(BaseModel):
 
 class CartCustomerSetRequest(BaseModel):
     customer_id: Optional[int] = Field(default=None, gt=0)
-    phone: Optional[str] = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$")
+    phone: Optional[str] = Field(
+        default=None,
+        min_length=10,
+        max_length=15,
+        pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$",
+    )
 
 
 class CartCustomerResponse(BaseModel):

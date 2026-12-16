@@ -1,3 +1,4 @@
+
 from functools import lru_cache
 
 import redis
@@ -12,4 +13,5 @@ def get_redis() -> redis.Redis:
         decode_responses=True,
         socket_connect_timeout=2,
         socket_timeout=2,
+        protocol=2,
     )

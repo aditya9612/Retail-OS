@@ -1,3 +1,4 @@
+
 import json
 import time
 from datetime import date
@@ -1027,9 +1028,6 @@ class CartService:
             if not cart.get("customer_id"):
                 cart["store_id"] = None
 
-        if same_state is not None:
-            cart["same_state"] = bool(same_state)
-
         self._build_summary(cart)
 
         self._save_cart(
@@ -1155,9 +1153,6 @@ class CartService:
         )
 
         cart["coupon_code"] = normalized_coupon_code
-
-        if same_state is not None:
-            cart["same_state"] = bool(same_state)
 
         self._build_summary(cart)
 
@@ -1474,6 +1469,7 @@ class CartService:
         unit_price: Decimal | None = None,
         discount: Decimal = ZERO,
         same_state: bool = True,
+        price_override_validator=None,
     ) -> dict:
         if store_id <= 0:
             raise AppException("Store ID must be greater than zero")
@@ -1571,6 +1567,13 @@ class CartService:
             and product.expiry_date < date.today()
         ):
             raise AppException(f"Product '{product.name}' has expired")
+
+        # Validate any custom price before adding the scanned product.
+        if price_override_validator is not None:
+            price_override_validator(
+                product.id,
+                matched_variant_id,
+            )
 
         return self.add_item(
             tenant_id=tenant_id,

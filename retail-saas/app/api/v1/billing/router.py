@@ -197,6 +197,7 @@ def _ensure_price_override_allowed(
     product_id: int,
     unit_price: Decimal | None,
     variant_id: int | None = None,
+    supervisor_override_token: str | None = None,
 ) -> None:
     if unit_price is None:
         return
@@ -260,9 +261,19 @@ def _ensure_price_override_allowed(
             not in permissions
             and not is_tenant_wide_authorized(user, db)
         ):
-            raise ForbiddenException(
-                "Price override not allowed for your role"
-            )
+            if supervisor_override_token:
+                from app.services.auth_service import AuthService
+
+                AuthService(db).consume_supervisor_override_token(
+                    user,
+                    supervisor_override_token,
+                    expected_actions={"price_override", "discount"},
+                    resource_id=product_id,
+                )
+            else:
+                raise ForbiddenException(
+                    "Price override not allowed for your role"
+                )
 
         cost_price = product.cost_price or Decimal("0.00")
         if cost_price > 0 and unit_price < cost_price:
@@ -351,6 +362,7 @@ def cart_add_item(
         payload.product_id,
         payload.unit_price,
         variant_id=payload.variant_id,
+        supervisor_override_token=getattr(payload, "supervisor_override_token", None),
     )
 
     cart = cart_svc.add_item(
@@ -403,6 +415,15 @@ def cart_scan_item(
         unit_price=payload.unit_price,
         discount=payload.discount,
         same_state=effective_same_state,
+        price_override_validator=lambda pid, vid: _ensure_price_override_allowed(
+            user,
+            db,
+            user.tenant_id,
+            pid,
+            payload.unit_price,
+            variant_id=vid,
+            supervisor_override_token=getattr(payload, "supervisor_override_token", None),
+        ),
     )
 
     return _to_cart_response(cart)
@@ -446,6 +467,7 @@ def cart_update_item(
         payload.product_id,
         payload.unit_price,
         variant_id=payload.variant_id,
+        supervisor_override_token=getattr(payload, "supervisor_override_token", None),
     )
 
     cart = cart_svc.update_item(

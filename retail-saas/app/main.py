@@ -16,6 +16,9 @@ from app.api.v1.billing.router import router as billing_router
 from app.api.v1.credit_notes.router import router as credit_notes_router
 from app.api.v1.customers.router import router as customers_router
 from app.api.v1.dashboard.router import router as dashboard_router
+from app.api.v1.manager.router import router as manager_router
+from app.api.v1.audit_logs.router import router as audit_logs_router
+from app.api.v1.staff_attendance.router import router as staff_attendance_router
 from app.api.v1.ecommerce.router import router as ecommerce_router
 from app.api.v1.coupons.router import router as coupons_router
 from app.api.v1.delivery.router import router as delivery_router
@@ -872,6 +875,9 @@ app.include_router(whatsapp_router, prefix=API_PREFIX)
 app.include_router(sms_router, prefix=API_PREFIX)
 app.include_router(reports_router, prefix=API_PREFIX)
 app.include_router(dashboard_router, prefix=API_PREFIX)
+app.include_router(manager_router, prefix=API_PREFIX)
+app.include_router(audit_logs_router, prefix=API_PREFIX)
+app.include_router(staff_attendance_router, prefix=API_PREFIX)
 app.include_router(ecommerce_router, prefix=API_PREFIX)
 app.include_router(analytics_router, prefix=API_PREFIX)
 app.include_router(ai_router, prefix=API_PREFIX)
@@ -938,3 +944,4 @@ def support_widget_root():
     from fastapi.responses import RedirectResponse
 
     return RedirectResponse(url="/api/v1/support/widget")
+

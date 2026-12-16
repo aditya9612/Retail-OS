@@ -49,6 +49,19 @@ class PendingAlerts(BaseModel):
     pending_purchase_orders: int = 0
 
 
+class ManagerOverviewMetrics(BaseModel):
+    today_sales: float = 0.0
+    daily_target: float = 0.0
+    target_achievement_pct: float = 0.0
+    open_shifts_count: int = 0
+    open_drawer_cash: float = 0.0
+    pending_refunds_count: int = 0
+    pending_returns_count: int = 0
+    pending_transfers_count: int = 0
+    low_stock_count: int = 0
+    expiring_soon_count: int = 0
+
+
 class MonthlySales(BaseModel):
     month: str
     sales: float
@@ -122,6 +135,7 @@ class DashboardResponse(BaseModel):
     sales_overview: List[MonthlySales] = Field(default_factory=list)
     revenue_vs_cost_monthly: List[MonthlyRevCost] = Field(default_factory=list)
     top_products: List[TopProduct] = Field(default_factory=list)
+    manager_summary: Optional[ManagerOverviewMetrics] = None
 
     model_config = ConfigDict(from_attributes=True)
 

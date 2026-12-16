@@ -1,4 +1,6 @@
+
 from typing import Optional
+
 from fastapi import APIRouter, Depends, Path, Query, status
 from sqlalchemy.orm import Session
 
@@ -20,6 +22,8 @@ from app.schemas.store_target import (
     StoreTargetUpdate,
 )
 from app.services.store_target_service import StoreTargetService
+
+
 router = APIRouter(
     prefix="/store-targets",
     tags=["Store Targets"],
@@ -27,13 +31,19 @@ router = APIRouter(
 
 
 def _get_authorized_target(db: Session, current_user: User, target_id: int):
-    staff_scope = None if is_tenant_wide_authorized(current_user, db) else current_user.store_id
+    staff_scope = (
+        None
+        if is_tenant_wide_authorized(current_user, db)
+        else current_user.store_id
+    )
+
     target = StoreTargetService.get_target(
         db=db,
         tenant_id=current_user.tenant_id,
         target_id=target_id,
         current_user_store_id=staff_scope,
     )
+
     enforce_single_store_access(
         db,
         current_user,
@@ -41,6 +51,7 @@ def _get_authorized_target(db: Session, current_user: User, target_id: int):
         cross_store_msg="Access denied: cannot access target of another store",
         not_found_msg="Store target not found",
     )
+
     return target, staff_scope
 
 
@@ -54,7 +65,7 @@ def _get_authorized_target(db: Session, current_user: User, target_id: int):
 def create_target(
     data: StoreTargetCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:create")),
+    current_user: User = Depends(require_permission("store_targets:create")),
 ):
     authorized_store_id = resolve_authorized_store_id(
         db,
@@ -66,9 +77,16 @@ def create_target(
         cross_store_msg="Access denied: managers can only create targets for their assigned store",
         not_found_msg="Store not found",
     )
+
     if authorized_store_id != data.store_id:
         data = data.model_copy(update={"store_id": authorized_store_id})
-    staff_scope = None if is_tenant_wide_authorized(current_user, db) else current_user.store_id
+
+    staff_scope = (
+        None
+        if is_tenant_wide_authorized(current_user, db)
+        else current_user.store_id
+    )
+
     return StoreTargetService.create_target(
         db=db,
         tenant_id=current_user.tenant_id,
@@ -125,10 +143,11 @@ def get_targets(
         description="Page size (alternative to skip/limit)",
     ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:read")),
+    current_user: User = Depends(require_permission("store_targets:read")),
 ):
     resolved_skip = skip
     resolved_limit = limit
+
     if page is not None and resolved_skip is None:
         p_size = page_size or 20
         resolved_skip = (page - 1) * p_size
@@ -143,7 +162,12 @@ def get_targets(
         cross_store_msg="Access denied: cannot view targets for another store",
         not_found_msg="Store not found",
     )
-    staff_scope = None if is_tenant_wide_authorized(current_user, db) else current_user.store_id
+
+    staff_scope = (
+        None
+        if is_tenant_wide_authorized(current_user, db)
+        else current_user.store_id
+    )
 
     return StoreTargetService.get_targets(
         db=db,
@@ -180,7 +204,7 @@ def get_store_targets_leaderboard(
         description="Filter leaderboard by Store ID",
     ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:read")),
+    current_user: User = Depends(require_permission("store_targets:read")),
 ):
     effective_store_id = resolve_effective_store_id(
         db,
@@ -189,6 +213,7 @@ def get_store_targets_leaderboard(
         cross_store_msg="Access denied: cannot view leaderboard for another store",
         not_found_msg="Store not found",
     )
+
     return StoreTargetService.get_leaderboard(
         db=db,
         tenant_id=current_user.tenant_id,
@@ -216,7 +241,7 @@ def get_store_targets_summary(
         description="Filter summary by Store ID",
     ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:read")),
+    current_user: User = Depends(require_permission("store_targets:read")),
 ):
     effective_store_id = resolve_effective_store_id(
         db,
@@ -225,6 +250,7 @@ def get_store_targets_summary(
         cross_store_msg="Access denied: cannot view target summary for another store",
         not_found_msg="Store not found",
     )
+
     return StoreTargetService.get_targets_summary(
         db=db,
         tenant_id=current_user.tenant_id,
@@ -241,9 +267,13 @@ def get_store_targets_summary(
     description="Retrieves details of a specific store target by its ID.",
 )
 def get_target(
-    target_id: int = Path(..., gt=0, description="The ID of the store target to retrieve"),
+    target_id: int = Path(
+        ...,
+        gt=0,
+        description="The ID of the store target to retrieve",
+    ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:read")),
+    current_user: User = Depends(require_permission("store_targets:read")),
 ):
     target, _ = _get_authorized_target(db, current_user, target_id)
     return target
@@ -257,13 +287,19 @@ def get_target(
     description="Updates an existing store target.",
 )
 def update_target(
-    target_id: int = Path(..., gt=0, description="The ID of the store target to update"),
+    target_id: int = Path(
+        ...,
+        gt=0,
+        description="The ID of the store target to update",
+    ),
     data: StoreTargetUpdate = ...,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:update")),
+    current_user: User = Depends(require_permission("store_targets:update")),
 ):
     _, staff_scope = _get_authorized_target(db, current_user, target_id)
+
     new_store_id = getattr(data, "store_id", None)
+
     if new_store_id is not None:
         resolve_authorized_store_id(
             db,
@@ -275,6 +311,7 @@ def update_target(
             cross_store_msg="Access denied: cannot reassign target to another store",
             not_found_msg="Store not found",
         )
+
     return StoreTargetService.update_target(
         db=db,
         tenant_id=current_user.tenant_id,
@@ -292,13 +329,19 @@ def update_target(
     description="Partially updates fields of an existing store target.",
 )
 def patch_target(
-    target_id: int = Path(..., gt=0, description="The ID of the store target to update"),
+    target_id: int = Path(
+        ...,
+        gt=0,
+        description="The ID of the store target to update",
+    ),
     data: StoreTargetUpdate = ...,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:update")),
+    current_user: User = Depends(require_permission("store_targets:update")),
 ):
     _, staff_scope = _get_authorized_target(db, current_user, target_id)
+
     new_store_id = getattr(data, "store_id", None)
+
     if new_store_id is not None:
         resolve_authorized_store_id(
             db,
@@ -310,6 +353,7 @@ def patch_target(
             cross_store_msg="Access denied: cannot reassign target to another store",
             not_found_msg="Store not found",
         )
+
     return StoreTargetService.update_target(
         db=db,
         tenant_id=current_user.tenant_id,
@@ -326,17 +370,23 @@ def patch_target(
     description="Permanently deletes a store target.",
 )
 def delete_target(
-    target_id: int = Path(..., gt=0, description="The ID of the store target to delete"),
+    target_id: int = Path(
+        ...,
+        gt=0,
+        description="The ID of the store target to delete",
+    ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:delete")),
+    current_user: User = Depends(require_permission("store_targets:delete")),
 ):
     _, staff_scope = _get_authorized_target(db, current_user, target_id)
+
     StoreTargetService.delete_target(
         db=db,
         tenant_id=current_user.tenant_id,
         target_id=target_id,
         current_user_store_id=staff_scope,
     )
+
     return None
 
 
@@ -348,11 +398,16 @@ def delete_target(
     description="Calculates real-time achievement progress against actual sales records for this store target.",
 )
 def get_target_progress(
-    target_id: int = Path(..., gt=0, description="The ID of the store target"),
+    target_id: int = Path(
+        ...,
+        gt=0,
+        description="The ID of the store target",
+    ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("stores:read")),
+    current_user: User = Depends(require_permission("store_targets:read")),
 ):
     _, staff_scope = _get_authorized_target(db, current_user, target_id)
+
     return StoreTargetService.get_target_progress(
         db=db,
         tenant_id=current_user.tenant_id,
