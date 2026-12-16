@@ -18,14 +18,13 @@ from fastapi import (
     status,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import (
     is_tenant_wide_authorized,
-    parse_store_id_header,
     require_operational_write,
     require_permission,
     resolve_authorized_store_id,
@@ -34,7 +33,7 @@ from app.core.security import (
 from app.core.tenant import get_request_store_id_ctx
 from app.models.product import ProductImage
 from app.models.user import User
-from app.schemas.common import ActiveStatusUpdate, ListWithCountsResponse, TotalCountOnly
+from app.schemas.common import ListWithCountsResponse, TotalCountOnly
 from app.schemas.product import (
     BarcodeLabelMode,
     GenerateMissingBarcodesResponse,
@@ -1045,100 +1044,6 @@ def generate_missing_barcodes(
 
 
 @router.get(
-    "/export",
-    summary="Export Product Catalog (CSV or Excel)",
-    description="Export complete product catalog records to CSV or Excel (.xlsx) based on optional search and filter criteria without pagination limits.",
-    responses={
-        200: {
-            "description": "Product export file stream (CSV or Excel)",
-            "content": {
-                "text/csv": {
-                    "schema": {"type": "string", "format": "binary"}
-                },
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
-                    "schema": {"type": "string", "format": "binary"}
-                },
-            },
-        },
-        400: {"description": "Invalid query parameters"},
-        401: {"description": "Not authenticated"},
-        403: {"description": "Permission denied"},
-    },
-)
-def export_products(
-    format: str = Query("csv", description="Export format: 'csv' or 'excel'"),
-    search: Optional[str] = Query(None, description="Optional search query in name, SKU, barcode, brand, or HSN"),
-    category_id: Optional[Union[int, str]] = Query(None, description="Optional category filter ID"),
-    include_subcategories: bool = Query(True, description="When filtering by category_id, also include products from its child subcategories"),
-    brand: Optional[str] = Query(None, description="Optional brand filter"),
-    is_active: Optional[str] = Query(None, description="Filter by active status ('all', 'true', 'false', 'active', 'inactive')"),
-    store_id: Optional[Union[int, str]] = Query(None, description="Store filter for stock"),
-    in_store_only: bool = Query(False, description="When true with a selected store, export only products stocked in that store"),
-    user: User = Depends(require_permission("products:read")),
-    db: Session = Depends(get_db),
-):
-    cleaned_search = None
-    if search is not None:
-        s = search.strip()
-        if s:
-            cleaned_search = s
-
-    is_active_val: Optional[bool] = None
-    if is_active is not None:
-        act_lower = str(is_active).strip().lower()
-        if act_lower in ("true", "active", "1"):
-            is_active_val = True
-        elif act_lower in ("false", "inactive", "0"):
-            is_active_val = False
-
-    cat_id_int: Optional[int] = None
-    if category_id is not None and str(category_id).strip():
-        try:
-            cat_id_int = int(category_id)
-        except (ValueError, TypeError):
-            cat_id_int = None
-
-    store_id_int: Optional[int] = parse_store_id_header(
-        str(store_id) if store_id is not None else None
-    )
-    effective_store_id = resolve_effective_store_id(
-        db,
-        user,
-        store_id_int,
-        cross_store_msg="Access denied: cannot export products for another store",
-    )
-
-    fmt_clean = str(format).strip().lower() if format else "csv"
-    if fmt_clean not in ["csv", "excel", "xlsx"]:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Unsupported export format: '{format}'. Choose from: csv, excel",
-        )
-    if fmt_clean == "xlsx":
-        fmt_clean = "excel"
-
-    buffer, media_type, filename = ProductService(db).export_products(
-        tenant_id=user.tenant_id,
-        search=cleaned_search,
-        category_id=cat_id_int,
-        include_subcategories=include_subcategories,
-        brand=brand,
-        is_active=is_active_val,
-        store_id=effective_store_id,
-        in_store_only=in_store_only,
-        format=fmt_clean,
-    )
-    return StreamingResponse(
-        buffer,
-        media_type=media_type,
-        headers={
-            "Content-Disposition": f"attachment; filename={filename}",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
-
-
-@router.get(
     "/summary",
     response_model=ProductCatalogSummaryResponse,
     summary="Catalog Overview & Stock Valuation Dashboard",
@@ -1606,37 +1511,6 @@ async def update_product(
             user=user,
         )
     return product
-
-
-@router.patch(
-    "/{product_id}/status",
-    response_model=ProductResponse,
-    dependencies=[Depends(require_operational_write)],
-    summary="Update Product Status",
-    description="Activates or deactivates the product according to is_active.",
-)
-def update_product_status(
-    product_id: int,
-    data: ActiveStatusUpdate,
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID for store-scoped response stock and access check",
-    ),
-    user: User = Depends(
-        require_permission("products:update")
-    ),
-    db: Session = Depends(get_db),
-):
-    return ProductService(db).set_active_status(
-        user.tenant_id,
-        product_id,
-        is_active=data.is_active,
-        store_id=store_id,
-        user=user,
-    )
-
-
 
 
 @router.get(

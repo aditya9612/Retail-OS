@@ -115,23 +115,28 @@ def render_escpos_raster_bytes(
     *,
     cut: bool = True,
     open_cash_drawer: bool = False,
-    chunk_rows: int = 240,
+    chunk_rows: int = 128,
 ) -> bytes:
     """
     Convert thermal PNG receipt into universal ESC/POS GS v 0 monochrome raster commands.
-    Chunked into 240-row strips so it prints reliably on Epson TM-T82X and low-RAM 58mm/80mm printers,
-    preserving uploaded logos, rupee symbols, tables, QR codes, and Code128 barcodes identically.
+    Chunked into 128-row strips so it prints reliably across ALL thermal printers (Epson TM-T82X,
+    TVS, Star, Xprinter, Rongta, Rugtek, Bluetooth & low-RAM 58mm/80mm printers), preserving
+    logos, rupee symbols, tables, QR codes, and Code128 barcodes identically.
     """
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     img = Image.open(io.BytesIO(png_bytes)).convert("L")
     w, h = img.size
-    row_bytes = (w + 7) // 8
+    if w % 8 != 0:
+        padded_w = ((w + 7) // 8) * 8
+        img = ImageOps.expand(img, border=(0, 0, padded_w - w, 0), fill=255)
+        w = padded_w
+    row_bytes = w // 8
     xL = row_bytes & 0xFF
     xH = (row_bytes >> 8) & 0xFF
 
-    # Threshold grayscale to 1-bit packed bytes (MSB = leftmost pixel, 1 = black dot)
-    bw = img.point(lambda p: 0 if p < 160 else 255, mode="1")
+    # Threshold grayscale to 1-bit packed bytes (175 keeps downscaled 58mm text/barcodes sharp)
+    bw = img.point(lambda p: 0 if p < 175 else 255, mode="1")
     # Convert to '1' and invert because PIL mode '1' uses 0 for black and 255 for white, whereas GS v 0 uses 1 for black
     inverted = bw.point(lambda p: 1 if p == 0 else 0, mode="L").convert("1")
     raw_bits = inverted.tobytes()
@@ -149,7 +154,7 @@ def render_escpos_raster_bytes(
         chunks.append(b"\x1d\x76\x30\x00" + bytes([xL, xH, yL, yH]) + raw_bits[start:end])
 
     if cut:
-        chunks.append(b"\n\n\n\x1d\x56\x42\x00")
+        chunks.append(b"\n\n\n\n\x1d\x56\x42\x00")
     return b"".join(chunks)
 
 
@@ -741,18 +746,7 @@ def render_thermal_png(
         draw_kv_right(disc_lbl, f"-{curr}{_fmt_indian_number(bd['display_discount'])}")
     if bd["total_gst"] > Decimal("0.00"):
         draw_kv_right("Taxable Value:", _fmt_curr(bd["taxable_value"], curr))
-
-    if bd["cgst"] > Decimal("0.00"):
-        pct = _fmt_pct_label(bd["cgst"], bd["taxable_value"])
-        draw_kv_right(f"CGST{pct}:", _fmt_curr(bd["cgst"], curr))
-    if bd["sgst"] > Decimal("0.00"):
-        pct = _fmt_pct_label(bd["sgst"], bd["taxable_value"])
-        draw_kv_right(f"SGST{pct}:", _fmt_curr(bd["sgst"], curr))
-    if bd["igst"] > Decimal("0.00"):
-        pct = _fmt_pct_label(bd["igst"], bd["taxable_value"])
-        draw_kv_right(f"IGST{pct}:", _fmt_curr(bd["igst"], curr))
-    if bd["total_gst"] > Decimal("0.00"):
-        draw_kv_right("Total GST:", _fmt_curr(bd["total_gst"], curr), fl=font_bold, fr=font_bold)
+        draw_kv_right("Total GST:", _fmt_curr(bd["total_gst"], curr))
 
     if bd["round_off"] != Decimal("0.00"):
         draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=True))
@@ -918,23 +912,8 @@ def render_thermal_html(
     if bd["total_gst"] > Decimal("0.00"):
         taxable_row = f'<div class="sum-row"><span>Taxable Value:</span><span>{_html.escape(_fmt_curr(bd["taxable_value"], curr_raw))}</span></div>'
 
-    cgst_row = (
-        f'<div class="sum-row"><span>CGST{_fmt_pct_label(bd["cgst"], bd["taxable_value"])}:</span><span>{_html.escape(_fmt_curr(bd["cgst"], curr_raw))}</span></div>'
-        if bd["cgst"] > 0
-        else ""
-    )
-    sgst_row = (
-        f'<div class="sum-row"><span>SGST{_fmt_pct_label(bd["sgst"], bd["taxable_value"])}:</span><span>{_html.escape(_fmt_curr(bd["sgst"], curr_raw))}</span></div>'
-        if bd["sgst"] > 0
-        else ""
-    )
-    igst_row = (
-        f'<div class="sum-row"><span>IGST{_fmt_pct_label(bd["igst"], bd["taxable_value"])}:</span><span>{_html.escape(_fmt_curr(bd["igst"], curr_raw))}</span></div>'
-        if bd["igst"] > 0
-        else ""
-    )
     total_gst_row = (
-        f'<div class="sum-row" style="font-weight:700;"><span>Total GST:</span><span>{_html.escape(_fmt_curr(bd["total_gst"], curr_raw))}</span></div>'
+        f'<div class="sum-row"><span>Total GST:</span><span>{_html.escape(_fmt_curr(bd["total_gst"], curr_raw))}</span></div>'
         if bd["total_gst"] > 0
         else ""
     )
@@ -1069,6 +1048,13 @@ def render_thermal_html(
       padding: 2mm 1mm !important;
       margin: 0 auto !important;
       color: #000 !important;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .receipt-box img {{ max-width: 100%; height: auto; }}
+    .savings-box, .qr-wrap, .barcode-wrap {{
+      break-inside: avoid;
+      page-break-inside: avoid;
     }}
     .store-meta, .terms, .qr-cap {{ color: #000 !important; }}
     .divider, .items-table th {{ border-color: #000 !important; }}
@@ -1121,9 +1107,6 @@ def render_thermal_html(
   <div class="sum-row"><span>Subtotal:</span><span>{_html.escape(_fmt_curr(bd["display_subtotal"], curr_raw))}</span></div>
   {disc_row}
   {taxable_row}
-  {cgst_row}
-  {sgst_row}
-  {igst_row}
   {total_gst_row}
   {round_row}
 
@@ -1237,13 +1220,6 @@ def render_thermal_text_from_ctx(
         lines.append(kv_row(dlbl, f"-Rs. {bd['display_discount']:.2f}"))
     if bd["total_gst"] > Decimal("0.00"):
         lines.append(kv_row("Taxable Value:", f"Rs. {bd['taxable_value']:.2f}"))
-    if bd["cgst"] > Decimal("0.00"):
-        lines.append(kv_row(f"CGST{_fmt_pct_label(bd['cgst'], bd['taxable_value'])}:", f"Rs. {bd['cgst']:.2f}"))
-    if bd["sgst"] > Decimal("0.00"):
-        lines.append(kv_row(f"SGST{_fmt_pct_label(bd['sgst'], bd['taxable_value'])}:", f"Rs. {bd['sgst']:.2f}"))
-    if bd["igst"] > Decimal("0.00"):
-        lines.append(kv_row(f"IGST{_fmt_pct_label(bd['igst'], bd['taxable_value'])}:", f"Rs. {bd['igst']:.2f}"))
-    if bd["total_gst"] > Decimal("0.00"):
         lines.append(kv_row("Total GST:", f"Rs. {bd['total_gst']:.2f}"))
     if bd["round_off"] != Decimal("0.00"):
         round_sgn = "+" if bd["round_off"] > 0 else "-"

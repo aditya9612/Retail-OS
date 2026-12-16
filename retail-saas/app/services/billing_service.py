@@ -838,6 +838,71 @@ class BillingService:
             loyalty_points_to_earn=benefits["loyalty_points_to_earn"],
         )
 
+    def _resolve_pos_shift_id(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        requested_shift_id: Optional[int],
+        user: Optional[User],
+    ) -> Optional[int]:
+        """Validate explicit shift_id against tenant/store or auto-attach caller's open shift."""
+        from app.models.pos_shift import POSShift
+
+        if requested_shift_id is not None:
+            shift_obj = (
+                self.db.query(POSShift)
+                .filter(
+                    POSShift.id == requested_shift_id,
+                    POSShift.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if not shift_obj or (store_id is not None and shift_obj.store_id != store_id):
+                raise NotFoundException("POS shift not found for this store")
+            if (shift_obj.status or "").strip().lower() != "open":
+                raise AppException("Selected POS shift is closed")
+            return shift_obj.id
+
+        if user:
+            try:
+                active_shift = (
+                    self.db.query(POSShift)
+                    .filter(
+                        POSShift.tenant_id == tenant_id,
+                        POSShift.cashier_id == user.id,
+                        POSShift.store_id == store_id,
+                        POSShift.status == "open",
+                    )
+                    .first()
+                )
+                if active_shift:
+                    return active_shift.id
+            except Exception:
+                return None
+
+        return None
+
+    @staticmethod
+    def _resolve_cash_tender_fields(
+        payment_mode: str,
+        amount: Decimal,
+        amount_tendered: Optional[Decimal],
+        change_due: Optional[Decimal],
+    ) -> tuple[Optional[Decimal], Optional[Decimal]]:
+        """Validate cash amount_tendered >= amount and verify/compute change_due."""
+        if (payment_mode or "").strip().lower() == "cash" and amount_tendered is not None:
+            if amount_tendered < amount:
+                raise AppException(
+                    f"Cash tendered ({amount_tendered}) cannot be less than payable amount ({amount})"
+                )
+            computed_change = (amount_tendered - amount).quantize(Decimal("0.01"))
+            if change_due is not None and Decimal(str(change_due)).quantize(Decimal("0.01")) != computed_change:
+                raise AppException(
+                    f"Provided change_due ({change_due}) does not match calculated change ({computed_change})"
+                )
+            change_due = computed_change
+        return amount_tendered, change_due
+
     def create_invoice_from_cart(
         self,
         tenant_id: int,
@@ -869,36 +934,12 @@ class BillingService:
             except Exception:
                 pass
 
-        effective_shift_id = getattr(data, "shift_id", None)
-        if effective_shift_id is not None:
-            from app.models.pos_shift import POSShift
-            shift_obj = (
-                self.db.query(POSShift)
-                .filter(
-                    POSShift.id == effective_shift_id,
-                    POSShift.tenant_id == tenant_id,
-                )
-                .first()
-            )
-            if not shift_obj or (data.store_id is not None and shift_obj.store_id != data.store_id):
-                raise NotFoundException("POS shift not found for this store")
-        elif user:
-            try:
-                from app.models.pos_shift import POSShift
-                active_shift = (
-                    self.db.query(POSShift)
-                    .filter(
-                        POSShift.tenant_id == tenant_id,
-                        POSShift.cashier_id == user.id,
-                        POSShift.store_id == data.store_id,
-                        POSShift.status == "open",
-                    )
-                    .first()
-                )
-                if active_shift:
-                    effective_shift_id = active_shift.id
-            except Exception:
-                effective_shift_id = None
+        effective_shift_id = self._resolve_pos_shift_id(
+            tenant_id=tenant_id,
+            store_id=data.store_id,
+            requested_shift_id=getattr(data, "shift_id", None),
+            user=user,
+        )
 
         order_svc = OrderService(self.db)
 
@@ -1042,19 +1083,12 @@ class BillingService:
                     )
 
                 for payment in data.payments:
-                    amount_tendered = payment.amount_tendered
-                    change_due = payment.change_due
-                    if payment.payment_mode.lower() == "cash" and amount_tendered is not None:
-                        if amount_tendered < payment.amount:
-                            raise AppException(
-                                f"Cash tendered ({amount_tendered}) cannot be less than payable amount ({payment.amount})"
-                            )
-                        computed_change = (amount_tendered - payment.amount).quantize(Decimal("0.01"))
-                        if change_due is not None and change_due != computed_change:
-                            raise AppException(
-                                f"Provided change_due ({change_due}) does not match calculated change ({computed_change})"
-                            )
-                        change_due = computed_change
+                    amount_tendered, change_due = self._resolve_cash_tender_fields(
+                        payment.payment_mode,
+                        payment.amount,
+                        payment.amount_tendered,
+                        payment.change_due,
+                    )
 
                     payment_records.append(
                         Payment(
@@ -2227,8 +2261,13 @@ class BillingService:
             if ps_lower in ["paid", "completed", "success"]:
                 query = query.filter(
                     or_(
-                        Payment.status.in_(["completed", "success", "paid"]),
                         func.lower(Invoice.status) == "paid",
+                        and_(
+                            Payment.status.in_(["completed", "success", "paid"]),
+                            ~func.lower(Invoice.status).in_(
+                                ["partial", "unpaid", "pending", "cancelled", "void", "refunded", "partially_refunded"]
+                            ),
+                        ),
                     )
                 )
             elif ps_lower == "unpaid":
@@ -2583,9 +2622,23 @@ class BillingService:
                 f"Collected amount ({collect_total:.2f}) exceeds remaining balance ({remaining:.2f})"
             )
 
+        effective_shift_id = self._resolve_pos_shift_id(
+            tenant_id=tenant_id,
+            store_id=invoice.store_id or (order.store_id if order else None),
+            requested_shift_id=payload.shift_id,
+            user=user,
+        )
+
         customer_id = order.customer_id if order else None
         for ps in payload.payments:
             pm_val = str(ps.payment_mode).strip().lower()
+            amt_dec = Decimal(str(ps.amount)).quantize(Decimal("0.01"))
+            amount_tendered, change_due = self._resolve_cash_tender_fields(
+                pm_val,
+                amt_dec,
+                ps.amount_tendered,
+                ps.change_due,
+            )
             tx_ref = ps.transaction_reference
             if tx_ref:
                 dup = (
@@ -2606,14 +2659,14 @@ class BillingService:
                 invoice_id=invoice.id,
                 customer_id=customer_id,
                 payment_method=pm_val,
-                amount=Decimal(str(ps.amount)).quantize(Decimal("0.01")),
-                amount_tendered=ps.amount_tendered,
-                change_due=ps.change_due,
+                amount=amt_dec,
+                amount_tendered=amount_tendered,
+                change_due=change_due,
                 transaction_id=tx_ref,
                 gateway_response=payload.notes or "Collected against invoice",
                 status=PaymentStatus.COMPLETED.value,
                 paid_at=datetime.utcnow(),
-                shift_id=payload.shift_id,
+                shift_id=effective_shift_id,
             )
             self.db.add(pmt)
 
@@ -2648,8 +2701,13 @@ class BillingService:
         status: str | None = None,
         payment_status: str | None = None,
         customer_id: int | None = None,
+        order_id: int | None = None,
         is_b2b: bool | None = None,
         order_type: str | None = None,
+        invoice_number: str | None = None,
+        customer_name: str | None = None,
+        mobile: str | None = None,
+        gstin: str | None = None,
         search: str | None = None,
         min_amount: Decimal | None = None,
         max_amount: Decimal | None = None,
@@ -2668,6 +2726,10 @@ class BillingService:
 
         base_query, effective_store_id = self._build_invoice_list_query(
             tenant_id=tenant_id,
+            invoice_number=invoice_number,
+            customer_name=customer_name,
+            mobile=mobile,
+            gstin=gstin,
             payment_status=payment_status,
             date_from=date_from,
             date_to=date_to,
@@ -2675,6 +2737,7 @@ class BillingService:
             search=search,
             status=status,
             customer_id=customer_id,
+            order_id=order_id,
             is_b2b=is_b2b,
             order_type=order_type,
             min_amount=min_amount,
@@ -2717,12 +2780,26 @@ class BillingService:
             "SGST",
             "IGST",
             "Total Amount",
+            "Paid Amount",
+            "Balance Due",
+            "Payment Mode(s)",
             "Created At",
         ]
         rows = []
         for inv in invoices:
             ord_obj = inv.order
             cust_obj = ord_obj.customer if ord_obj else None
+            pmts = [
+                p
+                for p in (inv.payments or [])
+                if str(getattr(p, "status", "") or "").lower() in ("completed", "paid", "captured", "success")
+            ]
+            paid_amt = sum((Decimal(str(p.amount or 0)) for p in pmts), Decimal("0.00"))
+            total_amt = Decimal(str(inv.total_amount or 0))
+            balance_due = max(Decimal("0.00"), total_amt - paid_amt)
+            modes_str = ", ".join(
+                sorted({str(p.payment_method).upper() for p in pmts if getattr(p, "payment_method", None)})
+            ) or "-"
             rows.append([
                 inv.id,
                 inv.invoice_number,
@@ -2738,7 +2815,10 @@ class BillingService:
                 float(inv.cgst_amount or 0),
                 float(inv.sgst_amount or 0),
                 float(inv.igst_amount or 0),
-                float(inv.total_amount or 0),
+                float(total_amt),
+                float(paid_amt),
+                float(balance_due),
+                modes_str,
                 inv.created_at.strftime("%Y-%m-%d %H:%M:%S") if inv.created_at else "-",
             ])
 
@@ -3398,19 +3478,7 @@ class BillingService:
                 headers={"Content-Disposition": f"inline; filename=invoice_{invoice.invoice_number}_thermal.html"},
             )
 
-        # 3. Download mode -> ESC/POS text file attachment download
-        if mode_val == InvoiceThermalMode.download.value:
-            text_payload = self._generate_thermal_text(receipt_context, printer_type=printer_type)
-            return Response(
-                content=text_payload.encode("utf-8"),
-                media_type="text/plain; charset=utf-8",
-                headers={
-                    "Content-Disposition": f"attachment; filename=invoice_{invoice.invoice_number}_thermal.txt",
-                    "X-Invoice-Print-Type": "ESC/POS",
-                },
-            )
-
-        # 4. PDF mode -> 80mm/58mm Thermal Receipt PDF download
+        # 3. PDF mode -> 80mm/58mm Thermal Receipt PDF download
         if mode_val == InvoiceThermalMode.pdf.value:
             pdf_bytes = self._generate_thermal_pdf(receipt_context)
             return Response(
@@ -3422,16 +3490,7 @@ class BillingService:
                 },
             )
 
-        # 5. HTML mode -> Styled raw HTML layout
-        if mode_val == InvoiceThermalMode.html.value:
-            html_content = self._generate_thermal_html(receipt_context, auto_print=False)
-            return HTMLResponse(
-                content=html_content,
-                status_code=200,
-                headers={"Content-Disposition": f"inline; filename=invoice_{invoice.invoice_number}_thermal.html"},
-            )
-
-        # 5b. Binary ESC/POS mode -> Ready-to-print raw ESC/POS stream (Epson TM-T82X / USB / LAN Port 9100 / QZ Tray)
+        # 4. Binary ESC/POS mode -> Ready-to-print raw ESC/POS stream (universal raster + fallback native)
         if mode_val == InvoiceThermalMode.escpos.value:
             from app.utils.thermal_printer import build_escpos_binary_from_ctx, render_escpos_raster_bytes
             if raster:
@@ -6442,14 +6501,16 @@ class BillingService:
         for item in invoice.items:
             order_item = None
             if order:
-                order_item = (
-                    self.db.query(OrderItem)
-                    .filter(
-                        OrderItem.order_id == order.id,
-                        OrderItem.product_id == item.product_id,
-                    )
-                    .first()
+                oi_query = self.db.query(OrderItem).filter(
+                    OrderItem.order_id == order.id,
+                    OrderItem.product_id == item.product_id,
                 )
+                item_variant_id = getattr(item, "variant_id", None)
+                if item_variant_id is not None:
+                    oi_query = oi_query.filter(OrderItem.variant_id == item_variant_id)
+                else:
+                    oi_query = oi_query.filter(OrderItem.variant_id.is_(None))
+                order_item = oi_query.first()
 
             batch_allocs = []
             if order_item:
@@ -6509,12 +6570,16 @@ class BillingService:
 
         if order:
             order.status = "cancelled"
+            order.payment_status = "cancelled"
 
         payments = (
             self.db.query(Payment)
             .filter(
                 Payment.tenant_id == tenant_id,
-                Payment.invoice_id == invoice.id,
+                or_(
+                    Payment.invoice_id == invoice.id,
+                    Payment.order_id == invoice.order_id,
+                ),
             )
             .all()
         )

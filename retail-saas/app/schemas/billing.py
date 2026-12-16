@@ -42,12 +42,9 @@ DISALLOWED_REFUND_PLACEHOLDERS = {
 class InvoiceThermalMode(str, Enum):
     preview = "preview"
     view = "view"
-    download = "download"
     pdf = "pdf"
-    html = "html"
-    json = "json"
-    text = "text"
     escpos = "escpos"
+    json = "json"
 
     @classmethod
     def _missing_(cls, value):
@@ -129,7 +126,7 @@ class InvoiceReprintRequest(BaseModel):
     printer_type: str = Field(default="generic", min_length=1, max_length=50)
     mode: Optional[InvoiceThermalMode] = Field(
         default=None,
-        description="Optional thermal output mode: preview, view, download, pdf, html, json, text, escpos",
+        description="Optional thermal output mode: preview, view, pdf, escpos, json",
     )
     paper_width: Optional[Literal["80mm", "58mm"]] = Field(
         default=None,
@@ -488,26 +485,30 @@ class CreditNoteThermalResponse(BaseModel):
 
 
 class PaymentSplit(BaseModel):
-    payment_mode: str = Field(description="Must be a valid payment mode")
+    payment_mode: str = Field(description="Must be a valid payment mode", examples=["cash"])
     amount: Decimal = Field(
         gt=0,
         le=Decimal("999999.99"),
         description="Amount must be greater than 0",
+        examples=["500.00"],
     )
     transaction_reference: Optional[str] = Field(
         default=None,
         max_length=255,
+        examples=["TXN-20261216-001"],
     )
     amount_tendered: Optional[Decimal] = Field(
         default=None,
         ge=0,
         le=Decimal("999999.99"),
         description="Cash tendered amount by customer (applicable for cash payments)",
+        examples=["500.00"],
     )
     change_due: Optional[Decimal] = Field(
         default=None,
         ge=0,
         description="Change due returned to customer",
+        examples=["0.00"],
     )
 
     @field_validator("payment_mode")

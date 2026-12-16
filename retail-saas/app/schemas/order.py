@@ -873,16 +873,16 @@ class InvoiceItemResponse(BaseModel):
     barcode: Optional[str] = None
     hsn_code: Optional[str] = None
     unit: str = "pcs"
-    quantity: Decimal
-    unit_price: Decimal
-    discount_amount: Decimal
-    gst_rate: Decimal
-    gst_amount: Decimal
-    cgst_amount: Decimal = Decimal("0.00")
-    sgst_amount: Decimal = Decimal("0.00")
-    igst_amount: Decimal = Decimal("0.00")
-    total_amount: Decimal
-    returned_quantity: Decimal = Decimal("0.0000")
+    quantity: Decimal = Field(..., examples=["1.00"])
+    unit_price: Decimal = Field(..., examples=["450.00"])
+    discount_amount: Decimal = Field(..., examples=["0.00"])
+    gst_rate: Decimal = Field(..., examples=["5.00"])
+    gst_amount: Decimal = Field(..., examples=["22.50"])
+    cgst_amount: Decimal = Field(default=Decimal("0.00"), examples=["11.25"])
+    sgst_amount: Decimal = Field(default=Decimal("0.00"), examples=["11.25"])
+    igst_amount: Decimal = Field(default=Decimal("0.00"), examples=["0.00"])
+    total_amount: Decimal = Field(..., examples=["472.50"])
+    returned_quantity: Decimal = Field(default=Decimal("0.0000"), examples=["0.0000"])
 
     model_config = {"from_attributes": True}
 
@@ -932,14 +932,15 @@ class PaymentResponse(BaseModel):
         validation_alias=AliasChoices("payment_mode", "payment_method")
     )
     status: str
-    amount: Decimal
-    transaction_id: Optional[str]
+    amount: Decimal = Field(..., examples=["500.00"])
+    transaction_id: Optional[str] = Field(default=None, examples=["TXN-20261216-001"])
     transaction_reference: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("transaction_reference", "transaction_id"),
+        examples=["TXN-20261216-001"],
     )
-    amount_tendered: Optional[Decimal] = None
-    change_due: Optional[Decimal] = None
+    amount_tendered: Optional[Decimal] = Field(default=None, examples=["500.00"])
+    change_due: Optional[Decimal] = Field(default=None, examples=["0.00"])
     created_at: datetime
     qr_payload: Optional[str] = None
     qr_code_base64: Optional[str] = None
