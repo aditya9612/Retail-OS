@@ -50,6 +50,7 @@ class AIService:
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.quantity <= Inventory.min_stock_level,
             )
         )
@@ -104,7 +105,7 @@ class AIService:
             po_q = po_q.filter(PurchaseOrder.store_id == store_id)
 
         pending_po_map = {
-            (r[0], r[1]): int(r[2])
+            (r[0], r[1]): Decimal(str(r[2] or 0))
             for r in po_q.group_by(PurchaseOrderItem.product_id, PurchaseOrder.store_id).all()
         }
 
@@ -112,7 +113,7 @@ class AIService:
         for i in items:
             p_id = i[0]
             st_id = i[1]
-            curr_stock = int(i[2])
+            curr_stock = Decimal(str(i[2] or 0))
             min_level = int(i[3])
             max_level = int(i[4])
             reorder_pt = int(i[5])
@@ -125,10 +126,10 @@ class AIService:
                 round(float(curr_stock) / daily_run_rate, 1) if daily_run_rate > 0 and curr_stock > 0 else (0.0 if curr_stock <= 0 else None)
             )
 
-            pending_qty = pending_po_map.get((p_id, st_id), 0)
-            target_stock = max_level if max_level > min_level else (min_level * 2 if min_level > 0 else 20)
-            net_needed = max(target_stock - curr_stock - pending_qty, 0)
-            recommended_order = max(net_needed, 10 if curr_stock <= 0 else 5) if net_needed > 0 else 0
+            pending_qty = pending_po_map.get((p_id, st_id), Decimal("0"))
+            target_stock = Decimal(str(max_level if max_level > min_level else (min_level * 2 if min_level > 0 else 20)))
+            net_needed = max(target_stock - curr_stock - pending_qty, Decimal("0"))
+            recommended_order = max(net_needed, Decimal("10") if curr_stock <= 0 else Decimal("5")) if net_needed > 0 else Decimal("0")
 
             # Determine urgency based on stockout risk, runout days, and safety stock
             if curr_stock <= 0:
@@ -228,7 +229,7 @@ class AIService:
             "product_name": product.name,
             "sku": product.sku,
             "period_days": effective_days,
-            "total_sold": int(total_sold),
+            "total_sold": Decimal(str(total_sold)),
             "daily_average": daily_avg,
             "forecast_next_7_days": round(daily_avg * 7, 0),
             "forecast_next_30_days": round(daily_avg * 30, 0),
@@ -291,20 +292,24 @@ class AIService:
                     Inventory.product_id,
                     func.coalesce(func.sum(Inventory.quantity), 0),
                 )
-                .filter(Inventory.tenant_id == tenant_id, Inventory.product_id.in_(p_ids))
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.batch_id.is_(None),
+                    Inventory.product_id.in_(p_ids),
+                )
             )
             if store_id is not None:
                 inv_stock_q = inv_stock_q.filter(Inventory.store_id == store_id)
-            stock_map = {r[0]: int(r[1]) for r in inv_stock_q.group_by(Inventory.product_id).all()}
+            stock_map = {r[0]: Decimal(str(r[1] or 0)) for r in inv_stock_q.group_by(Inventory.product_id).all()}
 
         return [
             {
                 "product_id": r[0],
                 "product_name": r[1],
                 "sku": r[2],
-                "quantity_sold": int(r[3]),
+                "quantity_sold": Decimal(str(r[3] or 0)),
                 "total_revenue": round(float(r[4] or 0), 2),
-                "current_stock": stock_map.get(r[0], 0),
+                "current_stock": stock_map.get(r[0], Decimal("0")),
             }
             for r in rows
         ]
@@ -651,6 +656,7 @@ class AIService:
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.quantity > 0,
             )
         )
@@ -679,7 +685,7 @@ class AIService:
             sales_q = sales_q.filter(Order.store_id == store_id)
 
         sales_map = {
-            (r[0], r[1]): (int(r[2]), r[3])
+            (r[0], r[1]): (Decimal(str(r[2] or 0)), r[3])
             for r in sales_q.group_by(OrderItem.product_id, Order.store_id).all()
         }
 
@@ -688,14 +694,14 @@ class AIService:
         for i in inv_items:
             p_id = i[0]
             st_id = i[1]
-            stock = int(i[2])
+            stock = Decimal(str(i[2] or 0))
             p_name = i[3]
             sku = i[4]
             cost = float(i[5] or 0)
             selling = float(i[6] or 0)
             unit_val = cost if cost > 0 else (selling * 0.7 if selling > 0 else 0)
 
-            sold_info = sales_map.get((p_id, st_id), (0, None))
+            sold_info = sales_map.get((p_id, st_id), (Decimal("0"), None))
             qty_sold = sold_info[0]
             last_sold = sold_info[1]
 
@@ -801,10 +807,12 @@ class AIService:
 
         low_stock_filters = [
             Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
             Inventory.quantity <= Inventory.min_stock_level,
         ]
         out_of_stock_filters = [
             Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
             Inventory.quantity <= 0,
         ]
         if store_id is not None:
@@ -974,7 +982,11 @@ class AIService:
         if store_id is not None:
             stocked_prods_subq = (
                 self.db.query(Inventory.product_id)
-                .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.batch_id.is_(None),
+                )
                 .distinct()
                 .subquery()
             )
@@ -1011,7 +1023,11 @@ class AIService:
         )
         categories_list = [{"id": c[0], "name": c[1], "product_count": c[2]} for c in categories_q]
 
-        inv_join = (Inventory.product_id == Product.id) & (Inventory.tenant_id == tenant_id)
+        inv_join = (
+            (Inventory.product_id == Product.id)
+            & (Inventory.tenant_id == tenant_id)
+            & Inventory.batch_id.is_(None)
+        )
         if store_id is not None:
             inv_join = inv_join & (Inventory.store_id == store_id)
 

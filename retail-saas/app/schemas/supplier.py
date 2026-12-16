@@ -11,6 +11,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas._decimal import QuantityDecimal
 from app.schemas.purchase_order import PurchaseOrderResponse
 from app.utils.validators import validate_email_address, validate_gstin_number
 
@@ -467,7 +468,7 @@ class SupplierProductItem(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    total_quantity_purchased: int
+    total_quantity_purchased: QuantityDecimal
     last_purchase_price: Decimal
     last_purchased_at: Optional[datetime] = None
 

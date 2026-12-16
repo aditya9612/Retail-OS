@@ -424,6 +424,7 @@ class WarehouseService:
                 .filter(
                     Inventory.tenant_id == tenant_id,
                     Inventory.store_id == warehouse.store_id,
+                    Inventory.batch_id.is_(None),
                     Inventory.quantity > 0,
                 )
                 .count()
@@ -485,6 +486,7 @@ class WarehouseService:
             .filter(
                 Inventory.tenant_id == tenant_id,
                 Inventory.store_id == warehouse.store_id,
+                Inventory.batch_id.is_(None),
             )
         )
 
@@ -514,6 +516,7 @@ class WarehouseService:
             .filter(
                 Inventory.tenant_id == tenant_id,
                 Inventory.store_id == warehouse.store_id,
+                Inventory.batch_id.is_(None),
             )
             .all()
         )
@@ -692,6 +695,7 @@ class WarehouseService:
                 .filter(
                     Inventory.tenant_id == tenant_id,
                     Inventory.store_id.in_(linked_store_ids),
+                    Inventory.batch_id.is_(None),
                 )
                 .all()
             )
@@ -710,7 +714,7 @@ class WarehouseService:
             "total_warehouses": total,
             "active_warehouses": active,
             "inactive_warehouses": total - active,
-            "total_stock_units": int(total_stock_units),
+            "total_stock_units": Decimal(str(total_stock_units)),
             "total_stock_value": total_stock_value,
             "total_products_stored": total_products_stored,
         }

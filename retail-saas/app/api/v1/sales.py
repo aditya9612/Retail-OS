@@ -1,6 +1,7 @@
 from datetime import date
-from typing import List, Optional, Union
+from typing import List, NoReturn, Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -15,6 +16,7 @@ from app.schemas.sale import (
     SaleUpdate,
     SaleVoidRequest,
 )
+from app.services.inventory_service import InventoryService
 from app.services.sale_service import SaleService
 
 
@@ -22,6 +24,51 @@ router = APIRouter(
     prefix="/sales",
     tags=["Sales"]
 )
+
+
+def _raise_sale_value_error(e: ValueError) -> NoReturn:
+    msg = str(e).lower()
+    if "not found" in msg:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e),
+        )
+    if (
+        "access denied" in msg
+        or "unauthorized" in msg
+        or "does not belong to the user's tenant" in msg
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(e),
+        )
+    if (
+        "cannot safely restore batch allocations" in msg
+        or "exceeds capacity" in msg
+        or "already exists" in msg
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        )
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=str(e),
+    )
+
+
+def _handle_sale_exception(db: Session, exc: Exception) -> NoReturn:
+    db.rollback()
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, ValueError):
+        _raise_sale_value_error(exc)
+    if isinstance(exc, (IntegrityError, DataError)):
+        raise exc
+    if isinstance(exc, OperationalError):
+        InventoryService._raise_if_mysql_lock_conflict(exc)
+        raise exc
+    raise exc
 
 
 @router.post(
@@ -37,23 +84,8 @@ def create_sale(
 ):
     try:
         return SaleService.create_sale(db, data, current_user=user)
-    except HTTPException:
-        raise
-    except ValueError as e:
-        if "not found" in str(e).lower():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=str(e)
-            )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}"
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)
 
 
 @router.get(
@@ -116,18 +148,8 @@ def get_sales(
             page_size=page_size,
             user=user,
         )
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}"
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)
 
 
 @router.get(
@@ -167,18 +189,8 @@ def get_sales_summary(
             end_date=end_date,
             user=user,
         )
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}"
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)
 
 
 @router.get(
@@ -196,18 +208,8 @@ def get_sale(
 ):
     try:
         return SaleService.get_sale(db, sale_id, tenant_id=user.tenant_id, user=user)
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(e)
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}"
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)
 
 
 @router.get(
@@ -276,18 +278,8 @@ def export_sale_thermal(
             user=user,
             base_url=base_url,
         )
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(e),
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}",
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)
 
 
 @router.put(
@@ -308,23 +300,8 @@ def update_sale(
 ):
     try:
         return SaleService.update_sale(db, sale_id, data, tenant_id=user.tenant_id, user=user)
-    except HTTPException:
-        raise
-    except ValueError as e:
-        if "not found" in str(e).lower():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=str(e)
-            )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}"
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)
 
 
 @router.post(
@@ -352,23 +329,8 @@ def void_sale(
             reason=payload.reason or "Cancelled by cashier",
             user=user,
         )
-    except HTTPException:
-        raise
-    except ValueError as e:
-        if "not found" in str(e).lower():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=str(e)
-            )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}"
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)
 
 
 @router.delete(
@@ -387,15 +349,5 @@ def delete_sale(
 ):
     try:
         return SaleService.delete_sale(db, sale_id, tenant_id=user.tenant_id, user=user)
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(e)
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal Server Error: {str(e)}"
-        )
+    except Exception as exc:
+        _handle_sale_exception(db, exc)

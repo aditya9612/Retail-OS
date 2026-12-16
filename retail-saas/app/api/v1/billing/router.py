@@ -369,7 +369,7 @@ def cart_scan_item(
     user: User = Depends(require_permission("billing:create")),
     db: Session = Depends(get_db),
 ):
-    """Rapid barcode scanner endpoint: Looks up product by barcode/SKU and adds/increments it in active cart."""
+    """Rapid barcode/SKU scanner endpoint: Looks up product by barcode or SKU and adds/increments it in active cart."""
     cart_svc = CartService(db)
     effective_store_id = _resolve_cart_store(
         db,
@@ -387,6 +387,7 @@ def cart_scan_item(
         user_id=user.id,
         store_id=effective_store_id,
         barcode=payload.barcode,
+        sku=payload.sku,
         quantity=payload.quantity,
         unit_price=payload.unit_price,
         discount=payload.discount,
@@ -422,7 +423,7 @@ def cart_update_item(
         db,
         user,
         cart_svc,
-        store_id,
+        payload.store_id or store_id,
         cross_store_msg="Access denied: cannot modify another store's cart",
     )
 
@@ -454,6 +455,7 @@ def cart_update_item(
         payload.discount,
         variant_id=payload.variant_id,
         store_id=effective_store_id,
+        same_state=payload.same_state,
     )
 
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))

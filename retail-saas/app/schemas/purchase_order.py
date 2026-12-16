@@ -12,6 +12,9 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input, validate_product_uom
+
 
 DISALLOWED_PO_PLACEHOLDERS = {
     "string",
@@ -103,10 +106,10 @@ class PurchaseOrderItemCreate(BaseModel):
         description="Product ID must be positive",
     )
 
-    quantity: int = Field(
+    quantity: Decimal = Field(
         gt=0,
         le=100000,
-        description="Quantity must be between 1 and 100000",
+        description="Quantity must be greater than 0 and at most 100000",
     )
 
     unit_cost: Optional[Decimal] = Field(
@@ -138,9 +141,27 @@ class PurchaseOrderItemCreate(BaseModel):
 
     unit_of_measure: Optional[str] = Field(
         default="pcs",
-        max_length=30,
+        max_length=20,
         description="Unit of measure (e.g. pcs, kg, box, litre)",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
+    @field_validator("unit_of_measure", mode="before")
+    @classmethod
+    def validate_unit_of_measure(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_product_uom(value, allow_unknown=False, field_name="unit_of_measure")
 
     @model_validator(mode="before")
     @classmethod
@@ -490,14 +511,14 @@ def validate_po_receive_batch_number(value: Optional[str]) -> Optional[str]:
 def validate_po_receive_expiry_date(value: Optional[date]) -> Optional[date]:
     if value is None:
         return None
-    if value < date.today():
-        raise ValueError("Expiry date cannot be in the past")
+    if value <= date.today():
+        raise ValueError("Expiry date cannot be in the past or today (must be a future date)")
     return value
 
 
 class PurchaseOrderReceiveItem(BaseModel):
     product_id: int = Field(gt=0, description="Product ID being received")
-    quantity: int = Field(gt=0, le=100000, description="Quantity being received")
+    quantity: Decimal = Field(gt=0, le=100000, description="Quantity being received")
     batch_number: Optional[str] = Field(
         default=None,
         max_length=100,
@@ -507,6 +528,17 @@ class PurchaseOrderReceiveItem(BaseModel):
         default=None,
         description="Optional expiry date (YYYY-MM-DD) for this received item",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("batch_number")
     @classmethod
@@ -620,7 +652,7 @@ class PurchaseOrderCancelRequest(BaseModel):
 class PurchaseOrderItemBatchResponse(BaseModel):
     batch_number: str
     expiry_date: Optional[date] = None
-    quantity: int
+    quantity: QuantityDecimal
 
 
 class PurchaseOrderItemResponse(BaseModel):
@@ -633,7 +665,7 @@ class PurchaseOrderItemResponse(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
-    quantity: int
+    quantity: QuantityDecimal
     unit_cost: Decimal = Field(
         default=Decimal("0.00"),
         validation_alias=AliasChoices("unit_cost", "unit_price"),
@@ -648,8 +680,8 @@ class PurchaseOrderItemResponse(BaseModel):
     tax_amount: Decimal = Decimal("0.00")
     hsn_code: Optional[str] = None
     unit_of_measure: Optional[str] = "pcs"
-    received_quantity: int = 0
-    remaining_quantity: int = 0
+    received_quantity: QuantityDecimal = Decimal("0")
+    remaining_quantity: QuantityDecimal = Decimal("0")
     batch_number: Optional[str] = None
     expiry_date: Optional[date] = None
     received_batches: list[PurchaseOrderItemBatchResponse] = Field(default_factory=list)
@@ -657,7 +689,9 @@ class PurchaseOrderItemResponse(BaseModel):
     @model_validator(mode="after")
     def sync_aliases(self):
         if self.quantity is not None and self.received_quantity is not None:
-            self.remaining_quantity = max(0, self.quantity - self.received_quantity)
+            qty_dec = Decimal(str(self.quantity))
+            rec_dec = Decimal(str(self.received_quantity))
+            self.remaining_quantity = max(Decimal("0"), qty_dec - rec_dec)
         return self
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -693,9 +727,9 @@ class PurchaseOrderResponse(BaseModel):
     approved_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
-    total_quantity: int = 0
-    total_received_quantity: int = 0
-    remaining_quantity: int = 0
+    total_quantity: QuantityDecimal = Decimal("0")
+    total_received_quantity: QuantityDecimal = Decimal("0")
+    remaining_quantity: QuantityDecimal = Decimal("0")
     created_at: datetime
     updated_at: Optional[datetime] = None
 
@@ -708,9 +742,9 @@ class PurchaseOrderResponse(BaseModel):
         if self.invoice_number and self.invoice_number.strip().lower() in DISALLOWED_PO_PLACEHOLDERS:
             self.invoice_number = None
         if self.items:
-            self.total_quantity = sum(it.quantity for it in self.items)
-            self.total_received_quantity = sum(it.received_quantity or 0 for it in self.items)
-            self.remaining_quantity = max(0, self.total_quantity - self.total_received_quantity)
+            self.total_quantity = sum((Decimal(str(it.quantity or 0)) for it in self.items), Decimal("0"))
+            self.total_received_quantity = sum((Decimal(str(it.received_quantity or 0)) for it in self.items), Decimal("0"))
+            self.remaining_quantity = max(Decimal("0"), self.total_quantity - self.total_received_quantity)
         return self
 
     model_config = ConfigDict(from_attributes=True)

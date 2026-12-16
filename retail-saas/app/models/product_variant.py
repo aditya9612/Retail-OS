@@ -36,7 +36,7 @@ class ProductVariant(Base, TimestampMixin):
 
     variant_name: Mapped[str] = mapped_column(String(255), nullable=False)
     sku: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    barcode: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    barcode: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
 
     size: Mapped[str | None] = mapped_column(String(50), nullable=True)
     color: Mapped[str | None] = mapped_column(String(50), nullable=True)

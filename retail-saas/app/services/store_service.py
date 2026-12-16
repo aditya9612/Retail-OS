@@ -496,7 +496,8 @@ class StoreService:
             self.db.query(Inventory)
             .filter(
                 Inventory.store_id == store_id,
-                Inventory.tenant_id == tenant_id
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
             )
             .first()
         )
@@ -683,6 +684,7 @@ class StoreService:
             .filter(
                 Inventory.tenant_id == tenant_id,
                 Inventory.store_id == store_id,
+                Inventory.batch_id.is_(None),
             )
             .all()
         )
@@ -727,6 +729,7 @@ class StoreService:
             .filter(
                 Inventory.tenant_id == tenant_id,
                 Inventory.store_id == store_id,
+                Inventory.batch_id.is_(None),
             )
             .all()
         )

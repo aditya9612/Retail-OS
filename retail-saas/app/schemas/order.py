@@ -14,7 +14,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from app.utils.validators import validate_single_pincode
+from app.schemas._decimal import QuantityDecimal
+from app.schemas.payment import validate_transaction_id
+from app.utils.validators import validate_decimal_quantity_input, validate_single_pincode
 
 
 VALID_ORDER_TYPES = ["pos", "ecommerce", "online"]
@@ -119,12 +121,23 @@ class OrderItemCreate(BaseModel):
         description="Product ID must be a positive integer",
     )
 
-    quantity: int = Field(
+    quantity: Decimal = Field(
         ...,
         gt=0,
         le=10000,
-        description="Quantity must be between 1 and 10000",
+        description="Quantity must be greater than 0 and at most 10000",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("10000"),
+        )
 
     unit_price: Optional[Decimal] = Field(
         default=None,
@@ -235,7 +248,7 @@ class OrderItemBatchAllocationResponse(BaseModel):
     id: int
     order_item_id: int
     batch_id: int
-    quantity: Decimal
+    quantity: QuantityDecimal
     unit_cost: Decimal
     created_at: datetime
 
@@ -250,7 +263,7 @@ class OrderItemResponse(BaseModel):
     product_id: int
     product_name: str = ""
     sku: str = ""
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal = Decimal("0.00")
     discount: Decimal = Decimal("0.00")
     discount_amount: Decimal = Decimal("0.00")
@@ -873,7 +886,7 @@ class InvoiceItemResponse(BaseModel):
     barcode: Optional[str] = None
     hsn_code: Optional[str] = None
     unit: str = "pcs"
-    quantity: Decimal = Field(..., examples=["1.00"])
+    quantity: QuantityDecimal = Field(..., examples=["1.00"])
     unit_price: Decimal = Field(..., examples=["450.00"])
     discount_amount: Decimal = Field(..., examples=["0.00"])
     gst_rate: Decimal = Field(..., examples=["5.00"])
@@ -882,7 +895,7 @@ class InvoiceItemResponse(BaseModel):
     sgst_amount: Decimal = Field(default=Decimal("0.00"), examples=["11.25"])
     igst_amount: Decimal = Field(default=Decimal("0.00"), examples=["0.00"])
     total_amount: Decimal = Field(..., examples=["472.50"])
-    returned_quantity: Decimal = Field(default=Decimal("0.0000"), examples=["0.0000"])
+    returned_quantity: QuantityDecimal = Field(default=Decimal("0.0000"), examples=["0.0000"])
 
     model_config = {"from_attributes": True}
 
@@ -1128,6 +1141,18 @@ class POSPaymentData(BaseModel):
         max_length=255,
     )
 
+    @field_validator("transaction_id", mode="before")
+    @classmethod
+    def validate_pos_transaction_id(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Transaction ID must be a string")
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        return validate_transaction_id(cleaned)
+
     @field_validator("payment_method")
     @classmethod
     def validate_pos_payment_method(cls, v: str) -> str:
@@ -1272,7 +1297,7 @@ class OrderStatsResponse(BaseModel):
 
 class OrderReceiptItemResponse(BaseModel):
     name: str
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal = Decimal("0.00")
     tax_amount: Decimal = Decimal("0.00")
     discount_amount: Decimal = Decimal("0.00")

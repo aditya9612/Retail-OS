@@ -1415,7 +1415,7 @@ class CustomerService:
             customer_id=data.customer_id,
             communication_type=comm_type,
             message=data.message.strip(),
-            delivery_status="PENDING" if comm_type == "WHATSAPP" else "SENT",
+            delivery_status="PENDING" if comm_type in ("WHATSAPP", "SMS") else "SENT",
             sent_at=datetime.utcnow(),
         )
 
@@ -1441,6 +1441,34 @@ class CustomerService:
                 self.db.commit()
                 raise AppException(
                     f"Could not queue WhatsApp communication: {exc}",
+                    status_code=503,
+                )
+        elif comm_type == "SMS":
+            try:
+                from app.services.sms_service import SMSService
+
+                effective_store_id = (
+                    store_id
+                    or getattr(customer, "store_id", None)
+                    or getattr(user, "store_id", None)
+                )
+                SMSService(self.db).queue_custom_sms(
+                    tenant_id=tenant_id,
+                    phone=customer.phone,
+                    message_text=data.message.strip(),
+                    store_id=effective_store_id,
+                    customer_id=customer.id,
+                    communication_id=communication.id,
+                    message_type="custom",
+                    raise_on_queue_error=True,
+                )
+            except Exception as exc:
+                communication.delivery_status = "FAILED"
+                self.db.commit()
+                if isinstance(exc, AppException):
+                    raise
+                raise AppException(
+                    f"Could not queue SMS communication: {exc}",
                     status_code=503,
                 )
 
@@ -1739,7 +1767,7 @@ class CustomerService:
             if comm_type == "WHATSAPP" and getattr(customer, "whatsapp_opt_in", True) is False:
                 failed_count += 1
                 continue
-            if comm_type == "WHATSAPP" and not customer.phone:
+            if comm_type in ("WHATSAPP", "SMS") and not customer.phone:
                 failed_count += 1
                 continue
 
@@ -1747,7 +1775,7 @@ class CustomerService:
                 customer_id=customer_id,
                 communication_type=comm_type,
                 message=data.message.strip(),
-                delivery_status="PENDING" if comm_type == "WHATSAPP" else "SENT",
+                delivery_status="PENDING" if comm_type in ("WHATSAPP", "SMS") else "SENT",
             )
             self.db.add(communication)
             self.db.flush()
@@ -1760,6 +1788,28 @@ class CustomerService:
                         message=data.message.strip(),
                         tenant_id=tenant_id,
                         communication_id=communication.id,
+                    )
+                    sent_count += 1
+                except Exception:
+                    communication.delivery_status = "FAILED"
+                    failed_count += 1
+            elif comm_type == "SMS":
+                try:
+                    from app.services.sms_service import SMSService
+
+                    SMSService(self.db).queue_custom_sms(
+                        tenant_id=tenant_id,
+                        phone=customer.phone,
+                        message_text=data.message.strip(),
+                        store_id=(
+                            store_id
+                            or getattr(customer, "store_id", None)
+                            or getattr(user, "store_id", None)
+                        ),
+                        customer_id=customer.id,
+                        communication_id=communication.id,
+                        message_type="custom",
+                        raise_on_queue_error=True,
                     )
                     sent_count += 1
                 except Exception:
@@ -2730,7 +2780,7 @@ class CustomerService:
             customer_id=customer.id,
             communication_type=comm_type,
             message=message_body,
-            delivery_status="PENDING" if comm_type == "WHATSAPP" else "SENT",
+            delivery_status="PENDING" if comm_type in ("WHATSAPP", "SMS") else "SENT",
             sent_at=datetime.utcnow(),
         )
         self.db.add(communication)
@@ -2764,6 +2814,39 @@ class CustomerService:
                 self.db.commit()
                 raise AppException(
                     f"Could not queue WhatsApp ledger statement: {exc}",
+                    status_code=503,
+                )
+        elif comm_type == "SMS":
+            try:
+                from app.services.sms_service import SMSService
+
+                ledger_token = create_public_document_token(
+                    "customer-ledger",
+                    customer.id,
+                    tenant_id,
+                )
+                ledger_url = (
+                    f"{settings.APP_BASE_URL.rstrip('/')}"
+                    f"/api/v1/customers/{customer.id}/public-ledger-pdf"
+                    f"?token={ledger_token}"
+                )
+                SMSService(self.db).queue_custom_sms(
+                    tenant_id=tenant_id,
+                    phone=customer.phone,
+                    message_text=f"{message_body} View PDF: {ledger_url}",
+                    store_id=store_id or getattr(customer, "store_id", None),
+                    customer_id=customer.id,
+                    communication_id=communication.id,
+                    message_type="khata_reminder",
+                    raise_on_queue_error=True,
+                )
+            except Exception as exc:
+                communication.delivery_status = "FAILED"
+                self.db.commit()
+                if isinstance(exc, AppException):
+                    raise
+                raise AppException(
+                    f"Could not queue SMS ledger statement: {exc}",
                     status_code=503,
                 )
 

@@ -381,7 +381,7 @@ class ReportService:
             {
                 "product_id": r[0],
                 "product_name": r[1],
-                "quantity_sold": int(r[2]),
+                "quantity_sold": Decimal(str(r[2] or 0)),
                 "revenue": Decimal(str(r[3])),
             }
             for r in top_rows
@@ -666,6 +666,7 @@ class ReportService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
         )
@@ -717,6 +718,7 @@ class ReportService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
                 Inventory.quantity <= Inventory.min_stock_level,
             )
@@ -734,7 +736,7 @@ class ReportService:
                 "quantity": inv.quantity,
                 "min_stock_level": inv.min_stock_level,
                 "reorder_point": inv.reorder_point,
-                "deficit": max(0, inv.min_stock_level - inv.quantity),
+                "deficit": max(Decimal("0"), Decimal(str(inv.min_stock_level or 0)) - Decimal(str(inv.quantity or 0))),
             }
             for inv, prod in rows
         ]
@@ -771,6 +773,7 @@ class ReportService:
             .outerjoin(Category, Product.category_id == Category.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
         )
@@ -779,7 +782,7 @@ class ReportService:
 
         rows = items_query.all()
 
-        total_units = 0
+        total_units = Decimal("0")
         cost_valuation = Decimal("0.00")
         retail_valuation = Decimal("0.00")
         seen_products = set()
@@ -794,15 +797,15 @@ class ReportService:
             p_sku = r[2]
             p_hsn = r[3] or ""
             cat_name = r[4] or "Grocery"
-            qty = int(r[5] or 0)
+            qty = Decimal(str(r[5] or 0))
             min_stock = int(r[6] or 0)
             c_price = Decimal(str(r[7] or "0.00"))
             s_price = Decimal(str(r[8] or "0.00"))
 
             seen_products.add(p_id)
             total_units += qty
-            item_cost_val = qty * c_price
-            item_retail_val = qty * s_price
+            item_cost_val = (qty * c_price).quantize(Decimal("0.01"))
+            item_retail_val = (qty * s_price).quantize(Decimal("0.01"))
             cost_valuation += item_cost_val
             retail_valuation += item_retail_val
 
@@ -824,7 +827,7 @@ class ReportService:
                 category_data[cat_name] = {
                     "category": cat_name,
                     "products_set": set(),
-                    "units": 0,
+                    "units": Decimal("0"),
                     "cost_value": Decimal("0.00"),
                     "retail_value": Decimal("0.00"),
                 }
@@ -923,7 +926,7 @@ class ReportService:
                 "product_id": r[0],
                 "product_name": r[1],
                 "sku": r[2],
-                "quantity_sold": int(r[3]),
+                "quantity_sold": Decimal(str(r[3] or 0)),
                 "revenue": Decimal(str(r[4])),
                 "orders_count": int(r[5]),
             }
@@ -1042,7 +1045,7 @@ class ReportService:
                 "product_id": r[0],
                 "product_name": r[1],
                 "sku": r[2],
-                "quantity_sold": int(r[3]),
+                "quantity_sold": Decimal(str(r[3] or 0)),
                 "revenue": Decimal(str(r[4])),
                 "orders_count": int(r[5]),
             }
@@ -1177,7 +1180,7 @@ class ReportService:
 
         agg: dict[int, dict] = {}
         for oi_id, p_id, p_name, p_sku, prod_cost, var_cost, qty_sold, rev in item_rows:
-            qty = int(qty_sold or 0)
+            qty = Decimal(str(qty_sold or 0))
             revenue = Decimal(str(rev or "0.00"))
 
             if var_cost is not None and Decimal(str(var_cost)) > Decimal("0.00"):
@@ -2635,10 +2638,10 @@ class ReportService:
 
         items = []
         for r in rows:
-            qty_sold = int(r[5])
+            qty_sold = Decimal(str(r[5] or 0))
             rev = float(round(r[6], 2))
             cp = float(round(r[4] or Decimal("0.00"), 2))
-            cogs = float(round(qty_sold * cp, 2))
+            cogs = float(round(qty_sold * Decimal(str(cp)), 2))
             profit = float(round(rev - cogs, 2))
             margin = float(round((profit / rev * 100), 2)) if rev > 0 else 0.0
 
@@ -2770,7 +2773,10 @@ class ReportService:
                 Inventory.product_id,
                 func.sum(Inventory.quantity).label("stock_qty"),
             )
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             inv_q = inv_q.filter(Inventory.store_id == store_id)
@@ -2825,15 +2831,15 @@ class ReportService:
 
         for r in rows:
             prod_id, name, sku, cat_name, p_created_at, cp, stock_qty, last_sold, recent_sold = r
-            stock_qty = int(stock_qty or 0)
-            if stock_qty <= 0:
+            stock_qty = Decimal(str(stock_qty or 0))
+            if stock_qty <= Decimal("0"):
                 continue
 
             if recent_sold is not None and recent_sold > 0:
                 continue
 
             cost_price = float(round(cp or Decimal("0.00"), 2))
-            stock_val = float(round(stock_qty * cost_price, 2))
+            stock_val = float(round(stock_qty * Decimal(str(cost_price)), 2))
 
             if last_sold:
                 days_inactive = max(0, (now - last_sold).days)

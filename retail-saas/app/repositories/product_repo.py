@@ -2,8 +2,8 @@ from datetime import date
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
-from sqlalchemy import and_, case, exists, func, or_
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy import and_, case, distinct, exists, func, or_
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from app.models.category import Category
 from app.models.inventory import Inventory
@@ -160,7 +160,12 @@ class ProductRepository:
             today = date.today()
             query_obj = query_obj.filter(
                 Product.is_active.is_(True),
-                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
+                or_(
+                    Product.track_expiry.is_(False),
+                    Product.track_batch.is_(True),
+                    Product.expiry_date.is_(None),
+                    Product.expiry_date >= today,
+                ),
             )
 
         return (
@@ -224,12 +229,14 @@ class ProductRepository:
             Inventory.tenant_id == tenant_id,
             Inventory.product_id == Product.id,
             Inventory.store_id == store_id,
+            Inventory.batch_id.is_(None),
         )
         if in_store_only:
             return has_in_store
         has_any_inv = exists().where(
             Inventory.tenant_id == tenant_id,
             Inventory.product_id == Product.id,
+            Inventory.batch_id.is_(None),
         )
         return or_(has_in_store, ~has_any_inv)
 
@@ -241,10 +248,17 @@ class ProductRepository:
     ) -> dict[str, int]:
         """Return product status and stock status counts (store-scoped when store_id is set)."""
         today = date.today()
-        not_expired_expr = or_(Product.expiry_date.is_(None), Product.expiry_date >= today)
+        not_expired_expr = or_(
+            Product.track_expiry.is_(False),
+            Product.track_batch.is_(True),
+            Product.expiry_date.is_(None),
+            Product.expiry_date >= today,
+        )
         active_non_expired_expr = Product.is_active.is_(True) & not_expired_expr
         expired_active_expr = (
             Product.is_active.is_(True)
+            & Product.track_expiry.is_(True)
+            & Product.track_batch.is_(False)
             & Product.expiry_date.isnot(None)
             & (Product.expiry_date < today)
         )
@@ -256,7 +270,11 @@ class ProductRepository:
                     Inventory.product_id,
                     func.coalesce(func.sum(Inventory.quantity), 0).label("store_qty"),
                 )
-                .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.batch_id.is_(None),
+                )
                 .group_by(Inventory.product_id)
                 .subquery()
             )
@@ -360,7 +378,11 @@ class ProductRepository:
                         Inventory.product_id,
                         func.coalesce(func.sum(Inventory.quantity), 0).label("store_qty"),
                     )
-                    .filter(Inventory.tenant_id == tenant_id, Inventory.store_id == store_id)
+                    .filter(
+                        Inventory.tenant_id == tenant_id,
+                        Inventory.store_id == store_id,
+                        Inventory.batch_id.is_(None),
+                    )
                     .group_by(Inventory.product_id)
                     .subquery()
                 )
@@ -485,7 +507,12 @@ class ProductRepository:
             today = date.today()
             query = query.filter(
                 Product.is_active.is_(True),
-                or_(Product.expiry_date.is_(None), Product.expiry_date >= today),
+                or_(
+                    Product.track_expiry.is_(False),
+                    Product.track_batch.is_(True),
+                    Product.expiry_date.is_(None),
+                    Product.expiry_date >= today,
+                ),
             )
 
         cat_ids: Optional[List[int]] = None
@@ -595,6 +622,7 @@ class ProductRepository:
         threshold: int = 10,
     ) -> List[Tuple[Product, int]]:
         from sqlalchemy import cast, Integer as SqlInteger
+        inv_any = aliased(Inventory)
         # Outer join Inventory so that products with 0 quantity also appear in low-stock (excluding items stocked only elsewhere)
         rows = (
             self.db.query(Product, func.coalesce(Inventory.quantity, 0))
@@ -604,14 +632,20 @@ class ProductRepository:
             )
             .outerjoin(
                 Inventory,
-                (Product.id == Inventory.product_id) & (Inventory.store_id == store_id),
+                (Product.id == Inventory.product_id)
+                & (Inventory.store_id == store_id)
+                & Inventory.batch_id.is_(None),
             )
             .filter(
                 Product.tenant_id == tenant_id,
                 Product.is_active.is_(True),
                 or_(
                     Inventory.id.isnot(None),
-                    ~exists().where(Inventory.tenant_id == tenant_id, Inventory.product_id == Product.id),
+                    ~exists().where(
+                        inv_any.tenant_id == tenant_id,
+                        inv_any.product_id == Product.id,
+                        inv_any.batch_id.is_(None),
+                    ),
                 ),
                 or_(
                     Inventory.id.is_(None),
@@ -622,7 +656,7 @@ class ProductRepository:
             .order_by(func.coalesce(Inventory.quantity, 0).asc(), Product.id.asc())
             .all()
         )
-        return [(p, int(qty)) for p, qty in rows]
+        return [(p, Decimal(str(qty or 0))) for p, qty in rows]
 
     def list_expiring_soon(
         self,
@@ -647,11 +681,15 @@ class ProductRepository:
             )
             .outerjoin(
                 Inventory,
-                (Product.id == Inventory.product_id) & (Inventory.store_id == store_id),
+                (Product.id == Inventory.product_id)
+                & (Inventory.store_id == store_id)
+                & Inventory.batch_id.is_(None),
             )
             .filter(
                 Product.tenant_id == tenant_id,
                 Product.is_active.is_(True),
+                Product.track_batch.is_(False),
+                Product.track_expiry.is_(True),
                 Product.expiry_date.isnot(None),
                 Product.expiry_date >= today,
                 Product.expiry_date <= cutoff_date,
@@ -673,6 +711,9 @@ class ProductRepository:
             )
             .join(ProductBatch, Product.id == ProductBatch.product_id)
             .filter(
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                Product.track_batch.is_(True),
                 ProductBatch.tenant_id == tenant_id,
                 ProductBatch.store_id == store_id,
                 ProductBatch.is_active.is_(True),
@@ -746,7 +787,7 @@ class ProductRepository:
                 func.coalesce(func.sum(Inventory.quantity * Product.selling_price), 0),
             )
             .join(Product, Inventory.product_id == Product.id)
-            .filter(Product.tenant_id == tenant_id)
+            .filter(Product.tenant_id == tenant_id, Inventory.batch_id.is_(None))
         )
         if store_id is not None:
             val_query = val_query.filter(Inventory.store_id == store_id)
@@ -756,7 +797,7 @@ class ProductRepository:
         inv_subquery = self.db.query(
             Inventory.product_id,
             func.coalesce(func.sum(Inventory.quantity), 0).label("tot_qty"),
-        ).filter(Inventory.tenant_id == tenant_id)
+        ).filter(Inventory.tenant_id == tenant_id, Inventory.batch_id.is_(None))
         if store_id is not None:
             inv_subquery = inv_subquery.filter(Inventory.store_id == store_id)
         inv_sub = inv_subquery.group_by(Inventory.product_id).subquery()
@@ -783,14 +824,45 @@ class ProductRepository:
                 low_stock_count += 1
 
         # 4. Expiring soon (within 30 days, including expiring today)
+        from app.models.product_batch import ProductBatch
+
         today = date.today()
         cutoff_date = today + timedelta(days=30)
-        expiring_soon_count = base_query.filter(
-            Product.is_active.is_(True),
-            Product.expiry_date.isnot(None),
-            Product.expiry_date >= today,
-            Product.expiry_date <= cutoff_date,
-        ).count()
+        batch_exp_conditions = [
+            ProductBatch.tenant_id == tenant_id,
+            ProductBatch.product_id == Product.id,
+            ProductBatch.is_active.is_(True),
+            ProductBatch.remaining_quantity > 0,
+            ProductBatch.expiry_date.isnot(None),
+            ProductBatch.expiry_date >= today,
+            ProductBatch.expiry_date <= cutoff_date,
+        ]
+        if store_id is not None:
+            batch_exp_conditions.append(ProductBatch.store_id == store_id)
+
+        expiring_soon_count = int(
+            self.db.query(func.count(distinct(Product.id)))
+            .filter(
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                self._store_product_scope_filter(tenant_id, store_id) if store_id is not None else True,
+                or_(
+                    and_(
+                        Product.track_batch.is_(False),
+                        Product.track_expiry.is_(True),
+                        Product.expiry_date.isnot(None),
+                        Product.expiry_date >= today,
+                        Product.expiry_date <= cutoff_date,
+                    ),
+                    and_(
+                        Product.track_batch.is_(True),
+                        exists().where(*batch_exp_conditions),
+                    ),
+                ),
+            )
+            .scalar()
+            or 0
+        )
 
         # 5. Category breakdown
         cat_query = (

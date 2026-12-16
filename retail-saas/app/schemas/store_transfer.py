@@ -5,7 +5,7 @@ import math
 import re
 from typing import Any, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from app.schemas.inventory import _validate_optional_batch_number
 
 
 # ============================================================
@@ -168,6 +168,12 @@ def validate_mobile_number(value: Optional[str]) -> Optional[str]:
 # ITEM SCHEMAS
 # ============================================================
 
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from app.schemas._decimal import OptionalQuantityDecimal, QuantityDecimal
+from app.schemas.inventory import _validate_optional_batch_number
+from app.utils.validators import validate_decimal_quantity_input
+
+
 class StoreTransferItemBase(BaseModel):
     product_id: StrictInt = Field(
         ...,
@@ -175,12 +181,23 @@ class StoreTransferItemBase(BaseModel):
         description="Product ID must be a positive whole number",
     )
 
-    quantity: StrictInt = Field(
+    quantity: Decimal = Field(
         ...,
         gt=0,
         le=100000,
-        description="Quantity must be a positive whole number between 1 and 100000",
+        description="Quantity must be greater than 0 and at most 100000",
     )
+
+    batch_number: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Optional explicit source batch number for batch-tracked products",
+    )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_batch_number(v)
 
     @field_validator("product_id", mode="before")
     @classmethod
@@ -190,67 +207,13 @@ class StoreTransferItemBase(BaseModel):
     @field_validator("quantity", mode="before")
     @classmethod
     def validate_quantity(cls, value):
-        if isinstance(value, bool):
-            raise ValueError(
-                "Quantity must be a positive whole number"
-            )
-
-        if isinstance(value, float):
-            if math.isnan(value) or math.isinf(value):
-                raise ValueError("Quantity must be a valid positive whole number")
-            if not value.is_integer():
-                raise ValueError(
-                    "Quantity must be a whole number. "
-                    "Decimal quantities like 0.5 are not allowed"
-                )
-            raise ValueError(
-                "Quantity must be provided as a whole number"
-            )
-
-        if isinstance(value, Decimal):
-            if not value.is_finite() or value != value.to_integral_value():
-                raise ValueError(
-                    "Quantity must be a whole number. "
-                    "Decimal quantities like 0.5 are not allowed"
-                )
-            raise ValueError(
-                "Quantity must be provided as a whole number"
-            )
-
-        if isinstance(value, str):
-            cleaned = value.strip()
-            if not cleaned:
-                raise ValueError("Required field is not provided.")
-
-            if "." in cleaned or "e" in cleaned.lower():
-                raise ValueError(
-                    "Quantity must be a whole number. "
-                    "Decimal quantities like 0.5 are not allowed"
-                )
-
-            if not cleaned.isdigit():
-                raise ValueError(
-                    "Quantity must contain only numbers"
-                )
-
-            value = int(cleaned)
-
-        if not isinstance(value, int):
-            raise ValueError(
-                "Quantity must be a positive whole number"
-            )
-
-        if value <= 0:
-            raise ValueError(
-                "Quantity must be greater than 0"
-            )
-
-        if value > 100000:
-            raise ValueError(
-                "Quantity cannot exceed 100,000"
-            )
-
-        return value
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
 
 class StoreTransferItemCreate(StoreTransferItemBase):
@@ -409,11 +372,36 @@ class StoreTransferReject(BaseModel):
 # DISCREPANCY SCHEMAS
 # ============================================================
 
+class StoreTransferBatchDiscrepancyInput(BaseModel):
+    batch_number: str = Field(..., max_length=64)
+    received_quantity: Decimal = Field(..., ge=0, le=100000)
+    damaged_quantity: Decimal = Field(default=Decimal("0"), ge=0, le=100000)
+    missing_quantity: Decimal = Field(default=Decimal("0"), ge=0, le=100000)
+
+    @field_validator("received_quantity", "damaged_quantity", "missing_quantity", mode="before")
+    @classmethod
+    def validate_batch_quantities(cls, value: Any, info) -> Decimal:
+        if value is None:
+            return Decimal("0")
+        return validate_decimal_quantity_input(
+            value,
+            field_name=info.field_name,
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
+
 class StoreTransferDiscrepancyItemInput(BaseModel):
     product_id: StrictInt = Field(..., gt=0, description="Product ID being received")
-    received_quantity: StrictInt = Field(..., ge=0, description="Quantity received in good sellable condition")
-    damaged_quantity: StrictInt = Field(default=0, ge=0, description="Quantity received damaged or defective")
-    missing_quantity: StrictInt = Field(default=0, ge=0, description="Quantity missing or lost in transit")
+    received_quantity: Decimal = Field(..., ge=0, le=100000, description="Quantity received in good sellable condition")
+    damaged_quantity: Decimal = Field(default=Decimal("0"), ge=0, le=100000, description="Quantity received damaged or defective")
+    missing_quantity: Decimal = Field(default=Decimal("0"), ge=0, le=100000, description="Quantity missing or lost in transit")
+    batch_number: Optional[str] = Field(default=None, max_length=64, description="Optional explicit batch number")
+    batch_breakdown: Optional[List[StoreTransferBatchDiscrepancyInput]] = Field(
+        default=None,
+        description="Optional batch-level breakdown when receiving multi-batch transfers with discrepancy",
+    )
     remarks: Optional[str] = Field(default=None, max_length=255, description="Item-level discrepancy remarks")
 
     @field_validator("product_id", mode="before")
@@ -425,21 +413,14 @@ class StoreTransferDiscrepancyItemInput(BaseModel):
     @classmethod
     def validate_quantities(cls, value, info):
         if value is None:
-            return 0
-        if isinstance(value, bool):
-            raise ValueError(f"{info.field_name} must be a whole number")
-        if isinstance(value, (float, Decimal)):
-            if not math.isclose(float(value), int(value)):
-                raise ValueError(f"{info.field_name} must be a whole number")
-            value = int(value)
-        if isinstance(value, str):
-            cleaned = value.strip()
-            if not cleaned.isdigit():
-                raise ValueError(f"{info.field_name} must contain only numbers")
-            value = int(cleaned)
-        if not isinstance(value, int) or value < 0:
-            raise ValueError(f"{info.field_name} must be greater than or equal to 0")
-        return value
+            return Decimal("0")
+        return validate_decimal_quantity_input(
+            value,
+            field_name=info.field_name,
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
 
 class StoreTransferDiscrepancyRequest(BaseModel):
@@ -460,10 +441,10 @@ class StoreTransferDiscrepancyItemResponse(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     sku: Optional[str] = None
-    dispatched_quantity: int
-    received_quantity: int
-    damaged_quantity: int = 0
-    missing_quantity: int = 0
+    dispatched_quantity: QuantityDecimal
+    received_quantity: QuantityDecimal
+    damaged_quantity: QuantityDecimal = Decimal("0")
+    missing_quantity: QuantityDecimal = Decimal("0")
     remarks: Optional[str] = None
 
 
@@ -476,10 +457,10 @@ class StoreTransferDiscrepancyResponse(BaseModel):
     destination_store_name: Optional[str] = None
     status: str
     has_discrepancy: bool
-    total_dispatched_quantity: int
-    total_received_quantity: int
-    total_damaged_quantity: int
-    total_missing_quantity: int
+    total_dispatched_quantity: QuantityDecimal
+    total_received_quantity: QuantityDecimal
+    total_damaged_quantity: QuantityDecimal
+    total_missing_quantity: QuantityDecimal
     discrepancy_notes: Optional[str] = None
     items: List[StoreTransferDiscrepancyItemResponse] = []
     message: str
@@ -499,7 +480,7 @@ class TopProductStat(BaseModel):
     product_id: int
     product_name: str
     sku: Optional[str] = None
-    total_quantity: int
+    total_quantity: QuantityDecimal
 
 
 class RecentTransferStat(BaseModel):
@@ -521,7 +502,7 @@ class StoreTransferSummaryResponse(BaseModel):
     received_transfers: int
     rejected_transfers: int
     in_transit_transfers: int
-    total_units_transferred: int
+    total_units_transferred: QuantityDecimal
     top_source_stores: List[TopStoreStat] = []
     top_destination_stores: List[TopStoreStat] = []
     top_transferred_products: List[TopProductStat] = []
@@ -532,18 +513,28 @@ class StoreTransferSummaryResponse(BaseModel):
 # RESPONSE SCHEMAS
 # ============================================================
 
+class StoreTransferBatchAllocationResponse(BaseModel):
+    id: int
+    source_batch_id: int
+    destination_batch_id: Optional[int] = None
+    batch_number: str
+    expiry_date: Optional[Any] = None
+    unit_cost: Decimal
+    dispatched_quantity: QuantityDecimal
+    received_quantity: QuantityDecimal = Decimal("0.0000")
+    damaged_quantity: QuantityDecimal = Decimal("0.0000")
+    missing_quantity: QuantityDecimal = Decimal("0.0000")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class StoreTransferItemResponse(BaseModel):
     product_id: int = Field(..., description="Product ID")
-    quantity: int = Field(..., description="Quantity transferred")
+    quantity: QuantityDecimal = Field(..., description="Quantity transferred")
+    batch_number: Optional[str] = Field(default=None, description="Explicit requested batch number if set")
+    batch_allocations: List[StoreTransferBatchAllocationResponse] = Field(default_factory=list)
     product_name: Optional[str] = Field(default=None, description="Product Name")
     sku: Optional[str] = Field(default=None, description="Product SKU")
-
-    @field_validator("quantity", mode="before")
-    @classmethod
-    def validate_quantity(cls, value):
-        if isinstance(value, (Decimal, float)):
-            return int(value)
-        return value
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -566,6 +557,6 @@ class StoreTransferResponse(BaseModel):
     )
     items: List[StoreTransferItemResponse] = Field(default=[], description="List of transferred items")
     total_items: Optional[int] = Field(default=None, description="Total unique items in transfer")
-    total_quantity: Optional[int] = Field(default=None, description="Total units transferred")
+    total_quantity: OptionalQuantityDecimal = Field(default=None, description="Total units transferred")
 
     model_config = ConfigDict(from_attributes=True)

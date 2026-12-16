@@ -1,4 +1,5 @@
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import case, func
@@ -1415,11 +1416,11 @@ class DashboardRepository:
                 entry = {
                     "product_id": r.product_id,
                     "product_name": r.product_name or "Unknown Product",
-                    "quantity_sold": 0,
+                    "quantity_sold": Decimal("0"),
                     "revenue": 0.0,
                 }
                 agg[r.product_id] = entry
-            entry["quantity_sold"] += int(r.quantity or 0)
+            entry["quantity_sold"] += Decimal(str(r.quantity or 0))
             entry["revenue"] += line_rev
 
         sorted_products = sorted(agg.values(), key=lambda x: x["revenue"], reverse=True)[:limit]

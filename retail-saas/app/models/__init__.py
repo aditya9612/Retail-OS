@@ -6,7 +6,7 @@ from app.models.customer import Customer, CustomerLedgerEntry
 from app.models.document_sequence import DocumentSequence
 from app.models.document_setting import DocumentSetting
 from app.models.gst_rate import GstRate
-from app.models.inventory import Inventory, StockMovement
+from app.models.inventory import Inventory, InventoryIdempotencyRecord, StockMovement
 from app.models.supplier import Supplier
 from app.models.invoice import Invoice
 from app.models.invoice_item import InvoiceItem
@@ -28,6 +28,8 @@ from app.models.product import Product, ProductImage
 from app.models.product_variant import ProductVariant
 from app.models.product_batch import ProductBatch
 from app.models.order_item_batch_allocation import OrderItemBatchAllocation
+from app.models.sale_item_batch_allocation import SaleItemBatchAllocation
+from app.models.store_transfer_batch_allocation import StoreTransferBatchAllocation
 from app.models.refund import Refund
 from app.models.role import Role
 from app.models.store import Store
@@ -43,6 +45,7 @@ from app.models.warehouse import Warehouse
 from app.models.grn import GRN, GRNItem
 from app.models.coupon import Coupon, CouponRedemption
 from app.models.sale import Sale, SaleItem
+from app.models.sms import SMSMessage, SMSSetting
 from app.models.super_admin import SuperAdmin
 from app.models.pos_shift import POSShift
 from app.models.pos_cash_movement import POSCashMovement
@@ -62,6 +65,13 @@ from app.models.whatsapp import (
     WhatsAppSetting,
     WhatsAppLog,
     KhataFollowup,
+)
+from app.models.notification import (
+    Notification,
+    NotificationRecipient,
+    NotificationPreference,
+    NotificationTemplate,
+    NotificationDeliveryLog,
 )
 
 
@@ -107,6 +117,7 @@ __all__ = [
     "StoreTarget",
     "StoreTransfer",
     "StoreTransferItem",
+    "StoreTransferBatchAllocation",
     "Tenant",
     "User",
     "Warehouse",
@@ -115,6 +126,8 @@ __all__ = [
     "Coupon",
     "Sale",
     "SaleItem",
+    "SMSMessage",
+    "SMSSetting",
     "SuperAdmin",
     "SaaSPlan",
     "SaaSSubscription",
@@ -129,7 +142,13 @@ __all__ = [
     "ProductVariant",
     "ProductBatch",
     "OrderItemBatchAllocation",
+    "SaleItemBatchAllocation",
     "WhatsAppSetting",
     "WhatsAppLog",
     "KhataFollowup",
+    "Notification",
+    "NotificationRecipient",
+    "NotificationPreference",
+    "NotificationTemplate",
+    "NotificationDeliveryLog",
 ]

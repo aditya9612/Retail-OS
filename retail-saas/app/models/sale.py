@@ -157,7 +157,7 @@ class SaleItem(Base):
     )
 
     quantity = Column(
-        Integer,
+        Numeric(12, 4),
         nullable=False
     )
 
@@ -204,4 +204,10 @@ class SaleItem(Base):
     sale = relationship(
         "Sale",
         back_populates="items"
+    )
+
+    batch_allocations = relationship(
+        "SaleItemBatchAllocation",
+        back_populates="sale_item",
+        cascade="all, delete-orphan",
     )

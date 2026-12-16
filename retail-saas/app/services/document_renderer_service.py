@@ -1174,6 +1174,25 @@ class DocumentRenderer:
             logger.error(f"Error rendering PDF: {str(e)}", exc_info=True)
             raise RendererError("Failed to generate PDF document due to an internal error.")
 
+    @staticmethod
+    def _fit_text_width(
+        c: canvas.Canvas,
+        text: str,
+        font_name: str,
+        font_size: float,
+        max_width: float,
+    ) -> str:
+        """Truncate text with an ellipsis so its rendered width stays within max_width."""
+        if not text:
+            return ""
+        if c.stringWidth(text, font_name, font_size) <= max_width:
+            return text
+        ellipsis = "..."
+        trimmed = text
+        while trimmed and c.stringWidth(trimmed + ellipsis, font_name, font_size) > max_width:
+            trimmed = trimmed[:-1]
+        return (trimmed + ellipsis) if trimmed else ""
+
     def _render_invoice(self, data: Dict[str, Any], branding: BrandingContext) -> bytes:
         """Renders a formal A4 Tax Invoice PDF using ReportLab with corporate blue theme."""
         buffer = io.BytesIO()
@@ -1530,8 +1549,9 @@ class DocumentRenderer:
             c.drawString(margin + 4, y - 8, str(idx))
 
             p_name = str(item.get("product_name") or item.get("description") or "Item")
-            c.setFont(self._get_font(p_name, False), 8.2)
-            c.drawString(margin + 20, y - 8, p_name[:28])
+            item_font = self._get_font(p_name, False)
+            c.setFont(item_font, 8.2)
+            c.drawString(margin + 20, y - 8, self._fit_text_width(c, p_name, item_font, 8.2, 150.0))
 
             hsn_str = str(item.get("hsn_code") or "-")
             qty_val = float(item.get("quantity") or 1)
@@ -1708,7 +1728,8 @@ class DocumentRenderer:
         c.setFont(self.bold_font, 8.5)
         c.drawString(margin, y, "Amount in Words:")
         c.setFont(self.default_font, 8.5)
-        c.drawString(margin + 90, y, words[:72])
+        words_max_w = (width - margin) - (margin + 90)
+        c.drawString(margin + 90, y, self._fit_text_width(c, words, self.default_font, 8.5, words_max_w))
         y -= 15
 
         # 9. Payment Details
@@ -1724,7 +1745,8 @@ class DocumentRenderer:
                     ref = f" (Ref: {p['transaction_id']})" if p.get("transaction_id") else ""
                     pay_strs.append(f"{method}: {amt:.2f}{ref}")
                 c.setFont(self.default_font, 8.5)
-                c.drawString(margin + 80, y, " | ".join(pay_strs)[:78])
+                pay_max_w = (width - margin) - (margin + 80)
+                c.drawString(margin + 80, y, self._fit_text_width(c, " | ".join(pay_strs), self.default_font, 8.5, pay_max_w))
                 y -= 15
 
         # 10. Terms and Signature
@@ -1852,8 +1874,9 @@ class DocumentRenderer:
             c.drawString(margin + 5, y - 8, str(idx))
 
             p_name = str(item.get("product_name") or item.get("description") or "Item")
-            c.setFont(self._get_font(p_name, False), 8.3)
-            c.drawString(margin + 24, y - 8, p_name[:34])
+            bill_item_font = self._get_font(p_name, False)
+            c.setFont(bill_item_font, 8.3)
+            c.drawString(margin + 24, y - 8, self._fit_text_width(c, p_name, bill_item_font, 8.3, 194.0))
 
             qty_val = float(item.get("quantity") or 1)
             unit_price = float(item.get("unit_price") or item.get("rate") or item.get("amount") or 0)
@@ -1967,7 +1990,8 @@ class DocumentRenderer:
             c.setFont(self.default_font, 7.8)
             c.setFillColor(text_dark)
             c.drawString(totals_x, ry, "Payment Split:")
-            c.drawRightString(width - margin - 5, ry, " | ".join(pay_strs)[:28])
+            split_max_w = (width - margin - 5) - (totals_x + 62)
+            c.drawRightString(width - margin - 5, ry, self._fit_text_width(c, " | ".join(pay_strs), self.default_font, 7.8, max(60.0, split_max_w)))
             ry -= 14
 
         if branding.show_signature:

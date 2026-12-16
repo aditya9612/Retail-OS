@@ -55,7 +55,7 @@ class StoreRepository:
         if is_warehouse is not None:
             query = query.filter(Store.is_warehouse == is_warehouse)
 
-        return query.order_by(Store.id.asc()).all()
+        return query.order_by(Store.id.desc()).all()
 
     def get_counts(self, tenant_id: int, store_id: int | None = None) -> dict[str, int]:
         """Return store status and type counts in a single query."""

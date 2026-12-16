@@ -204,6 +204,18 @@ AVAILABLE_PERMISSIONS: list[dict] = [
             {"code": "dashboard:read", "label": "Read Dashboard Analytics", "description": "Read store analytics cards and KPIs"},
         ],
     },
+    {
+        "module": "notifications",
+        "label": "Notifications & Templates",
+        "permissions": [
+            {"code": "notifications:read", "label": "View Notifications", "description": "View tenant and store notifications and templates"},
+            {"code": "notifications:create", "label": "Create Notifications", "description": "Create and schedule tenant or store notifications"},
+            {"code": "notifications:update", "label": "Update Notifications", "description": "Edit draft or scheduled notifications"},
+            {"code": "notifications:delete", "label": "Delete Notifications", "description": "Soft-delete tenant or store notifications"},
+            {"code": "notifications:manage", "label": "Manage Notification Templates", "description": "Create, update, and delete tenant notification templates"},
+            {"code": "notifications:logs", "label": "View Delivery Logs", "description": "View per-channel notification delivery logs"},
+        ],
+    },
 ]
 
 

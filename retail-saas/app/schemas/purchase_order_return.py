@@ -5,6 +5,9 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
+
 
 DISALLOWED_RETURN_PLACEHOLDERS = {
     "string",
@@ -107,11 +110,22 @@ class PurchaseOrderReturnItemCreate(BaseModel):
         gt=0,
         description="Purchase Order Item ID must be positive",
     )
-    quantity: int = Field(
+    quantity: Decimal = Field(
         gt=0,
         le=100000,
-        description="Return quantity must be between 1 and 100000",
+        description="Return quantity must be greater than 0 and at most 100000",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
     batch_number: Optional[str] = Field(
         default=None,
         max_length=100,
@@ -305,7 +319,7 @@ class PurchaseOrderReturnItemResponse(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal
     total: Decimal
     batch_number: Optional[str] = None

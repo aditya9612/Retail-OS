@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -251,13 +251,16 @@ async def process_webhook(
     request: Request,
     data: PaymentWebhookRequest,
     user: User = Depends(require_permission("payments:create")),
+    x_razorpay_signature: str | None = Header(default=None, alias="X-Razorpay-Signature"),
+    x_webhook_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
+    x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
     service: PaymentService = Depends(get_payment_service),
 ):
     raw_body = await request.body()
     signature = (
-        request.headers.get("x-razorpay-signature")
-        or request.headers.get("x-webhook-signature")
-        or request.headers.get("x-hub-signature-256")
+        x_razorpay_signature
+        or x_webhook_signature
+        or x_hub_signature_256
     )
     return service.webhook_handler(
         data,
@@ -267,7 +270,12 @@ async def process_webhook(
     )
 
 
-@router.post("/webhooks", response_model=PaymentWebhookLogResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/webhooks",
+    response_model=PaymentWebhookLogResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
+)
 def create_webhook_log(
     data: PaymentWebhookLogCreate,
     user: User = Depends(require_permission("payments:create")),
@@ -310,6 +318,7 @@ def get_webhook_log(log_id: int, user: User = Depends(require_permission("paymen
     "/payment-gateways",
     response_model=PaymentGatewayResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
 )
 def create_payment_gateway(
     data: PaymentGatewayCreate,
@@ -343,7 +352,11 @@ def get_payment_gateway(
     return result
 
 
-@router.put("/payment-gateways/{gateway_id}", response_model=PaymentGatewayResponse)
+@router.put(
+    "/payment-gateways/{gateway_id}",
+    response_model=PaymentGatewayResponse,
+    dependencies=[Depends(require_operational_write)],
+)
 def update_payment_gateway(
     gateway_id: int,
     data: PaymentGatewayUpdate,
@@ -355,7 +368,11 @@ def update_payment_gateway(
     return service.update_gateway(gateway_id, data, user=user, store_id=store_id)
 
 
-@router.delete("/payment-gateways/{gateway_id}", response_model=PaymentGatewayResponse)
+@router.delete(
+    "/payment-gateways/{gateway_id}",
+    response_model=PaymentGatewayResponse,
+    dependencies=[Depends(require_operational_write)],
+)
 def delete_payment_gateway(
     gateway_id: int,
     store_id: int | None = Query(default=None, gt=0),
@@ -370,6 +387,7 @@ def delete_payment_gateway(
     "/payment-splits",
     response_model=PaymentSplitResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
 )
 def create_payment_split(
     data: PaymentSplitCreate,

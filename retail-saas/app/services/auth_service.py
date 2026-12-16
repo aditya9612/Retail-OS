@@ -747,9 +747,10 @@ class AuthService:
         except Exception as exc:
             raise AppException("OTP service is temporarily unavailable") from exc
 
-        # 4. Send OTP via configured SMS provider
-        from app.services.sms_provider import get_sms_provider
-        sms_provider = get_sms_provider()
+        # 4. Send OTP via configured SMS provider (respecting tenant SMS settings when configured)
+        from app.services.sms_service import SMSService
+
+        sms_provider = SMSService(self.db).get_otp_provider(tenant_id)
         try:
             # phone number must be canonicalized identifier (already normalized)
             sms_provider.send_otp(canon_id, otp, purpose.value if isinstance(purpose, OTPPurpose) else str(purpose))

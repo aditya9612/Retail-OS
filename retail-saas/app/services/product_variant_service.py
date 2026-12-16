@@ -26,6 +26,27 @@ class ProductVariantService:
         self.db = db
         self.repo = ProductRepository(db)
 
+    def _generate_unique_barcode(
+        self,
+        tenant_id: int,
+        exclude_variant_id: Optional[int] = None,
+        reserved_barcodes: Optional[set[str]] = None,
+    ) -> str:
+        reserved = reserved_barcodes or set()
+        for _ in range(15):
+            candidate = generate_ean13_barcode(tenant_id)
+            if candidate in reserved:
+                continue
+            if not self.repo.is_barcode_taken(
+                candidate,
+                tenant_id,
+                exclude_variant_id=exclude_variant_id,
+            ):
+                return candidate
+        raise ConflictException(
+            "Failed to generate a unique barcode. Please try again."
+        )
+
     def create_variant(
         self,
         tenant_id: int,
@@ -59,14 +80,9 @@ class ProductVariantService:
             )
 
         barcode = data.barcode.strip() if data.barcode else None
-        if not barcode and getattr(data, "auto_generate_barcode", False):
-            barcode = generate_unique_ean13(
-                tenant_id,
-                lambda c: self.repo.is_barcode_taken(c, tenant_id),
-                seed_key=f"variant:{tenant_id}:{sku}",
-            )
-
-        if barcode:
+        if barcode is None:
+            barcode = self._generate_unique_barcode(tenant_id)
+        else:
             if not barcode.isdigit():
                 raise ConflictException("Barcode must contain digits only")
             if len(barcode) < 8 or len(barcode) > 50:
@@ -230,18 +246,20 @@ class ProductVariantService:
 
         if "barcode" in update_data:
             new_barcode = update_data["barcode"]
-
-            if new_barcode is None:
-                # Preserve existing variant barcode if edit form omits or sends null
-                update_data.pop("barcode", None)
-            else:
-                new_barcode = new_barcode.strip()
-                if not new_barcode:
-                    raise ConflictException("Barcode cannot be empty")
-                if not new_barcode.isdigit():
-                    raise ConflictException("Barcode must contain digits only")
-                if len(new_barcode) < 8 or len(new_barcode) > 50:
-                    raise ConflictException("Barcode must contain between 8 and 50 digits")
+            if variant.barcode and new_barcode != variant.barcode:
+                raise ConflictException(
+                    "A variant barcode cannot be changed once assigned"
+                )
+            if not new_barcode:
+                raise ConflictException(
+                    "A product variant must have a barcode"
+                )
+            new_barcode = new_barcode.strip()
+            if not new_barcode.isdigit():
+                raise ConflictException("Barcode must contain digits only")
+            if len(new_barcode) < 8 or len(new_barcode) > 50:
+                raise ConflictException("Barcode must contain between 8 and 50 digits")
+            if new_barcode != variant.barcode:
                 if self.repo.is_barcode_taken(
                     new_barcode,
                     tenant_id,
@@ -250,8 +268,7 @@ class ProductVariantService:
                     raise ConflictException(
                         f"Barcode '{new_barcode}' already exists"
                     )
-
-                update_data["barcode"] = new_barcode
+            update_data["barcode"] = new_barcode
 
         new_name = update_data.get("variant_name") or variant.variant_name
         new_size = update_data.get("size") if "size" in update_data else variant.size
@@ -533,6 +550,7 @@ class ProductVariantService:
                 combos.append((None, c))
 
         generated_variants = []
+        generated_barcodes: set[str] = set()
         skipped_count = 0
         seen_barcodes: set[str] = set()
 
@@ -565,15 +583,11 @@ class ProductVariantService:
                     final_sku = f"{cand_sku}-{counter}"
                     counter += 1
 
-                var_barcode = None
-                if getattr(data, "auto_generate_barcode", True):
-                    var_barcode = generate_unique_ean13(
-                        tenant_id,
-                        lambda c: c in seen_barcodes or self.repo.is_barcode_taken(c, tenant_id),
-                        seed_key=f"variant:{tenant_id}:{final_sku}",
-                    )
-                    if var_barcode:
-                        seen_barcodes.add(var_barcode)
+                var_barcode = self._generate_unique_barcode(
+                    tenant_id,
+                    reserved_barcodes=generated_barcodes,
+                )
+                generated_barcodes.add(var_barcode)
 
                 variant = ProductVariant(
                     tenant_id=tenant_id,
@@ -611,25 +625,33 @@ class ProductVariantService:
         self,
         tenant_id: int,
         variant_id: int,
+        overwrite: bool = False,
         user: Optional[Any] = None,
         store_id: Optional[int] = None,
         reject_if_exists: bool = True,
     ) -> ProductVariant:
         variant = self.get_variant(tenant_id, variant_id, user=user, store_id=store_id)
-        locked_variant = (
-            self.db.query(ProductVariant)
-            .filter(
-                ProductVariant.id == variant.id,
-                ProductVariant.tenant_id == tenant_id,
-            )
-            .with_for_update()
-            .first()
+        if variant.barcode:
+            if reject_if_exists or overwrite:
+                sku_label = getattr(variant, "sku", variant.id)
+                raise ConflictException(
+                    f"Variant '{sku_label}' already has barcode '{variant.barcode}'. "
+                    "Existing barcodes cannot be overwritten or duplicated."
+                )
+            return variant
+
+        lock_query = self.db.query(ProductVariant).filter(
+            ProductVariant.id == variant.id,
+            ProductVariant.tenant_id == tenant_id,
         )
+        if hasattr(lock_query, "with_for_update"):
+            lock_query = lock_query.with_for_update()
+        locked_variant = lock_query.first()
         if not locked_variant:
             raise NotFoundException("Product variant not found")
 
         if locked_variant.barcode:
-            if reject_if_exists:
+            if reject_if_exists or overwrite:
                 raise ConflictException(
                     f"Variant '{locked_variant.sku}' already has barcode '{locked_variant.barcode}'. "
                     "Existing barcodes cannot be overwritten or duplicated."
@@ -664,7 +686,7 @@ class ProductVariantService:
                 if not locked_variant:
                     raise NotFoundException("Product variant not found")
                 if locked_variant.barcode:
-                    if reject_if_exists:
+                    if reject_if_exists or overwrite:
                         raise ConflictException(
                             f"Variant '{locked_variant.sku}' already has barcode '{locked_variant.barcode}'. "
                             "Existing barcodes cannot be overwritten or duplicated."

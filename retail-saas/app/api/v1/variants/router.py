@@ -92,7 +92,7 @@ def list_variants(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_operational_write)],
     summary="Create Variant",
-    description="Creates a single product variant (size, color, SKU, barcode, optional price override).",
+    description="Creates a product variant and assigns a unique barcode if one is omitted.",
 )
 def create_variant(
     data: ProductVariantDirectCreate,
@@ -227,7 +227,7 @@ def get_variant(
     response_model=ProductVariantResponse,
     dependencies=[Depends(require_operational_write)],
     summary="Update Variant",
-    description="Updates a product variant's name, SKU, barcode, size, color, attributes, prices, or active status.",
+    description="Updates variant details. An assigned barcode is immutable; only an unassigned legacy variant may receive its initial barcode.",
 )
 def update_variant(
     data: ProductVariantUpdate,

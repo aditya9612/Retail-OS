@@ -35,7 +35,12 @@ from app.utils.public_links import verify_public_invoice_token
 router = APIRouter(prefix="/invoices", tags=["invoices"])
 
 
-@router.post("", response_model=InvoiceResponse, status_code=201, dependencies=[Depends(require_operational_write)])
+@router.post(
+    "",
+    response_model=InvoiceResponse,
+    status_code=201,
+    dependencies=[Depends(require_operational_write)],
+)
 def create_invoice(
     payload: InvoiceCreate,
     user: User = Depends(require_permission("invoices:create")),
