@@ -71,23 +71,29 @@ class SaaSPlan(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
 
-    @property
-    def max_stores(self) -> Optional[int]:
+    def _get_entitlement_limit(self, dimension: str) -> Optional[int]:
         if not self.entitlements:
             return None
         for ent in self.entitlements:
-            if ent.dimension == "stores":
+            if ent.dimension == dimension:
                 return None if getattr(ent, "is_unlimited", False) else ent.value
         return None
 
     @property
+    def max_stores(self) -> Optional[int]:
+        return self._get_entitlement_limit("stores")
+
+    @property
     def max_users(self) -> Optional[int]:
-        if not self.entitlements:
-            return None
-        for ent in self.entitlements:
-            if ent.dimension == "users":
-                return None if getattr(ent, "is_unlimited", False) else ent.value
-        return None
+        return self._get_entitlement_limit("users")
+
+    @property
+    def max_products(self) -> Optional[int]:
+        return self._get_entitlement_limit("products")
+
+    @property
+    def max_monthly_orders(self) -> Optional[int]:
+        return self._get_entitlement_limit("monthly_orders")
 
 
 class SaaSSubscription(Base, TimestampMixin):

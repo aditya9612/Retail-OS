@@ -296,10 +296,12 @@ def cancel_my_order(
 )
 def download_order_pdf(
     order_id: int,
+    mode: Literal["download", "preview"] = Query(default="download", description="Delivery mode: 'download' or 'preview'"),
+    document_type: Literal["invoice", "bill"] = Query(default="invoice", description="Document layout: 'invoice' or 'bill'"),
     customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ):
-    order_detail = StorefrontService(db).get_order_details(
+    StorefrontService(db).get_order_details(
         tenant_id=customer.tenant_id,
         customer_id=customer.id,
         order_id=order_id,
@@ -320,13 +322,15 @@ def download_order_pdf(
     pdf_bytes = BillingService(db).generate_pdf(
         tenant_id=customer.tenant_id,
         invoice_id=invoice.id,
+        document_type=document_type,
         system_context=True,
     )
 
+    prefix = "bill" if document_type == "bill" else "invoice"
     return render_pdf_or_preview(
         pdf_content=pdf_bytes,
-        filename_base=f"invoice_{invoice.invoice_number}",
-        mode="download",
+        filename_base=f"{prefix}_{invoice.invoice_number}",
+        mode=mode,
     )
 
 

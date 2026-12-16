@@ -1,7 +1,8 @@
+from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -27,6 +28,8 @@ from app.schemas.billing import (
     PendingOrderCompleteRequest,
     PendingOrderFailRequest,
     PendingOrderFailResponse,
+    PendingOrderListResponse,
+    PendingOrderStatusResponse,
     ReturnItemRequest,
     TenderChangeRequest,
     TenderChangeResponse,
@@ -292,7 +295,7 @@ def _resolve_cart_store(
     cross_store_msg: str = "Access denied: cannot access another store's cart",
 ) -> Optional[int]:
     if allow_tenant_default:
-        effective_store_id = resolve_authorized_store_id(
+        return resolve_authorized_store_id(
             db,
             user,
             requested_store_id,
@@ -300,27 +303,13 @@ def _resolve_cart_store(
             missing_store_msg="Access denied: user has no assigned store",
             cross_store_msg=cross_store_msg,
         )
-    else:
-        effective_store_id = resolve_effective_store_id(
-            db,
-            user,
-            requested_store_id,
-            missing_store_msg="Access denied: user has no assigned store",
-            cross_store_msg=cross_store_msg,
-        )
-
-    cart = cart_svc._load_cart(user.tenant_id, user.id)
-    cart_store_id = cart.get("store_id")
-    if (
-        effective_store_id is not None
-        and cart_store_id is not None
-        and int(cart_store_id) != int(effective_store_id)
-        and cart_svc._has_active_cart_state(cart)
-    ):
-        raise ConflictException(
-            f"The active cart belongs to store {cart_store_id}, not store {effective_store_id}"
-        )
-    return effective_store_id
+    return resolve_effective_store_id(
+        db,
+        user,
+        requested_store_id,
+        missing_store_msg="Access denied: user has no assigned store",
+        cross_store_msg=cross_store_msg,
+    )
 
 
 def _apply_empty_store_context(cart: dict, effective_store_id: Optional[int]) -> dict:
@@ -415,12 +404,12 @@ def cart_scan_item(
         unit_price=payload.unit_price,
         discount=payload.discount,
         same_state=effective_same_state,
-        price_override_validator=lambda pid, vid: _ensure_price_override_allowed(
+        price_override_validator=lambda pid, up, vid: _ensure_price_override_allowed(
             user,
             db,
             user.tenant_id,
             pid,
-            payload.unit_price,
+            up,
             variant_id=vid,
             supervisor_override_token=getattr(payload, "supervisor_override_token", None),
         ),
@@ -457,6 +446,7 @@ def cart_update_item(
             user.id,
             payload.product_id,
             variant_id=payload.variant_id,
+            store_id=effective_store_id,
         )
         return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
@@ -478,6 +468,7 @@ def cart_update_item(
         payload.unit_price,
         payload.discount,
         variant_id=payload.variant_id,
+        store_id=effective_store_id,
         same_state=payload.same_state,
     )
 
@@ -511,6 +502,7 @@ def cart_remove_item(
         user.id,
         product_id,
         variant_id=variant_id,
+        store_id=effective_store_id,
     )
 
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
@@ -532,23 +524,14 @@ def cart_clear(
 ):
     """Empties/discards the current active cart completely (and cancels any linked unpaid pending order)."""
     cart_svc = CartService(db)
-    if force:
-        effective_store_id = resolve_effective_store_id(
-            db,
-            user,
-            store_id,
-            missing_store_msg="Access denied: user has no assigned store",
-            cross_store_msg="Access denied: cannot clear another store's cart",
-        )
-    else:
-        effective_store_id = _resolve_cart_store(
-            db,
-            user,
-            cart_svc,
-            store_id,
-            cross_store_msg="Access denied: cannot clear another store's cart",
-        )
-    cart_svc.clear_cart(user.tenant_id, user.id)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot clear another store's cart",
+    )
+    cart_svc.clear_cart(user.tenant_id, user.id, store_id=effective_store_id, force=force)
     empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id)
     return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
 
@@ -710,34 +693,14 @@ def cart_remove_customer(
 ):
     """Detaches/removes the customer from the active cart."""
     cart_svc = CartService(db)
-    if force:
-        effective_store_id = resolve_effective_store_id(
-            db,
-            user,
-            store_id,
-            missing_store_msg="Access denied: user has no assigned store",
-            cross_store_msg="Access denied: cannot modify another store's cart",
-        )
-        raw_cart = cart_svc._load_cart(user.tenant_id, user.id)
-        cart_store_id = raw_cart.get("store_id")
-        if (
-            effective_store_id is not None
-            and cart_store_id is not None
-            and int(cart_store_id) != int(effective_store_id)
-            and cart_svc._has_active_cart_state(raw_cart)
-        ):
-            cart_svc.clear_cart(user.tenant_id, user.id)
-            empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id)
-            return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
-    else:
-        effective_store_id = _resolve_cart_store(
-            db,
-            user,
-            cart_svc,
-            store_id,
-            cross_store_msg="Access denied: cannot modify another store's cart",
-        )
-    cart = cart_svc.clear_customer(user.tenant_id, user.id)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot modify another store's cart",
+    )
+    cart = cart_svc.clear_customer(user.tenant_id, user.id, store_id=effective_store_id, force=force)
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
@@ -760,7 +723,7 @@ def cart_validate_stock(
         allow_tenant_default=False,
         cross_store_msg="Access denied: cannot validate stock for another store",
     )
-    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id).get("store_id")
+    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id, store_id=scoped_store_id).get("store_id")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
@@ -849,7 +812,7 @@ def billing_checkout(
         allow_tenant_default=False,
         cross_store_msg="Access denied: cannot create invoice for another store",
     )
-    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id).get("store_id")
+    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id, store_id=scoped_store_id).get("store_id")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
@@ -894,6 +857,95 @@ def billing_create_pending_order(
         user.tenant_id,
         user.id,
         payload,
+        user=user,
+    )
+
+
+@router.put(
+    "/cart/pending-order/{order_id}",
+    response_model=PendingCartOrderResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Update Pending POS Order & Refresh UPI QR",
+    description="Updates an existing unpaid pending POS order's items, customer, discount, and QR payload in place.",
+)
+def billing_update_pending_order(
+    order_id: int,
+    payload: PendingCartOrderRequest,
+    user: User = Depends(require_permission("billing:create")),
+    db: Session = Depends(get_db),
+):
+    cart_svc = CartService(db)
+    scoped_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        payload.store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot update pending order for another store",
+    )
+    payload.store_id = scoped_store_id
+    return BillingService(db).update_pending_order(
+        user.tenant_id,
+        user.id,
+        order_id,
+        payload,
+        user=user,
+    )
+
+
+@router.get(
+    "/pending-orders/{order_id}/status",
+    response_model=PendingOrderStatusResponse,
+    summary="Poll Pending Order / UPI Payment Verification Status",
+    description="Checks live payment settlement and webhook verification status for a pending POS order.",
+)
+def billing_get_pending_order_status(
+    order_id: int,
+    force_check: bool = Query(default=False, description="Force reconciliation against gateway webhook logs"),
+    user: User = Depends(require_permission("billing:read")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).get_pending_order_status(
+        user.tenant_id,
+        user.id,
+        order_id,
+        force_check=force_check,
+        user=user,
+    )
+
+
+@router.get(
+    "/pending-orders",
+    response_model=PendingOrderListResponse,
+    summary="List Pending POS Orders",
+    description="Lists unpaid/pending POS orders awaiting UPI or card completion for the active store.",
+)
+def list_pending_pos_orders(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter pending orders by store ID"),
+    search: Optional[str] = Query(default=None, min_length=1, max_length=100, description="Search by order number, customer name, or phone"),
+    date_from: Optional[datetime] = Query(default=None, description="Filter orders created on or after date/timestamp"),
+    date_to: Optional[datetime] = Query(default=None, description="Filter orders created on or before date/timestamp"),
+    page: int = Query(default=1, ge=1, description="Page number"),
+    page_size: int = Query(default=20, ge=1, le=100, description="Items per page"),
+    user: User = Depends(require_permission("billing:read")),
+    db: Session = Depends(get_db),
+):
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=422, detail="date_from must be earlier than or equal to date_to")
+    effective_store_id = resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view pending orders for another store",
+    )
+    return BillingService(db).list_pending_orders(
+        tenant_id=user.tenant_id,
+        store_id=effective_store_id,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+        page=page,
+        page_size=page_size,
         user=user,
     )
 
@@ -992,19 +1044,27 @@ def hold_cart(
 )
 def list_held_carts(
     store_id: Optional[int] = Query(default=None, gt=0),
-    status: Optional[str] = Query(default="held"),
-    search: Optional[str] = Query(default=None),
+    status: Optional[Literal["held", "recalled", "cancelled", "expired", "all"]] = Query(default="held"),
+    search: Optional[str] = Query(default=None, min_length=1, max_length=100),
+    user_id: Optional[int] = Query(default=None, gt=0, description="Filter held carts by cashier user ID"),
+    date_from: Optional[datetime] = Query(default=None, description="Filter held carts created on or after date/timestamp"),
+    date_to: Optional[datetime] = Query(default=None, description="Filter held carts created on or before date/timestamp"),
     page: int = Query(default=1, gt=0),
     page_size: int = Query(default=20, gt=0, le=100),
     user: User = Depends(require_permission("billing:read")),
     db: Session = Depends(get_db),
 ):
     """Lists held/parked carts for the tenant/store."""
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=422, detail="date_from must be earlier than or equal to date_to")
     return POSHeldCartService(db).list_held_carts(
         user,
         store_id=store_id,
         status=status,
         search=search,
+        user_id=user_id,
+        date_from=date_from,
+        date_to=date_to,
         page=page,
         page_size=page_size,
     )
@@ -1061,7 +1121,6 @@ def cancel_held_cart(
 @router.post(
     "/tender-change/calculate",
     response_model=TenderChangeResponse,
-    dependencies=[Depends(require_operational_write)],
 )
 def calculate_tender_change(
     payload: TenderChangeRequest,

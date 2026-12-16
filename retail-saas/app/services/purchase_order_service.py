@@ -1345,7 +1345,7 @@ class PurchaseOrderService:
 
         po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
         supplier = po.supplier
-        store_id = po.store_id
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
 
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,
@@ -1371,6 +1371,9 @@ class PurchaseOrderService:
             "order_number": po.order_number,
             "po_number": po.order_number,
             "order_date": po.created_at,
+            "expected_delivery_date": po.expected_delivery_date,
+            "destination": po.store.name if po.store else (po.warehouse.name if po.warehouse else None),
+            "invoice_number": po.invoice_number,
             "status": po.status or "draft",
             "notes": po.notes,
             "subtotal": float(self._to_decimal(po.subtotal)),
@@ -1395,8 +1398,14 @@ class PurchaseOrderService:
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
+        from app.services.document_settings_service import DocumentSettingsService
 
         po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = po.supplier.name if po.supplier else "N/A"
         destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
         status_text = (po.status or "draft").upper()
@@ -1440,7 +1449,8 @@ class PurchaseOrderService:
 
         # 1. Title & Sub-banner
         ws.merge_cells("A1:I1")
-        c_title = ws.cell(row=1, column=1, value="PURCHASE ORDER")
+        biz_label = f"{branding.business_name} - PURCHASE ORDER" if getattr(branding, "business_name", None) else "PURCHASE ORDER"
+        c_title = ws.cell(row=1, column=1, value=biz_label)
         c_title.font = title_font
         c_title.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[1].height = 28
@@ -1449,7 +1459,16 @@ class PurchaseOrderService:
         merged_full_rows.add(1)
 
         ws.merge_cells("A2:I2")
-        c_sub = ws.cell(row=2, column=1, value=f"PO Number: {po.order_number}   |   Status: {status_text}")
+        sub_parts = [f"PO Number: {po.order_number}", f"Status: {status_text}"]
+        if getattr(branding, "address", None):
+            sub_parts.append(str(branding.address))
+        if getattr(branding, "phone", None):
+            sub_parts.append(f"Tel: {branding.phone}")
+        if getattr(branding, "email", None):
+            sub_parts.append(f"Email: {branding.email}")
+        if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+            sub_parts.append(f"GSTIN: {branding.gstin}")
+        c_sub = ws.cell(row=2, column=1, value="   |   ".join(sub_parts))
         c_sub.font = sub_banner_font
         c_sub.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[2].height = 20
@@ -1651,26 +1670,19 @@ class PurchaseOrderService:
         return stream.getvalue()
 
     def generate_single_csv(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+        from app.core.export_utils import build_csv_bytes
+        from app.services.document_settings_service import DocumentSettingsService
+
         po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = po.supplier.name if po.supplier else "N/A"
         destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(["PURCHASE ORDER"])
-        writer.writerow(["PO Number", self._sanitize_csv_cell(po.order_number)])
-        writer.writerow(["Supplier", self._sanitize_csv_cell(supplier_name)])
-        writer.writerow(["Destination", self._sanitize_csv_cell(destination)])
-        writer.writerow(["Status", self._sanitize_csv_cell((po.status or "draft").upper())])
-        writer.writerow(["Order Date", po.created_at.strftime("%Y-%m-%d %H:%M:%S") if po.created_at else "N/A"])
-        writer.writerow([
-            "Expected Delivery",
-            po.expected_delivery_date.strftime("%Y-%m-%d") if po.expected_delivery_date else "N/A",
-        ])
-        writer.writerow(["Invoice / DC Number", self._sanitize_csv_cell(po.invoice_number or "N/A")])
-        writer.writerow([])
-        writer.writerow(["LINE ITEMS"])
-        writer.writerow([
+        headers = [
             "S.No",
             "Product Name",
             "SKU",
@@ -1680,7 +1692,8 @@ class PurchaseOrderService:
             "Tax Rate (%)",
             "Tax Amount (INR)",
             "Total Cost (INR)",
-        ])
+        ]
+        rows = []
         for idx, item in enumerate(po.items, 1):
             p_name = item.product.name if item.product else f"Product #{item.product_id}"
             sku = (item.product.sku if item.product else "") or "-"
@@ -1688,27 +1701,36 @@ class PurchaseOrderService:
             tax_rate = self._to_decimal(item.tax_rate)
             tax_amt = self._to_decimal(item.tax_amount)
             total_cost = self._to_decimal(item.total_cost)
-            writer.writerow([
+            rows.append([
                 idx,
-                self._sanitize_csv_cell(p_name),
-                self._sanitize_csv_cell(sku),
+                p_name,
+                sku,
                 item.quantity,
-                self._sanitize_csv_cell(item.unit_of_measure or "pcs"),
+                item.unit_of_measure or "pcs",
                 f"{unit_cost:.2f}",
                 f"{tax_rate:.2f}",
                 f"{tax_amt:.2f}",
                 f"{total_cost:.2f}",
             ])
-        writer.writerow([])
-        writer.writerow(["ORDER SUMMARY"])
-        subtotal = self._to_decimal(po.subtotal)
-        tax_amount = self._to_decimal(po.tax_amount)
-        discount_amount = self._to_decimal(po.discount_amount)
-        shipping_charges = self._to_decimal(po.shipping_charges)
-        total_amount = self._to_decimal(po.total_amount)
-        writer.writerow(["", "", "", "", "", "", "", "Subtotal (INR)", f"{subtotal:.2f}"])
-        writer.writerow(["", "", "", "", "", "", "", "Tax Amount (INR)", f"{tax_amount:.2f}"])
-        writer.writerow(["", "", "", "", "", "", "", "Discount (INR)", f"{discount_amount:.2f}"])
-        writer.writerow(["", "", "", "", "", "", "", "Shipping Charges (INR)", f"{shipping_charges:.2f}"])
-        writer.writerow(["", "", "", "", "", "", "", "Grand Total (INR)", f"{total_amount:.2f}"])
-        return output.getvalue().encode("utf-8-sig")
+
+        metadata = {
+            "PO Number": po.order_number,
+            "Supplier": supplier_name,
+            "Destination": destination,
+            "Status": (po.status or "draft").upper(),
+            "Order Date": po.created_at.strftime("%Y-%m-%d %H:%M:%S") if po.created_at else "N/A",
+            "Expected Delivery": po.expected_delivery_date.strftime("%Y-%m-%d") if po.expected_delivery_date else "N/A",
+            "Invoice / DC Number": po.invoice_number or "N/A",
+            "Subtotal (INR)": f"{self._to_decimal(po.subtotal):.2f}",
+            "Tax Amount (INR)": f"{self._to_decimal(po.tax_amount):.2f}",
+            "Discount (INR)": f"{self._to_decimal(po.discount_amount):.2f}",
+            "Shipping Charges (INR)": f"{self._to_decimal(po.shipping_charges):.2f}",
+            "Grand Total (INR)": f"{self._to_decimal(po.total_amount):.2f}",
+        }
+        return build_csv_bytes(
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            title=f"PURCHASE ORDER - {po.order_number}",
+            metadata=metadata,
+        )

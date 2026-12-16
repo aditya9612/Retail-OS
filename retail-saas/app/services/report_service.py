@@ -7,7 +7,7 @@ import io
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -144,7 +144,9 @@ class ReportService:
         end_date: Optional[date] = None,
         disallow_future: bool = True,
     ) -> None:
-        """Validate optional report start/end dates against historical bounds, future IST dates, and ordering."""
+        """Validate optional report start/end dates against ordering, historical bounds, and future IST dates."""
+        if start_date is not None and end_date is not None:
+            self._validate_date_range(start_date, end_date)
         today_ist = datetime.now(self._IST_OFFSET).date()
         if start_date is not None and start_date < self._MIN_REPORT_DATE:
             raise HTTPException(
@@ -167,8 +169,6 @@ class ReportService:
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="end_date cannot be a future date",
                 )
-        if start_date is not None and end_date is not None:
-            self._validate_date_range(start_date, end_date)
 
     # =========================================================================
     # A. SALES REPORTS
@@ -498,7 +498,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -593,7 +593,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -813,7 +813,7 @@ class ReportService:
                 "product_id": p_id,
                 "product_name": p_name,
                 "sku": p_sku,
-                "hsn_sac": p_hsn or "1234",
+                "hsn_sac": p_hsn or "-",
                 "category": cat_name,
                 "stock_qty": qty,
                 "cost_price": c_price,
@@ -1341,8 +1341,7 @@ class ReportService:
         metrics to customers who have confirmed/delivered orders in that store
         and/or reporting period.
         """
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
 
         if store_id is not None and store_id <= 0:
             raise HTTPException(
@@ -1720,8 +1719,8 @@ class ReportService:
         user: User,
         data: ReportExportRequest,
     ) -> StreamingResponse:
-        rtype = data.report_type
-        fmt = data.format.lower()
+        rtype = data.report_type.value if hasattr(data.report_type, "value") else str(data.report_type)
+        fmt = (data.format.value if hasattr(data.format, "value") else str(data.format)).lower()
 
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
@@ -1963,6 +1962,7 @@ class ReportService:
                 start_date=data.start_date,
                 end_date=data.end_date,
                 store_id=resolved_store_id,
+                include_zero_sales=getattr(data, "include_zero_sales", False),
             )
             title = "Slow Moving Products Report"
             metadata = {"Threshold": res["threshold"], "Store ID": str(resolved_store_id or "All Stores")}
@@ -2148,7 +2148,7 @@ class ReportService:
 
         elif rtype == "multi_store_revenue":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).revenue_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -2166,7 +2166,7 @@ class ReportService:
 
         elif rtype == "multi_store_profit":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).profit_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -2194,7 +2194,7 @@ class ReportService:
 
         elif rtype == "multi_store_inventory":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).inventory_comparison(
                 user=user, store_ids=store_ids_list
             )
@@ -2222,7 +2222,7 @@ class ReportService:
 
         elif rtype == "multi_store_customer":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [resolved_store_id] if resolved_store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).customer_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -2270,34 +2270,42 @@ class ReportService:
             raw_rows=rows,
         )
 
+        if isinstance(metadata, dict) and "Store" not in metadata:
+            metadata["Store"] = presentation.store_info
+        if isinstance(metadata, dict) and "Store ID" not in metadata:
+            metadata["Store ID"] = str(resolved_store_id) if resolved_store_id else "All Stores"
+
         # -------------------------------------------------------------
         # CSV FORMAT
         # -------------------------------------------------------------
         if fmt == "csv":
-            stream = io.StringIO()
-            writer = csv.writer(stream)
-            # Add branding metadata header rows
-            if branding:
-                if branding.business_name:
-                    writer.writerow([f"# Business: {branding.business_name}"])
-                _csv_meta = []
-                if branding.address:
-                    _csv_meta.append(f"Address: {branding.address}")
-                if branding.phone:
-                    _csv_meta.append(f"Phone: {branding.phone}")
-                if branding.gstin and branding.show_gstin:
-                    _csv_meta.append(f"GSTIN: {branding.gstin}")
-                if _csv_meta:
-                    writer.writerow([f"# {' | '.join(_csv_meta)}"])
-                writer.writerow([])  # Blank separator
-            writer.writerow(headers)
-            for r in rows:
-                writer.writerow(r)
-            stream.seek(0)
-            return StreamingResponse(
-                iter([stream.getvalue()]),
-                media_type="text/csv",
-                headers={"Content-Disposition": f"attachment; filename={filename}.csv"},
+            from app.core.export_utils import build_csv_bytes
+
+            csv_headers = list(headers)
+            csv_rows = [list(r) for r in rows]
+            if presentation.summary_table and presentation.summary_table.get("rows") and csv_headers == ["Metric", "Value"]:
+                csv_rows.append(["---", "---"])
+                s_title = presentation.summary_table.get("title") or "Breakdown"
+                csv_rows.append([s_title, ""])
+                for sr in presentation.summary_table["rows"]:
+                    lbl = " | ".join(str(x) for x in sr[:-1] if str(x) != "")
+                    val = sr[-1] if sr else ""
+                    csv_rows.append([lbl, val])
+
+            csv_bytes = build_csv_bytes(
+                headers=csv_headers,
+                rows=csv_rows,
+                branding=branding,
+                title=title,
+                metadata=metadata,
+            )
+            return Response(
+                content=csv_bytes,
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}.csv",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
 
         # -------------------------------------------------------------

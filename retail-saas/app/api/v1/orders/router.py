@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -57,11 +57,13 @@ def _resolve_scoped_store_id(
 def list_orders(
     store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
     status: Optional[str] = Query(None, description="Filter by order status"),
+    payment_status: Optional[str] = Query(None, description="Filter by payment status (paid, unpaid, partial, pending, refunded)"),
+    payment_method: Optional[str] = Query(None, description="Filter by payment method (cash, upi, card, wallet)"),
     customer_id: Optional[int] = Query(None, gt=0, description="Filter by customer ID"),
     order_type: Optional[str] = Query(None, description="Filter by order type (pos, ecommerce)"),
     date_from: Optional[datetime] = Query(None, description="Filter orders created on or after this date"),
     date_to: Optional[datetime] = Query(None, description="Filter orders created on or before this date"),
-    search: Optional[str] = Query(None, description="Search by order number or notes"),
+    search: Optional[str] = Query(None, description="Search by order number, notes, coupon code, customer name, or customer phone"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(20, ge=1, le=100, description="Page size"),
     user: User = Depends(require_permission("orders:read")),
@@ -72,6 +74,8 @@ def list_orders(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
         status=status,
+        payment_status=payment_status,
+        payment_method=payment_method,
         customer_id=customer_id,
         order_type=order_type,
         date_from=date_from,
@@ -263,21 +267,29 @@ def add_order_items(
 )
 def get_order_receipt(
     order_id: int = Path(..., gt=0, description="Order ID must be a positive integer"),
+    request: Request = None,
     mode: Optional[OrderThermalMode] = Query(
         default=None,
         description="Optional thermal output mode: preview, view, download, pdf, html, json, text. Defaults to structured JSON receipt if omitted.",
     ),
+    paper_width: Optional[str] = Query(
+        default=None,
+        description="Optional roll paper width override ('80mm' or '58mm')",
+    ),
     user: User = Depends(require_permission("orders:read")),
     db: Session = Depends(get_db),
 ):
+    base_url = str(request.base_url).rstrip("/") if request is not None else None
     if mode and mode != OrderThermalMode.json:
         return OrderService(db).export_order_thermal(
             tenant_id=user.tenant_id,
             order_id=order_id,
             mode=mode,
             user=user,
+            base_url=base_url,
+            paper_width=paper_width,
         )
-    return OrderService(db).get_order_receipt(user.tenant_id, order_id, user=user)
+    return OrderService(db).get_order_receipt(user.tenant_id, order_id, user=user, base_url=base_url)
 
 
 @router.post("/{order_id}/confirm", response_model=OrderResponse, dependencies=[Depends(require_operational_write)])

@@ -151,6 +151,30 @@ def _resolve_setting_store_id(
     return resolved_store_id
 
 
+def _populate_upi_fields(
+    db: Session,
+    res: DocumentSettingResponse,
+    tenant_id: int,
+    resolved_store_id: int | None,
+) -> None:
+    if resolved_store_id is not None:
+        store_obj = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
+        if store_obj:
+            if res.upi_id is None:
+                res.upi_id = getattr(store_obj, "upi_id", None)
+            if res.upi_payee_name is None:
+                res.upi_payee_name = getattr(store_obj, "upi_payee_name", None)
+        return
+
+    from app.models.tenant import Tenant
+    tenant_obj = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    t_settings = tenant_obj.settings if tenant_obj and isinstance(tenant_obj.settings, dict) else {}
+    if res.upi_id is None:
+        res.upi_id = t_settings.get("upi_id")
+    if res.upi_payee_name is None:
+        res.upi_payee_name = t_settings.get("upi_payee_name")
+
+
 @router.get(
     "",
     response_model=DocumentSettingFetchResponse,
@@ -199,13 +223,7 @@ def get_document_setting(
         sf_setting = sf_query.filter(StorefrontSetting.store_id.is_(None)).order_by(StorefrontSetting.id.asc()).first()
 
     _sync_sf_fields_to_doc_response(res, sf_setting)
-    if resolved_store_id is not None:
-        store_obj = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
-        if store_obj:
-            if res.upi_id is None:
-                res.upi_id = getattr(store_obj, "upi_id", None)
-            if res.upi_payee_name is None:
-                res.upi_payee_name = getattr(store_obj, "upi_payee_name", None)
+    _populate_upi_fields(db, res, tenant_id, resolved_store_id)
 
     scope_label = f"store {resolved_store_id}" if resolved_store_id is not None else "tenant"
     return DocumentSettingFetchResponse(
@@ -290,7 +308,8 @@ def update_document_setting(
             sf_update_schema = StorefrontSettingUpdate(**clean_sf_updates)
             sf_setting = StorefrontService(db).repo.update_settings(tenant_id, resolved_store_id, sf_update_schema)
 
-    # Auto-sync branding & UPI config to Store model when store-scoped
+    # Auto-sync branding & UPI config to Store model when store-scoped,
+    # or persist UPI config into Tenant.settings JSON when tenant-scoped.
     if resolved_store_id is not None:
         store_obj = (
             db.query(Store)
@@ -305,16 +324,25 @@ def update_document_setting(
                     setattr(store_obj, fld, payload_dict[fld])
             db.commit()
             db.refresh(store_obj)
+    elif any(k in payload_dict for k in ("upi_id", "upi_payee_name")):
+        from app.models.tenant import Tenant
+        from sqlalchemy.orm.attributes import flag_modified
+
+        tenant_obj = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        if tenant_obj:
+            t_settings = dict(tenant_obj.settings) if isinstance(tenant_obj.settings, dict) else {}
+            if "upi_id" in payload_dict:
+                t_settings["upi_id"] = payload_dict["upi_id"]
+            if "upi_payee_name" in payload_dict:
+                t_settings["upi_payee_name"] = payload_dict["upi_payee_name"]
+            tenant_obj.settings = t_settings
+            flag_modified(tenant_obj, "settings")
+            db.commit()
+            db.refresh(tenant_obj)
 
     res = DocumentSettingResponse.model_validate(res_setting)
     _sync_sf_fields_to_doc_response(res, sf_setting)
-    if resolved_store_id is not None:
-        store_obj = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
-        if store_obj:
-            if res.upi_id is None:
-                res.upi_id = getattr(store_obj, "upi_id", None)
-            if res.upi_payee_name is None:
-                res.upi_payee_name = getattr(store_obj, "upi_payee_name", None)
+    _populate_upi_fields(db, res, tenant_id, resolved_store_id)
     return res
 
 
@@ -614,6 +642,13 @@ def delete_logo(
         clean_sf_url = sf_setting.logo_url.lstrip("/")
         if clean_sf_url == old_path_str:
             sf_setting.logo_url = None
+
+    if resolved_store_id is not None and hasattr(Store, "logo_url"):
+        store_rec = db.query(Store).filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id).first()
+        if store_rec and getattr(store_rec, "logo_url", None):
+            clean_store_logo = str(store_rec.logo_url).lstrip("/")
+            if clean_store_logo == old_path_str:
+                store_rec.logo_url = None
 
     db.commit()
     db.refresh(setting)

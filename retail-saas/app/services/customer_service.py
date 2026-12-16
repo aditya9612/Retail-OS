@@ -43,6 +43,8 @@ from app.repositories.customer_repo import (
 from app.schemas.customer import (
     CustomerLedgerStatementResponse,
 )
+from app.services.document_renderer_service import DocumentRenderer
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.excel_export_service import ExcelExportService
 from app.utils.constants import OrderStatus
 from reportlab.lib import colors
@@ -910,12 +912,102 @@ class CustomerService:
             }
         return transactions
 
+    def get_loyalty_settings(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[Any] = None,
+    ) -> dict:
+        from app.models.tenant import Tenant
+
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view loyalty settings for another store",
+            )
+            if user is not None
+            else store_id
+        )
+
+        tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        if not tenant:
+            raise NotFoundException("Tenant not found")
+
+        raw_settings = tenant.settings if isinstance(tenant.settings, dict) else {}
+        loyalty_cfg = dict(raw_settings.get("loyalty") or {})
+        if effective_store_id is not None:
+            by_store = raw_settings.get("loyalty_by_store") or {}
+            if isinstance(by_store, dict) and str(effective_store_id) in by_store:
+                loyalty_cfg.update(by_store[str(effective_store_id)] or {})
+
+        return {
+            "enabled": bool(loyalty_cfg.get("enabled", True)),
+            "earn_amount_per_point": Decimal(str(loyalty_cfg.get("earn_amount_per_point", "100.00"))),
+            "redeem_value_per_point": Decimal(str(loyalty_cfg.get("redeem_value_per_point", "0.10"))),
+            "min_redeem_points": int(loyalty_cfg.get("min_redeem_points", 10)),
+            "max_redeem_percent": Decimal(str(loyalty_cfg.get("max_redeem_percent", "100.00"))),
+            "expiry_days": loyalty_cfg.get("expiry_days"),
+            "store_id": effective_store_id,
+        }
+
+    def update_loyalty_settings(
+        self,
+        tenant_id: int,
+        data: Any,
+        user: Optional[Any] = None,
+    ) -> dict:
+        from sqlalchemy.orm.attributes import flag_modified
+        from app.models.tenant import Tenant
+
+        target_store_id = getattr(data, "store_id", None)
+        if user is not None and target_store_id is not None:
+            target_store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                target_store_id,
+                allow_tenant_default=False,
+                cross_store_msg="Access denied: cannot update loyalty settings for another store",
+            )
+
+        tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        if not tenant:
+            raise NotFoundException("Tenant not found")
+
+        settings_dict = dict(tenant.settings) if isinstance(tenant.settings, dict) else {}
+        payload = data.model_dump(exclude_unset=True)
+        payload.pop("store_id", None)
+
+        serializable = {
+            k: (str(v) if isinstance(v, Decimal) else v)
+            for k, v in payload.items()
+        }
+
+        if target_store_id is not None:
+            by_store = dict(settings_dict.get("loyalty_by_store") or {})
+            store_cfg = dict(by_store.get(str(target_store_id)) or {})
+            store_cfg.update(serializable)
+            by_store[str(target_store_id)] = store_cfg
+            settings_dict["loyalty_by_store"] = by_store
+        else:
+            global_cfg = dict(settings_dict.get("loyalty") or {})
+            global_cfg.update(serializable)
+            settings_dict["loyalty"] = global_cfg
+
+        tenant.settings = settings_dict
+        flag_modified(tenant, "settings")
+        self.db.commit()
+        self.db.refresh(tenant)
+        return self.get_loyalty_settings(tenant_id, store_id=target_store_id, user=user)
+
     def earn_loyalty_points(
         self,
         tenant_id: int,
         data,
         user: Optional[Any] = None,
         store_id: Optional[int] = None,
+        commit: bool = True,
     ):
         customer = self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
 
@@ -960,10 +1052,14 @@ class CustomerService:
 
         try:
             self.db.add(loyalty)
-            self.db.commit()
-            self.db.refresh(loyalty)
+            if commit:
+                self.db.commit()
+                self.db.refresh(loyalty)
+            else:
+                self.db.flush()
         except IntegrityError:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             raise
 
         return loyalty
@@ -974,6 +1070,8 @@ class CustomerService:
         data,
         user: Optional[Any] = None,
         store_id: Optional[int] = None,
+        invoice_id: Optional[int] = None,
+        commit: bool = True,
     ):
         customer = self.get_customer(tenant_id, data.customer_id, user=user, store_id=store_id)
         current_points = customer.loyalty_points or 0
@@ -986,6 +1084,7 @@ class CustomerService:
 
         loyalty = LoyaltyPoint(
             customer_id=data.customer_id,
+            invoice_id=invoice_id,
             points_earned=0,
             points_redeemed=data.points,
             balance_points=new_balance,
@@ -994,10 +1093,14 @@ class CustomerService:
 
         try:
             self.db.add(loyalty)
-            self.db.commit()
-            self.db.refresh(loyalty)
+            if commit:
+                self.db.commit()
+                self.db.refresh(loyalty)
+            else:
+                self.db.flush()
         except IntegrityError:
-            self.db.rollback()
+            if commit:
+                self.db.rollback()
             raise
 
         return loyalty
@@ -2044,9 +2147,13 @@ class CustomerService:
             status,
             store_id=store_id,
         )
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         if format == "excel":
-            return self._create_excel(customers)
-        return self._create_pdf(customers)
+            return self._create_excel(customers, branding=branding, store_id=store_id, status=status, tenant_id=tenant_id)
+        return self._create_pdf(customers, branding=branding, store_id=store_id, status=status, tenant_id=tenant_id)
 
     def export_directory_preview_png(
         self,
@@ -2070,7 +2177,16 @@ class CustomerService:
 
         store_id = self._resolve_store_scope(user=user, store_id=store_id)
         customers = get_customers_for_export(self.db, tenant_id, status, store_id=store_id)
-        return self._create_directory_preview_png(customers, status=status, source_format=format)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        return self._create_directory_preview_png(
+            customers,
+            status=status,
+            source_format=format,
+            branding=branding,
+        )
 
     @staticmethod
     def _load_preview_fonts():
@@ -2097,6 +2213,7 @@ class CustomerService:
         customers,
         status: str = "all",
         source_format: str = "excel",
+        branding: Any = None,
     ) -> bytes:
         from PIL import Image, ImageDraw
 
@@ -2118,7 +2235,8 @@ class CustomerService:
         draw.rectangle([(8, 8), (width - 9, height - 9)], outline=(210, 214, 220), width=1)
 
         y = padding
-        draw.text((padding, y), "CUSTOMER DIRECTORY PREVIEW", font=font_title, fill=(24, 34, 48))
+        biz_prefix = f"{branding.business_name} - " if getattr(branding, "business_name", None) else ""
+        draw.text((padding, y), f"{biz_prefix}CUSTOMER DIRECTORY PREVIEW", font=font_title, fill=(24, 34, 48))
         y += 30
         subtitle = (
             f"Status: {status.upper()}   |   Format: {source_format.upper()}   |   "
@@ -2184,6 +2302,10 @@ class CustomerService:
     def _create_excel(
         self,
         customers,
+        branding: Any = None,
+        store_id: Optional[int] = None,
+        status: str = "all",
+        tenant_id: Optional[int] = None,
     ):
         headers = [
             "ID",
@@ -2204,51 +2326,113 @@ class CustomerService:
             ]
             for customer in customers
         ]
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            q = self.db.query(Store.name).filter(Store.id == store_id)
+            if tenant_id is not None:
+                q = q.filter(Store.tenant_id == tenant_id)
+            st_obj = q.first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
+        metadata = {
+            "Status Filter": status.capitalize(),
+            "Store": store_name,
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Total Customers": len(rows),
+        }
         return ExcelExportService().export_to_stream(
             sheet_title="Customer Directory",
             headers=headers,
             rows=rows,
+            branding=branding,
+            metadata=metadata,
         )
 
     def _create_pdf(
         self,
         customers,
+        branding: Any = None,
+        store_id: Optional[int] = None,
+        status: str = "all",
+        tenant_id: Optional[int] = None,
     ):
-        output = BytesIO()
-        document = SimpleDocTemplate(
-            output,
-            pagesize=A4,
-        )
-        data = [
+        headers = ["ID", "Name", "Email", "Phone", "Status", "Points"]
+        rows = [
             [
-                "ID",
-                "Name",
-                "Email",
-                "Phone",
-                "Status",
-                "Points",
-            ]
-        ]
-        for customer in customers:
-            data.append([
                 customer.id,
                 customer.name,
                 customer.email or "",
                 customer.phone or "",
-                customer.status,
+                customer.status or "",
                 customer.loyalty_points or 0,
-            ])
+            ]
+            for customer in customers
+        ]
+        active_cnt = sum(1 for c in customers if (c.status or "").lower() == "active")
+        inactive_cnt = max(0, len(rows) - active_cnt)
+        total_pts = sum(int(c.loyalty_points or 0) for c in customers)
+        avg_pts = round(total_pts / len(rows), 1) if rows else 0
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            q = self.db.query(Store.name).filter(Store.id == store_id)
+            if tenant_id is not None:
+                q = q.filter(Store.tenant_id == tenant_id)
+            st_obj = q.first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
 
-        table = Table(data)
-        table.setStyle(
-            TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.grey),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("GRID", (0, 0), (-1, -1), 1, colors.black),
-                ("PADDING", (0, 0), (-1, -1), 5),
-            ])
+        metadata = {
+            "Status Filter": status.capitalize(),
+            "Store": store_name,
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Total Customers": len(rows),
+        }
+        kpis = [
+            {"label": "Total Customers", "value": len(rows), "icon": "box", "tint": "blue"},
+            {"label": "Active Customers", "value": active_cnt, "icon": "layers", "tint": "green"},
+            {"label": "Inactive / Blocked", "value": inactive_cnt, "icon": "alert", "tint": "orange"},
+            {"label": "Total Loyalty Points", "value": total_pts, "icon": "chart", "tint": "purple"},
+        ]
+        chart_data = {
+            "title": "Customer Status Breakdown",
+            "type": "donut",
+            "center_label": "Customers",
+            "labels": ["Active", "Inactive"],
+            "values": [active_cnt, inactive_cnt],
+        }
+        top_custs = sorted(customers, key=lambda c: int(c.loyalty_points or 0), reverse=True)[:5]
+        secondary_chart_data = (
+            {
+                "title": "Top Customers by Loyalty Points",
+                "type": "col",
+                "labels": [str(c.name or "Cust")[:12] for c in top_custs],
+                "values": [int(c.loyalty_points or 0) for c in top_custs],
+            }
+            if top_custs
+            else None
         )
-        document.build([table])
+        key_takeaways = [
+            f"{active_cnt} active customer accounts out of {len(rows)} directory records.",
+            f"Cumulative loyalty balance is {total_pts:,} points (Avg {avg_pts} pts/customer).",
+        ]
+        pdf_bytes = DocumentRenderer().render_report_pdf(
+            report_title="Customer Directory",
+            subtitle="Registered Store Customers, Contact Details & Loyalty Balances",
+            metadata=metadata,
+            kpis=kpis,
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
+            notes=["Customer records scoped to selected store/tenant filter."] if rows else ["No customers found for the selected filter."],
+            key_takeaways=key_takeaways,
+            report_type="customers_overview",
+        )
+        output = BytesIO(pdf_bytes)
         output.seek(0)
         return output
 
@@ -2466,68 +2650,108 @@ class CustomerService:
         user=None,
         store_id: Optional[int] = None,
     ) -> BytesIO:
-        colors = import_module("reportlab.lib.colors")
-        A4 = import_module("reportlab.lib.pagesizes").A4
-        platypus = import_module("reportlab.platypus")
-        SimpleDocTemplate = platypus.SimpleDocTemplate
-        Table = platypus.Table
-        TableStyle = platypus.TableStyle
-
-        statement = self.get_customer_ledger(tenant_id, customer_id, from_date, to_date, user=user, store_id=store_id)
-        customer = self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
-
-        output = BytesIO()
-        document = SimpleDocTemplate(
-            output,
-            pagesize=A4,
-            leftMargin=30,
-            rightMargin=30,
-            topMargin=30,
-            bottomMargin=30,
+        effective_store_id = (
+            self._resolve_store_scope(user=user, store_id=store_id)
+            if user is not None
+            else store_id
+        )
+        statement = self.get_customer_ledger(
+            tenant_id,
+            customer_id,
+            from_date,
+            to_date,
+            user=user,
+            store_id=effective_store_id,
+        )
+        customer = self.get_customer(
+            tenant_id,
+            customer_id,
+            user=user,
+            store_id=effective_store_id,
+        )
+        branding_store_id = effective_store_id or getattr(customer, "store_id", None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=branding_store_id,
         )
 
-        data = [
-            ["CUSTOMER KHATA / ACCOUNT LEDGER", "", "", "", ""],
-            [f"Customer: {customer.name}", "", f"Phone: {customer.phone or 'N/A'}", "", ""],
-            [f"Credit Limit: Rs. {statement.credit_limit:,.2f}", "", f"Outstanding Balance: Rs. {statement.outstanding_balance:,.2f}", "", ""],
-            [f"Total Debit: Rs. {statement.total_debit:,.2f}", "", f"Total Credit: Rs. {statement.total_credit:,.2f}", "", ""],
-            ["", "", "", "", ""],
-            ["Date", "Type", "Reference", "Amount (Rs.)", "Balance After (Rs.)"],
-        ]
-
-        if statement.entries:
-            for entry in statement.entries:
-                created_str = (
-                    entry.created_at.strftime("%Y-%m-%d %H:%M")
-                    if hasattr(entry.created_at, "strftime")
-                    else str(entry.created_at)[:16]
-                )
-                data.append([
-                    created_str,
-                    entry.entry_type,
-                    entry.reference_no or "-",
-                    f"{entry.amount:,.2f}",
-                    f"{entry.balance_after:,.2f}",
-                ])
-        else:
-            data.append(["No ledger transactions found", "", "", "", ""])
-
-        table = Table(data, colWidths=[110, 65, 120, 110, 130], repeatRows=6)
-        table.setStyle(
-            TableStyle([
-                ("SPAN", (0, 0), (-1, 0)),
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("ALIGN", (0, 0), (-1, 0), "CENTER"),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, 0), 14),
-                ("BACKGROUND", (0, 5), (-1, 5), colors.HexColor("#e2e8f0")),
-                ("FONTNAME", (0, 5), (-1, 5), "Helvetica-Bold"),
-                ("GRID", (0, 5), (-1, -1), 0.5, colors.HexColor("#94a3b8")),
-                ("PADDING", (0, 0), (-1, -1), 6),
+        headers = ["Date", "Type", "Reference", "Notes", "Amount (₹)", "Balance After (₹)"]
+        rows = []
+        for entry in statement.entries:
+            created_str = (
+                entry.created_at.strftime("%Y-%m-%d %H:%M")
+                if hasattr(entry.created_at, "strftime")
+                else str(entry.created_at)[:16]
+            )
+            rows.append([
+                created_str,
+                entry.entry_type,
+                entry.reference_no or "-",
+                entry.notes or "-",
+                f"{entry.amount:,.2f}",
+                f"{entry.balance_after:,.2f}",
             ])
+
+        store_name = "All Stores"
+        if branding_store_id is not None:
+            from app.models.store import Store
+            st_obj = self.db.query(Store.name).filter(Store.id == branding_store_id, Store.tenant_id == tenant_id).first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
+        metadata = {
+            "Store": store_name,
+            "Customer": customer.name,
+            "Phone": customer.phone or "N/A",
+            "Email": customer.email or "N/A",
+            "Period": f"{from_date.isoformat() if from_date else 'Start'} to {to_date.isoformat() if to_date else 'Present'}",
+        }
+        if getattr(customer, "gstin", None):
+            metadata["Customer GSTIN"] = customer.gstin
+
+        kpis = [
+            {"label": "Credit Limit", "value": f"₹{statement.credit_limit:,.2f}", "icon": "box", "tint": "blue"},
+            {"label": "Total Debit", "value": f"₹{statement.total_debit:,.2f}", "icon": "layers", "tint": "green"},
+            {"label": "Total Credit", "value": f"₹{statement.total_credit:,.2f}", "icon": "currency", "tint": "orange"},
+            {"label": "Outstanding Balance", "value": f"₹{statement.outstanding_balance:,.2f}", "icon": "chart", "tint": "purple"},
+        ]
+        chart_data = {
+            "title": "Debit vs Credit Mix",
+            "type": "donut",
+            "center_label": "Ledger",
+            "labels": ["Total Debit", "Total Credit"],
+            "values": [float(statement.total_debit or 0), float(statement.total_credit or 0)],
+        }
+        secondary_chart_data = {
+            "title": "Account Credit Summary",
+            "type": "col",
+            "labels": ["Credit Limit", "Debit", "Credit", "Outstanding"],
+            "values": [
+                float(statement.credit_limit or 0),
+                float(statement.total_debit or 0),
+                float(statement.total_credit or 0),
+                float(statement.outstanding_balance or 0),
+            ],
+        }
+        key_takeaways = [
+            f"Customer {customer.name} has an outstanding khata balance of ₹{float(statement.outstanding_balance or 0):,.2f}.",
+            f"{len(rows)} ledger entries recorded against credit limit ₹{float(statement.credit_limit or 0):,.2f}.",
+        ]
+        pdf_bytes = DocumentRenderer().render_report_pdf(
+            report_title="Customer Khata / Account Ledger",
+            subtitle="Detailed Credit Account Statement, Debits, Payments & Running Balance",
+            metadata=metadata,
+            kpis=kpis,
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
+            notes=["Chronological customer khata statement."] if rows else ["No ledger transactions found."],
+            key_takeaways=key_takeaways,
+            report_type="customer_ledger",
         )
-        document.build([table])
+        output = BytesIO(pdf_bytes)
         output.seek(0)
         return output
 

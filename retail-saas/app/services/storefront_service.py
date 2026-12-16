@@ -1558,7 +1558,7 @@ class StorefrontService:
 
         invoice_url = None
         if order.invoice:
-            invoice_url = f"/api/v1/invoices/{order.invoice.id}/pdf"
+            invoice_url = f"/api/v1/storefront/my-orders/{order.id}/pdf"
 
         # Tracking timeline milestones
         tracking_items = []
@@ -2012,8 +2012,18 @@ class StorefrontService:
         to_date=None,
     ):
         from app.services.customer_service import CustomerService
+        cust = (
+            self.db.query(Customer)
+            .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
+            .first()
+        )
+        store_id = getattr(cust, "store_id", None) if cust else None
         return CustomerService(self.db).export_ledger_pdf(
-            tenant_id, customer_id, from_date=from_date, to_date=to_date
+            tenant_id,
+            customer_id,
+            from_date=from_date,
+            to_date=to_date,
+            store_id=store_id,
         )
 
     def create_feedback(

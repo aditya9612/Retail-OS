@@ -1,8 +1,7 @@
 
 from datetime import date
 from typing import List, NoReturn, Optional, Union
-
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -286,6 +285,7 @@ def export_sale_thermal(
         gt=0,
         description="Sale ID must be a positive integer",
     ),
+    request: Request = None,
     mode: SaleThermalMode = Query(
         default=SaleThermalMode.preview,
         description=(
@@ -299,12 +299,14 @@ def export_sale_thermal(
     db: Session = Depends(get_db),
 ):
     try:
+        base_url = str(request.base_url).rstrip("/") if request is not None else None
         return SaleService.export_sale_thermal(
             db=db,
             sale_id=sale_id,
             tenant_id=user.tenant_id,
             mode=mode,
             user=user,
+            base_url=base_url,
         )
     except Exception as exc:
         _handle_sale_exception(db, exc)

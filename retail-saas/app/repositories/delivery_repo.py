@@ -206,7 +206,13 @@ class DeliveryRepository:
         status: str | None = None,
         store_id: int | None = None,
     ) -> list[Delivery]:
-        query = self.db.query(Delivery).filter(Delivery.tenant_id == tenant_id)
+        from sqlalchemy.orm import joinedload
+
+        query = (
+            self.db.query(Delivery)
+            .options(joinedload(Delivery.order))
+            .filter(Delivery.tenant_id == tenant_id)
+        )
         if status:
             query = query.filter(Delivery.status == status)
         if store_id is not None:

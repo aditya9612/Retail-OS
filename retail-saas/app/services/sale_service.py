@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+import html
 from typing import Any, Dict, List, Optional, Union
 from fastapi import HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -24,6 +25,7 @@ from app.models.store import Store
 from app.repositories.sale_repo import SaleRepository
 from app.schemas.sale import SaleCreate, SaleUpdate, SaleResponse, SaleThermalMode, SaleSummaryResponse
 from app.services.batch_allocation_service import BatchAllocationService
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.inventory_service import InventoryService
 from app.utils.constants import StockMovementType
 from app.utils.helpers import cache_delete_pattern
@@ -1039,321 +1041,168 @@ class SaleService:
         )
 
     @staticmethod
-    def get_sale_receipt_data(db: Session, sale_id: int, tenant_id: int, user: Optional[Any] = None) -> dict:
+    def get_sale_receipt_data(
+        db: Session,
+        sale_id: int,
+        tenant_id: int,
+        user: Optional[Any] = None,
+        base_url: Optional[str] = None,
+    ) -> dict:
+        from urllib.parse import urlencode
+        from app.models.customer import Customer
+        from app.models.user import User
+        from app.utils.thermal_printer import render_thermal_text_from_ctx, resolve_paper_width
+
         sale = SaleService.get_sale(db, sale_id, tenant_id=tenant_id, user=user)
-        store = db.query(Store).filter(Store.id == sale.store_id).first()
-        store_name = store.name if store else "Retail Store"
-        store_address = f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        store = db.query(Store).filter(Store.id == sale.store_id, Store.tenant_id == tenant_id).first()
+        branding = DocumentSettingsService(db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=sale.store_id,
+        )
+        store_name = branding.business_name or (store.name if store else "Retail Store")
+        branch_name = branding.branch_name or (store.name if store else "")
+        store_address = branding.address or (
+            f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        )
+        store_phone = branding.phone or (store.phone if store else None)
+        gstin = branding.gstin if branding.show_gstin else None
+        footer_text = branding.footer_text or f"Thank you for shopping with {store_name}."
+
+        customer_name = getattr(sale, "customer_name", None)
+        customer_phone = getattr(sale, "customer_phone", None)
+        cust_id = getattr(sale, "customer_id", None)
+        if cust_id and (not customer_name or not customer_phone):
+            cust = db.query(Customer).filter(Customer.id == cust_id).first()
+            if cust:
+                customer_name = customer_name or cust.name
+                customer_phone = customer_phone or cust.phone
+
+        cashier_id = getattr(sale, "user_id", None) or getattr(sale, "cashier_id", None)
+        cashier = db.query(User).filter(User.id == cashier_id).first() if cashier_id else user
+        cashier_name = (
+            cashier.full_name.strip()
+            if cashier and getattr(cashier, "full_name", None) and cashier.full_name.strip()
+            else (cashier.email if cashier and getattr(cashier, "email", None) else None)
+        )
 
         items_data = []
+        mrp_savings_total = Decimal("0.00")
         for it in (sale.items or []):
             prod = db.query(Product).filter(Product.id == it.product_id).first()
             p_name = prod.name if prod else f"Product #{it.product_id}"
-            line_tot = Decimal(str(it.unit_price)) * Decimal(str(it.quantity))
+            u_price = Decimal(str(it.unit_price or 0))
+            qty_d = Decimal(str(it.quantity or 1))
+            mrp_val = Decimal(str(prod.mrp)) if (prod and getattr(prod, "mrp", None) is not None) else u_price
+            if mrp_val < u_price:
+                mrp_val = u_price
+            mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
+            line_tot = (
+                Decimal(str(it.total_price))
+                if getattr(it, "total_price", None) is not None
+                else (u_price * qty_d)
+            )
+            it_gst_rate = getattr(it, "tax_rate", None)
+            if it_gst_rate is None and prod is not None:
+                it_gst_rate = getattr(prod, "tax_rate", None)
             items_data.append({
                 "name": p_name,
                 "quantity": it.quantity,
-                "unit_price": Decimal(str(it.unit_price)),
+                "gst_rate": it_gst_rate if it_gst_rate is not None else Decimal("0.00"),
+                "gst_amount": Decimal(str(getattr(it, "tax_amount", 0) or 0)),
+                "mrp": mrp_val,
+                "unit_price": u_price,
+                "line_amount": (u_price * qty_d).quantize(Decimal("0.01")),
                 "total_amount": line_tot,
             })
 
-        lines = [
-            "=" * 36,
-            store_name.center(36),
-        ]
-        if store_address:
-            lines.append(store_address.center(36))
-        lines.extend([
-            "-" * 36,
-            f"Sale #: {sale.sale_number or sale.id}",
-            f"Date  : {sale.created_at.strftime('%Y-%m-%d %H:%M:%S') if sale.created_at else ''}",
-            "-" * 36,
-            f"{'Item':<16} {'Qty':>3} {'Price':>7} {'Total':>7}",
-            "-" * 36,
-        ])
-        for it in items_data:
-            lines.append(f"{it['name'][:16]:<16} {it['quantity']:>3} {it['unit_price']:>7.2f} {it['total_amount']:>7.2f}")
-        lines.extend([
-            "-" * 36,
-            f"{'Subtotal:':<22} {Decimal(str(sale.subtotal)):>13.2f}",
-            f"{'Tax:':<22} {Decimal(str(sale.tax_amount or 0)):>13.2f}",
-            "=" * 36,
-            f"{'TOTAL:':<22} INR {Decimal(str(sale.total_amount)):>9.2f}",
-            f"Payment Status: {str(sale.payment_status).upper()}",
-            f"Payment Method: {str(sale.payment_method).upper()}",
-            "=" * 36,
-            "Thank you for your purchase!".center(36),
-            "=" * 36,
-        ])
+        discount_amt = Decimal(str(getattr(sale, "discount_amount", None) or 0)).quantize(Decimal("0.01"))
+        tax_amt = Decimal(str(getattr(sale, "tax_amount", None) or 0)).quantize(Decimal("0.01"))
+        cgst_amt = (tax_amt / Decimal("2")).quantize(Decimal("0.01")) if tax_amt > 0 else Decimal("0.00")
+        sgst_amt = (tax_amt - cgst_amt).quantize(Decimal("0.01")) if tax_amt > 0 else Decimal("0.00")
+        total_mrp_savings = (mrp_savings_total + discount_amt).quantize(Decimal("0.01"))
 
-        formatted_receipt = "\n".join(lines)
-        return {
+        sale_num = sale.sale_number or f"SALE-{sale.id}"
+        eff_pw = resolve_paper_width(None, branding.document_template)
+
+        qr_data = None
+        if branding.show_qr:
+            pay_st = str(getattr(sale, "payment_status", "") or "").lower().strip()
+            total_dec = Decimal(str(sale.total_amount or 0))
+            if branding.upi_id and total_dec > Decimal("0.00") and pay_st in ("unpaid", "partial", "pending", ""):
+                payee = str(branding.upi_payee_name or store_name).strip()
+                qr_data = "upi://pay?" + urlencode({
+                    "pa": branding.upi_id,
+                    "pn": payee[:50],
+                    "am": f"{total_dec:.2f}",
+                    "cu": "INR",
+                    "tn": f"Sale {sale_num}"[:40],
+                })
+            else:
+                qr_data = (
+                    f"{base_url.rstrip('/')}/api/v1/sales/{sale.id}/thermal?mode=html"
+                    if base_url
+                    else f"SALE:{sale_num}|TOTAL:{total_dec:.2f}"
+                )
+
+        pay_st_u = str(getattr(sale, "payment_status", "") or "PAID").upper()
+        paid_amt = Decimal(str(sale.total_amount or 0)) if pay_st_u == "PAID" else Decimal("0.00")
+
+        ctx_dict = {
             "sale_id": sale.id,
-            "sale_number": sale.sale_number or f"SALE-{sale.id}",
+            "sale_number": sale_num,
+            "order_number": sale_num,
+            "doc_number_label": "Bill No",
+            "doc_title": "TAX INVOICE / SALES RECEIPT" if (gstin or tax_amt > 0) else "CASH MEMO / SALES RECEIPT",
+            "document_template": branding.document_template,
+            "paper_width": eff_pw,
             "store_name": store_name,
+            "branch_name": branch_name,
             "store_address": store_address,
+            "store_city": branding.city or (store.city if store else None),
+            "store_state": branding.state or (store.state if store else None),
+            "store_pincode": branding.pincode or (store.pincode if store else None),
+            "store_phone": store_phone,
+            "gstin": gstin,
+            "logo_url": branding.logo_url,
+            "currency_symbol": branding.currency_symbol or "₹",
+            "date_format": branding.date_format or "DD/MM/YYYY",
+            "time_format": branding.time_format or "12h",
+            "footer_text": footer_text,
+            "terms_and_conditions": branding.terms_and_conditions,
+            "show_qr": branding.show_qr,
+            "qr_data": qr_data,
+            "cashier_name": cashier_name,
+            "customer_name": customer_name,
+            "customer_mobile": customer_phone,
             "items": items_data,
             "subtotal": Decimal(str(sale.subtotal)),
-            "tax_amount": Decimal(str(sale.tax_amount or 0)),
+            "discount_amount": discount_amt,
+            "total_mrp_savings": total_mrp_savings,
+            "cgst_amount": cgst_amt,
+            "sgst_amount": sgst_amt,
+            "igst_amount": Decimal("0.00"),
+            "tax_amount": tax_amt,
+            "round_off": Decimal("0.00"),
             "total_amount": Decimal(str(sale.total_amount)),
             "payment_status": sale.payment_status,
             "payment_method": sale.payment_method,
+            "payment_modes": [sale.payment_method] if sale.payment_method else ["CASH"],
+            "paid_amount": paid_amt,
             "created_at": sale.created_at,
-            "formatted_receipt": formatted_receipt,
             "sale_model": sale,
         }
+        ctx_dict["formatted_receipt"] = render_thermal_text_from_ctx(ctx_dict, paper_width=eff_pw) + "\n\n\n\x1b\x69"
+        return ctx_dict
 
     @staticmethod
     def _generate_sale_thermal_image(ctx: dict) -> bytes:
-        import io
-        from PIL import Image, ImageDraw, ImageFont
-
-        width = 576  # Standard 80mm printable width at 203 DPI
-        items = ctx.get("items", [])
-        est_height = 550 + max(len(items), 1) * 32
-
-        img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
-        draw = ImageDraw.Draw(img)
-
-        try:
-            font_title = ImageFont.truetype("arialbd.ttf", 22)
-            font_head = ImageFont.truetype("arialbd.ttf", 16)
-            font_bold = ImageFont.truetype("arialbd.ttf", 14)
-            font_regular = ImageFont.truetype("arial.ttf", 13)
-            font_small = ImageFont.truetype("arial.ttf", 11)
-            font_big = ImageFont.truetype("arialbd.ttf", 18)
-        except Exception:
-            font_title = font_head = font_bold = font_regular = font_small = font_big = ImageFont.load_default()
-
-        # Outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
-
-        y = 20
-
-        # Store Title centered
-        store_txt = str(ctx.get("store_name", "RETAIL STORE")).upper()
-        bbox = draw.textbbox((0, 0), store_txt, font=font_title)
-        draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
-        y += 28
-
-        if ctx.get("store_address"):
-            addr_txt = str(ctx.get("store_address"))[:65]
-            abbox = draw.textbbox((0, 0), addr_txt, font=font_small)
-            draw.text(((width - (abbox[2] - abbox[0])) // 2, y), addr_txt, font=font_small, fill=(100, 100, 100))
-            y += 18
-
-        # Header centered
-        rep_txt = "SALES TRANSACTION RECEIPT"
-        bbox = draw.textbbox((0, 0), rep_txt, font=font_head)
-        draw.text(((width - (bbox[2] - bbox[0])) // 2, y), rep_txt, font=font_head, fill=(22, 101, 52))
-        y += 24
-
-        def draw_dashed_line(draw_ctx, cur_y, w):
-            for x in range(20, w - 20, 10):
-                draw_ctx.line([(x, cur_y), (x + 5, cur_y)], fill=(120, 120, 120), width=1)
-
-        draw_dashed_line(draw, y, width)
-        y += 12
-
-        def draw_kv(label: str, val: str, font_l=font_regular, font_r=font_bold, fill_l=(70, 70, 70), fill_r=(0, 0, 0)):
-            nonlocal y
-            draw.text((24, y), label, font=font_l, fill=fill_l)
-            r_bbox = draw.textbbox((0, 0), str(val), font=font_r)
-            r_w = r_bbox[2] - r_bbox[0]
-            draw.text((width - 24 - r_w, y), str(val), font=font_r, fill=fill_r)
-            y += 22
-
-        draw_kv("Sale Number", str(ctx.get("sale_number", "")))
-        created_at = ctx.get("created_at")
-        dt_str = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else str(created_at or "")
-        draw_kv("Date & Time", dt_str)
-
-        y += 4
-        draw_dashed_line(draw, y, width)
-        y += 10
-
-        # Items Header
-        draw.text((24, y), "ITEM", font=font_bold, fill=(50, 50, 50))
-        draw.text((260, y), "QTY", font=font_bold, fill=(50, 50, 50))
-        draw.text((360, y), "PRICE", font=font_bold, fill=(50, 50, 50))
-        tot_hdr = "TOTAL"
-        tot_bbox = draw.textbbox((0, 0), tot_hdr, font=font_bold)
-        draw.text((width - 24 - (tot_bbox[2] - tot_bbox[0]), y), tot_hdr, font=font_bold, fill=(50, 50, 50))
-        y += 20
-        draw_dashed_line(draw, y, width)
-        y += 10
-
-        for it in items:
-            name_txt = str(it.get("name", "Item"))[:22]
-            draw.text((24, y), name_txt, font=font_regular, fill=(20, 20, 20))
-            draw.text((265, y), str(it.get("quantity", 1)), font=font_regular, fill=(20, 20, 20))
-            draw.text((360, y), f"{Decimal(str(it.get('unit_price', 0))):.2f}", font=font_regular, fill=(20, 20, 20))
-            t_str = f"{Decimal(str(it.get('total_amount', 0))):.2f}"
-            t_bbox = draw.textbbox((0, 0), t_str, font=font_bold)
-            draw.text((width - 24 - (t_bbox[2] - t_bbox[0]), y), t_str, font=font_bold, fill=(0, 0, 0))
-            y += 22
-
-        y += 4
-        draw_dashed_line(draw, y, width)
-        y += 12
-
-        draw_kv("Subtotal", f"Rs. {Decimal(str(ctx.get('subtotal', 0))):.2f}")
-        if ctx.get("tax_amount") and Decimal(str(ctx.get("tax_amount"))) > 0:
-            draw_kv("Tax", f"Rs. {Decimal(str(ctx.get('tax_amount'))):.2f}")
-
-        y += 6
-
-        # Total Box
-        tot_box_top = y
-        draw.rectangle([(20, tot_box_top), (width - 20, tot_box_top + 42)], fill=(240, 253, 244), outline=(34, 197, 94), width=1)
-        draw.text((32, tot_box_top + 10), "TOTAL AMOUNT", font=font_bold, fill=(22, 101, 52))
-        amt_str = f"Rs. {Decimal(str(ctx.get('total_amount', 0))):.2f}"
-        amt_bbox = draw.textbbox((0, 0), amt_str, font=font_big)
-        amt_w = amt_bbox[2] - amt_bbox[0]
-        draw.text((width - 32 - amt_w, tot_box_top + 10), amt_str, font=font_big, fill=(22, 101, 52))
-        y += 54
-
-        draw_kv("Payment Status", str(ctx.get("payment_status", "PAID")).upper(), fill_r=(22, 101, 52))
-        if ctx.get("payment_method"):
-            draw_kv("Payment Method", str(ctx.get("payment_method")).upper())
-
-        y += 4
-        draw_dashed_line(draw, y, width)
-        y += 20
-
-        ty_txt = "Thank you for shopping with us!"
-        ty_bbox = draw.textbbox((0, 0), ty_txt, font=font_small)
-        draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt, font=font_small, fill=(100, 100, 100))
-        y += 26
-
-        final_height = y + 15
-        final_img = img.crop((0, 0, width, final_height))
-        draw_final = ImageDraw.Draw(final_img)
-        draw_final.rectangle([(6, 6), (width - 7, final_height - 7)], outline=(200, 200, 200), width=1)
-
-        buf = io.BytesIO()
-        final_img.save(buf, format="PNG")
-        return buf.getvalue()
+        from app.utils.thermal_printer import render_thermal_png
+        return render_thermal_png(ctx, paper_width=ctx.get("paper_width"))
 
     @staticmethod
     def _generate_sale_thermal_html(ctx: dict, auto_print: bool = False) -> str:
-        created_at = ctx.get("created_at")
-        dt_str = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else str(created_at or "")
-        items = ctx.get("items", [])
-        auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
-
-        items_rows = ""
-        for it in items:
-            items_rows += f"""
-            <div class="row">
-                <span class="lbl">{it.get("name", "Item")} x{it.get("quantity", 1)}</span>
-                <span class="val">Rs. {Decimal(str(it.get("total_amount", 0))):.2f}</span>
-            </div>"""
-
-        store_addr_html = f'<div class="store-sub">{ctx["store_address"]}</div>' if ctx.get("store_address") else ""
-
-        return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sale Receipt {ctx.get('sale_number')}</title>
-<style>
-  body {{
-    font-family: 'Courier New', Courier, monospace, system-ui;
-    background-color: #f3f4f6;
-    margin: 0;
-    padding: 20px;
-    display: flex;
-    justify-content: center;
-  }}
-  .ticket {{
-    width: 320px;
-    background: #ffffff;
-    border: 1px solid #e5e7eb;
-    padding: 16px 14px;
-    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
-    font-size: 13px;
-    color: #111827;
-    line-height: 1.35;
-  }}
-  .center {{ text-align: center; }}
-  .store-title {{ font-size: 16px; font-weight: bold; text-transform: uppercase; margin-bottom: 2px; }}
-  .store-sub {{ font-size: 11px; color: #4b5563; }}
-  .doc-title {{
-    font-size: 14px;
-    font-weight: bold;
-    color: #15803d;
-    margin: 8px 0 2px 0;
-    letter-spacing: 0.5px;
-  }}
-  .divider {{
-    border-top: 1px dashed #9ca3af;
-    margin: 8px 0;
-  }}
-  .row {{
-    display: flex;
-    justify-content: space-between;
-    margin-bottom: 3px;
-  }}
-  .lbl {{ color: #4b5563; }}
-  .val {{ font-weight: 600; text-align: right; }}
-  .highlight-box {{
-    background: #f0fdf4;
-    border: 1px solid #22c55e;
-    padding: 8px 10px;
-    margin: 8px 0;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }}
-  .hl-title {{ font-size: 12px; font-weight: bold; color: #166534; }}
-  .hl-val {{ font-size: 16px; font-weight: bold; color: #166534; }}
-  @media print {{
-    body {{ background: transparent; padding: 0; }}
-    .ticket {{ box-shadow: none; border: none; width: 100%; padding: 0; }}
-  }}
-</style>
-{auto_print_script}
-</head>
-<body>
-<div class="ticket">
-  <div class="center">
-    <div class="store-title">{ctx.get('store_name', 'Retail Store')}</div>
-    {store_addr_html}
-    <div class="doc-title">SALES RECEIPT</div>
-  </div>
-
-  <div class="divider"></div>
-
-  <div class="row"><span class="lbl">Sale Number</span><span class="val">{ctx.get('sale_number')}</span></div>
-  <div class="row"><span class="lbl">Date</span><span class="val">{dt_str}</span></div>
-
-  <div class="divider"></div>
-
-  {items_rows}
-
-  <div class="divider"></div>
-
-  <div class="row"><span class="lbl">Subtotal</span><span class="val">Rs. {Decimal(str(ctx.get('subtotal', 0))):.2f}</span></div>
-  {f'<div class="row"><span class="lbl">Tax</span><span class="val">Rs. {Decimal(str(ctx.get("tax_amount"))):.2f}</span></div>' if ctx.get("tax_amount") and Decimal(str(ctx.get("tax_amount"))) > 0 else ''}
-
-  <div class="highlight-box">
-    <span class="hl-title">TOTAL AMOUNT</span>
-    <span class="hl-val">Rs. {Decimal(str(ctx.get('total_amount', 0))):.2f}</span>
-  </div>
-
-  <div class="row"><span class="lbl">Status</span><span class="val">{str(ctx.get('payment_status', 'PAID')).upper()}</span></div>
-  {f'<div class="row"><span class="lbl">Method</span><span class="val">{str(ctx.get("payment_method")).upper()}</span></div>' if ctx.get("payment_method") else ''}
-
-  <div class="divider"></div>
-
-  <div class="center store-sub" style="margin-top: 10px;">
-    Thank you for your purchase!
-  </div>
-</div>
-</body>
-</html>"""
+        from app.utils.thermal_printer import render_thermal_html
+        return render_thermal_html(ctx, auto_print=auto_print, paper_width=ctx.get("paper_width"))
 
     @staticmethod
     def _generate_sale_thermal_pdf(ctx: dict) -> bytes:
@@ -1384,8 +1233,9 @@ class SaleService:
         tenant_id: int,
         mode: Any = "preview",
         user: Optional[Any] = None,
+        base_url: Optional[str] = None,
     ) -> Response:
-        data = SaleService.get_sale_receipt_data(db, sale_id, tenant_id=tenant_id, user=user)
+        data = SaleService.get_sale_receipt_data(db, sale_id, tenant_id=tenant_id, user=user, base_url=base_url)
         mode_val = str(getattr(mode, "value", mode) or "preview").lower().strip()
         sale_num = data.get("sale_number", f"SALE-{sale_id}")
 
@@ -1398,6 +1248,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"inline; filename=sale_{sale_num}_thermal.png",
                     "X-Sale-Print-Type": "80mm-PNG-Preview",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1419,6 +1270,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"attachment; filename=sale_{sale_num}_thermal.txt",
                     "X-Sale-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1431,6 +1283,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"attachment; filename=sale_{sale_num}_thermal.pdf",
                     "X-Sale-Print-Type": "80mm-PDF",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -1455,6 +1308,7 @@ class SaleService:
                 headers={
                     "Content-Disposition": f"inline; filename=sale_{sale_num}_thermal.txt",
                     "X-Sale-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 

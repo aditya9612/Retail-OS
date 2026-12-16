@@ -2,11 +2,12 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.grn import GRN
 from app.models.purchase_order import PurchaseOrder
+from app.models.warehouse import Warehouse
 
 
 class GRNRepository:
@@ -52,7 +53,21 @@ class GRNRepository:
         if warehouse_id is not None:
             query = query.filter(GRN.warehouse_id == warehouse_id)
         if store_id is not None:
-            query = query.filter(GRN.store_id == store_id)
+            warehouse_store_subq = self.db.query(Warehouse.id).filter(
+                Warehouse.tenant_id == tenant_id,
+                Warehouse.store_id == store_id,
+            )
+            po_store_subq = self.db.query(PurchaseOrder.id).filter(
+                PurchaseOrder.tenant_id == tenant_id,
+                PurchaseOrder.store_id == store_id,
+            )
+            query = query.filter(
+                or_(
+                    GRN.store_id == store_id,
+                    and_(GRN.store_id.is_(None), GRN.warehouse_id.in_(warehouse_store_subq)),
+                    and_(GRN.store_id.is_(None), GRN.purchase_order_id.in_(po_store_subq)),
+                )
+            )
         if status:
             query = query.filter(GRN.status == status)
 
@@ -157,8 +172,22 @@ class GRNRepository:
     def get_stats(self, tenant_id: int, store_id: Optional[int] = None) -> dict:
         today_start = datetime.combine(date.today(), time.min)
         base_q = self.db.query(func.count(GRN.id)).filter(GRN.tenant_id == tenant_id)
+        store_filter = None
         if store_id is not None:
-            base_q = base_q.filter(GRN.store_id == store_id)
+            warehouse_store_subq = self.db.query(Warehouse.id).filter(
+                Warehouse.tenant_id == tenant_id,
+                Warehouse.store_id == store_id,
+            )
+            po_store_subq = self.db.query(PurchaseOrder.id).filter(
+                PurchaseOrder.tenant_id == tenant_id,
+                PurchaseOrder.store_id == store_id,
+            )
+            store_filter = or_(
+                GRN.store_id == store_id,
+                and_(GRN.store_id.is_(None), GRN.warehouse_id.in_(warehouse_store_subq)),
+                and_(GRN.store_id.is_(None), GRN.purchase_order_id.in_(po_store_subq)),
+            )
+            base_q = base_q.filter(store_filter)
 
         total_grns = base_q.scalar() or 0
         pending_grns = base_q.filter(GRN.status == "pending").scalar() or 0
@@ -175,8 +204,8 @@ class GRNRepository:
             .options(joinedload(GRN.items))
             .filter(GRN.tenant_id == tenant_id, GRN.status == "received")
         )
-        if store_id is not None:
-            rec_q = rec_q.filter(GRN.store_id == store_id)
+        if store_filter is not None:
+            rec_q = rec_q.filter(store_filter)
         received_list = rec_q.all()
         total_inward_value = sum(g.total_cost_value for g in received_list) if received_list else Decimal("0.00")
 
@@ -190,8 +219,8 @@ class GRNRepository:
             )
             .filter(GRN.tenant_id == tenant_id)
         )
-        if store_id is not None:
-            recent_q = recent_q.filter(GRN.store_id == store_id)
+        if store_filter is not None:
+            recent_q = recent_q.filter(store_filter)
 
         recent = (
             recent_q

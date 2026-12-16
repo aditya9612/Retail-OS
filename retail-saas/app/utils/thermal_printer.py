@@ -1,7 +1,51 @@
+from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+import base64
+import html as _html
+import io
+from pathlib import Path as _Path
+from typing import Any, Callable, Literal, Optional
 
 PrinterType = Literal["epson", "tvs", "generic"]
+PaperWidth = Literal["80mm", "58mm"]
+
+
+def resolve_paper_width(paper_width: Optional[str] = None, document_template: Optional[str] = None) -> PaperWidth:
+    pw = str(paper_width or "").strip().lower()
+    if pw in ("58", "58mm"):
+        return "58mm"
+    if pw in ("80", "80mm"):
+        return "80mm"
+    if str(document_template or "").strip().lower() == "thermal_58mm":
+        return "58mm"
+    return "80mm"
+
+
+def resolve_thermal_columns(printer_type: PrinterType = "epson", paper_width: PaperWidth = "80mm") -> int:
+    """Standard Font A printable columns: 32 (58mm), 42 (TVS 80mm), 48 (Epson TM-T82X / generic 80mm)."""
+    if paper_width == "58mm":
+        return 32
+    if printer_type == "tvs":
+        return 42
+    return 48
+
+
+def _sanitize_escpos_text(text: str, encoding: str = "cp437") -> str:
+    """Replace currency/Unicode punctuation unsupported by thermal hardware codepages (e.g. Epson CP437)."""
+    cleaned = (
+        str(text or "")
+        .replace("₹", "Rs.")
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("•", "*")
+        .replace("’", "'")
+        .replace("‘", "'")
+        .replace("“", '"')
+        .replace("”", '"')
+    )
+    if encoding.lower() == "cp437":
+        return cleaned.encode("cp437", errors="replace").decode("cp437")
+    return cleaned
 
 
 def _esc_init() -> str:
@@ -9,19 +53,1269 @@ def _esc_init() -> str:
 
 
 def _esc_cut() -> str:
-    return "\x1d\x56\x00"
+    # Feed paper slightly past cutter and perform standard partial cut (GS V 66 0 — works on Epson TM-T82X, TVS, Star, Generic)
+    return "\n\n\n\x1d\x56\x42\x00"
 
 
 def _esc_bold(on: bool) -> str:
     return "\x1b\x45\x01" if on else "\x1b\x45\x00"
 
 
+def _esc_double_height(on: bool) -> str:
+    return "\x1d\x21\x11" if on else "\x1d\x21\x00"
+
+
 def _esc_align(mode: int) -> str:
     return f"\x1b\x61{chr(mode)}"
 
 
+def _esc_drawer_kick() -> bytes:
+    """Standard Epson/ESC-POS RJ11 Pin-2 cash drawer pulse."""
+    return b"\x1b\x70\x00\x19\xfa"
+
+
+def _escpos_qr_bytes(data: str, module_size: int = 5) -> bytes:
+    """Native ESC/POS Model 2 QR Code (GS ( k) supported on Epson TM-T82X & modern 80mm/58mm printers."""
+    payload = str(data or "").strip().encode("utf-8", errors="ignore")
+    if not payload or len(payload) > 700:
+        return b""
+    size_byte = max(3, min(8, int(module_size)))
+    p_len = len(payload) + 3
+    pL = p_len & 0xFF
+    pH = (p_len >> 8) & 0xFF
+    return b"".join([
+        b"\x1b\x61\x01",                                  # Center align
+        b"\x1d\x28\x6b\x04\x00\x31\x41\x32\x00",          # Model 2
+        b"\x1d\x28\x6b\x03\x00\x31\x43" + bytes([size_byte]),  # Module size
+        b"\x1d\x28\x6b\x03\x00\x31\x45\x31",              # Error correction level M
+        b"\x1d\x28\x6b" + bytes([pL, pH]) + b"\x31\x50\x30" + payload,  # Store data
+        b"\x1d\x28\x6b\x03\x00\x31\x51\x30",              # Print QR
+        b"\n",
+    ])
+
+
+def _escpos_code128_bytes(value: str, height: int = 56) -> bytes:
+    """Native ESC/POS Code128 Barcode (GS k 73) with HRI text below, supported by Epson TM-T82X."""
+    clean = "".join(ch for ch in str(value or "").strip() if 32 <= ord(ch) <= 126)[:32]
+    if not clean:
+        return b""
+    data_bytes = b"{B" + clean.encode("ascii")
+    return b"".join([
+        b"\x1b\x61\x01",                      # Center align
+        b"\x1d\x48\x02",                      # HRI below barcode
+        b"\x1d\x68" + bytes([max(24, min(160, int(height)))]),
+        b"\x1d\x77\x02",                      # Bar width = 2 dots
+        b"\x1d\x6b\x49" + bytes([len(data_bytes)]) + data_bytes,
+        b"\n",
+    ])
+
+
+def render_escpos_raster_bytes(
+    png_bytes: bytes,
+    *,
+    cut: bool = True,
+    open_cash_drawer: bool = False,
+    chunk_rows: int = 128,
+) -> bytes:
+    """
+    Convert thermal PNG receipt into universal ESC/POS GS v 0 monochrome raster commands.
+    Chunked into 128-row strips so it prints reliably across ALL thermal printers (Epson TM-T82X,
+    TVS, Star, Xprinter, Rongta, Rugtek, Bluetooth & low-RAM 58mm/80mm printers), preserving
+    logos, rupee symbols, tables, QR codes, and Code128 barcodes identically.
+    """
+    from PIL import Image, ImageOps
+
+    img = Image.open(io.BytesIO(png_bytes)).convert("L")
+    w, h = img.size
+    if w % 8 != 0:
+        padded_w = ((w + 7) // 8) * 8
+        img = ImageOps.expand(img, border=(0, 0, padded_w - w, 0), fill=255)
+        w = padded_w
+    row_bytes = w // 8
+    xL = row_bytes & 0xFF
+    xH = (row_bytes >> 8) & 0xFF
+
+    # Threshold grayscale to 1-bit packed bytes (175 keeps downscaled 58mm text/barcodes sharp)
+    bw = img.point(lambda p: 0 if p < 175 else 255, mode="1")
+    # Convert to '1' and invert because PIL mode '1' uses 0 for black and 255 for white, whereas GS v 0 uses 1 for black
+    inverted = bw.point(lambda p: 1 if p == 0 else 0, mode="L").convert("1")
+    raw_bits = inverted.tobytes()
+
+    chunks: list[bytes] = [b"\x1b\x40"]
+    if open_cash_drawer:
+        chunks.append(_esc_drawer_kick())
+
+    for y0 in range(0, h, chunk_rows):
+        rows = min(chunk_rows, h - y0)
+        yL = rows & 0xFF
+        yH = (rows >> 8) & 0xFF
+        start = y0 * row_bytes
+        end = start + rows * row_bytes
+        chunks.append(b"\x1d\x76\x30\x00" + bytes([xL, xH, yL, yH]) + raw_bits[start:end])
+
+    if cut:
+        chunks.append(b"\n\n\n\n\x1d\x56\x42\x00")
+    return b"".join(chunks)
+
+
 def _line(text: str, width: int = 32) -> str:
     return text[:width] + "\n"
+
+
+def build_scannable_qr_pil(qr_data: str, target_px: int = 180):
+    """
+    Build an ISO-18004 compliant QR image using an exact integer module size (box_size)
+    and standard 4-module white quiet zone (border=4) with zero fractional resampling.
+    """
+    import qrcode as _qr_mod
+
+    probe = _qr_mod.QRCode(
+        error_correction=_qr_mod.constants.ERROR_CORRECT_M,
+        box_size=1,
+        border=4,
+    )
+    probe.add_data(str(qr_data))
+    probe.make(fit=True)
+    total_modules = len(probe.modules) + 8
+    box_size = max(2, min(6, int(target_px // max(total_modules, 1))))
+
+    qr_obj = _qr_mod.QRCode(
+        error_correction=_qr_mod.constants.ERROR_CORRECT_M,
+        box_size=box_size,
+        border=4,
+    )
+    qr_obj.add_data(str(qr_data))
+    qr_obj.make(fit=True)
+    return qr_obj.make_image(fill_color="black", back_color="white").convert("RGB")
+
+
+def format_store_address_line(
+    address: Optional[str],
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+    pincode: Optional[str] = None,
+) -> str:
+    """Format full thermal header address including city & pincode when not already in address."""
+    base = str(address or "").strip().rstrip(",")
+    parts: list[str] = [base] if base else []
+    low = base.lower()
+    if city and str(city).strip() and str(city).strip().lower() not in low:
+        parts.append(str(city).strip())
+    elif not base and state and str(state).strip():
+        parts.append(str(state).strip())
+    joined = ", ".join(parts)
+    pin_str = str(pincode or "").strip()
+    if pin_str and pin_str not in joined:
+        joined = f"{joined} - {pin_str}" if joined else pin_str
+    return joined
+
+
+def _fmt_indian_number(value: Any, decimals: int = 2) -> str:
+    """Format decimal with Indian numbering commas (e.g., 1,24,500.00)."""
+    dec = Decimal(str(value or 0)).quantize(Decimal("0.01") if decimals == 2 else Decimal("1"))
+    sign = "-" if dec < 0 else ""
+    dec = abs(dec)
+    s = f"{dec:.{decimals}f}"
+    if "." in s:
+        int_part, frac_part = s.split(".")
+        frac_str = f".{frac_part}"
+    else:
+        int_part = s
+        frac_str = ""
+    if len(int_part) <= 3:
+        return f"{sign}{int_part}{frac_str}"
+    last3 = int_part[-3:]
+    rest = int_part[:-3]
+    groups = []
+    while rest:
+        groups.append(rest[-2:])
+        rest = rest[:-2]
+    groups.reverse()
+    return f"{sign}{','.join(groups)},{last3}{frac_str}"
+
+
+def _fmt_curr(value: Any, curr: str = "₹", signed: bool = False) -> str:
+    dec = Decimal(str(value or 0)).quantize(Decimal("0.01"))
+    if dec < 0:
+        return f"-{curr}{_fmt_indian_number(abs(dec))}"
+    prefix = "+" if (signed and dec > 0) else ""
+    return f"{prefix}{curr}{_fmt_indian_number(dec)}"
+
+
+def _fmt_qty(value: Any) -> str:
+    dec = Decimal(str(value or 0))
+    if dec == dec.to_integral_value():
+        return str(int(dec))
+    return f"{dec.normalize():f}"
+
+
+def _fmt_pct_label(tax_amt: Decimal, taxable_amt: Decimal) -> str:
+    if taxable_amt <= Decimal("0.00") or tax_amt <= Decimal("0.00"):
+        return ""
+    pct = (tax_amt / taxable_amt * Decimal("100")).quantize(Decimal("0.01"))
+    if pct == pct.to_integral_value():
+        return f" ({int(pct)}%)"
+    s = f"{pct:.2f}".rstrip("0").rstrip(".")
+    return f" ({s}%)"
+
+
+def _fmt_item_gst_pct(rate: Decimal) -> str:
+    r = Decimal(str(rate or 0)).quantize(Decimal("0.01"))
+    if r <= Decimal("0.00"):
+        return "0%"
+    if r == r.to_integral_value():
+        return f"{int(r)}%"
+    return f"{f'{r:.2f}'.rstrip('0').rstrip('.')}%"
+
+
+def _format_thermal_datetime(
+    dt_val: Any,
+    date_format: str = "DD/MM/YYYY",
+    time_format: str = "12h",
+) -> str:
+    if not isinstance(dt_val, datetime):
+        return str(dt_val or "")
+    df = (date_format or "DD-MM-YYYY").upper()
+    if "YYYY-MM-DD" in df:
+        d_fmt = "%Y-%m-%d"
+    elif "MM/DD/YYYY" in df:
+        d_fmt = "%m/%d/%Y"
+    elif "DD/MM/YYYY" in df:
+        d_fmt = "%d-%m-%Y"
+    else:
+        d_fmt = "%d-%m-%Y"
+    t_fmt = "%H:%M" if str(time_format or "").lower() == "24h" else "%I:%M %p"
+    return dt_val.strftime(f"{d_fmt} {t_fmt}")
+
+
+def _wrap_text_lines(text: str, max_chars: int) -> list[str]:
+    words = str(text or "").split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        if not cur:
+            cur = w[:max_chars] if len(w) > max_chars else w
+        elif len(cur) + 1 + len(w) <= max_chars:
+            cur = f"{cur} {w}"
+        else:
+            lines.append(cur)
+            cur = w[:max_chars] if len(w) > max_chars else w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def render_code128_png_bytes(value: str, width: int = 400, height: int = 50) -> bytes:
+    """Render a crisp 1D Code128 barcode PNG for receipt numbers using ReportLab Code128."""
+    from PIL import Image, ImageDraw
+    from reportlab.graphics.barcode import code128
+
+    clean_val = str(value or "").strip() or "0"
+    b = code128.Code128(clean_val)
+    b.validate()
+    b.encode()
+    decomposed = b.decompose()
+
+    # Calculate total bar modules: lowercase a..d = space 1..4, uppercase A..D = bar 1..4
+    width_map = {"a": 1, "b": 2, "c": 3, "d": 4, "A": 1, "B": 2, "C": 3, "D": 4}
+    total_units = sum(width_map.get(ch, 0) for ch in decomposed)
+    if total_units <= 0:
+        raise ValueError("Invalid Code128 sequence")
+
+    quiet_units = 8
+    unit_px = max(1.0, (width - 16) / float(total_units + 2 * quiet_units))
+    actual_w = max(width, int((total_units + 2 * quiet_units) * unit_px) + 4)
+
+    img = Image.new("RGB", (actual_w, height), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    cursor_x = float(quiet_units) * unit_px
+    for ch in decomposed:
+        units = width_map.get(ch, 0)
+        if units <= 0:
+            continue
+        w_px = float(units) * unit_px
+        if ch.isupper():
+            x0 = int(round(cursor_x))
+            x1 = max(x0 + 1, int(round(cursor_x + w_px)))
+            draw.rectangle([(x0, 2), (x1 - 1, height - 3)], fill=(15, 15, 15))
+        cursor_x += w_px
+
+    if img.width > width:
+        img = img.resize((width, height), Image.NEAREST)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    out.seek(0)
+    return out.read()
+
+
+def resolve_logo_file(logo_url: Optional[str]) -> Optional[_Path]:
+    """Locate an uploaded logo file across relative/repo upload roots."""
+    if not logo_url:
+        return None
+    raw = str(logo_url).strip()
+    if not raw or raw.startswith("http://") or raw.startswith("https://") or raw.startswith("data:"):
+        return None
+    if raw.startswith("uploads/"):
+        sub = raw[len("uploads/"):]
+    elif raw.startswith("/uploads/"):
+        sub = raw[len("/uploads/"):]
+    else:
+        sub = raw
+    candidates = [
+        _Path(raw).resolve(),
+        (_Path("retail-saas") / raw).resolve(),
+        (_Path(__file__).resolve().parents[2] / "uploads" / sub).resolve(),
+        (_Path(__file__).resolve().parents[3] / "uploads" / sub).resolve(),
+        (_Path(__file__).resolve().parents[1] / "uploads" / sub).resolve(),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def _draw_cart_icon_pil(draw: Any, cx: int, y: int) -> int:
+    """Draw a minimal black-outline shopping cart icon at centered top (matching thermal template)."""
+    # Handle & top frame
+    draw.line([(cx - 26, y + 6), (cx - 18, y + 6), (cx - 12, y + 26), (cx + 16, y + 26), (cx + 22, y + 12), (cx - 16, y + 12)], fill=(20, 20, 20), width=2)
+    # Bag arch inside basket
+    draw.arc([(cx - 6, y + 4), (cx + 10, y + 16)], start=180, end=360, fill=(20, 20, 20), width=2)
+    # Bottom axle & wheels
+    draw.line([(cx - 12, y + 26), (cx - 14, y + 32), (cx + 16, y + 32)], fill=(20, 20, 20), width=2)
+    draw.ellipse([(cx - 12, y + 34), (cx - 4, y + 42)], outline=(20, 20, 20), width=2)
+    draw.ellipse([(cx + 8, y + 34), (cx + 16, y + 42)], outline=(20, 20, 20), width=2)
+    return 48
+
+
+def _cart_icon_svg() -> str:
+    return (
+        '<svg width="42" height="36" viewBox="0 0 48 42" fill="none" '
+        'xmlns="http://www.w3.org/2000/svg" style="display:inline-block;margin-bottom:4px;">'
+        '<path d="M4 6H12L17 26H38L43 13H14" stroke="#111" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<path d="M21 13C21 8.5 31 8.5 31 13" stroke="#111" stroke-width="2.2" stroke-linecap="round"/>'
+        '<path d="M17 26L15 31H38" stroke="#111" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<circle cx="19" cy="36" r="3" stroke="#111" stroke-width="2.2"/>'
+        '<circle cx="34" cy="36" r="3" stroke="#111" stroke-width="2.2"/>'
+        '</svg>'
+    )
+
+
+def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Compute consistent dynamic MRP, GST%, item discount, taxable value, tax rates, and payment figures."""
+    items_norm: list[dict[str, Any]] = []
+    gross_mrp_total = Decimal("0.00")
+    selling_total = Decimal("0.00")
+    mrp_savings_items = Decimal("0.00")
+
+    for raw in ctx.get("items", []):
+        name = str(raw.get("product_name") or raw.get("name") or "Item").strip()
+        qty = Decimal(str(raw.get("quantity") or 1))
+        rate = Decimal(str(raw.get("unit_price") or 0))
+        mrp = Decimal(str(raw.get("mrp") if raw.get("mrp") is not None else rate))
+        if mrp < rate:
+            mrp = rate
+        item_disc = Decimal(str(raw.get("discount_amount") or 0)).quantize(Decimal("0.01"))
+        line_amt = raw.get("line_amount")
+        if line_amt is not None:
+            amt = Decimal(str(line_amt)).quantize(Decimal("0.01"))
+        else:
+            amt = max(Decimal("0.00"), (qty * rate - item_disc)).quantize(Decimal("0.01"))
+
+        raw_gst_rate = raw.get("gst_rate")
+        if raw_gst_rate is None:
+            raw_gst_rate = raw.get("tax_rate")
+        if raw_gst_rate is not None:
+            gst_rate = Decimal(str(raw_gst_rate)).quantize(Decimal("0.01"))
+        else:
+            item_tax_amt = Decimal(str(raw.get("gst_amount") or raw.get("tax_amount") or 0))
+            if item_tax_amt > Decimal("0.00") and amt > Decimal("0.00"):
+                gst_rate = ((item_tax_amt / amt) * Decimal("100")).quantize(Decimal("0.01"))
+            else:
+                gst_rate = Decimal("0.00")
+
+        gross_mrp_total += (qty * mrp).quantize(Decimal("0.01"))
+        selling_total += amt
+        mrp_savings_items += max(Decimal("0.00"), ((mrp - rate) * qty).quantize(Decimal("0.01")))
+        items_norm.append({
+            "name": name,
+            "qty": qty,
+            "gst_rate": gst_rate,
+            "gst_label": _fmt_item_gst_pct(gst_rate),
+            "mrp": mrp,
+            "rate": rate,
+            "amt": amt,
+        })
+
+    inv_discount = Decimal(str(ctx.get("discount_amount") or 0)).quantize(Decimal("0.01"))
+    subtotal_ctx = Decimal(str(ctx.get("subtotal") or selling_total)).quantize(Decimal("0.01"))
+    cgst = Decimal(str(ctx.get("cgst_amount") or 0)).quantize(Decimal("0.01"))
+    sgst = Decimal(str(ctx.get("sgst_amount") or 0)).quantize(Decimal("0.01"))
+    igst = Decimal(str(ctx.get("igst_amount") or 0)).quantize(Decimal("0.01"))
+    # Split combined GST/tax_amount automatically if cgst/sgst/igst weren't stored individually
+    raw_tax_total = Decimal(str(ctx.get("gst_amount") or ctx.get("tax_amount") or 0)).quantize(Decimal("0.01"))
+    if (cgst + sgst + igst) == Decimal("0.00") and raw_tax_total > Decimal("0.00"):
+        if ctx.get("same_state") is False:
+            igst = raw_tax_total
+        else:
+            cgst = (raw_tax_total / Decimal("2")).quantize(Decimal("0.01"))
+            sgst = (raw_tax_total - cgst).quantize(Decimal("0.01"))
+    total_gst = (cgst + sgst + igst).quantize(Decimal("0.01"))
+    round_off = Decimal(str(ctx.get("round_off") or 0)).quantize(Decimal("0.01"))
+    grand_total = Decimal(str(ctx.get("total_amount") or 0)).quantize(Decimal("0.01"))
+
+    has_mrp_savings = mrp_savings_items > Decimal("0.00")
+    display_subtotal = gross_mrp_total if has_mrp_savings else subtotal_ctx
+    display_discount = (mrp_savings_items + inv_discount).quantize(Decimal("0.01"))
+    taxable_value = max(Decimal("0.00"), (subtotal_ctx - inv_discount)).quantize(Decimal("0.01"))
+
+    total_mrp_savings = ctx.get("total_mrp_savings")
+    if total_mrp_savings is None:
+        total_mrp_savings_dec = display_discount
+    else:
+        total_mrp_savings_dec = Decimal(str(total_mrp_savings)).quantize(Decimal("0.01"))
+
+    has_gst = bool(ctx.get("gstin")) or total_gst > Decimal("0.00")
+    doc_title = str(ctx.get("doc_title") or ("TAX INVOICE / CASH RECEIPT" if has_gst else "CASH RECEIPT / RETAIL BILL"))
+
+    # Payment modes & tendered/change
+    raw_modes = [str(m).strip() for m in (ctx.get("payment_modes") or []) if str(m).strip()]
+    uniq_modes: list[str] = []
+    for m in raw_modes:
+        label = m.upper() if m.lower() in {"upi", "emi", "cod", "unpaid"} else m.replace("_", " ").title()
+        if label not in uniq_modes:
+            uniq_modes.append(label)
+    mode_str = " / ".join(uniq_modes) if uniq_modes else "UNPAID"
+
+    if ctx.get("amount_tendered") is not None:
+        paid_val = Decimal(str(ctx.get("amount_tendered"))).quantize(Decimal("0.01"))
+    elif ctx.get("paid_amount") is not None:
+        paid_val = Decimal(str(ctx.get("paid_amount"))).quantize(Decimal("0.01"))
+    else:
+        paid_val = Decimal("0.00") if mode_str == "UNPAID" else grand_total
+    change_val = Decimal(str(ctx.get("change_due") or 0)).quantize(Decimal("0.01"))
+
+    phone_s = str(ctx.get("store_phone") or "").strip()
+    gstin_s = str(ctx.get("gstin") or "").strip()
+    header_parts = []
+    if phone_s:
+        header_parts.append(f"Ph: {phone_s}")
+    if gstin_s:
+        header_parts.append(f"GSTIN: {gstin_s}")
+    contact_gstin_line = " | ".join(header_parts)
+
+    store_name_s = str(ctx.get("store_name") or "Retail Store").strip()
+    raw_footer = str(ctx.get("footer_text") or "").strip()
+    footer_note = raw_footer if raw_footer else f"Thank you for shopping with {store_name_s}."
+
+    return {
+        "items": items_norm,
+        "has_mrp_savings": has_mrp_savings,
+        "display_subtotal": display_subtotal,
+        "display_discount": display_discount,
+        "taxable_value": taxable_value,
+        "cgst": cgst,
+        "sgst": sgst,
+        "igst": igst,
+        "total_gst": total_gst,
+        "round_off": round_off,
+        "grand_total": grand_total,
+        "total_mrp_savings": total_mrp_savings_dec,
+        "has_gst": has_gst,
+        "doc_title": doc_title,
+        "mode_str": mode_str,
+        "paid_val": paid_val,
+        "change_val": change_val,
+        "contact_gstin_line": contact_gstin_line,
+        "footer_note": footer_note,
+        "store_address_line": format_store_address_line(
+            ctx.get("store_address"),
+            ctx.get("store_city"),
+            ctx.get("store_state"),
+            ctx.get("store_pincode"),
+        ),
+    }
+
+
+def render_thermal_png(
+    ctx: dict[str, Any],
+    logo_finder: Optional[Callable[[str], Optional[_Path]]] = None,
+    paper_width: Optional[str] = None,
+) -> bytes:
+    """Render photo-matched 80mm (or 58mm) thermal POS receipt PNG from 100% dynamic context."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
+    bd = _compute_thermal_breakdown(ctx)
+    items = bd["items"]
+    curr = str(ctx.get("currency_symbol") or "₹")
+    width = 576  # 80mm at 203 DPI
+
+    doc_num = str(ctx.get("invoice_number") or ctx.get("order_number") or "")
+    doc_label = str(ctx.get("doc_number_label") or ("Bill No" if ctx.get("invoice_number") else "Order No"))
+
+    addr_lines = _wrap_text_lines(bd["store_address_line"], 48)
+    terms_lines: list[str] = []
+    if ctx.get("terms_and_conditions"):
+        for ln in str(ctx["terms_and_conditions"]).splitlines():
+            ln_clean = ln.strip()
+            if ln_clean:
+                terms_lines.extend(_wrap_text_lines(ln_clean, 48))
+
+    item_row_lines = sum(max(1, len(_wrap_text_lines(it["name"], 16))) for it in items)
+    est_height = (
+        1040
+        + len(addr_lines) * 20
+        + item_row_lines * 24
+        + len(terms_lines) * 20
+        + (250 if (ctx.get("show_qr", True) and ctx.get("qr_data")) else 0)
+        + (110 if doc_num else 0)
+        + (80 if ctx.get("logo_url") else 55)
+    )
+
+    img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    try:
+        font_title = ImageFont.truetype("arialbd.ttf", 22)
+        font_head = ImageFont.truetype("arialbd.ttf", 17)
+        font_subhead = ImageFont.truetype("arialbd.ttf", 14)
+        font_bold = ImageFont.truetype("arialbd.ttf", 13)
+        font_regular = ImageFont.truetype("arial.ttf", 13)
+        font_small = ImageFont.truetype("arial.ttf", 12)
+        font_gt = ImageFont.truetype("arialbd.ttf", 20)
+    except Exception:
+        font_title = font_head = font_subhead = font_bold = font_regular = font_small = font_gt = ImageFont.load_default()
+
+    # Probe Rupee glyph support in loaded font; fallback cleanly to Rs. only if glyph missing
+    if curr == "₹":
+        try:
+            if not font_regular.getbbox("₹"):
+                curr = "Rs. "
+        except Exception:
+            curr = "Rs. "
+
+    def draw_center(text: str, fnt, fill=(20, 20, 20), step: int = 20) -> None:
+        nonlocal y
+        bb = draw.textbbox((0, 0), text, font=fnt)
+        draw.text(((width - (bb[2] - bb[0])) // 2, y), text, font=fnt, fill=fill)
+        y += step
+
+    def draw_dashed(gap_after: int = 10) -> None:
+        nonlocal y
+        for x in range(24, width - 24, 10):
+            draw.line([(x, y), (min(x + 5, width - 24), y)], fill=(90, 90, 90), width=1)
+        y += gap_after
+
+    def draw_kv_right(label: str, val: str, fl=font_regular, fr=font_regular, cl=(30, 30, 30), cr=(20, 20, 20), step: int = 22) -> None:
+        nonlocal y
+        draw.text((24, y), label, font=fl, fill=cl)
+        bb = draw.textbbox((0, 0), val, font=fr)
+        draw.text((width - 24 - (bb[2] - bb[0]), y), val, font=fr, fill=cr)
+        y += step
+
+    def draw_right_at(x_right: int, top_y: int, val: str, fnt=font_regular, fill=(20, 20, 20)) -> None:
+        bb = draw.textbbox((0, 0), val, font=fnt)
+        draw.text((x_right - (bb[2] - bb[0]), top_y), val, font=fnt, fill=fill)
+
+    def draw_meta_colon(label: str, val: str, colon_x: int = 104, step: int = 20) -> None:
+        nonlocal y
+        draw.text((24, y), label, font=font_regular, fill=(25, 25, 25))
+        draw.text((colon_x, y), ":", font=font_regular, fill=(25, 25, 25))
+        draw.text((colon_x + 12, y), val, font=font_regular, fill=(15, 15, 15))
+        y += step
+
+    y = 22
+
+    # 1. Store Logo (uploaded) OR Cart Outline Icon (photo style)
+    logo_drawn = False
+    logo_url = ctx.get("logo_url")
+    _finder = logo_finder or resolve_logo_file
+    if logo_url:
+        try:
+            logo_file = _finder(logo_url)
+            if logo_file and logo_file.is_file():
+                raw_logo = Image.open(str(logo_file))
+                if raw_logo.mode in ("RGBA", "LA") or (raw_logo.mode == "P" and "transparency" in raw_logo.info):
+                    rgba = raw_logo.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    flat = Image.alpha_composite(bg, rgba).convert("RGB")
+                else:
+                    flat = raw_logo.convert("RGB")
+                max_w, max_h = 260.0, 72.0
+                aspect = flat.width / float(flat.height or 1)
+                if (max_w / aspect) <= max_h:
+                    lw, lh = int(max_w), int(max_w / aspect)
+                else:
+                    lh, lw = int(max_h), int(max_h * aspect)
+                img.paste(flat.resize((lw, lh), Image.LANCZOS), ((width - lw) // 2, y))
+                y += lh + 10
+                logo_drawn = True
+        except Exception:
+            logo_drawn = False
+
+    if not logo_drawn:
+        y += _draw_cart_icon_pil(draw, width // 2, y) + 6
+
+    # 2. Centered Header
+    store_txt = str(ctx.get("store_name") or "RETAIL STORE").upper()
+    for sln in _wrap_text_lines(store_txt, 34):
+        draw_center(sln, font_title, fill=(0, 0, 0), step=26)
+
+    branch_name = str(ctx.get("branch_name") or "").strip()
+    if branch_name and branch_name.lower() != store_txt.lower():
+        draw_center(f"Branch: {branch_name}", font_small, fill=(40, 40, 40), step=18)
+
+    for aln in addr_lines:
+        draw_center(aln, font_small, fill=(55, 55, 55), step=18)
+
+    if bd["contact_gstin_line"]:
+        draw_center(bd["contact_gstin_line"], font_small, fill=(40, 40, 40), step=19)
+
+    y += 4
+    draw_center(bd["doc_title"], font_subhead, fill=(0, 0, 0), step=22)
+
+    if ctx.get("is_reprint"):
+        rep_banner = "*** DUPLICATE / REPRINT ***"
+        rbb = draw.textbbox((0, 0), rep_banner, font=font_bold)
+        bw = (rbb[2] - rbb[0]) + 18
+        bx0 = (width - bw) // 2
+        draw.rectangle([(bx0, y), (bx0 + bw, y + 22)], fill=(254, 226, 226), outline=(153, 27, 27), width=1)
+        draw.text(((width - (rbb[2] - rbb[0])) // 2, y + 3), rep_banner, font=font_bold, fill=(153, 27, 27))
+        y += 28
+
+    draw_dashed(10)
+
+    # 3. Transaction Metadata (aligned colons matching photo)
+    draw_meta_colon(doc_label, doc_num)
+    dt_str = _format_thermal_datetime(
+        ctx.get("created_at"),
+        date_format=str(ctx.get("date_format") or "DD-MM-YYYY"),
+        time_format=str(ctx.get("time_format") or "12h"),
+    )
+    if dt_str:
+        draw_meta_colon("Date", dt_str)
+    if ctx.get("cashier_name"):
+        draw_meta_colon("Cashier", str(ctx["cashier_name"]))
+    c_name = str(ctx.get("customer_name") or "Walk-in").strip()
+    c_mob = str(ctx.get("customer_mobile") or "").strip()
+    cust_disp = f"{c_name} / {c_mob}" if c_mob else c_name
+    draw_meta_colon("Customer", cust_disp, step=24)
+
+    draw_dashed(10)
+
+    # 4. 6-Column Item Table (Item | Qty | GST | MRP | Rate | Amount)
+    col_qty_r = 258
+    col_gst_r = 314
+    col_mrp_r = 390
+    col_rate_r = 470
+    col_amt_r = width - 24
+
+    draw.text((24, y), "Item", font=font_bold, fill=(0, 0, 0))
+    draw_right_at(col_qty_r, y, "Qty", fnt=font_bold, fill=(0, 0, 0))
+    draw_right_at(col_gst_r, y, "GST", fnt=font_bold, fill=(0, 0, 0))
+    draw_right_at(col_mrp_r, y, "MRP", fnt=font_bold, fill=(0, 0, 0))
+    draw_right_at(col_rate_r, y, "Rate", fnt=font_bold, fill=(0, 0, 0))
+    draw_right_at(col_amt_r, y, "Amount", fnt=font_bold, fill=(0, 0, 0))
+    y += 20
+    draw_dashed(10)
+
+    for it in items:
+        wrapped_name = _wrap_text_lines(it["name"], 16) or ["Item"]
+        first_y = y
+        draw.text((24, first_y), wrapped_name[0], font=font_regular, fill=(20, 20, 20))
+        draw_right_at(col_qty_r, first_y, _fmt_qty(it["qty"]), fnt=font_regular)
+        draw_right_at(col_gst_r, first_y, it["gst_label"], fnt=font_regular)
+        draw_right_at(col_mrp_r, first_y, _fmt_indian_number(it["mrp"]), fnt=font_regular)
+        draw_right_at(col_rate_r, first_y, _fmt_indian_number(it["rate"]), fnt=font_regular)
+        draw_right_at(col_amt_r, first_y, _fmt_indian_number(it["amt"]), fnt=font_regular)
+        y += 20
+        for extra_ln in wrapped_name[1:3]:
+            draw.text((24, y), extra_ln, font=font_small, fill=(50, 50, 50))
+            y += 18
+
+    y += 4
+    draw_dashed(10)
+
+    # 5. Financial Breakdown
+    draw_kv_right("Subtotal:", _fmt_curr(bd["display_subtotal"], curr))
+    if bd["display_discount"] > Decimal("0.00"):
+        disc_lbl = "Item Discount:" if bd["has_mrp_savings"] else "Discount:"
+        draw_kv_right(disc_lbl, f"-{curr}{_fmt_indian_number(bd['display_discount'])}")
+    if bd["total_gst"] > Decimal("0.00"):
+        draw_kv_right("Taxable Value:", _fmt_curr(bd["taxable_value"], curr))
+        draw_kv_right("Total GST:", _fmt_curr(bd["total_gst"], curr))
+
+    if bd["round_off"] != Decimal("0.00"):
+        draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=True))
+
+    y += 4
+    draw.text((24, y + 1), "GRAND TOTAL:", font=font_gt, fill=(0, 0, 0))
+    draw_right_at(width - 24, y, _fmt_curr(bd["grand_total"], curr), fnt=font_gt, fill=(0, 0, 0))
+    y += 34
+
+    # 6. Rounded Pill Savings Box (Photo style)
+    if bd["total_mrp_savings"] > Decimal("0.00"):
+        sav_txt = f"YOU SAVED: {curr}{_fmt_indian_number(bd['total_mrp_savings'])} ON MRP!"
+        bx0, bx1, by0, by1 = 24, width - 24, y, y + 34
+        draw.rounded_rectangle([(bx0, by0), (bx1, by1)], radius=8, fill=(250, 250, 250), outline=(30, 30, 30), width=2)
+        sbb = draw.textbbox((0, 0), sav_txt, font=font_subhead)
+        draw.text(((width - (sbb[2] - sbb[0])) // 2, by0 + 9), sav_txt, font=font_subhead, fill=(10, 10, 10))
+        y += 44
+
+    # 7. Payment Details (aligned colons matching photo)
+    draw_meta_colon("Mode", bd["mode_str"], colon_x=86)
+    draw_meta_colon("Paid", f"{_fmt_curr(bd['paid_val'], curr)} | Change : {_fmt_curr(bd['change_val'], curr)}", colon_x=86)
+    if ctx.get("transaction_id"):
+        draw_meta_colon("Txn ID", str(ctx["transaction_id"])[:34], colon_x=86)
+
+    y += 4
+    draw_dashed(12)
+
+    # 8. Scannable QR Code + Dynamic Caption
+    if ctx.get("show_qr", True) and ctx.get("qr_data"):
+        try:
+            qr_pil = build_scannable_qr_pil(str(ctx["qr_data"]), target_px=184)
+            img.paste(qr_pil, ((width - qr_pil.width) // 2, y))
+            y += qr_pil.height + 6
+            qr_s = str(ctx["qr_data"])
+            if qr_s.startswith("upi://"):
+                qr_cap = "Scan to Pay via UPI"
+            elif qr_s.startswith("http"):
+                qr_cap = "Scan for Digital Invoice / UPI"
+            else:
+                qr_cap = "Scan to Verify Invoice"
+            draw_center(qr_cap, font_small, fill=(40, 40, 40), step=22)
+        except Exception:
+            pass
+
+    # 9. Dynamic Bold Footer & Terms
+    foot_txt = bd["footer_note"]
+    if foot_txt:
+        for fln in _wrap_text_lines(foot_txt, 46):
+            draw_center(fln, font_bold, fill=(15, 15, 15), step=20)
+    for tln in terms_lines:
+        draw_center(tln, font_small, fill=(65, 65, 65), step=18)
+
+    # 10. Crisp Code128 Barcode at Bottom + Doc Number
+    if doc_num:
+        try:
+            y += 6
+            bc_bytes = render_code128_png_bytes(doc_num, width=380, height=48)
+            bc_img = Image.open(io.BytesIO(bc_bytes)).convert("RGB")
+            img.paste(bc_img, ((width - bc_img.width) // 2, y))
+            y += bc_img.height + 6
+            draw_center(doc_num, font_small, fill=(20, 20, 20), step=20)
+        except Exception:
+            draw_center(doc_num, font_small, fill=(20, 20, 20), step=20)
+
+    actual_height = min(est_height, y + 16)
+    cropped = img.crop((0, 0, width, actual_height))
+    draw_final = ImageDraw.Draw(cropped)
+    draw_final.rectangle([(4, 4), (width - 5, actual_height - 5)], outline=(225, 225, 225), width=1)
+
+    if eff_pw == "58mm":
+        target_h = max(1, int(round(cropped.height * (384.0 / float(width)))))
+        cropped = cropped.resize((384, target_h), Image.LANCZOS)
+
+    out = io.BytesIO()
+    cropped.save(out, format="PNG")
+    out.seek(0)
+    return out.read()
+
+
+def render_thermal_html(
+    ctx: dict[str, Any],
+    auto_print: bool = False,
+    logo_finder: Optional[Callable[[str], Optional[_Path]]] = None,
+    paper_width: Optional[str] = None,
+) -> str:
+    """Render photo-matched 80mm/58mm thermal POS receipt HTML with browser & thermal driver @page CSS."""
+    eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
+    page_mm = 58 if eff_pw == "58mm" else 80
+    printable_mm = 48 if eff_pw == "58mm" else 72
+    preview_px = 260 if eff_pw == "58mm" else 344
+    bd = _compute_thermal_breakdown(ctx)
+    curr_raw = str(ctx.get("currency_symbol") or "₹")
+    curr = _html.escape(curr_raw)
+
+    doc_num = str(ctx.get("invoice_number") or ctx.get("order_number") or "")
+    doc_label = str(ctx.get("doc_number_label") or ("Bill No" if ctx.get("invoice_number") else "Order No"))
+
+    dt_str = _format_thermal_datetime(
+        ctx.get("created_at"),
+        date_format=str(ctx.get("date_format") or "DD-MM-YYYY"),
+        time_format=str(ctx.get("time_format") or "12h"),
+    )
+    auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
+
+    logo_html = ""
+    logo_url = ctx.get("logo_url")
+    _finder = logo_finder or resolve_logo_file
+    if logo_url:
+        logo_file = _finder(logo_url)
+        if logo_file and logo_file.is_file():
+            try:
+                ext = logo_file.suffix.lower().replace(".", "")
+                mime = "image/png" if ext == "png" else "image/jpeg"
+                with open(logo_file, "rb") as _f:
+                    b64_data = base64.b64encode(_f.read()).decode("utf-8")
+                logo_html = f'<div style="text-align:center;margin-bottom:6px;"><img src="data:{mime};base64,{b64_data}" alt="Logo" style="max-height:52px;max-width:190px;object-fit:contain;" /></div>'
+            except Exception:
+                logo_html = f'<div style="text-align:center;margin-bottom:6px;"><img src="{_html.escape(str(logo_url))}" alt="Logo" style="max-height:52px;max-width:190px;object-fit:contain;" /></div>'
+        else:
+            logo_html = f'<div style="text-align:center;margin-bottom:6px;"><img src="{_html.escape(str(logo_url))}" alt="Logo" style="max-height:52px;max-width:190px;object-fit:contain;" /></div>'
+    else:
+        logo_html = f'<div style="text-align:center;">{_cart_icon_svg()}</div>'
+
+    store_name = str(ctx.get("store_name") or "RETAIL STORE")
+    branch_name = str(ctx.get("branch_name") or "").strip()
+    branch_html = (
+        f'<div class="store-meta">Branch: {_html.escape(branch_name)}</div>'
+        if branch_name and branch_name.lower() != store_name.strip().lower()
+        else ""
+    )
+    addr_html = f'<div class="store-meta">{_html.escape(bd["store_address_line"])}</div>' if bd["store_address_line"] else ""
+    contact_gstin_html = f'<div class="store-meta">{_html.escape(bd["contact_gstin_line"])}</div>' if bd["contact_gstin_line"] else ""
+    reprint_html = '<div class="reprint-badge">*** DUPLICATE / REPRINT ***</div>' if ctx.get("is_reprint") else ""
+
+    cashier_html = (
+        f'<div class="meta-row"><span class="m-lbl">Cashier</span><span class="m-col">:</span><span class="m-val">{_html.escape(str(ctx["cashier_name"]))}</span></div>'
+        if ctx.get("cashier_name")
+        else ""
+    )
+    c_name = str(ctx.get("customer_name") or "Walk-in").strip()
+    c_mob = str(ctx.get("customer_mobile") or "").strip()
+    cust_disp = f"{c_name} / {c_mob}" if c_mob else c_name
+
+    items_rows_html = ""
+    for it in bd["items"]:
+        items_rows_html += (
+            f'<tr>'
+            f'<td class="c-item">{_html.escape(it["name"])}</td>'
+            f'<td class="c-num">{_fmt_qty(it["qty"])}</td>'
+            f'<td class="c-num">{_html.escape(it["gst_label"])}</td>'
+            f'<td class="c-num">{_fmt_indian_number(it["mrp"])}</td>'
+            f'<td class="c-num">{_fmt_indian_number(it["rate"])}</td>'
+            f'<td class="c-num">{_fmt_indian_number(it["amt"])}</td>'
+            f'</tr>'
+        )
+
+    disc_row = ""
+    if bd["display_discount"] > Decimal("0.00"):
+        dlbl = "Item Discount:" if bd["has_mrp_savings"] else "Discount:"
+        disc_row = f'<div class="sum-row"><span>{dlbl}</span><span>-{curr}{_fmt_indian_number(bd["display_discount"])}</span></div>'
+
+    taxable_row = ""
+    if bd["total_gst"] > Decimal("0.00"):
+        taxable_row = f'<div class="sum-row"><span>Taxable Value:</span><span>{_html.escape(_fmt_curr(bd["taxable_value"], curr_raw))}</span></div>'
+
+    total_gst_row = (
+        f'<div class="sum-row"><span>Total GST:</span><span>{_html.escape(_fmt_curr(bd["total_gst"], curr_raw))}</span></div>'
+        if bd["total_gst"] > 0
+        else ""
+    )
+    round_row = (
+        f'<div class="sum-row"><span>Round Off:</span><span>{_html.escape(_fmt_curr(bd["round_off"], curr_raw, signed=True))}</span></div>'
+        if bd["round_off"] != Decimal("0.00")
+        else ""
+    )
+
+    savings_html = ""
+    if bd["total_mrp_savings"] > Decimal("0.00"):
+        savings_html = (
+            f'<div class="savings-box">'
+            f'YOU SAVED: {curr}{_fmt_indian_number(bd["total_mrp_savings"])} ON MRP!'
+            f'</div>'
+        )
+
+    txn_html = f'<div class="meta-line">Txn ID: {_html.escape(str(ctx["transaction_id"])[:34])}</div>' if ctx.get("transaction_id") else ""
+
+    qr_html = ""
+    if ctx.get("show_qr", True) and ctx.get("qr_data"):
+        try:
+            qimg = build_scannable_qr_pil(str(ctx["qr_data"]), target_px=156)
+            qbuf = io.BytesIO()
+            qimg.save(qbuf, format="PNG")
+            qb64 = base64.b64encode(qbuf.getvalue()).decode("utf-8")
+            qr_s = str(ctx["qr_data"])
+            if qr_s.startswith("upi://"):
+                qr_cap = "Scan to Pay via UPI"
+            elif qr_s.startswith("http"):
+                qr_cap = "Scan for Digital Invoice / UPI"
+            else:
+                qr_cap = "Scan to Verify Invoice"
+            qr_html = (
+                f'<div class="qr-wrap">'
+                f'<img src="data:image/png;base64,{qb64}" alt="QR Code" style="width:{qimg.width}px;height:{qimg.height}px;" />'
+                f'<div class="qr-cap">{qr_cap}</div>'
+                f'</div>'
+            )
+        except Exception:
+            qr_html = ""
+
+    footer_val = _html.escape(bd["footer_note"])
+    terms_html = ""
+    if ctx.get("terms_and_conditions"):
+        lines = [_html.escape(t.strip()) for t in str(ctx["terms_and_conditions"]).splitlines() if t.strip()]
+        if lines:
+            terms_html = '<div class="terms">' + "<br>".join(lines) + "</div>"
+
+    barcode_html = ""
+    if doc_num:
+        try:
+            bc_png = render_code128_png_bytes(doc_num, width=300, height=44)
+            bc_b64 = base64.b64encode(bc_png).decode("utf-8")
+            barcode_html = (
+                f'<div class="barcode-wrap">'
+                f'<img src="data:image/png;base64,{bc_b64}" alt="Barcode" />'
+                f'<div class="barcode-num">{_html.escape(doc_num)}</div>'
+                f'</div>'
+            )
+        except Exception:
+            barcode_html = f'<div class="barcode-num">{_html.escape(doc_num)}</div>'
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{_html.escape(doc_num)} - Thermal Receipt</title>
+<style>
+  @page {{ size: {page_mm}mm auto; margin: 0mm; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Courier New', Consolas, monospace; }}
+  body {{ background: #f1f5f9; display: flex; flex-direction: column; align-items: center; padding: 24px 12px; min-height: 100vh; }}
+  .actions-bar {{ margin-bottom: 16px; display: flex; gap: 10px; }}
+  .btn-print {{ background: #0f172a; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; font-weight: bold; font-size: 13px; cursor: pointer; }}
+  .btn-print:hover {{ background: #334155; }}
+  .receipt-box {{ background: #ffffff; width: {preview_px}px; padding: 20px 16px; box-shadow: 0 6px 20px rgba(0,0,0,0.08); border: 1px solid #e2e8f0; color: #111; font-size: {"10.5px" if eff_pw == "58mm" else "11.5px"}; line-height: 1.42; }}
+  .header {{ text-align: center; padding-bottom: 8px; }}
+  .store-title {{ font-size: 16px; font-weight: 900; text-transform: uppercase; letter-spacing: 0.3px; margin-bottom: 2px; font-family: Arial, Helvetica, sans-serif; }}
+  .store-meta {{ font-size: 11px; color: #333; margin-top: 1px; }}
+  .receipt-type {{ font-size: 12px; font-weight: 800; margin-top: 8px; letter-spacing: 0.4px; font-family: Arial, Helvetica, sans-serif; }}
+  .reprint-badge {{ display: inline-block; margin-top: 6px; padding: 2px 8px; border: 1px solid #991b1b; font-weight: 800; font-size: 10.5px; background: #fee2e2; color: #991b1b; text-transform: uppercase; }}
+  .divider {{ border-top: 1.5px dashed #444; margin: 8px 0; }}
+  .meta-block {{ margin: 4px 0; }}
+  .meta-row {{ display: grid; grid-template-columns: 68px 10px 1fr; font-size: 11px; color: #111; margin-bottom: 2px; align-items: baseline; }}
+  .m-lbl {{ color: #222; }}
+  .m-col {{ text-align: center; }}
+  .m-val {{ word-break: break-word; }}
+  .meta-line {{ font-size: 11px; color: #111; margin-bottom: 2px; }}
+  .items-table {{ width: 100%; border-collapse: collapse; font-size: 10.5px; }}
+  .items-table th {{ text-align: right; font-weight: 800; padding: 2px 0 4px; border-bottom: 1.5px dashed #444; font-family: Arial, Helvetica, sans-serif; }}
+  .items-table th:first-child {{ text-align: left; }}
+  .items-table td {{ padding: 4px 0 2px; vertical-align: top; }}
+  .c-item {{ text-align: left; width: 32%; word-break: break-word; padding-right: 4px !important; }}
+  .c-num {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 3px !important; }}
+  .sum-row {{ display: flex; justify-content: space-between; margin-bottom: 2px; font-size: 11.5px; }}
+  .grand-row {{ display: flex; justify-content: space-between; font-size: 15.5px; font-weight: 900; margin: 8px 0 6px; font-family: Arial, Helvetica, sans-serif; }}
+  .savings-box {{
+    margin: 8px 0 10px;
+    padding: 7px 6px;
+    text-align: center;
+    font-weight: 800;
+    font-size: 11.5px;
+    font-family: Arial, Helvetica, sans-serif;
+    border: 1.5px solid #222;
+    border-radius: 8px;
+    background: #fafafa;
+  }}
+  .qr-wrap {{ text-align: center; margin: 10px 0 4px; }}
+  .qr-wrap img {{ max-width: 180px; height: auto; image-rendering: pixelated; }}
+  .qr-cap {{ font-size: 11px; color: #222; margin-top: 3px; }}
+  .footer-note {{ text-align: center; margin-top: 8px; font-size: 11px; font-weight: 800; color: #111; font-family: Arial, Helvetica, sans-serif; }}
+  .terms {{ text-align: center; font-size: 10.5px; color: #444; margin-top: 2px; }}
+  .barcode-wrap {{ text-align: center; margin-top: 10px; }}
+  .barcode-wrap img {{ width: 84%; max-width: 260px; height: 40px; }}
+  .barcode-num {{ text-align: center; font-size: 10.5px; color: #111; margin-top: 2px; letter-spacing: 0.4px; }}
+  @media print {{
+    html, body {{
+      width: {page_mm}mm;
+      background: #fff !important;
+      padding: 0 !important;
+      margin: 0 !important;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }}
+    .actions-bar {{ display: none !important; }}
+    .receipt-box {{
+      box-shadow: none !important;
+      border: none !important;
+      width: {printable_mm}mm !important;
+      max-width: 100% !important;
+      padding: 2mm 1mm !important;
+      margin: 0 auto !important;
+      color: #000 !important;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .receipt-box img {{ max-width: 100%; height: auto; }}
+    .savings-box, .qr-wrap, .barcode-wrap {{
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .store-meta, .terms, .qr-cap {{ color: #000 !important; }}
+    .divider, .items-table th {{ border-color: #000 !important; }}
+    .savings-box {{ background: #fff !important; border-color: #000 !important; }}
+  }}
+</style>
+{auto_print_script}
+</head>
+<body>
+<div class="actions-bar">
+  <button class="btn-print" onclick="window.print()">Print Receipt</button>
+</div>
+<div class="receipt-box">
+  <div class="header">
+    {logo_html}
+    <div class="store-title">{_html.escape(store_name)}</div>
+    {branch_html}
+    {addr_html}
+    {contact_gstin_html}
+    <div class="receipt-type">{_html.escape(bd["doc_title"])}</div>
+    {reprint_html}
+  </div>
+
+  <div class="divider"></div>
+  <div class="meta-block">
+    <div class="meta-row"><span class="m-lbl">{_html.escape(doc_label)}</span><span class="m-col">:</span><span class="m-val">{_html.escape(doc_num)}</span></div>
+    <div class="meta-row"><span class="m-lbl">Date</span><span class="m-col">:</span><span class="m-val">{_html.escape(dt_str)}</span></div>
+    {cashier_html}
+    <div class="meta-row"><span class="m-lbl">Customer</span><span class="m-col">:</span><span class="m-val">{_html.escape(cust_disp)}</span></div>
+  </div>
+
+  <div class="divider"></div>
+  <table class="items-table">
+    <thead>
+      <tr>
+        <th>Item</th>
+        <th>Qty</th>
+        <th>GST</th>
+        <th>MRP</th>
+        <th>Rate</th>
+        <th>Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      {items_rows_html}
+    </tbody>
+  </table>
+
+  <div class="divider"></div>
+  <div class="sum-row"><span>Subtotal:</span><span>{_html.escape(_fmt_curr(bd["display_subtotal"], curr_raw))}</span></div>
+  {disc_row}
+  {taxable_row}
+  {total_gst_row}
+  {round_row}
+
+  <div class="grand-row">
+    <span>GRAND TOTAL:</span>
+    <span>{_html.escape(_fmt_curr(bd["grand_total"], curr_raw))}</span>
+  </div>
+
+  {savings_html}
+
+  <div class="meta-block">
+    <div class="meta-line">Mode: {_html.escape(bd["mode_str"])}</div>
+    <div class="meta-line">Paid: {_html.escape(_fmt_curr(bd["paid_val"], curr_raw))} | Change: {_html.escape(_fmt_curr(bd["change_val"], curr_raw))}</div>
+    {txn_html}
+  </div>
+
+  <div class="divider"></div>
+  {qr_html}
+  <div class="footer-note">{footer_val}</div>
+  {terms_html}
+  {barcode_html}
+</div>
+</body>
+</html>"""
+
+
+def render_thermal_text_from_ctx(
+    ctx: dict[str, Any],
+    printer_type: PrinterType = "epson",
+    paper_width: Optional[str] = None,
+) -> str:
+    """Clean column-aligned text receipt (32 / 42 / 48 cols) for ESC/POS or plain-text preview."""
+    eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
+    width = resolve_thermal_columns(printer_type, eff_pw)
+    bd = _compute_thermal_breakdown(ctx)
+
+    doc_num = str(ctx.get("invoice_number") or ctx.get("order_number") or "")
+    doc_label = str(ctx.get("doc_number_label") or ("Bill No" if ctx.get("invoice_number") else "Order No"))
+    dt_str = _format_thermal_datetime(
+        ctx.get("created_at"),
+        date_format=str(ctx.get("date_format") or "DD-MM-YYYY"),
+        time_format=str(ctx.get("time_format") or "12h"),
+    )
+
+    def kv_row(left: str, right: str) -> str:
+        gap = max(1, width - len(left) - len(right))
+        return f"{left}{' ' * gap}{right}"
+
+    lines: list[str] = []
+    if ctx.get("is_reprint"):
+        lines.append("*** DUPLICATE / REPRINT ***".center(width))
+    store_name = str(ctx.get("store_name") or "RETAIL STORE").upper()
+    for ln in _wrap_text_lines(store_name, width):
+        lines.append(ln.center(width))
+    branch_name = str(ctx.get("branch_name") or "").strip()
+    if branch_name and branch_name.lower() != store_name.lower():
+        lines.append(f"Branch: {branch_name}"[:width].center(width))
+    for aln in _wrap_text_lines(bd["store_address_line"], width):
+        lines.append(aln.center(width))
+    if bd["contact_gstin_line"]:
+        for cln in _wrap_text_lines(bd["contact_gstin_line"], width):
+            lines.append(cln.center(width))
+    lines.append(bd["doc_title"][:width].center(width))
+    lines.append("-" * width)
+
+    lines.append(f"{doc_label:<9}: {doc_num}"[:width])
+    if dt_str:
+        lines.append(f"{'Date':<9}: {dt_str}"[:width])
+    if ctx.get("cashier_name"):
+        lines.append(f"{'Cashier':<9}: {ctx['cashier_name']}"[:width])
+    c_name = str(ctx.get("customer_name") or "Walk-in").strip()
+    c_mob = str(ctx.get("customer_mobile") or "").strip()
+    lines.append(f"{'Customer':<9}: {c_name + (' / ' + c_mob if c_mob else '')}"[:width])
+    lines.append("-" * width)
+
+    if width >= 48:
+        item_w = 13
+        lines.append(f"{'Item':<{item_w}}{'Qty':>3} {'GST':>4} {'MRP':>8} {'Rate':>8} {'Amount':>8}"[:width])
+        lines.append("-" * width)
+        for it in bd["items"]:
+            wrapped = _wrap_text_lines(it["name"], item_w - 1) or ["Item"]
+            first_row = f"{wrapped[0]:<{item_w}}{_fmt_qty(it['qty']):>3} {it['gst_label']:>4} {it['mrp']:>8.2f} {it['rate']:>8.2f} {it['amt']:>8.2f}"
+            lines.append(first_row[:width])
+            for extra in wrapped[1:3]:
+                lines.append(f"  {extra}"[:width])
+    elif width >= 42:
+        item_w = width - 26
+        lines.append(f"{'Item':<{item_w}}{'Qty':>4} {'MRP':>7} {'Rate':>7} {'Amt':>7}"[:width])
+        lines.append("-" * width)
+        for it in bd["items"]:
+            wrapped = _wrap_text_lines(it["name"], item_w - 1) or ["Item"]
+            first_row = f"{wrapped[0]:<{item_w}}{_fmt_qty(it['qty']):>4} {it['mrp']:>7.2f} {it['rate']:>7.2f} {it['amt']:>7.2f}"
+            lines.append(first_row[:width])
+            for extra in wrapped[1:3]:
+                lines.append(f"  {extra}"[:width])
+    else:
+        lines.append(f"{'Item':<14}{'Qty':>4} {'Rate':>6} {'Amt':>7}"[:width])
+        lines.append("-" * width)
+        for it in bd["items"]:
+            wrapped = _wrap_text_lines(it["name"], width) or ["Item"]
+            lines.append(wrapped[0][:width])
+            qty_s = _fmt_qty(it["qty"])
+            gst_note = f" [{it['gst_label']}]" if it["gst_rate"] > 0 else ""
+            mrp_note = f" (MRP {it['mrp']:.2f})" if it["mrp"] > it["rate"] else ""
+            lines.append(kv_row(f"  {qty_s} x {it['rate']:.2f}{gst_note}{mrp_note}", f"{it['amt']:.2f}")[:width])
+
+    lines.append("-" * width)
+    lines.append(kv_row("Subtotal:", f"Rs. {bd['display_subtotal']:.2f}"))
+    if bd["display_discount"] > Decimal("0.00"):
+        dlbl = "Item Discount:" if bd["has_mrp_savings"] else "Discount:"
+        lines.append(kv_row(dlbl, f"-Rs. {bd['display_discount']:.2f}"))
+    if bd["total_gst"] > Decimal("0.00"):
+        lines.append(kv_row("Taxable Value:", f"Rs. {bd['taxable_value']:.2f}"))
+        lines.append(kv_row("Total GST:", f"Rs. {bd['total_gst']:.2f}"))
+    if bd["round_off"] != Decimal("0.00"):
+        round_sgn = "+" if bd["round_off"] > 0 else "-"
+        lines.append(kv_row("Round Off:", f"{round_sgn}Rs. {abs(bd['round_off']):.2f}"))
+    lines.append("=" * width)
+    lines.append(kv_row("GRAND TOTAL:", f"Rs. {bd['grand_total']:.2f}"))
+    lines.append("=" * width)
+
+    if bd["total_mrp_savings"] > Decimal("0.00"):
+        lines.append(f"[ YOU SAVED: Rs. {bd['total_mrp_savings']:.2f} ON MRP! ]"[:width].center(width))
+        lines.append("-" * width)
+
+    lines.append(f"Mode: {bd['mode_str']}"[:width])
+    lines.append(f"Paid: Rs. {bd['paid_val']:.2f} | Change: Rs. {bd['change_val']:.2f}"[:width])
+    if ctx.get("transaction_id"):
+        lines.append(f"Txn ID: {ctx['transaction_id']}"[:width])
+    if ctx.get("show_qr", True) and ctx.get("qr_data"):
+        lines.append(f"QR Link: {ctx['qr_data']}")
+    lines.append("-" * width)
+
+    foot_txt = bd["footer_note"]
+    for fln in _wrap_text_lines(foot_txt, width):
+        lines.append(fln.center(width))
+    if ctx.get("terms_and_conditions"):
+        for _tl in str(ctx["terms_and_conditions"]).splitlines():
+            for wln in _wrap_text_lines(_tl.strip(), width):
+                lines.append(wln.center(width))
+    lines.append("=" * width)
+    return "\n".join(lines) + "\n"
+
+
+def build_escpos_binary_from_ctx(
+    ctx: dict[str, Any],
+    printer_type: PrinterType = "epson",
+    paper_width: Optional[str] = None,
+    open_cash_drawer: bool = False,
+) -> bytes:
+    """
+    Build real ESC/POS binary byte stream tuned for Epson TM-T82X (M352A2) & all 80mm/58mm printers:
+    - Hardware init (ESC @) + optional RJ11 drawer pulse
+    - Double-height bold Grand Total & center headers
+    - Native ESC/POS Model 2 QR Code (GS ( k)
+    - Native ESC/POS Code128 Barcode (GS k 73)
+    - Feed & GS V 66 0 partial auto-cut
+    """
+    eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
+    encoding = "cp437" if printer_type == "epson" else "utf-8"
+    bd = _compute_thermal_breakdown(ctx)
+    width = resolve_thermal_columns(printer_type, eff_pw)
+    doc_num = str(ctx.get("invoice_number") or ctx.get("order_number") or "")
+
+    def enc(s: str) -> bytes:
+        clean = _sanitize_escpos_text(s, encoding=encoding)
+        return clean.encode(encoding, errors="replace")
+
+    parts: list[bytes] = [b"\x1b\x40"]
+    if open_cash_drawer:
+        parts.append(_esc_drawer_kick())
+
+    # Full receipt body without plain QR-URL noise when hardware QR renders natively
+    body_lines = render_thermal_text_from_ctx(
+        {**ctx, "show_qr": False},
+        printer_type=printer_type,
+        paper_width=eff_pw,
+    ).splitlines()
+
+    store_upper = str(ctx.get("store_name") or "RETAIL STORE").upper()
+    for ln in body_lines:
+        stripped = ln.strip()
+        if stripped == "*** DUPLICATE / REPRINT ***" or stripped == store_upper:
+            parts.append(b"\x1b\x45\x01" + enc(ln + "\n") + b"\x1b\x45\x00")
+        elif ln.startswith("GRAND TOTAL:"):
+            parts.append(b"\x1b\x45\x01\x1d\x21\x01" + enc(ln + "\n") + b"\x1d\x21\x00\x1b\x45\x00")
+        elif stripped.startswith("[ YOU SAVED:"):
+            parts.append(b"\x1b\x45\x01" + enc(ln + "\n") + b"\x1b\x45\x00")
+        else:
+            parts.append(enc(ln + "\n"))
+
+    # Native Hardware QR Code (GS ( k) — works cleanly on Epson TM-T82X
+    if ctx.get("show_qr", True) and ctx.get("qr_data"):
+        qr_bytes = _escpos_qr_bytes(str(ctx["qr_data"]), module_size=(4 if eff_pw == "58mm" else 5))
+        if qr_bytes:
+            parts.append(qr_bytes)
+            qr_s = str(ctx["qr_data"])
+            cap = "Scan to Pay via UPI" if qr_s.startswith("upi://") else "Scan for Digital Invoice"
+            parts.append(b"\x1b\x61\x01" + enc(cap[:width] + "\n") + b"\x1b\x61\x00")
+
+    # Native Hardware Code128 Barcode (GS k 73)
+    if doc_num:
+        bc_bytes = _escpos_code128_bytes(doc_num, height=(48 if eff_pw == "58mm" else 56))
+        if bc_bytes:
+            parts.append(bc_bytes)
+
+    # Feed & Auto-Cut (GS V 66 0)
+    parts.append(b"\n\n\n\x1d\x56\x42\x00")
+    return b"".join(parts)
 
 
 def generate_thermal_payload(
@@ -40,58 +1334,73 @@ def generate_thermal_payload(
     gstin: str | None = None,
     printer_type: PrinterType = "generic",
     is_reprint: bool = False,
+    store_address: str | None = None,
+    store_phone: str | None = None,
+    footer_text: str | None = None,
+    terms_and_conditions: str | None = None,
+    *,
+    paper_width: Optional[str] = None,
+    qr_data: Optional[str] = None,
+    branch_name: Optional[str] = None,
+    cashier_name: Optional[str] = None,
+    round_off: Optional[Decimal] = None,
+    paid_amount: Optional[Decimal] = None,
+    amount_tendered: Optional[Decimal] = None,
+    change_due: Optional[Decimal] = None,
+    transaction_id: Optional[str] = None,
+    open_cash_drawer: bool = False,
 ) -> dict:
-    width = 42 if printer_type == "tvs" else 32
-    lines: list[str] = [_esc_init(), _esc_align(1), _esc_bold(True)]
-    if is_reprint:
-        lines.append(_line("*** DUPLICATE / REPRINT ***", width))
-    lines.append(_line(store_name.upper(), width))
-    lines.append(_esc_bold(False))
-    if gstin:
-        lines.append(_line(f"GSTIN: {gstin}", width))
-    lines.append(_line(f"Invoice: {invoice_number}", width))
-    if customer_name:
-        lines.append(_line(f"Customer: {customer_name}", width))
-    if customer_mobile:
-        lines.append(_line(f"Mobile: {customer_mobile}", width))
-    lines.append(_line("-" * width, width))
-    lines.append(_esc_align(0))
-
-    for item in items:
-        name = item.get("product_name", "Item")
-        qty = item.get("quantity", 1)
-        price = item.get("unit_price", 0)
-        total = item.get("total_amount", 0)
-        lines.append(_line(f"{name}", width))
-        lines.append(_line(f"  {qty} x {price} = {total}", width))
-
-    lines.append(_line("-" * width, width))
-    lines.append(_line(f"Subtotal: {subtotal}", width))
-    if discount > 0:
-        lines.append(_line(f"Discount: -{discount}", width))
-    if cgst > 0:
-        lines.append(_line(f"CGST: {cgst}", width))
-    if sgst > 0:
-        lines.append(_line(f"SGST: {sgst}", width))
-    if igst > 0:
-        lines.append(_line(f"IGST: {igst}", width))
-    lines.append(_esc_bold(True))
-    lines.append(_line(f"TOTAL: {grand_total}", width))
-    lines.append(_esc_bold(False))
-
-    if payment_modes:
-        lines.append(_line(f"Paid via: {', '.join(payment_modes)}", width))
-
-    lines.append(_esc_align(1))
-    lines.append(_line("Thank you!", width))
-    lines.append(_esc_cut())
-
-    payload = "".join(lines)
+    eff_pw = resolve_paper_width(paper_width)
+    width = resolve_thermal_columns(printer_type, eff_pw)
     encoding = "cp437" if printer_type == "epson" else "utf-8"
+
+    ctx = {
+        "invoice_number": invoice_number,
+        "store_name": store_name,
+        "branch_name": branch_name,
+        "store_address": store_address,
+        "store_phone": store_phone,
+        "gstin": gstin,
+        "customer_name": customer_name,
+        "customer_mobile": customer_mobile,
+        "cashier_name": cashier_name,
+        "items": items,
+        "subtotal": subtotal,
+        "discount_amount": discount,
+        "cgst_amount": cgst,
+        "sgst_amount": sgst,
+        "igst_amount": igst,
+        "round_off": round_off or Decimal("0.00"),
+        "total_amount": grand_total,
+        "payment_modes": payment_modes,
+        "paid_amount": paid_amount,
+        "amount_tendered": amount_tendered,
+        "change_due": change_due,
+        "transaction_id": transaction_id,
+        "footer_text": footer_text,
+        "terms_and_conditions": terms_and_conditions,
+        "show_qr": bool(qr_data),
+        "qr_data": qr_data,
+        "is_reprint": is_reprint,
+        "paper_width": eff_pw,
+    }
+    raw_bytes = build_escpos_binary_from_ctx(
+        ctx,
+        printer_type=printer_type,
+        paper_width=eff_pw,
+        open_cash_drawer=open_cash_drawer,
+    )
+    payload_text = render_thermal_text_from_ctx(ctx, printer_type=printer_type, paper_width=eff_pw)
+    # Keep ESC/POS init + cut framing in text payload for legacy string consumers/tests
+    esc_text_payload = f"{_esc_init()}{_sanitize_escpos_text(payload_text, encoding)}{_esc_cut()}"
 
     return {
         "printer_type": printer_type,
+        "paper_width": eff_pw,
+        "paper_width_mm": 58 if eff_pw == "58mm" else 80,
+        "columns": width,
         "encoding": encoding,
-        "payload": payload,
-        "byte_payload": payload.encode(encoding, errors="replace").hex(),
+        "payload": esc_text_payload,
+        "byte_payload": raw_bytes.hex(),
+        "escpos_base64": base64.b64encode(raw_bytes).decode("ascii"),
     }

@@ -297,17 +297,27 @@ class ProductRepository:
                 .one()
             )
         else:
-            stock_status_expr = func.lower(func.coalesce(Product.stock_status, "in_stock"))
+            inv_sub = (
+                self.db.query(
+                    Inventory.product_id,
+                    func.coalesce(func.sum(Inventory.quantity), 0).label("total_qty"),
+                )
+                .filter(Inventory.tenant_id == tenant_id)
+                .group_by(Inventory.product_id)
+                .subquery()
+            )
+            qty_col = func.coalesce(inv_sub.c.total_qty, 0)
             row = (
                 self.db.query(
                     func.count(Product.id).label("total"),
                     func.count(case((active_non_expired_expr, 1))).label("active"),
                     func.count(case((inactive_expr, 1))).label("inactive"),
                     func.count(case((expired_active_expr, 1))).label("expired"),
-                    func.count(case((active_non_expired_expr & (stock_status_expr == "in_stock"), 1))).label("in_stock"),
-                    func.count(case((active_non_expired_expr & (stock_status_expr == "out_of_stock"), 1))).label("out_of_stock"),
-                    func.count(case((active_non_expired_expr & (stock_status_expr == "low_stock"), 1))).label("low_stock"),
+                    func.count(case((active_non_expired_expr & (qty_col > Product.min_stock_alert), 1))).label("in_stock"),
+                    func.count(case((active_non_expired_expr & (qty_col <= 0), 1))).label("out_of_stock"),
+                    func.count(case((active_non_expired_expr & and_(qty_col > 0, qty_col <= Product.min_stock_alert), 1))).label("low_stock"),
                 )
+                .outerjoin(inv_sub, Product.id == inv_sub.c.product_id)
                 .filter(Product.tenant_id == tenant_id)
                 .one()
             )

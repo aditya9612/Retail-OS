@@ -211,7 +211,7 @@ openapi_tags = [
     # --- Centre-Lower: Reports & Business Analytics ---
     {
         "name": "Report Exports",
-        "description": "Unified on-demand document export engine supporting 22 business reports in CSV, Excel (.xlsx), and PDF formats.",
+        "description": "Unified on-demand document export engine supporting 22 business reports (23 identifiers including alias) in CSV, Excel (.xlsx), and PDF formats.",
     },
     {
         "name": "Sales Reports",

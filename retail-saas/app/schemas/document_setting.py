@@ -244,6 +244,8 @@ class DocumentSettingFetchResponse(BaseModel):
 
 class BrandingContext(BaseModel):
     business_name: str = ""
+    branch_name: str = ""
+    branch_code: str = ""
     address: str = ""
     country: str = ""
     state: str = ""

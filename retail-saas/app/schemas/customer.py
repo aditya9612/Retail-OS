@@ -2289,6 +2289,26 @@ class LoyaltyCustomerListResponse(BaseModel):
     page_size: int = 20
 
 
+class LoyaltySettingsResponse(BaseModel):
+    enabled: bool = True
+    earn_amount_per_point: Decimal = Decimal("100.00")
+    redeem_value_per_point: Decimal = Decimal("0.10")
+    min_redeem_points: int = 10
+    max_redeem_percent: Decimal = Decimal("100.00")
+    expiry_days: Optional[int] = None
+    store_id: Optional[int] = None
+
+
+class LoyaltySettingsUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    earn_amount_per_point: Optional[Decimal] = Field(default=None, gt=0)
+    redeem_value_per_point: Optional[Decimal] = Field(default=None, gt=0)
+    min_redeem_points: Optional[int] = Field(default=None, ge=0)
+    max_redeem_percent: Optional[Decimal] = Field(default=None, gt=0, le=Decimal("100.00"))
+    expiry_days: Optional[int] = Field(default=None, gt=0)
+    store_id: Optional[int] = Field(default=None, gt=0)
+
+
 IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
 
 

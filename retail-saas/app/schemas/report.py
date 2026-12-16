@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas._decimal import QuantityDecimal
 
@@ -369,12 +369,13 @@ class ExportFormat(str, Enum):
 class ReportExportRequest(BaseModel):
     report_type: ReportType = Field(
         ...,
-        description="Supported report type identifier: 'sales_daily', 'sales_monthly', 'sales_yearly', "
-                    "'gst_sales', 'gst_summary', 'inventory_stock', 'inventory_low', 'inventory_valuation', "
-                    "'products_top_selling', 'products_slow_moving', 'products_profitability', 'profit_loss', "
-                    "'customers_overview', 'customers_retention', 'customers_lifetime_value', 'customers_segments', "
-                    "'daily_billing', 'daily_billing_closure', 'payment_summary', 'multi_store_revenue', "
-                    "'multi_store_profit', 'multi_store_inventory', 'multi_store_customer'."
+        description="Supported report type identifier (22 distinct reports + daily_billing_closure alias): "
+                    "'sales_daily', 'sales_monthly', 'sales_yearly', 'gst_sales', 'gst_summary', "
+                    "'inventory_stock', 'inventory_low', 'inventory_valuation', 'products_top_selling', "
+                    "'products_slow_moving', 'products_profitability', 'profit_loss', 'customers_overview', "
+                    "'customers_retention', 'customers_lifetime_value', 'customers_segments', 'daily_billing', "
+                    "'daily_billing_closure', 'payment_summary', 'multi_store_revenue', 'multi_store_profit', "
+                    "'multi_store_inventory', 'multi_store_customer'."
     )
     format: ExportFormat = Field(
         default=ExportFormat.CSV,
@@ -386,6 +387,15 @@ class ReportExportRequest(BaseModel):
     year: Optional[int] = Field(None, ge=2000, le=2100, description="Calendar year for monthly or yearly reports.")
     month: Optional[int] = Field(None, ge=1, le=12, description="Month number (1-12) for monthly reports.")
     store_id: Optional[int] = Field(None, gt=0, description="Optional store filter ID.")
+    store_ids: Optional[List[int]] = Field(None, description="Optional positive store IDs for multi_store_* comparisons.")
     threshold: Optional[int] = Field(None, ge=0, le=100000, description="Stock threshold for slow-moving products (0-100000).")
+    include_zero_sales: bool = Field(default=False, description="For products_slow_moving: include products with zero sales.")
     limit: Optional[int] = Field(None, gt=0, le=500, description="Maximum number of items/ranking rows to return.")
     mode: Optional[Literal["download", "preview"]] = Field(default="download", description="Delivery mode: 'download' or 'preview'")
+
+    @field_validator("store_ids")
+    @classmethod
+    def validate_store_ids(cls, v: Optional[List[int]]) -> Optional[List[int]]:
+        if v is not None and any(sid <= 0 for sid in v):
+            raise ValueError("store_ids must contain positive integers")
+        return v

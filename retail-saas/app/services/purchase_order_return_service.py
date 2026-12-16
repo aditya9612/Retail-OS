@@ -1087,28 +1087,28 @@ class PurchaseOrderReturnService:
         return por
 
     def generate_csv(self, tenant_id: int, return_id: int, user=None) -> bytes:
-        """Exports a single Debit Note / Return Slip to structured CSV format."""
+        """Exports a single Debit Note / Return Slip to unified CSV format."""
+        from app.core.export_utils import build_csv_bytes
+        from app.services.document_settings_service import DocumentSettingsService
+
         por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
+        store_id = (
+            por.store_id
+            or (po.store_id if po else None)
+            or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
+            or (po.warehouse.store_id if po and getattr(po, "warehouse", None) else None)
+        )
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
         origin = por.store_name or por.warehouse_name or "N/A"
         dn_ref = por.debit_note_number or por.return_number
         po_ref = por.purchase_order_number or (po.order_number if po else f"PO #{por.purchase_order_id}")
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(["DEBIT NOTE / VENDOR RETURN SLIP"])
-        writer.writerow(["Return Number", self._sanitize_csv_cell(por.return_number)])
-        writer.writerow(["Debit Note Ref", self._sanitize_csv_cell(dn_ref)])
-        writer.writerow(["Original PO", self._sanitize_csv_cell(po_ref)])
-        writer.writerow(["Origin", self._sanitize_csv_cell(origin)])
-        writer.writerow(["Supplier", self._sanitize_csv_cell(supplier_name)])
-        writer.writerow(["Status", self._sanitize_csv_cell((por.status or "requested").upper())])
-        writer.writerow(["Date", por.created_at.strftime("%Y-%m-%d %H:%M:%S") if por.created_at else "N/A"])
-        writer.writerow(["Reason", self._sanitize_csv_cell(por.reason or "N/A")])
-        writer.writerow([])
-        writer.writerow(["LINE ITEMS"])
-        writer.writerow([
+        headers = [
             "S.No",
             "Product Name",
             "SKU",
@@ -1117,8 +1117,8 @@ class PurchaseOrderReturnService:
             "Quantity",
             "Unit Price (INR)",
             "Total Amount (INR)",
-        ])
-
+        ]
+        rows = []
         total_qty = Decimal("0")
         for idx, item in enumerate(por.items, 1):
             p_name = item.product_name or f"Product #{item.product_id}"
@@ -1129,32 +1129,57 @@ class PurchaseOrderReturnService:
             total_qty += qty
             unit_price = self._to_decimal(item.unit_price)
             total = self._to_decimal(item.total)
-            writer.writerow([
+            rows.append([
                 idx,
-                self._sanitize_csv_cell(p_name),
-                self._sanitize_csv_cell(sku),
-                self._sanitize_csv_cell(batch),
-                self._sanitize_csv_cell(reason),
+                p_name,
+                sku,
+                batch,
+                reason,
                 qty,
                 f"{unit_price:.2f}",
                 f"{total:.2f}",
             ])
 
-        writer.writerow([])
-        writer.writerow(["SUMMARY"])
-        writer.writerow(["", "", "", "", "", "", "Total Return Lines", len(por.items)])
-        writer.writerow(["", "", "", "", "", "", "Total Quantity", total_qty])
-        writer.writerow(["", "", "", "", "", "", "Total Debit Amount (INR)", f"{self._to_decimal(por.total_amount):.2f}"])
-        return output.getvalue().encode("utf-8-sig")
+        metadata = {
+            "Return Number": por.return_number,
+            "Debit Note Ref": dn_ref,
+            "Original PO": po_ref,
+            "Origin": origin,
+            "Supplier": supplier_name,
+            "Status": (por.status or "requested").upper(),
+            "Date": por.created_at.strftime("%Y-%m-%d %H:%M:%S") if por.created_at else "N/A",
+            "Reason": por.reason or "N/A",
+            "Total Return Lines": len(por.items),
+            "Total Quantity": total_qty,
+            "Total Debit Amount (INR)": f"{self._to_decimal(por.total_amount):.2f}",
+        }
+        return build_csv_bytes(
+            headers=headers,
+            rows=rows,
+            branding=branding,
+            title=f"DEBIT NOTE / VENDOR RETURN SLIP - {dn_ref}",
+            metadata=metadata,
+        )
 
     def generate_excel(self, tenant_id: int, return_id: int, user=None) -> bytes:
         """Exports a single Debit Note / Return Slip to a single-sheet styled Excel (.xlsx) workbook."""
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
+        from app.services.document_settings_service import DocumentSettingsService
 
         por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
+        store_id = (
+            por.store_id
+            or (po.store_id if po else None)
+            or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
+            or (po.warehouse.store_id if po and getattr(po, "warehouse", None) else None)
+        )
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
         origin = por.store_name or por.warehouse_name or "N/A"
         dn_ref = por.debit_note_number or por.return_number
@@ -1197,7 +1222,8 @@ class PurchaseOrderReturnService:
 
         # 1. Title & Sub-banner
         ws.merge_cells("A1:H1")
-        c_title = ws.cell(row=1, column=1, value="DEBIT NOTE / VENDOR RETURN SLIP")
+        dn_title = f"{branding.business_name} - DEBIT NOTE / VENDOR RETURN SLIP" if getattr(branding, "business_name", None) else "DEBIT NOTE / VENDOR RETURN SLIP"
+        c_title = ws.cell(row=1, column=1, value=dn_title)
         c_title.font = title_font
         c_title.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[1].height = 28
@@ -1206,10 +1232,19 @@ class PurchaseOrderReturnService:
         merged_full_rows.add(1)
 
         ws.merge_cells("A2:H2")
+        sub_parts = [f"Debit Note Ref: {dn_ref}", f"Return No: {por.return_number}", f"Status: {status_text}"]
+        if getattr(branding, "address", None):
+            sub_parts.append(str(branding.address))
+        if getattr(branding, "phone", None):
+            sub_parts.append(f"Tel: {branding.phone}")
+        if getattr(branding, "email", None):
+            sub_parts.append(f"Email: {branding.email}")
+        if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+            sub_parts.append(f"GSTIN: {branding.gstin}")
         c_sub = ws.cell(
             row=2,
             column=1,
-            value=f"Debit Note Ref: {dn_ref}   |   Return No: {por.return_number}   |   Status: {status_text}",
+            value="   |   ".join(sub_parts),
         )
         c_sub.font = sub_banner_font
         c_sub.alignment = Alignment(horizontal="center", vertical="center")
@@ -1398,7 +1433,12 @@ class PurchaseOrderReturnService:
         por = self._validate_exportable_return(tenant_id, return_id, user=user)
         po = por.purchase_order
         supplier = por.supplier or (po.supplier if po else None)
-        store_id = por.store_id or (po.store_id if po else None)
+        store_id = (
+            por.store_id
+            or (po.store_id if po else None)
+            or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
+            or (po.warehouse.store_id if po and getattr(po, "warehouse", None) else None)
+        )
 
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,

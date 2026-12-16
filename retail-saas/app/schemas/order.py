@@ -886,16 +886,16 @@ class InvoiceItemResponse(BaseModel):
     barcode: Optional[str] = None
     hsn_code: Optional[str] = None
     unit: str = "pcs"
-    quantity: QuantityDecimal
-    unit_price: Decimal
-    discount_amount: Decimal
-    gst_rate: Decimal
-    gst_amount: Decimal
-    cgst_amount: Decimal = Decimal("0.00")
-    sgst_amount: Decimal = Decimal("0.00")
-    igst_amount: Decimal = Decimal("0.00")
-    total_amount: Decimal
-    returned_quantity: QuantityDecimal = Decimal("0.0000")
+    quantity: QuantityDecimal = Field(..., examples=["1.00"])
+    unit_price: Decimal = Field(..., examples=["450.00"])
+    discount_amount: Decimal = Field(..., examples=["0.00"])
+    gst_rate: Decimal = Field(..., examples=["5.00"])
+    gst_amount: Decimal = Field(..., examples=["22.50"])
+    cgst_amount: Decimal = Field(default=Decimal("0.00"), examples=["11.25"])
+    sgst_amount: Decimal = Field(default=Decimal("0.00"), examples=["11.25"])
+    igst_amount: Decimal = Field(default=Decimal("0.00"), examples=["0.00"])
+    total_amount: Decimal = Field(..., examples=["472.50"])
+    returned_quantity: QuantityDecimal = Field(default=Decimal("0.0000"), examples=["0.0000"])
 
     model_config = {"from_attributes": True}
 
@@ -938,19 +938,22 @@ class PaymentResponse(BaseModel):
     id: int
     tenant_id: int
     order_id: int
+    invoice_id: Optional[int] = None
+    customer_id: Optional[int] = None
     payment_method: str
     payment_mode: str = Field(
         validation_alias=AliasChoices("payment_mode", "payment_method")
     )
     status: str
-    amount: Decimal
-    transaction_id: Optional[str]
+    amount: Decimal = Field(..., examples=["500.00"])
+    transaction_id: Optional[str] = Field(default=None, examples=["TXN-20261216-001"])
     transaction_reference: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("transaction_reference", "transaction_id"),
+        examples=["TXN-20261216-001"],
     )
-    amount_tendered: Optional[Decimal] = None
-    change_due: Optional[Decimal] = None
+    amount_tendered: Optional[Decimal] = Field(default=None, examples=["500.00"])
+    change_due: Optional[Decimal] = Field(default=None, examples=["0.00"])
     created_at: datetime
     qr_payload: Optional[str] = None
     qr_code_base64: Optional[str] = None
@@ -975,6 +978,7 @@ class InvoiceResponse(BaseModel):
     order_id: int
     customer_id: Optional[int] = None
     same_state: Optional[bool] = None
+    is_b2b: bool = False
     invoice_number: str
     status: str
     subtotal: Decimal = Decimal("0.00")
@@ -984,6 +988,9 @@ class InvoiceResponse(BaseModel):
     igst_amount: Decimal = Decimal("0.00")
     total_amount: Decimal = Decimal("0.00")
     pdf_url: Optional[str] = None
+    loyalty_points_redeemed: int = 0
+    loyalty_points_earned: int = 0
+    credit_note_applied_amount: Decimal = Decimal("0.00")
     items: List[InvoiceItemResponse] = Field(default_factory=list)
     payments: List[PaymentResponse] = Field(default_factory=list)
     created_at: datetime

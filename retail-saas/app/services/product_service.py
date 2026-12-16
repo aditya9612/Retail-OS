@@ -361,6 +361,14 @@ class ProductService:
 
         product_data["sku"] = sku
         product_data["barcode"] = barcode
+        opening_qty = Decimal(str(opening_stock or 0))
+        min_alert = Decimal(str(product_data.get("min_stock_alert") or 5))
+        if opening_qty <= 0:
+            product_data["stock_status"] = "out_of_stock"
+        elif opening_qty <= min_alert:
+            product_data["stock_status"] = "low_stock"
+        else:
+            product_data["stock_status"] = "in_stock"
 
         product = Product(
             tenant_id=tenant_id,
@@ -1785,11 +1793,13 @@ class ProductService:
             store_id=store_id,
         )
 
-    def _resolve_label_store_name(
+    def _resolve_label_branding(
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
-    ) -> Optional[str]:
+    ) -> tuple[Optional[str], str]:
+        resolved_store_id = store_id
+        store_name: Optional[str] = None
         if store_id is not None:
             store = (
                 self.db.query(Store)
@@ -1800,15 +1810,40 @@ class ProductService:
                 .first()
             )
             if store:
-                return store.name
+                store_name = store.name
+        if store_name is None:
+            main_store = (
+                self.db.query(Store)
+                .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                .order_by(Store.is_main.desc(), Store.id.asc())
+                .first()
+            )
+            if main_store:
+                store_name = main_store.name
+                if resolved_store_id is None:
+                    resolved_store_id = main_store.id
 
-        main_store = (
-            self.db.query(Store)
-            .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
-            .order_by(Store.is_main.desc(), Store.id.asc())
-            .first()
-        )
-        return main_store.name if main_store else None
+        curr_sym = "₹"
+        try:
+            from app.services.document_settings_service import DocumentSettingsService
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=resolved_store_id,
+            )
+            if branding:
+                store_name = (getattr(branding, "business_name", None) or "").strip() or store_name
+                curr_sym = (getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
+        except Exception:
+            pass
+        return store_name, curr_sym
+
+    def _resolve_label_store_name(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> Optional[str]:
+        store_name, _ = self._resolve_label_branding(tenant_id, store_id)
+        return store_name
 
     def _build_barcode_sticker_payload(
         self,
@@ -1828,13 +1863,14 @@ class ProductService:
             include_inactive=include_inactive,
         )
 
-        store_name = self._resolve_label_store_name(tenant_id, store_id)
+        store_name, curr_sym = self._resolve_label_branding(tenant_id, store_id)
         sticker_bytes = generate_thermal_sticker_image(
             barcode_value=barcode_val,
             product_name=display_name,
             selling_price=selling_price,
             mrp=product.mrp,
             store_name=store_name,
+            currency_symbol=curr_sym,
             sku=sku_val,
         )
         meta = {
@@ -1847,7 +1883,7 @@ class ProductService:
             "mrp": product.mrp,
             "selling_price": selling_price,
             "store_name": store_name,
-            "currency_symbol": "₹",
+            "currency_symbol": curr_sym,
             "label_format": "50x25mm",
         }
         return meta, sticker_bytes
@@ -1938,14 +1974,16 @@ class ProductService:
         brand: Optional[str] = None,
         is_active: Optional[bool] = None,
         store_id: Optional[int] = None,
+        in_store_only: bool = False,
         format: str = "csv",
     ) -> tuple[Any, str, str]:
-        import csv
         from datetime import datetime
-        from io import BytesIO, StringIO
+        from io import BytesIO
         from sqlalchemy import func, or_
         from sqlalchemy.orm import joinedload, selectinload
+        from app.core.export_utils import build_csv_bytes
         from app.models.inventory import Inventory
+        from app.services.document_settings_service import DocumentSettingsService
         from app.services.excel_export_service import ExcelExportService
 
         f_clean = format.value if hasattr(format, "value") else str(format).strip().lower()
@@ -1991,7 +2029,11 @@ class ProductService:
                 query = query.filter(or_(*conditions))
 
         if store_id is not None:
-            query = query.filter(self.repo._store_product_scope_filter(tenant_id, store_id))
+            query = query.filter(
+                self.repo._store_product_scope_filter(
+                    tenant_id, store_id, in_store_only=in_store_only
+                )
+            )
 
         products = query.order_by(Product.name.asc()).all()
 
@@ -2070,12 +2112,28 @@ class ProductService:
             ])
 
         timestamp_str = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        store_label = "All Stores"
+        if store_id:
+            store_obj = self.db.query(Store).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+            store_label = store_obj.name if store_obj else f"Store #{store_id}"
+        export_meta = {
+            "Store": store_label,
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Search": search or "None",
+            "Total Products": len(rows),
+        }
 
         if f_clean == "excel":
             output = ExcelExportService().export_to_stream(
                 sheet_title="Products",
                 headers=headers,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -2083,15 +2141,17 @@ class ProductService:
                 f"products_{timestamp_str}.xlsx",
             )
         else:
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow(headers)
-            for r in rows:
-                writer.writerow(r)
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            csv_bytes = build_csv_bytes(
+                headers=headers,
+                rows=rows,
+                branding=branding,
+                title="Product Catalog Export",
+                metadata=export_meta,
+            )
+            bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
             return (
                 bytes_output,
-                "text/csv",
+                "text/csv; charset=utf-8",
                 f"products_{timestamp_str}.csv",
             )

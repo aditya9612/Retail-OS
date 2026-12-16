@@ -363,7 +363,7 @@ class VoicePOSService:
                 unmatched_items.append(raw_name)
 
         # Retrieve updated cart summary
-        updated_cart = cart_svc.get_cart(tenant_id, user_id)
+        updated_cart = cart_svc.get_cart(tenant_id, user_id, store_id=effective_store_id)
         grand_total = Decimal(str(updated_cart.get("grand_total", "0.00")))
 
         # Tender Calculation

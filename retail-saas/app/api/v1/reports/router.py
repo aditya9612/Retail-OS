@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Literal, Optional, Union
+from typing import List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import StreamingResponse
@@ -44,13 +44,13 @@ router = APIRouter(prefix="/reports")
 class MonthlyReportAsyncRequest(BaseModel):
     year: int = Field(..., ge=2000, le=2100)
     month: int = Field(..., ge=1, le=12)
-    store_id: Optional[int] = Field(default=None, description="Optional store ID to filter report by a specific store")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to filter report by a specific store")
 
 
 class GSTReportAsyncRequest(BaseModel):
     start_date: date = Field(..., description="Start date in YYYY-MM-DD format (e.g. 2026-11-25)")
     end_date: date = Field(..., description="End date in YYYY-MM-DD format (e.g. 2026-11-29)")
-    store_id: Optional[int] = Field(default=None, description="Optional store ID to filter report by a specific store")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID to filter report by a specific store")
 
 
 # ============================================================================
@@ -90,6 +90,7 @@ def get_sales_report(
     ),
     store_id: Optional[int] = Query(
         None,
+        gt=0,
         description="Filter by specific store ID. Optional.",
     ),
     user: User = Depends(require_permission("reports:read")),
@@ -137,7 +138,7 @@ def get_gst_sales(
         description="End date for GST sales report. Expected date format: YYYY-MM-DD (e.g. 2026-12-24)",
         openapi_examples={"example": {"summary": "Valid ISO date", "value": "2026-12-24"}},
     ),
-    store_id: Optional[int] = Query(None, description="Optional store ID to filter report"),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID to filter report"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -167,7 +168,7 @@ def get_gst_summary(
         description="End date for GST tax summary. Expected date format: YYYY-MM-DD (e.g. 2026-12-24)",
         openapi_examples={"example": {"summary": "Valid ISO date", "value": "2026-12-24"}},
     ),
-    store_id: Optional[int] = Query(None, description="Optional store ID to filter report"),
+    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID to filter report"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -191,7 +192,7 @@ def get_gst_summary(
     description="Live inventory stock position across all products and variants with reorder levels and unit values.",
 )
 def get_current_stock(
-    store_id: Optional[int] = None,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter current stock"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -206,7 +207,7 @@ def get_current_stock(
     description="Real-time list of products and variants whose current inventory quantity has fallen below minimum reorder thresholds.",
 )
 def get_low_stock(
-    store_id: Optional[int] = None,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter low stock"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -221,7 +222,7 @@ def get_low_stock(
     description="Comprehensive valuation of warehouse and store inventory computed at purchase cost and retail price.",
 )
 def get_inventory_valuation(
-    store_id: Optional[int] = None,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter inventory valuation"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -245,7 +246,7 @@ def get_top_selling_products(
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
     limit: int = Query(default=10, ge=1, le=100),
-    store_id: Optional[int] = None,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter top selling products"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -274,7 +275,7 @@ def get_slow_moving_products(
     ),
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
-    store_id: Optional[int] = None,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter slow moving products"),
     include_zero_sales: bool = Query(
         default=False,
         description="Set to true to include products with 0 sales; default false excludes zero-sales products",
@@ -302,7 +303,7 @@ def get_slow_moving_products(
 def get_product_profitability(
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
-    store_id: Optional[int] = None,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter product profitability"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -326,7 +327,7 @@ def get_product_profitability(
     description="High-level customer demographic and purchasing summary including total customers, active vs inactive ratios.",
 )
 def get_customers_overview(
-    store_id: Optional[int] = Query(default=None, description="Optional store ID to filter customer overview metrics"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter customer overview metrics"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -374,7 +375,7 @@ def get_customers_retention(
 )
 def get_customers_lifetime_value(
     limit: int = Query(default=10, ge=1, le=100),
-    store_id: Optional[int] = Query(default=None, description="Optional store ID to filter customer lifetime value"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter customer lifetime value"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -391,7 +392,7 @@ def get_customers_lifetime_value(
     description="RFM (Recency, Frequency, Monetary) customer segmentation distributions: Champions, Loyal, At Risk, Lost.",
 )
 def get_customers_segments(
-    store_id: Optional[int] = Query(default=None, description="Optional store ID to filter customer segments"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter customer segments"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -412,7 +413,7 @@ def get_customers_segments(
 def get_profit_loss(
     start_date: date = Query(...),
     end_date: date = Query(...),
-    store_id: Optional[int] = None,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID to filter Profit & Loss"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -448,7 +449,7 @@ def get_profit_loss(
     },
 )
 def export_report_get(
-    report_type: ReportType = Query(..., description="Report type identifier (23 supported reports)"),
+    report_type: ReportType = Query(..., description="Report type identifier (22 distinct business reports; daily_billing_closure is an alias for daily_billing)"),
     format: ExportFormat = Query(default=ExportFormat.CSV, description="Export file format: csv, excel, or pdf"),
     mode: Literal["download", "preview"] = Query(default="download", description="Delivery mode: 'download' (attachment) or 'preview' (visual PNG in Swagger UI / browser)"),
     start_date: Optional[date] = Query(default=None, description="Start date (YYYY-MM-DD) for date-filtered reports"),
@@ -456,9 +457,11 @@ def export_report_get(
     target_date: Optional[date] = Query(default=None, description="Single target date (YYYY-MM-DD) for daily reports"),
     year: Optional[int] = Query(default=None, ge=2000, le=2100, description="Calendar year for monthly/yearly reports"),
     month: Optional[int] = Query(default=None, ge=1, le=12, description="Month (1-12) for monthly reports"),
-    store_id: Optional[int] = Query(default=None, description="Optional store filter for store-scoped reports"),
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store filter for store-scoped reports"),
+    store_ids: Optional[List[int]] = Query(default=None, description="Optional store IDs list for multi_store_* comparison reports"),
     threshold: Optional[int] = Query(default=None, ge=0, le=100000, description="Quantity threshold for slow-moving products (0-100000)"),
-    limit: Optional[int] = Query(default=None, ge=1, le=100, description="Max record count for ranked reports"),
+    include_zero_sales: bool = Query(default=False, description="For products_slow_moving: include products with 0 sales"),
+    limit: Optional[int] = Query(default=None, ge=1, le=500, description="Max record count for ranked reports"),
     user: User = Depends(require_permission("reports:read")),
     db: Session = Depends(get_db),
 ):
@@ -471,7 +474,9 @@ def export_report_get(
         year=year,
         month=month,
         store_id=store_id,
+        store_ids=store_ids,
         threshold=threshold,
+        include_zero_sales=include_zero_sales,
         limit=limit,
         mode=mode,
     )
@@ -479,73 +484,8 @@ def export_report_get(
 
 
 # ============================================================================
-# LEGACY COMPATIBILITY ROUTES (PRESERVED & DELEGATED)
+# PAYMENT & BILLING CLOSURE ROUTES
 # ============================================================================
-
-@router.get(
-    "/daily-sales",
-    tags=["Sales Reports"],
-    summary="Daily Sales Report (Legacy)",
-    description="Legacy endpoint returning daily sales analytics.",
-)
-def legacy_daily_sales(
-    target_date: Optional[date] = None,
-    store_id: Optional[int] = None,
-    user: User = Depends(require_permission("reports:read")),
-    db: Session = Depends(get_db),
-):
-    return ReportService(db).daily_sales(
-        user_or_tenant=user, target_date=target_date, store_id=store_id
-    )
-
-
-@router.get(
-    "/monthly-sales",
-    response_model=MonthlySalesResponse,
-    tags=["Sales Reports"],
-    summary="Monthly Sales Report (Legacy)",
-    description="Legacy endpoint returning monthly sales analytics.",
-)
-def legacy_monthly_sales(
-    year: int = Query(..., ge=2000, le=2100, description="Target year (e.g. 2026)"),
-    month: int = Query(..., ge=1, le=12, description="Target month (1-12)"),
-    store_id: Optional[int] = Query(None, description="Optional store filter"),
-    user: User = Depends(require_permission("reports:read")),
-    db: Session = Depends(get_db),
-):
-    return ReportService(db).monthly_sales(
-        user_or_tenant=user, year=year, month=month, store_id=store_id
-    )
-
-
-@router.get(
-    "/gst",
-    response_model=GSTSalesResponse,
-    tags=["GST Reports"],
-    summary="GST Sales Report (Legacy)",
-    description="Legacy endpoint returning GST sales report.",
-)
-def legacy_gst_report(
-    start_date: date = Query(
-        ...,
-        description="Start date for GST sales report. Expected date format: YYYY-MM-DD (e.g. 2026-11-25)",
-        openapi_examples={"example": {"summary": "Valid ISO date", "value": "2026-11-25"}},
-    ),
-    end_date: date = Query(
-        ...,
-        description="End date for GST sales report. Expected date format: YYYY-MM-DD (e.g. 2026-11-29)",
-        openapi_examples={"example": {"summary": "Valid ISO date", "value": "2026-11-29"}},
-    ),
-    store_id: Optional[int] = Query(None, description="Optional store ID to filter report"),
-    user: User = Depends(require_permission("reports:read")),
-    db: Session = Depends(get_db),
-):
-    return ReportService(db).gst_sales(
-        user_or_tenant=user,
-        start_date=start_date,
-        end_date=end_date,
-        store_id=store_id,
-    )
 
 
 @router.get(

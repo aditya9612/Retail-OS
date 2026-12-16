@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator
 
@@ -46,11 +46,9 @@ DISALLOWED_REFUND_PLACEHOLDERS = {
 class InvoiceThermalMode(str, Enum):
     preview = "preview"
     view = "view"
-    download = "download"
     pdf = "pdf"
-    html = "html"
+    escpos = "escpos"
     json = "json"
-    text = "text"
 
     @classmethod
     def _missing_(cls, value):
@@ -119,15 +117,28 @@ class InvoiceThermalResponse(BaseModel):
     store_name: str
     grand_total: Decimal
     is_reprint: bool = False
+    printer_type: str = "generic"
+    paper_width_mm: int = 80
     text_payload: str
     html: str
+    escpos_base64: Optional[str] = None
+    escpos_hex: Optional[str] = None
+    raster_escpos_base64: Optional[str] = None
 
 
 class InvoiceReprintRequest(BaseModel):
     printer_type: str = Field(default="generic", min_length=1, max_length=50)
     mode: Optional[InvoiceThermalMode] = Field(
         default=None,
-        description="Optional thermal output mode: preview, view, download, pdf, html, json, text",
+        description="Optional thermal output mode: preview, view, pdf, escpos, json",
+    )
+    paper_width: Optional[Literal["80mm", "58mm"]] = Field(
+        default=None,
+        description="Optional thermal roll width ('80mm' for Epson TM-T82X / TVS, '58mm' for compact printers)",
+    )
+    open_cash_drawer: bool = Field(
+        default=False,
+        description="Whether to prepend standard ESC/POS cash drawer kick pulse",
     )
 
 
@@ -478,26 +489,30 @@ class CreditNoteThermalResponse(BaseModel):
 
 
 class PaymentSplit(BaseModel):
-    payment_mode: str = Field(description="Must be a valid payment mode")
+    payment_mode: str = Field(description="Must be a valid payment mode", examples=["cash"])
     amount: Decimal = Field(
         gt=0,
         le=Decimal("999999.99"),
         description="Amount must be greater than 0",
+        examples=["500.00"],
     )
     transaction_reference: Optional[str] = Field(
         default=None,
         max_length=255,
+        examples=["TXN-20261216-001"],
     )
     amount_tendered: Optional[Decimal] = Field(
         default=None,
         ge=0,
         le=Decimal("999999.99"),
         description="Cash tendered amount by customer (applicable for cash payments)",
+        examples=["500.00"],
     )
     change_due: Optional[Decimal] = Field(
         default=None,
         ge=0,
         description="Change due returned to customer",
+        examples=["0.00"],
     )
 
     @field_validator("payment_mode")
@@ -614,6 +629,35 @@ class InvoiceCreate(BaseModel):
         max_length=100,
         description="Optional idempotency key to prevent duplicate checkouts",
     )
+    credit_note_no: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        description="Optional Credit Note number to redeem atomically during checkout",
+    )
+    credit_note_amount: Optional[Decimal] = Field(
+        default=None,
+        ge=0,
+        description="Optional amount to redeem from Credit Note (defaults to applicable balance)",
+    )
+    loyalty_points_redeemed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Optional loyalty points to redeem atomically during checkout",
+    )
+    gst_rate_override: Optional[Decimal] = Field(
+        default=None,
+        ge=0,
+        le=Decimal("100"),
+        description="Optional manual GST rate override percentage",
+    )
+
+
+class InvoiceCustomerUpdateRequest(BaseModel):
+    customer_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Customer ID to attach to the invoice (set null to detach)",
+    )
 
 
 class InvoicePreviewRequest(BaseModel):
@@ -622,6 +666,9 @@ class InvoicePreviewRequest(BaseModel):
     same_state: bool = True
     discount_amount: Decimal = Field(default=Decimal("0.00"), ge=0, le=Decimal("100"))
     coupon_code: Optional[str] = Field(default=None, min_length=3, max_length=50)
+    loyalty_points: int = Field(default=0, ge=0, description="Optional loyalty points to preview redemption")
+    credit_note_no: Optional[str] = Field(default=None, max_length=50, description="Optional credit note to preview deduction")
+    gst_rate_override: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("100"), description="Optional manual GST slab override")
     items: list[InvoiceItemCreate] = Field(min_length=1, max_length=500)
 
 
@@ -676,6 +723,12 @@ class InvoicePreviewResponse(BaseModel):
     customer_address: Optional[str] = None
     place_of_supply: Optional[str] = None
     bill_date: Optional[str] = None
+    loyalty_points_applied: int = 0
+    loyalty_discount: Decimal = Decimal("0.00")
+    credit_note_no: Optional[str] = None
+    credit_note_applied: Decimal = Decimal("0.00")
+    net_payable: Optional[Decimal] = None
+    loyalty_points_to_earn: int = 0
 
 
 class PendingCartOrderRequest(BaseModel):
@@ -711,14 +764,38 @@ class PendingCartOrderResponse(BaseModel):
     qr_url: str
 
 
+class PendingOrderStatusResponse(BaseModel):
+    order_id: int
+    order_number: str
+    payment_id: Optional[int] = None
+    status: Literal["pending", "paid", "failed", "expired"]
+    payment_status: str
+    order_status: str
+    amount_paid: Decimal = Decimal("0.00")
+    utr: Optional[str] = None
+    transaction_reference: Optional[str] = None
+    gateway_name: Optional[str] = None
+    verified_at: Optional[datetime] = None
+    verified_by_webhook: bool = False
+    invoice_id: Optional[int] = None
+
+
 class PendingOrderCompleteRequest(BaseModel):
     payment_id: Optional[int] = Field(default=None, gt=0)
-    payment_method: str = Field(default="upi", max_length=30)
+    payment_method: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("payment_method", "payment_mode"),
+        max_length=30,
+    )
     transaction_reference: Optional[str] = Field(default=None, max_length=100)
-    gateway_response: Optional[str] = Field(default="POS UPI payment verified", max_length=500)
+    gateway_response: Optional[str] = Field(default=None, max_length=500)
     same_state: bool = True
     shift_id: Optional[int] = Field(default=None, gt=0)
     amount_tendered: Optional[Decimal] = Field(default=None, ge=0)
+    credit_note_no: Optional[str] = Field(default=None, max_length=50)
+    credit_note_amount: Optional[Decimal] = Field(default=None, ge=0)
+    loyalty_points_redeemed: Optional[int] = Field(default=None, ge=0)
+    payments: Optional[list["PaymentSplit"]] = Field(default=None, max_length=5)
 
 
 class PendingOrderFailRequest(BaseModel):
@@ -826,6 +903,49 @@ class ThermalPrintResponse(BaseModel):
     byte_payload: str
 
 
+class PendingOrderSummaryItem(BaseModel):
+    order_id: int
+    order_number: str
+    store_id: int
+    customer_id: Optional[int] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    status: str
+    payment_status: str
+    payment_method: Optional[str] = None
+    items_count: int = 0
+    total_amount: Decimal
+    created_at: datetime
+
+
+class PendingOrderListResponse(BaseModel):
+    success: bool = True
+    message: str
+    items: list[PendingOrderSummaryItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class InvoicePayRequest(BaseModel):
+    payments: list["PaymentSplit"] = Field(
+        min_length=1,
+        max_length=5,
+        description="One or more payment entries to collect against this invoice",
+    )
+    shift_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional active POS Shift ID to link payment collection",
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        max_length=255,
+        description="Optional payment collection note",
+    )
+
+
 class InvoiceCounts(BaseModel):
     """Invoice status summary counts for list view display."""
 
@@ -834,6 +954,7 @@ class InvoiceCounts(BaseModel):
     unpaid: int = 0
     partial: int = 0
     cancelled: int = 0
+    refunded: int = 0
 
 
 class CreditNoteCounts(BaseModel):

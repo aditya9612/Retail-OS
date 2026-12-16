@@ -3,6 +3,7 @@ import csv
 import logging
 from datetime import datetime
 from decimal import Decimal
+import html as html_lib
 from io import BytesIO, StringIO
 
 from openpyxl import load_workbook
@@ -10,6 +11,8 @@ from sqlalchemy import func
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.export_utils import sanitize_csv_cell
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.excel_export_service import ExcelExportService
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
@@ -576,6 +579,21 @@ class DeliveryService:
         self._notify_delivery_sms(tenant_id, updated, "failed", failure_reason=reason)
         return updated
 
+    def _resolve_store_sender_branding(self, tenant_id: int, order: Optional[Order]) -> tuple[Optional[str], Optional[str], Optional[str], str]:
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=getattr(order, "store_id", None) if order else None,
+            )
+        except Exception:
+            branding = None
+        sender_name = (getattr(branding, "business_name", None) or "").strip() or None
+        sender_addr = (getattr(branding, "address", None) or "").strip() or None
+        sender_phone = (getattr(branding, "phone", None) or "").strip() or None
+        currency_symbol = (getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
+        return sender_name, sender_addr, sender_phone, currency_symbol
+
     def get_thermal_label_html(
         self,
         tenant_id: int,
@@ -601,14 +619,29 @@ class DeliveryService:
         awb_no = delivery.tracking_number or f"TRK-{order.order_number}"
         carrier_name = delivery.partner_name or delivery.delivery_person or "Standard Fleet"
         date_str = delivery.created_at.strftime("%d-%b-%Y")
-        cod_badge = f'<div class="badge cod">COD: ₹{delivery.cod_amount:.2f}</div>' if delivery.is_cod else '<div class="badge prepaid">PREPAID</div>'
+        sender_name, sender_addr, sender_phone, curr = self._resolve_store_sender_branding(tenant_id, order)
+        cod_badge = f'<div class="badge cod">COD: {html_lib.escape(curr)}{delivery.cod_amount:.2f}</div>' if delivery.is_cod else '<div class="badge prepaid">PREPAID</div>'
+
+        sender_html = ""
+        if sender_name or sender_addr or sender_phone:
+            sender_parts = [html_lib.escape(sender_name)] if sender_name else []
+            if sender_addr:
+                sender_parts.append(html_lib.escape(sender_addr))
+            if sender_phone:
+                sender_parts.append(f"Tel: {html_lib.escape(sender_phone)}")
+            sender_html = (
+                '<div class="address-section" style="padding: 4px 0;">'
+                '<div class="sec-title">SHIP FROM:</div>'
+                f'<div style="font-size: 10px; line-height: 1.25;">{" | ".join(sender_parts)}</div>'
+                '</div>'
+            )
 
         body_tag = '<body onload="window.print()">' if auto_print else '<body>'
         html = f"""<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Shipping Label - {order.order_number}</title>
+<title>Shipping Label - {html_lib.escape(str(order.order_number))}</title>
 <style>
   @page {{ size: 4in 6in; margin: 0; }}
   body {{
@@ -708,30 +741,32 @@ class DeliveryService:
 {body_tag}
   <div class="label-container">
     <div class="header">
-      <div class="carrier-title">{carrier_name}</div>
+      <div class="carrier-title">{html_lib.escape(str(carrier_name))}</div>
       {cod_badge}
     </div>
 
     <div class="barcode-section">
       <img class="barcode-img" src="data:image/png;base64,{barcode}" alt="AWB Barcode" />
-      <div class="awb-text">{awb_no}</div>
+      <div class="awb-text">{html_lib.escape(str(awb_no))}</div>
     </div>
+
+    {sender_html}
 
     <div class="address-section">
       <div class="sec-title">SHIP TO / DELIVER TO:</div>
-      <div class="recipient-name">{recipient_name}</div>
-      <div class="address-text">{delivery_address}</div>
-      <div class="phone-text">Contact: {recipient_phone}</div>
+      <div class="recipient-name">{html_lib.escape(str(recipient_name))}</div>
+      <div class="address-text">{html_lib.escape(str(delivery_address))}</div>
+      <div class="phone-text">Contact: {html_lib.escape(str(recipient_phone))}</div>
     </div>
 
     <div class="footer-grid">
       <div class="footer-cell">
         <span class="sec-title">ORDER #</span>
-        <strong>{order.order_number}</strong>
+        <strong>{html_lib.escape(str(order.order_number))}</strong>
       </div>
       <div class="footer-cell">
         <span class="sec-title">DISPATCH DATE</span>
-        <span>{date_str}</span>
+        <span>{html_lib.escape(str(date_str))}</span>
       </div>
       <div class="footer-cell">
         <span class="sec-title">DELIVERY ID</span>
@@ -739,7 +774,7 @@ class DeliveryService:
       </div>
       <div class="footer-cell">
         <span class="sec-title">STATUS</span>
-        <span>{delivery.status.upper()}</span>
+        <span>{html_lib.escape(str(delivery.status).upper())}</span>
       </div>
     </div>
   </div>
@@ -779,6 +814,7 @@ class DeliveryService:
         )
         cod_amount = float(delivery.cod_amount or 0.0)
 
+        sender_name, sender_addr, sender_phone, curr = self._resolve_store_sender_branding(tenant_id, order)
         return generate_thermal_shipping_label_image(
             carrier_name=carrier_name,
             is_cod=bool(delivery.is_cod),
@@ -792,6 +828,10 @@ class DeliveryService:
             dispatch_date=date_str,
             delivery_id=delivery.id,
             status=delivery.status or "PENDING",
+            sender_name=sender_name,
+            sender_address=sender_addr,
+            sender_phone=sender_phone,
+            currency_symbol=curr,
         )
 
     def get_thermal_label_pdf(
@@ -839,7 +879,8 @@ class DeliveryService:
         recipient_name = delivery.recipient_name or "Retail Customer"
         recipient_phone = delivery.recipient_phone or "N/A"
         delivery_address = delivery.delivery_address or "No address provided"
-        cod_str = f"COD: Rs. {delivery.cod_amount:.2f}" if delivery.is_cod else "PREPAID"
+        sender_name, sender_addr, sender_phone, curr = self._resolve_store_sender_branding(tenant_id, order)
+        cod_str = f"COD: {curr}{delivery.cod_amount:.2f}" if delivery.is_cod else "PREPAID"
         dt_str = (
             delivery.dispatched_at.strftime("%Y-%m-%d %H:%M")
             if delivery.dispatched_at
@@ -860,6 +901,17 @@ class DeliveryService:
             f"AWB NO  : {awb_no}",
             f"ORDER NO: {order_number}",
             f"TYPE    : {cod_str}",
+        ]
+        if sender_name or sender_addr or sender_phone:
+            lines.append(dashes)
+            lines.append("SHIP FROM:")
+            if sender_name:
+                lines.append(f"  {sender_name}")
+            if sender_addr:
+                lines.append(f"  {sender_addr[:60]}")
+            if sender_phone:
+                lines.append(f"  Tel: {sender_phone}")
+        lines.extend([
             dashes,
             "SHIP TO:",
             f"  {recipient_name}",
@@ -870,7 +922,7 @@ class DeliveryService:
             sep,
             f"BARCODE : *{awb_no}*",
             sep,
-        ]
+        ])
         return "\n".join(lines)
 
     def collect_cod(
@@ -1183,6 +1235,29 @@ class DeliveryService:
                 raise NotFoundException(f"Store with ID {store_id} not found for this tenant")
 
         deliveries = self.repo.get_for_export(tenant_id, status=status, store_id=store_id)
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=store_id,
+            )
+        except Exception:
+            branding = None
+
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            st_obj = self.db.query(Store.name).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
+        export_meta = {
+            "Status Filter": status.capitalize() if status else "All",
+            "Store": store_name,
+            "Store ID": str(store_id) if store_id is not None else "All Stores",
+            "Total Records": str(len(deliveries)),
+            "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        }
 
         if format == "excel":
             headers, rows = self._build_export_table(deliveries, empty_placeholder="")
@@ -1190,6 +1265,9 @@ class DeliveryService:
                 sheet_title="Deliveries",
                 headers=headers,
                 rows=rows,
+                report_type="deliveries_export",
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -1198,30 +1276,17 @@ class DeliveryService:
             )
 
         elif format == "csv":
-            headers, rows = self._build_export_table(deliveries, empty_placeholder="-")
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow(["DELIVERIES EXPORT REPORT"])
-            writer.writerow(["Status Filter", status.replace("_", " ").upper() if status else "ALL"])
-            writer.writerow(["Store ID", str(store_id) if store_id is not None else "ALL STORES"])
-            writer.writerow(["Total Records", str(len(deliveries))])
-            writer.writerow(["Exported At", datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")])
-            writer.writerow([])
-            writer.writerow(["DELIVERY RECORDS"])
-            writer.writerow(headers)
-            if rows:
-                for row in rows:
-                    writer.writerow([self._sanitize_csv_cell(cell) for cell in row])
-            else:
-                writer.writerow(["No delivery records found matching the selected filters."])
-            writer.writerow([])
-            writer.writerow(["EXPORT SUMMARY"])
-            writer.writerow(["Total Deliveries", len(deliveries)])
-            for status_key in ("pending", "assigned", "out_for_delivery", "delivered", "cancelled"):
-                count = sum(1 for d in deliveries if (d.status or "").lower() == status_key)
-                writer.writerow([status_key.replace("_", " ").title(), count])
+            from app.core.export_utils import build_csv_bytes
 
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8-sig"))
+            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
+            csv_bytes = build_csv_bytes(
+                headers=headers,
+                rows=rows,
+                branding=branding,
+                title="Deliveries Export",
+                metadata=export_meta,
+            )
+            bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
             return (
                 bytes_output,
@@ -1230,36 +1295,68 @@ class DeliveryService:
             )
 
         elif format == "pdf":
-            from app.services.document_settings_service import DocumentSettingsService
             from app.services.document_renderer_service import DocumentRenderer
-
-            branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=tenant_id,
-                    store_id=store_id,
-                )
-            except Exception:
-                branding = None
 
             headers, rows = self._build_export_table(deliveries, empty_placeholder="")
 
             metadata = {
                 "Tenant ID": str(tenant_id),
                 "Status Filter": (status.capitalize() if status else "All"),
+                "Store": store_name,
+                "Store ID": (str(store_id) if store_id is not None else "All Stores"),
                 "Total Records": str(len(deliveries)),
                 "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
             }
 
-            notes = "No delivery records found." if not rows else None
+            st_counts = {
+                k: sum(1 for d in deliveries if (d.status or "").lower() == k)
+                for k in ("pending", "assigned", "out_for_delivery", "delivered", "cancelled")
+            }
+            in_prog_cnt = st_counts["assigned"] + st_counts["out_for_delivery"]
+            kpis = [
+                {"label": "Total Deliveries", "value": len(deliveries), "icon": "box", "tint": "blue"},
+                {"label": "Delivered", "value": st_counts["delivered"], "icon": "layers", "tint": "green"},
+                {"label": "Pending / Assigned", "value": st_counts["pending"] + in_prog_cnt, "icon": "alert", "tint": "orange"},
+                {"label": "Cancelled", "value": st_counts["cancelled"], "icon": "chart", "tint": "purple"},
+            ]
+            chart_data = {
+                "title": "Delivery Fulfillment Status",
+                "type": "donut",
+                "center_label": "Deliveries",
+                "labels": ["Delivered", "In Transit", "Pending", "Cancelled"],
+                "values": [st_counts["delivered"], in_prog_cnt, st_counts["pending"], st_counts["cancelled"]],
+            }
+            secondary_chart_data = {
+                "title": "Shipments by Stage",
+                "type": "col",
+                "labels": ["Pending", "Assigned", "Out/Transit", "Delivered", "Cancelled"],
+                "values": [
+                    st_counts["pending"],
+                    st_counts["assigned"],
+                    st_counts["out_for_delivery"],
+                    st_counts["delivered"],
+                    st_counts["cancelled"],
+                ],
+            }
+            key_takeaways = [
+                f"{st_counts['delivered']} of {len(deliveries)} deliveries completed successfully.",
+                f"{st_counts['pending'] + in_prog_cnt} shipments are pending or actively in transit.",
+            ]
+
+            notes = ["Delivery dispatch records synchronized with store orders."] if rows else ["No delivery records found."]
 
             pdf_bytes = DocumentRenderer().render_report_pdf(
                 report_title="Deliveries Export",
+                subtitle="Dispatch Fulfillment Pipeline, Tracking & Courier Status",
                 metadata=metadata,
+                kpis=kpis,
                 headers=headers,
                 rows=rows,
                 branding=branding,
+                chart_data=chart_data,
+                secondary_chart_data=secondary_chart_data,
                 notes=notes,
+                key_takeaways=key_takeaways,
                 report_type="deliveries_export",
             )
             bytes_output = BytesIO(pdf_bytes)
