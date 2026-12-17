@@ -33,8 +33,13 @@ from app.schemas.payment import (
     PaymentWebhookLogResponse,
     PaymentWebhookRequest,
     PaymentMethodValue,
+    RazorpayOrderCreate,
+    RazorpayOrderResponse,
+    RazorpayPaymentVerify,
+    RazorpayPaymentVerifyResponse,
 )
 from app.services.payment_service import PaymentService
+from app.services.razorpay_service import RazorpayService
 
 
 router = APIRouter(
@@ -48,6 +53,13 @@ def get_payment_service(
     user: User = Depends(get_current_user),
 ) -> PaymentService:
     return PaymentService(db, user.tenant_id)
+
+
+def get_razorpay_service(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> RazorpayService:
+    return RazorpayService(db, user.tenant_id)
 
 
 @router.post("", response_model=PaymentResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_operational_write)])
@@ -481,3 +493,32 @@ def get_payment(payment_id: int, user: User = Depends(require_permission("paymen
 @router.post("/{payment_id}/verify", response_model=PaymentResponse)
 def verify_payment(payment_id: int, data: PaymentVerify, user: User = Depends(require_permission("payments:create")), service: PaymentService = Depends(get_payment_service)):
     return service.verify_payment_service(payment_id, data, user=user)
+
+
+@router.post(
+    "/razorpay/order",
+    response_model=RazorpayOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create Razorpay order for checkout",
+    description="Creates a Razorpay order that the frontend can use with Razorpay Checkout. Returns the razorpay_order_id, amount, currency, and key_id needed to initialize Razorpay payment.",
+)
+def create_razorpay_order(
+    data: RazorpayOrderCreate,
+    user: User = Depends(require_permission("payments:create")),
+    service: RazorpayService = Depends(get_razorpay_service),
+):
+    return service.create_order(data, user=user)
+
+
+@router.post(
+    "/razorpay/verify",
+    response_model=RazorpayPaymentVerifyResponse,
+    summary="Verify Razorpay payment signature",
+    description="Verifies the Razorpay payment signature returned by the frontend after a successful checkout, and records the payment against the internal order.",
+)
+def verify_razorpay_payment(
+    data: RazorpayPaymentVerify,
+    user: User = Depends(require_permission("payments:create")),
+    service: RazorpayService = Depends(get_razorpay_service),
+):
+    return service.verify_payment(data, user=user)

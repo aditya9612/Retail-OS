@@ -809,3 +809,101 @@ class PaymentCounts(BaseModel):
     pending: int = 0
     failed: int = 0
     refunded: int = 0
+
+
+class RazorpayOrderCreate(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+    )
+
+    order_id: int = Field(
+        ...,
+        gt=0,
+        description="Internal order ID to create Razorpay order for",
+    )
+
+    amount: Decimal = Field(
+        ...,
+        ge=Decimal("1.00"),
+        max_digits=12,
+        decimal_places=2,
+        description="Amount in INR (e.g. 500.00)",
+    )
+
+    currency: str = Field(
+        default="INR",
+        min_length=3,
+        max_length=3,
+        description="Currency code (default INR)",
+    )
+
+    receipt: Optional[str] = Field(
+        default=None,
+        max_length=40,
+        description="Optional custom receipt ID (defaults to internal order number)",
+    )
+
+    notes: Optional[dict[str, str]] = Field(
+        default=None,
+        description="Optional metadata notes (max 15 key-value pairs)",
+    )
+
+
+class RazorpayOrderResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+    razorpay_order_id: str
+    amount: Decimal
+    currency: str
+    key_id: str
+    internal_order_id: int
+    receipt: Optional[str] = None
+
+
+class RazorpayPaymentVerify(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        str_strip_whitespace=True,
+    )
+
+    razorpay_payment_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=100,
+        description="Razorpay payment ID returned by checkout",
+    )
+
+    razorpay_order_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=100,
+        description="Razorpay order ID returned by order creation",
+    )
+
+    razorpay_signature: str = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        description="Razorpay payment signature to verify",
+    )
+
+    internal_order_id: int = Field(
+        ...,
+        gt=0,
+        description="Internal order ID the payment belongs to",
+    )
+
+
+class RazorpayPaymentVerifyResponse(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+    success: bool
+    message: str
+    payment_id: int
+    razorpay_payment_id: str
+    status: str

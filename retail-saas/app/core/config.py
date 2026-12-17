@@ -92,6 +92,11 @@ class Settings(BaseSettings):
     SAAS_UPI_VPA: str = "retailos@icici"
     SAAS_UPI_PAYEE_NAME: str = "RetailOS"
     SAAS_UPI_CHECKOUT_REUSE_WINDOW_SECONDS: int = 900
+
+    # Razorpay Payment Gateway configuration
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
     SAAS_SUBSCRIPTION_GRACE_PERIOD_DAYS: int = 7
     SAAS_INVOICE_ADVANCE_DAYS: int = 7
 
