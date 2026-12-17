@@ -355,6 +355,89 @@ def make_numbered_canvas(footer_center: str = "", footer_left: str = "Generated 
     return CustomNumberedCanvas
 
 
+def _load_clean_logo_image(
+    logo_path: Optional[str],
+    max_w: float,
+    max_h: float,
+) -> Optional[tuple[ImageReader, float, float]]:
+    """
+    Load a logo image cleanly:
+    - Flatten RGBA/LA/P alpha transparency onto pure white (#FFFFFF)
+    - Auto-crop excess transparent or white outer margins (keeping tiny 2px safety padding)
+    - Scale proportionally to fit within (max_w, max_h) without distortion
+    Returns (ImageReader, draw_w, draw_h) or None.
+    """
+    if not logo_path or not Path(logo_path).is_file():
+        return None
+    try:
+        pil_img = PILImage.open(logo_path)
+        if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
+            rgba = pil_img.convert("RGBA")
+            bg = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+            flat = PILImage.alpha_composite(bg, rgba).convert("RGB")
+        elif pil_img.mode != "RGB":
+            flat = pil_img.convert("RGB")
+        else:
+            flat = pil_img
+
+        iw, ih = flat.size
+        if iw <= 0 or ih <= 0:
+            return None
+
+        # Trim outer whitespace/padding on real logos so emblem renders large and crisp
+        if iw >= 12 and ih >= 12:
+            mask = flat.convert("L").point(lambda px: 255 if px < 245 else 0)
+            bbox = mask.getbbox()
+            if bbox:
+                bx0, by0, bx1, by1 = bbox
+                pad = max(2, int(min(iw, ih) * 0.015))
+                cx0 = max(0, bx0 - pad)
+                cy0 = max(0, by0 - pad)
+                cx1 = min(iw, bx1 + pad)
+                cy1 = min(ih, by1 + pad)
+                if (cx1 - cx0) >= 8 and (cy1 - cy0) >= 8 and ((cx1 - cx0) < iw or (cy1 - cy0) < ih):
+                    flat = flat.crop((cx0, cy0, cx1, cy1))
+                    iw, ih = flat.size
+
+        aspect = iw / float(ih) if ih else 1.0
+        if (max_w / aspect) <= max_h:
+            draw_w = max_w
+            draw_h = max_w / aspect
+        else:
+            draw_h = max_h
+            draw_w = max_h * aspect
+
+        buf = io.BytesIO()
+        flat.save(buf, format="PNG", quality=95)
+        buf.seek(0)
+        return ImageReader(buf), draw_w, draw_h
+    except Exception as e:
+        logger.warning(f"Failed to load clean logo image '{logo_path}': {e}")
+        return None
+
+
+def _compute_brand_name_lines(
+    canv: canvas.Canvas,
+    biz_name: str,
+    font_name: str,
+    max_width: float,
+    preferred_size: float = 16.0,
+    min_single_line_size: float = 11.5,
+) -> tuple[list[str], float]:
+    """Fit business name on one line if possible, otherwise wrap cleanly up to 2 lines."""
+    sz = preferred_size
+    while sz > min_single_line_size and canv.stringWidth(biz_name, font_name, sz) > max_width:
+        sz -= 0.5
+    if canv.stringWidth(biz_name, font_name, sz) <= max_width:
+        return [biz_name], sz
+
+    lines = simpleSplit(biz_name, font_name, sz, max_width) or [biz_name]
+    if len(lines) > 2:
+        sz = max(9.5, sz - 1.5)
+        lines = simpleSplit(biz_name, font_name, sz, max_width) or [biz_name]
+    return lines[:2], sz
+
+
 class BrandedReportHeader(Flowable):
     """
     Reference-matched enterprise report header:
@@ -368,7 +451,7 @@ class BrandedReportHeader(Flowable):
         branding: Optional[BrandingContext],
         theme: ExportTheme,
         width: float = 531.0,
-        height: float = 64.0,
+        height: float = 72.0,
         logo_path: Optional[str] = None,
         unicode_font: str = "Helvetica",
     ):
@@ -387,7 +470,6 @@ class BrandedReportHeader(Flowable):
         canv = self.canv
         w = self.width
         h = self.height
-        primary_col = self.theme.primary_color
 
         # Top-right diagonal amber corner ribbon extending to physical top-right edge
         _draw_top_right_corner_accent(
@@ -399,83 +481,86 @@ class BrandedReportHeader(Flowable):
             accent_dark=colors.HexColor("#B45309"),
         )
 
-        biz_name = str(getattr(self.branding, "business_name", None) or "Retail Store")
+        biz_name = str(getattr(self.branding, "business_name", None) or "Retail Store").strip() or "Retail Store"
         addr = str(getattr(self.branding, "address", None) or "")
         phone = str(getattr(self.branding, "phone", None) or "")
         email = str(getattr(self.branding, "email", None) or "")
         website = str(getattr(self.branding, "website", None) or "")
 
         # Left block (Logo or crisp Brand Icon + Business Name + Statutory/Subtitle)
-        text_x = 40.0
-        if self.logo_path and Path(self.logo_path).is_file():
-            try:
-                img = ImageReader(self.logo_path)
-                iw, ih = img.getSize()
-                aspect = iw / float(ih) if ih else 1.0
-                max_w, max_h = 44.0, 38.0
-                if aspect >= 1:
-                    lw = min(max_w, max_h * aspect)
-                    lh = lw / aspect
-                else:
-                    lh = min(max_h, max_w / aspect)
-                    lw = lh * aspect
-                canv.drawImage(
-                    self.logo_path,
-                    2.0,
-                    (h - lh) / 2.0 + 2.0,
-                    width=lw,
-                    height=lh,
-                    mask="auto",
-                )
-                text_x = lw + 10.0
-            except Exception:
-                text_x = 40.0
-
-        if text_x == 40.0:
+        text_x = 0.0
+        loaded = _load_clean_logo_image(self.logo_path, max_w=82.0, max_h=54.0)
+        if loaded is not None:
+            img_reader, lw, lh = loaded
+            logo_y = (h - lh) / 2.0 + 1.0
+            canv.drawImage(
+                img_reader,
+                0.0,
+                logo_y,
+                width=lw,
+                height=lh,
+                mask="auto",
+            )
+            text_x = lw + 12.0
+        else:
             # Crisp vector shopping-cart emblem when no custom logo is set
-            bx, by = 2.0, (h - 32.0) / 2.0 + 2.0
+            bx, by = 0.0, (h - 40.0) / 2.0 + 1.0
             canv.saveState()
             canv.setFillColor(colors.HexColor("#EFF6FF"))
             canv.setStrokeColor(colors.HexColor("#BFDBFE"))
             canv.setLineWidth(0.8)
-            canv.roundRect(bx, by, 32.0, 32.0, 6.0, stroke=1, fill=1)
+            canv.roundRect(bx, by, 40.0, 40.0, 7.0, stroke=1, fill=1)
             canv.setStrokeColor(colors.HexColor("#1E3A8A"))
             canv.setFillColor(colors.HexColor("#1E3A8A"))
-            canv.setLineWidth(1.5)
-            # Cart basket
+            canv.setLineWidth(1.6)
             cp = canv.beginPath()
-            cp.moveTo(bx + 6.0, by + 22.0)
-            cp.lineTo(bx + 10.0, by + 22.0)
-            cp.lineTo(bx + 12.5, by + 11.5)
-            cp.lineTo(bx + 24.5, by + 11.5)
-            cp.lineTo(bx + 26.5, by + 19.0)
-            cp.lineTo(bx + 10.8, by + 19.0)
+            cp.moveTo(bx + 8.0, by + 27.5)
+            cp.lineTo(bx + 12.5, by + 27.5)
+            cp.lineTo(bx + 15.5, by + 14.5)
+            cp.lineTo(bx + 30.5, by + 14.5)
+            cp.lineTo(bx + 33.0, by + 24.0)
+            cp.lineTo(bx + 13.5, by + 24.0)
             canv.drawPath(cp, fill=0, stroke=1)
             canv.setFillColor(colors.HexColor("#F59E0B"))
-            canv.rect(bx + 13.5, by + 13.5, 4.5, 4.0, stroke=0, fill=1)
-            canv.rect(bx + 19.0, by + 13.5, 4.5, 4.0, stroke=0, fill=1)
+            canv.rect(bx + 17.0, by + 17.0, 5.5, 4.8, stroke=0, fill=1)
+            canv.rect(bx + 24.0, by + 17.0, 5.5, 4.8, stroke=0, fill=1)
             canv.setFillColor(colors.HexColor("#1E3A8A"))
-            canv.circle(bx + 14.5, by + 8.0, 2.0, stroke=0, fill=1)
-            canv.circle(bx + 22.5, by + 8.0, 2.0, stroke=0, fill=1)
+            canv.circle(bx + 18.0, by + 10.0, 2.3, stroke=0, fill=1)
+            canv.circle(bx + 28.0, by + 10.0, 2.3, stroke=0, fill=1)
             canv.restoreState()
+            text_x = 52.0
 
-        div_x = w * 0.435
-        left_max_w = max(80.0, div_x - text_x - 10.0)
+        div_x = w * 0.495
+        left_max_w = max(85.0, div_x - text_x - 10.0)
         name_font = _pick_report_font(biz_name, bold=True, unicode_font=self.unicode_font)
-        name_size = 15.0
-        while name_size > 9.5 and canv.stringWidth(biz_name, name_font, name_size) > left_max_w:
-            name_size -= 0.5
-        canv.setFont(name_font, name_size)
-        canv.setFillColor(colors.HexColor("#1E3A8A"))
-        canv.drawString(text_x, h - 25.0, biz_name[:46])
+        name_lines, name_size = _compute_brand_name_lines(
+            canv, biz_name, name_font, left_max_w, preferred_size=16.0, min_single_line_size=11.0
+        )
 
         stat_parts = _format_statutory_parts(self.branding)
         sub_text = "  |  ".join(stat_parts) if stat_parts else (website or "Retail & Store Operations")
         sub_font = _pick_report_font(sub_text, bold=False, unicode_font=self.unicode_font)
-        canv.setFont(sub_font, 7.6)
+        sub_lines = (simpleSplit(sub_text, sub_font, 8.0, left_max_w) or [sub_text])[:2]
+
+        name_step = name_size + 2.5
+        sub_gap = 4.0
+        sub_step = 10.0
+        block_h = len(name_lines) * name_step + sub_gap + len(sub_lines) * sub_step
+        first_baseline_y = (h + block_h) / 2.0 - name_size * 0.85
+
+        canv.setFont(name_font, name_size)
+        canv.setFillColor(colors.HexColor("#1E3A8A"))
+        curr_y = first_baseline_y
+        for n_line in name_lines:
+            canv.drawString(text_x, curr_y, n_line)
+            curr_y -= name_step
+
+        curr_y -= (sub_gap - 1.5)
+        canv.setFont(sub_font, 8.0)
         canv.setFillColor(colors.HexColor("#475569"))
-        sub_lines = simpleSplit(sub_text, sub_font, 7.6, left_max_w) or [sub_text]
-        canv.drawString(text_x, h - 38.0, sub_lines[0])
+        for s_line in sub_lines:
+            canv.drawString(text_x, curr_y, s_line)
+            curr_y -= sub_step
 
         # Vertical Divider Rule
         canv.setStrokeColor(colors.HexColor("#CBD5E1"))
@@ -1090,45 +1175,14 @@ class DocumentRenderer:
         Returns the rendered width (draw_w) or 0.0 if not rendered.
         """
         logo_path = self._validate_logo_path(logo_url)
-        if not logo_path or not Path(logo_path).is_file():
+        loaded = _load_clean_logo_image(logo_path, max_w=max_w, max_h=max_h)
+        if loaded is None:
             return 0.0
-        try:
-            from PIL import Image as PILImage
-            pil_img = PILImage.open(logo_path)
-
-            if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
-                rgba = pil_img.convert("RGBA")
-                bg = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
-                flat = PILImage.alpha_composite(bg, rgba).convert("RGB")
-            elif pil_img.mode != "RGB":
-                flat = pil_img.convert("RGB")
-            else:
-                flat = pil_img
-
-            iw, ih = flat.size
-            if iw <= 0 or ih <= 0:
-                return 0.0
-            aspect = iw / float(ih)
-
-            if (max_w / aspect) <= max_h:
-                draw_w = max_w
-                draw_h = max_w / aspect
-            else:
-                draw_h = max_h
-                draw_w = max_h * aspect
-
-            buf = io.BytesIO()
-            flat.save(buf, format="PNG", quality=95)
-            buf.seek(0)
-            img_reader = ImageReader(buf)
-
-            draw_x = right_x - draw_w
-            draw_y = top_y - draw_h
-            c.drawImage(img_reader, draw_x, draw_y, width=draw_w, height=draw_h, mask="auto")
-            return draw_w
-        except Exception as e:
-            logger.warning(f"Failed to prepare and draw logo: {e}")
-            return 0.0
+        img_reader, draw_w, draw_h = loaded
+        draw_x = right_x - draw_w
+        draw_y = top_y - draw_h
+        c.drawImage(img_reader, draw_x, draw_y, width=draw_w, height=draw_h, mask="auto")
+        return draw_w
 
     def _make_qr_reader(self, qr_data: Any, box_size: int = 3) -> Optional[ImageReader]:
         if not qr_data:
@@ -1234,8 +1288,9 @@ class DocumentRenderer:
         Returns the Y coordinate immediately below the banner/metadata block.
         """
         printable_w = width - 2 * margin
-        top_y = height - margin + 12.0
-        header_h = 56.0
+        top_y = height - margin + 16.0
+        header_h = 68.0
+        rule_y = top_y - header_h
 
         # 1. Top-right diagonal corner accent ribbon (full-bleed to physical page edge)
         _draw_top_right_corner_accent(
@@ -1254,80 +1309,81 @@ class DocumentRenderer:
         website = str(getattr(branding, "website", None) or "")
         logo_url = getattr(branding, "logo_url", None) if branding else None
 
-        # Left Logo (optional)
+        # Left Logo (auto-trimmed & generously proportioned for crisp brand lockup)
         text_x = margin
         logo_path = self._validate_logo_path(logo_url)
-        if logo_path:
-            try:
-                img = ImageReader(logo_path)
-                iw, ih = img.getSize()
-                aspect = iw / float(ih) if ih else 1.0
-                max_w, max_h = 40.0, 36.0
-                if aspect >= 1:
-                    lw = min(max_w, max_h * aspect)
-                    lh = lw / aspect
-                else:
-                    lh = min(max_h, max_w / aspect)
-                    lw = lh * aspect
-                c.drawImage(logo_path, margin, top_y - header_h + (header_h - lh) / 2.0, width=lw, height=lh, mask="auto")
-                text_x = margin + lw + 10.0
-            except Exception as e:
-                logger.warning(f"Failed to draw transactional header logo: {e}")
+        loaded_logo = _load_clean_logo_image(logo_path, max_w=82.0, max_h=54.0)
+        if loaded_logo is not None:
+            img_reader, lw, lh = loaded_logo
+            logo_y = rule_y + (header_h - lh) / 2.0
+            c.drawImage(img_reader, margin, logo_y, width=lw, height=lh, mask="auto")
+            text_x = margin + lw + 12.0
 
-        div_x = margin + printable_w * 0.49
-        left_max_w = max(80.0, div_x - text_x - 8.0)
+        div_x = margin + printable_w * 0.51
+        left_max_w = max(85.0, div_x - text_x - 10.0)
 
         name_font = self._get_font(biz_name, True)
-        name_sz = 14.0
-        while name_sz > 9.5 and c.stringWidth(biz_name, name_font, name_sz) > left_max_w:
-            name_sz -= 0.5
-        c.setFont(name_font, name_sz)
-        c.setFillColor(colors.HexColor("#0F172A"))
-        c.drawString(text_x, top_y - 21.0, biz_name[:52])
+        name_lines, name_sz = _compute_brand_name_lines(
+            c, biz_name, name_font, left_max_w, preferred_size=16.0, min_single_line_size=11.0
+        )
 
         stat_parts = _format_statutory_parts(branding)
         sub_line = "  |  ".join(stat_parts) if stat_parts else (website or "Retail & Store Operations")
         sub_font = self._get_font(sub_line, False)
-        c.setFont(sub_font, 7.6)
+        split_sub = (simpleSplit(sub_line, sub_font, 8.0, left_max_w) or [sub_line])[:2]
+
+        # Vertically center Business Name + Statutory line cleanly with the Logo
+        name_step = name_sz + 2.5
+        sub_gap = 4.0
+        sub_step = 10.0
+        block_h = len(name_lines) * name_step + sub_gap + len(split_sub) * sub_step
+        curr_y = (rule_y + top_y + block_h) / 2.0 - name_sz * 0.85
+
+        c.setFont(name_font, name_sz)
+        c.setFillColor(colors.HexColor("#0F172A"))
+        for n_line in name_lines:
+            c.drawString(text_x, curr_y, n_line)
+            curr_y -= name_step
+
+        curr_y -= (sub_gap - 1.5)
+        c.setFont(sub_font, 8.0)
         c.setFillColor(colors.HexColor("#475569"))
-        split_sub = simpleSplit(sub_line, sub_font, 7.6, left_max_w) or [sub_line]
-        c.drawString(text_x, top_y - 34.0, split_sub[0])
-        if len(split_sub) > 1:
-            c.drawString(text_x, top_y - 44.0, split_sub[1])
+        for s_line in split_sub:
+            c.drawString(text_x, curr_y, s_line)
+            curr_y -= sub_step
 
         # Vertical Divider
         c.setStrokeColor(colors.HexColor("#CBD5E1"))
         c.setLineWidth(0.85)
-        c.line(div_x, top_y - header_h + 8.0, div_x, top_y - 6.0)
+        c.line(div_x, rule_y + 8.0, div_x, top_y - 6.0)
 
-        # Right Contact Details
+        # Right Contact Details (vertically centered in header height)
         rx = div_x + 12.0
-        right_max_w = max(95.0, (width - margin) - rx - 72.0)
-        cy = top_y - 16.0
+        right_max_w = max(95.0, (width - margin) - rx - 66.0)
+        right_items: list[tuple[str, list[str], str, float]] = []
         if addr:
             af = self._get_font(addr, False)
-            _draw_contact_vector_icon(c, "pin", rx, cy - 1.5, primary_color)
-            c.setFillColor(colors.HexColor("#334155"))
-            c.setFont(af, 7.5)
-            addr_lines = (simpleSplit(addr, af, 7.5, right_max_w) or [addr])[:2]
-            for idx_a, aline in enumerate(addr_lines):
-                c.drawString(rx + 10.5, cy - (idx_a * 9.0), aline)
-            cy -= 18.0 if len(addr_lines) > 1 else 11.0
+            addr_lines = (simpleSplit(addr, af, 7.6, right_max_w) or [addr])[:2]
+            right_items.append(("pin", addr_lines, af, 7.6))
         if phone:
-            _draw_contact_vector_icon(c, "phone", rx, cy - 0.5, primary_color)
-            c.setFillColor(colors.HexColor("#334155"))
-            c.setFont(self.default_font, 7.5)
-            c.drawString(rx + 10.5, cy + 0.8, phone[:30])
-            cy -= 11.0
+            right_items.append(("phone", [phone[:30]], self.default_font, 7.6))
         if email or website:
             tail = email or website
-            _draw_contact_vector_icon(c, "mail", rx, cy - 0.3, primary_color)
-            c.setFillColor(colors.HexColor("#334155"))
-            c.setFont(self.default_font, 7.4)
-            c.drawString(rx + 10.5, cy + 0.8, tail[:36])
+            ef = self._get_font(tail, False)
+            tail_lines = (simpleSplit(tail, ef, 7.5, right_max_w) or [tail])[:1]
+            right_items.append(("mail", tail_lines, ef, 7.5))
 
-        # Bottom Header Rule
-        rule_y = top_y - header_h
+        total_right_h = sum(len(lines) * 9.5 + 2.5 for _, lines, _, _ in right_items)
+        cy = (rule_y + top_y + total_right_h) / 2.0 - 7.5 if right_items else (top_y - 16.0)
+        for kind, lines_list, fnt, fsz in right_items:
+            _draw_contact_vector_icon(c, kind, rx, cy - 1.0, primary_color)
+            c.setFillColor(colors.HexColor("#334155"))
+            c.setFont(fnt, fsz)
+            for idx_l, txt_l in enumerate(lines_list):
+                c.drawString(rx + 10.5, cy - (idx_l * 9.2), txt_l)
+            cy -= len(lines_list) * 9.5 + 2.5
+
+        # Bottom Header Rule (clean full-width divider under logo/contact & ribbon)
         c.setStrokeColor(primary_color)
         c.setLineWidth(1.0)
         c.line(margin, rule_y, width - margin, rule_y)
