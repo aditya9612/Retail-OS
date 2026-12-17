@@ -29,6 +29,7 @@ def _money(value: Decimal) -> Decimal:
 
 def _empty_cart() -> dict:
     return {
+        "cart_id": None,
         "store_id": None,
         "customer_id": None,
         "same_state": True,
@@ -104,7 +105,9 @@ class CartService:
         if not saved:
             self._memory_set(key, payload)
 
-    def _cart_key(self, tenant_id: int, user_id: int, store_id: int | None = None) -> str:
+    def _cart_key(self, tenant_id: int, user_id: int, store_id: int | None = None, cart_id: int | None = None) -> str:
+        if cart_id is not None and int(cart_id) > 0:
+            return f"cart:{tenant_id}:{user_id}:{int(cart_id)}"
         sid = int(store_id) if store_id is not None and int(store_id) > 0 else self._get_active_store_id(tenant_id, user_id)
         return f"cart:{tenant_id}:{user_id}:{sid}"
 
@@ -127,8 +130,8 @@ class CartService:
             payload,
         )
 
-    def _load_cart(self, tenant_id: int, user_id: int, store_id: int | None = None) -> dict:
-        key = self._cart_key(tenant_id, user_id, store_id=store_id)
+    def _load_cart(self, tenant_id: int, user_id: int, store_id: int | None = None, cart_id: int | None = None) -> dict:
+        key = self._cart_key(tenant_id, user_id, store_id=store_id, cart_id=cart_id)
         raw = None
 
         if self.redis is not None:
@@ -154,14 +157,27 @@ class CartService:
                 for item in cart.get("items", [])
             ]
 
+            # Ensure cart_id is present
+            if not cart.get("cart_id"):
+                cart["cart_id"] = cart_id or self._get_active_store_id(tenant_id, user_id) or 0
+
+            # Ensure cart_item_id is present on each item
+            for idx, item in enumerate(cart.get("items", []), start=1):
+                if not item.get("cart_item_id"):
+                    item["cart_item_id"] = idx
+
             return cart
 
         return _empty_cart()
 
-    def _save_cart(self, tenant_id: int, user_id: int, cart: dict, store_id: int | None = None) -> None:
+    def _save_cart(self, tenant_id: int, user_id: int, cart: dict, store_id: int | None = None, cart_id: int | None = None) -> None:
         resolved_sid = store_id if (store_id is not None and int(store_id) > 0) else cart.get("store_id")
+        resolved_cart_id = cart_id or cart.get("cart_id")
+        if not resolved_cart_id:
+            resolved_cart_id = resolved_sid or 0
+        cart["cart_id"] = int(resolved_cart_id)
         payload = json.dumps(cart)
-        key = self._cart_key(tenant_id, user_id, store_id=resolved_sid)
+        key = self._cart_key(tenant_id, user_id, store_id=resolved_sid, cart_id=resolved_cart_id)
         saved = False
 
         if self.redis is not None:
@@ -685,6 +701,7 @@ class CartService:
         discount: Decimal = ZERO,
         same_state: bool = True,
         variant_id: int | None = None,
+        cart_id: int | None = None,
     ) -> dict:
         if store_id <= 0:
             raise AppException(
@@ -738,15 +755,33 @@ class CartService:
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         if quantity is not None and Decimal(str(quantity)) == Decimal("0"):
+            existing_item = next(
+                (
+                    item
+                    for item in cart["items"]
+                    if int(item["product_id"]) == int(product_id)
+                    and item.get("variant_id") == variant_id
+                ),
+                None,
+            )
+            if existing_item is None:
+                return self.get_cart(
+                    tenant_id,
+                    user_id,
+                    store_id=store_id,
+                    cart_id=cart_id,
+                )
             return self.remove_item(
                 tenant_id,
                 user_id,
                 product_id,
                 variant_id=variant_id,
                 store_id=store_id,
+                cart_id=cart_id,
             )
 
         cart["_tenant_id"] = tenant_id
@@ -837,6 +872,7 @@ class CartService:
                         else None
                     ),
                     "discount": str(discount),
+                    "cart_item_id": len(cart["items"]) + 1,
                 }
             )
 
@@ -857,12 +893,14 @@ class CartService:
             user_id,
             cart,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         return self.get_cart(
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
     def update_item(
@@ -876,6 +914,7 @@ class CartService:
         variant_id: int | None = None,
         store_id: int | None = None,
         same_state: bool | None = None,
+        cart_id: int | None = None,
     ) -> dict:
         if product_id <= 0:
             raise AppException(
@@ -886,6 +925,7 @@ class CartService:
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         cart["_tenant_id"] = tenant_id
@@ -972,6 +1012,16 @@ class CartService:
             else current_discount
         )
 
+        if new_quantity == Decimal("0"):
+            return self.remove_item(
+                tenant_id,
+                user_id,
+                product_id,
+                variant_id=eff_var_id,
+                store_id=store_id,
+                cart_id=cart_id,
+            )
+
         self._validate_item_values(
             new_quantity,
             new_price,
@@ -1010,12 +1060,14 @@ class CartService:
             user_id,
             cart,
             store_id=resolved_store_id,
+            cart_id=cart_id,
         )
 
         return self.get_cart(
             tenant_id,
             user_id,
             store_id=resolved_store_id,
+            cart_id=cart_id,
         )
 
     def remove_item(
@@ -1025,6 +1077,7 @@ class CartService:
         product_id: int,
         variant_id: int | None = None,
         store_id: int | None = None,
+        cart_id: int | None = None,
     ) -> dict:
         if product_id <= 0:
             raise AppException(
@@ -1035,6 +1088,7 @@ class CartService:
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         cart["_tenant_id"] = tenant_id
@@ -1059,6 +1113,7 @@ class CartService:
         if not cart["items"]:
             cart["discount_amount"] = "0.00"
             cart["coupon_code"] = None
+            cart["customer_id"] = None
             if not cart.get("customer_id"):
                 cart["store_id"] = store_id
 
@@ -1069,12 +1124,14 @@ class CartService:
             user_id,
             cart,
             store_id=resolved_store_id,
+            cart_id=cart_id,
         )
 
         return self.get_cart(
             tenant_id,
             user_id,
             store_id=resolved_store_id,
+            cart_id=cart_id,
         )
 
     def apply_discount(
@@ -1086,6 +1143,7 @@ class CartService:
         coupon_code: str | None = None,
         store_id: int | None = None,
         user=None,
+        cart_id: int | None = None,
     ) -> dict:
         discount_type = discount_type.strip().lower()
         value = Decimal(str(value))
@@ -1109,6 +1167,7 @@ class CartService:
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         cart["_tenant_id"] = tenant_id
@@ -1199,6 +1258,7 @@ class CartService:
             user_id,
             cart,
             store_id=resolved_store_id,
+            cart_id=cart_id,
         )
 
         AuditService(self.db).log(
@@ -1220,6 +1280,7 @@ class CartService:
             tenant_id,
             user_id,
             store_id=resolved_store_id,
+            cart_id=cart_id,
         )
 
     def _log_price_or_item_discount(
@@ -1268,11 +1329,13 @@ class CartService:
         tenant_id: int,
         user_id: int,
         store_id: int | None = None,
+        cart_id: int | None = None,
     ) -> dict:
         cart = self._load_cart(
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         cart["_tenant_id"] = tenant_id
@@ -1315,8 +1378,9 @@ class CartService:
         user_id: int,
         store_id: int | None,
         bill_data: dict,
+        cart_id: int | None = None,
     ) -> dict:
-        cart = self._load_cart(tenant_id, user_id, store_id=store_id)
+        cart = self._load_cart(tenant_id, user_id, store_id=store_id, cart_id=cart_id)
         cart["_tenant_id"] = tenant_id
         if store_id is not None and not cart.get("store_id"):
             cart["store_id"] = store_id
@@ -1353,8 +1417,8 @@ class CartService:
             if store_id is not None and getattr(cust, "store_id", None) not in (None, store_id):
                 raise NotFoundException("Customer not found for this store")
 
-        self._save_cart(tenant_id, user_id, cart, store_id=store_id)
-        return self.get_cart(tenant_id, user_id, store_id=store_id)
+        self._save_cart(tenant_id, user_id, cart, store_id=store_id, cart_id=cart_id)
+        return self.get_cart(tenant_id, user_id, store_id=store_id, cart_id=cart_id)
 
     def set_pending_order(
         self,
@@ -1452,6 +1516,7 @@ class CartService:
         cancel_pending: bool = True,
         store_id: int | None = None,
         force: bool = False,
+        cart_id: int | None = None,
     ) -> None:
         target_sid = (
             int(store_id)
@@ -1469,6 +1534,7 @@ class CartService:
             tenant_id,
             user_id,
             store_id=target_sid,
+            cart_id=cart_id,
         )
 
         if self.redis is not None:
@@ -1488,6 +1554,7 @@ class CartService:
         user_id: int,
         customer_id: int | None,
         store_id: int | None = None,
+        cart_id: int | None = None,
     ) -> dict:
         if customer_id is not None and customer_id <= 0:
             raise AppException(
@@ -1498,6 +1565,7 @@ class CartService:
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         cart["_tenant_id"] = tenant_id
@@ -1510,12 +1578,14 @@ class CartService:
             user_id,
             cart,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
         return self.get_cart(
             tenant_id,
             user_id,
             store_id=store_id,
+            cart_id=cart_id,
         )
 
     def scan_barcode(
@@ -1530,6 +1600,7 @@ class CartService:
         discount: Decimal = ZERO,
         same_state: bool = True,
         price_override_validator=None,
+        cart_id: int | None = None,
     ) -> dict:
         if store_id <= 0:
             raise AppException("Store ID must be greater than zero")
@@ -1641,6 +1712,7 @@ class CartService:
             discount=discount,
             same_state=same_state,
             variant_id=matched_variant_id,
+            cart_id=cart_id,
         )
 
     def validate_stock(
@@ -1648,8 +1720,9 @@ class CartService:
         tenant_id: int,
         user_id: int,
         store_id: int | None = None,
+        cart_id: int | None = None,
     ) -> dict:
-        cart = self._load_cart(tenant_id, user_id, store_id=store_id)
+        cart = self._load_cart(tenant_id, user_id, store_id=store_id, cart_id=cart_id)
         effective_store_id = store_id or cart.get("store_id")
         if not effective_store_id:
             raise AppException("store_id is required to validate stock")
@@ -1701,12 +1774,13 @@ class CartService:
         user_id: int,
         store_id: int | None = None,
         force: bool = False,
+        cart_id: int | None = None,
     ) -> dict:
         if force and store_id is not None:
             active_sid = self._get_active_store_id(tenant_id, user_id)
             if active_sid and int(active_sid) != int(store_id):
                 self.clear_cart(tenant_id, user_id, cancel_pending=True, store_id=active_sid, force=False)
-        cart = self._load_cart(tenant_id, user_id, store_id=store_id)
+        cart = self._load_cart(tenant_id, user_id, store_id=store_id, cart_id=cart_id)
         resolved_store_id = store_id or cart.get("store_id")
         cart["_tenant_id"] = tenant_id
         cart["customer_id"] = None
@@ -1716,5 +1790,5 @@ class CartService:
             and not cart.get("coupon_code")
         ):
             cart["store_id"] = store_id
-        self._save_cart(tenant_id, user_id, cart, store_id=resolved_store_id)
-        return self.get_cart(tenant_id, user_id, store_id=resolved_store_id)
+        self._save_cart(tenant_id, user_id, cart, store_id=resolved_store_id, cart_id=cart_id)
+        return self.get_cart(tenant_id, user_id, store_id=resolved_store_id, cart_id=cart_id)

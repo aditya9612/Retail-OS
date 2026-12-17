@@ -41,6 +41,7 @@ from app.schemas.cart import (
     CartCustomerSetRequest,
     CartDiscountApply,
     CartItemCreate,
+    CartItemListResponse,
     CartItemUpdate,
     CartScanRequest,
     CartStockValidationResponse,
@@ -107,6 +108,7 @@ def _to_cart_response(
             )
 
     return CartSummaryResponse(
+        cart_id=cart.get("cart_id"),
         store_id=int(
             cart.get("store_id") or 0
         ),
@@ -114,6 +116,8 @@ def _to_cart_response(
         items=[
             {
                 **item,
+                "cart_item_id": item.get("cart_item_id", idx + 1),
+                "cart_id": cart.get("cart_id"),
                 "quantity": Decimal(
                     item["quantity"]
                 ),
@@ -142,7 +146,7 @@ def _to_cart_response(
                     item["total_amount"]
                 ),
             }
-            for item in cart.get("items", [])
+            for idx, item in enumerate(cart.get("items", []))
         ],
         subtotal=Decimal(
             str(cart.get("subtotal", "0.00"))
@@ -327,6 +331,7 @@ def cart_add_item(
     payload: CartItemCreate,
     store_id: Optional[int] = Query(default=None, gt=0),
     same_state: Optional[bool] = Query(default=None),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(
         require_permission("billing:create")
     ),
@@ -364,6 +369,7 @@ def cart_add_item(
         payload.discount,
         effective_same_state,
         variant_id=payload.variant_id,
+        cart_id=payload.cart_id or cart_id,
     )
 
     return _to_cart_response(cart)
@@ -378,6 +384,7 @@ def cart_scan_item(
     payload: CartScanRequest,
     store_id: Optional[int] = Query(default=None, gt=0),
     same_state: Optional[bool] = Query(default=None),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(require_permission("billing:create")),
     db: Session = Depends(get_db),
 ):
@@ -413,6 +420,7 @@ def cart_scan_item(
             variant_id=vid,
             supervisor_override_token=getattr(payload, "supervisor_override_token", None),
         ),
+        cart_id=payload.cart_id or cart_id,
     )
 
     return _to_cart_response(cart)
@@ -426,6 +434,7 @@ def cart_scan_item(
 def cart_update_item(
     payload: CartItemUpdate,
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(
         require_permission("billing:update")
     ),
@@ -447,6 +456,7 @@ def cart_update_item(
             payload.product_id,
             variant_id=payload.variant_id,
             store_id=effective_store_id,
+            cart_id=payload.cart_id or cart_id,
         )
         return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
@@ -470,6 +480,7 @@ def cart_update_item(
         variant_id=payload.variant_id,
         store_id=effective_store_id,
         same_state=payload.same_state,
+        cart_id=payload.cart_id or cart_id,
     )
 
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
@@ -484,6 +495,7 @@ def cart_remove_item(
     product_id: int = Query(..., gt=0),
     variant_id: Optional[int] = Query(default=None, gt=0),
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(
         require_permission("billing:delete")
     ),
@@ -503,6 +515,7 @@ def cart_remove_item(
         product_id,
         variant_id=variant_id,
         store_id=effective_store_id,
+        cart_id=cart_id,
     )
 
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
@@ -515,6 +528,7 @@ def cart_remove_item(
 )
 def cart_clear(
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     force: bool = Query(
         default=False,
         description="If true, discards active cart and cancels any linked pending order even when switching stores.",
@@ -531,8 +545,8 @@ def cart_clear(
         store_id,
         cross_store_msg="Access denied: cannot clear another store's cart",
     )
-    cart_svc.clear_cart(user.tenant_id, user.id, store_id=effective_store_id, force=force)
-    empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id)
+    cart_svc.clear_cart(user.tenant_id, user.id, store_id=effective_store_id, force=force, cart_id=cart_id)
+    empty_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=effective_store_id, cart_id=cart_id)
     return _to_cart_response(_apply_empty_store_context(empty_cart, effective_store_id))
 
 
@@ -545,6 +559,11 @@ def get_cart(
         default=None,
         gt=0,
         description="Return the current cart for this store",
+    ),
+    cart_id: Optional[int] = Query(
+        default=None,
+        gt=0,
+        description="Return a specific cart by cart identifier",
     ),
     user: User = Depends(
         require_permission("billing:read")
@@ -564,8 +583,63 @@ def get_cart(
         user.tenant_id,
         user.id,
         store_id=effective_store_id,
+        cart_id=cart_id,
     )
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
+
+
+@router.get(
+    "/cart/{cart_id}/items",
+    response_model=CartItemListResponse,
+)
+def list_cart_items(
+    cart_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_permission("billing:read")),
+    db: Session = Depends(get_db),
+):
+    """Retrieve items belonging to a specific cart."""
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot view another store's cart",
+    )
+
+    cart = cart_svc.get_cart(
+        user.tenant_id,
+        user.id,
+        store_id=effective_store_id,
+        cart_id=cart_id,
+    )
+
+    if not cart.get("cart_id"):
+        raise NotFoundException(f"Cart {cart_id} not found")
+
+    return CartItemListResponse(
+        cart_id=int(cart["cart_id"]),
+        store_id=int(cart.get("store_id") or 0),
+        total_items=len(cart.get("items", [])),
+        items=[
+            {
+                **item,
+                "cart_item_id": item.get("cart_item_id", idx + 1),
+                "cart_id": cart.get("cart_id"),
+                "quantity": Decimal(item["quantity"]),
+                "unit_price": Decimal(item["unit_price"]),
+                "discount": Decimal(item.get("discount", "0.00")),
+                "gst_rate": Decimal(item["gst_rate"]),
+                "gst_amount": Decimal(item["gst_amount"]),
+                "cgst_amount": Decimal(item["cgst_amount"]),
+                "sgst_amount": Decimal(item["sgst_amount"]),
+                "igst_amount": Decimal(item["igst_amount"]),
+                "total_amount": Decimal(item["total_amount"]),
+            }
+            for idx, item in enumerate(cart.get("items", []))
+        ],
+    )
 
 
 @router.put(
@@ -576,6 +650,7 @@ def get_cart(
 def update_cart_bill_info(
     payload: CartBillInfoUpdate,
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(require_permission("billing:create")),
     db: Session = Depends(get_db),
 ):
@@ -596,6 +671,7 @@ def update_cart_bill_info(
         user.id,
         effective_store_id,
         bill_data,
+        cart_id=payload.cart_id or cart_id,
     )
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
@@ -608,6 +684,7 @@ def update_cart_bill_info(
 def cart_set_customer(
     payload: CartCustomerSetRequest,
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(require_permission("billing:create")),
     db: Session = Depends(get_db),
 ):
@@ -664,6 +741,7 @@ def cart_set_customer(
         user.id,
         customer_obj.id,
         store_id=effective_store_id,
+        cart_id=payload.cart_id or cart_id,
     )
 
     return CartCustomerResponse(
@@ -684,6 +762,7 @@ def cart_set_customer(
 )
 def cart_remove_customer(
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     force: bool = Query(
         default=False,
         description="If true and active cart belongs to another store, resets stale cart for the requested store.",
@@ -700,7 +779,7 @@ def cart_remove_customer(
         store_id,
         cross_store_msg="Access denied: cannot modify another store's cart",
     )
-    cart = cart_svc.clear_customer(user.tenant_id, user.id, store_id=effective_store_id, force=force)
+    cart = cart_svc.clear_customer(user.tenant_id, user.id, store_id=effective_store_id, force=force, cart_id=cart_id)
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))
 
 
@@ -710,6 +789,7 @@ def cart_remove_customer(
 )
 def cart_validate_stock(
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(require_permission("billing:read")),
     db: Session = Depends(get_db),
 ):
@@ -723,7 +803,7 @@ def cart_validate_stock(
         allow_tenant_default=False,
         cross_store_msg="Access denied: cannot validate stock for another store",
     )
-    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id, store_id=scoped_store_id).get("store_id")
+    cart_store_id = cart_svc.get_cart(user.tenant_id, user.id, store_id=scoped_store_id, cart_id=cart_id).get("store_id")
     effective_store_id = resolve_authorized_store_id(
         db,
         user,
@@ -736,6 +816,7 @@ def cart_validate_stock(
         tenant_id=user.tenant_id,
         user_id=user.id,
         store_id=effective_store_id,
+        cart_id=cart_id,
     )
 
 
@@ -747,6 +828,7 @@ def cart_validate_stock(
 def cart_apply_discount(
     payload: CartDiscountApply,
     store_id: Optional[int] = Query(default=None, gt=0),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(
         require_permission("billing:create")
     ),
@@ -768,6 +850,7 @@ def cart_apply_discount(
         payload.coupon_code,
         store_id=effective_store_id,
         user=user,
+        cart_id=payload.cart_id or cart_id,
     )
 
     return _to_cart_response(_apply_empty_store_context(cart, effective_store_id))

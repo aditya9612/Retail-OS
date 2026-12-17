@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Optional, Literal
 
 from celery.exceptions import CeleryError
-from fastapi import APIRouter, Depends, Query, HTTPException, Request
+from fastapi import APIRouter, Depends, Query, HTTPException, Request, Request
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -43,6 +43,7 @@ router = APIRouter(prefix="/invoices", tags=["invoices"])
 )
 def create_invoice(
     payload: InvoiceCreate,
+    request: Request,
     user: User = Depends(require_permission("invoices:create")),
     db: Session = Depends(get_db),
 ):
@@ -53,6 +54,12 @@ def create_invoice(
         allow_tenant_default=True,
         cross_store_msg="Access denied: cannot create invoice for another store",
     )
+
+    # Read Idempotency-Key header if not in payload
+    if not payload.idempotency_key:
+        idem_key = request.headers.get("Idempotency-Key") or request.headers.get("idempotency-key")
+        if idem_key:
+            payload.idempotency_key = idem_key
 
     return BillingService(db).create_invoice_from_cart(
         user.tenant_id,

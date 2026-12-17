@@ -14,6 +14,8 @@ from app.schemas.pos_shift import (
     POSForceCloseRequest,
     POSShiftCloseRequest,
     POSShiftCloseResponse,
+    POSShiftEditRequest,
+    POSShiftEditResponse,
     POSShiftOpenRequest,
     POSShiftResponse,
     POSShiftThermalMode,
@@ -152,6 +154,22 @@ def get_shift_by_id(
     db: Session = Depends(get_db),
 ):
     return POSShiftService(db).get_shift_by_id(user, shift_id)
+
+
+@router.put(
+    "/{shift_id}",
+    response_model=POSShiftEditResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Edit Shift Details",
+    description="Updates register ID and notes for an open shift. Only the shift cashier or a manager/administrator can edit.",
+)
+def edit_shift(
+    shift_id: int,
+    payload: POSShiftEditRequest,
+    user: User = Depends(require_permission("pos:shift_manage")),
+    db: Session = Depends(get_db),
+):
+    return POSShiftService(db).edit_shift(user, shift_id, payload)
 
 
 @router.get(
