@@ -47,6 +47,7 @@ from app.schemas.cart import (
     CartStockValidationResponse,
     CartSummaryResponse,
 )
+from app.schemas.printer import PrintJobRequest, PrintJobResponse
 from app.schemas.pos_held_cart import (
     POSHeldCartListResponse,
     POSHeldCartResponse,
@@ -1251,3 +1252,51 @@ def calculate_tender_change(
         denominations=denominations,
         status="success",
     )
+
+
+@router.post(
+    "/cart/print",
+    response_model=PrintJobResponse,
+    status_code=202,
+    dependencies=[Depends(require_operational_write)],
+    summary="Print Cart Receipt",
+    description="Prints the current active cart as a receipt using the user's default thermal printer. Useful for printing before creating invoice.",
+)
+def print_cart_receipt(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Store ID for cart"),
+    cart_id: Optional[int] = Query(default=None, gt=0, description="Specific cart ID to print"),
+    copies: int = Query(default=1, ge=1, le=5, description="Number of copies"),
+    user: User = Depends(require_permission("billing:print", "printer:print")),
+    db: Session = Depends(get_db),
+):
+    from app.services.printer_service import PrinterService
+    from app.services.cart_service import CartService
+    
+    cart_svc = CartService(db)
+    effective_store_id = _resolve_cart_store(
+        db,
+        user,
+        cart_svc,
+        store_id,
+        cross_store_msg="Access denied: cannot print cart for another store",
+    )
+    
+    cart = cart_svc.get_cart(
+        user.tenant_id,
+        user.id,
+        store_id=effective_store_id,
+        cart_id=cart_id,
+    )
+    
+    if not cart.get("items"):
+        raise HTTPException(status_code=400, detail="Cart is empty")
+    
+    printer_service = PrinterService(db)
+    print_data = PrintJobRequest(
+        document_type="receipt",
+        document_id=cart.get("cart_id"),
+        copies=copies,
+    )
+    
+    return printer_service.print_document(user.tenant_id, user.id, print_data)
+

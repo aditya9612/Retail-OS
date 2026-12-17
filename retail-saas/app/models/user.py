@@ -171,3 +171,9 @@ class User(Base, TimestampMixin):
         "Role",
         back_populates="users",
     )
+
+    printers = relationship(
+        "Printer",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
