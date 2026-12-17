@@ -3266,26 +3266,8 @@ class BillingService:
         return body + "\n\n\n\x1b\x69"
 
     def _generate_thermal_pdf(self, ctx: Dict[str, Any]) -> bytes:
-        from app.utils.thermal_printer import resolve_paper_width
-        img_bytes = self._generate_thermal_image(ctx)
-        from PIL import Image
-        from reportlab.lib.utils import ImageReader
-        from reportlab.pdfgen import canvas
-
-        pil_img = Image.open(io.BytesIO(img_bytes))
-        img_w, img_h = pil_img.size
-
-        eff_pw = resolve_paper_width(ctx.get("paper_width"), ctx.get("document_template"))
-        mm_width = 58.0 if eff_pw == "58mm" else 80.0
-        page_width = mm_width / 25.4 * 72.0
-        page_height = page_width * (img_h / img_w)
-
-        pdf_buf = io.BytesIO()
-        c = canvas.Canvas(pdf_buf, pagesize=(page_width, page_height))
-        c.drawImage(ImageReader(io.BytesIO(img_bytes)), 0, 0, width=page_width, height=page_height)
-        c.showPage()
-        c.save()
-        return pdf_buf.getvalue()
+        from app.utils.thermal_printer import render_thermal_pdf
+        return render_thermal_pdf(ctx, logo_finder=self._find_logo_file, paper_width=ctx.get("paper_width"))
 
     def export_invoice_thermal(
         self,
@@ -5027,37 +5009,23 @@ class BillingService:
         img = Image.new("RGB", (width, max_canvas_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
 
-        def _load_fonts():
-            for bold_name, reg_name in (
-                ("arialbd.ttf", "arial.ttf"),
-                ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf"),
-                ("LiberationSans-Bold.ttf", "LiberationSans-Regular.ttf"),
-            ):
-                try:
-                    return (
-                        ImageFont.truetype(bold_name, 22),
-                        ImageFont.truetype(bold_name, 16),
-                        ImageFont.truetype(bold_name, 14),
-                        ImageFont.truetype(reg_name, 13),
-                        ImageFont.truetype(reg_name, 11),
-                        ImageFont.truetype(bold_name, 18),
-                    )
-                except Exception:
-                    continue
-            try:
-                return (
-                    ImageFont.load_default(size=22),
-                    ImageFont.load_default(size=16),
-                    ImageFont.load_default(size=14),
-                    ImageFont.load_default(size=13),
-                    ImageFont.load_default(size=11),
-                    ImageFont.load_default(size=18),
-                )
-            except TypeError:
-                f = ImageFont.load_default()
-                return f, f, f, f, f, f
-
-        font_title, font_head, font_bold, font_regular, font_small, font_big = _load_fonts()
+        from app.utils.thermal_printer import load_thermal_pil_fonts
+        _fonts, _ = load_thermal_pil_fonts(
+            {
+                "title": (22, True),
+                "head": (16, True),
+                "bold": (14, True),
+                "regular": (13, False),
+                "small": (11, False),
+                "big": (18, True),
+            }
+        )
+        font_title = _fonts["title"]
+        font_head = _fonts["head"]
+        font_bold = _fonts["bold"]
+        font_regular = _fonts["regular"]
+        font_small = _fonts["small"]
+        font_big = _fonts["big"]
 
         y = 22
 
@@ -6081,15 +6049,23 @@ class BillingService:
         img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
 
-        try:
-            font_title = ImageFont.truetype("arialbd.ttf", 22)
-            font_head = ImageFont.truetype("arialbd.ttf", 16)
-            font_bold = ImageFont.truetype("arialbd.ttf", 14)
-            font_regular = ImageFont.truetype("arial.ttf", 13)
-            font_small = ImageFont.truetype("arial.ttf", 11)
-            font_big = ImageFont.truetype("arialbd.ttf", 18)
-        except Exception:
-            font_title = font_head = font_bold = font_regular = font_small = font_big = ImageFont.load_default()
+        from app.utils.thermal_printer import load_thermal_pil_fonts
+        _fonts, _ = load_thermal_pil_fonts(
+            {
+                "title": (22, True),
+                "head": (16, True),
+                "bold": (14, True),
+                "regular": (13, False),
+                "small": (11, False),
+                "big": (18, True),
+            }
+        )
+        font_title = _fonts["title"]
+        font_head = _fonts["head"]
+        font_bold = _fonts["bold"]
+        font_regular = _fonts["regular"]
+        font_small = _fonts["small"]
+        font_big = _fonts["big"]
 
         y = 20
 

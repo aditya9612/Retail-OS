@@ -539,13 +539,148 @@ def _compute_thermal_breakdown(ctx: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _ttf_supports_char(font_path: _Path, ch: str) -> bool:
+    """Verify via TTF cmap or Pillow mask comparison (against .notdef) that a font contains `ch`."""
+    if not ch:
+        return True
+    try:
+        from fontTools.ttLib import TTFont as _FTFont
+        tt = _FTFont(str(font_path), fontNumber=0)
+        cmap = tt.getBestCmap() or {}
+        tt.close()
+        return ord(ch) in cmap
+    except Exception:
+        pass
+    try:
+        from PIL import ImageFont
+        f = ImageFont.truetype(str(font_path), 16)
+        return pil_font_supports_char(f, ch)
+    except Exception:
+        return False
+
+
+def pil_font_supports_char(font_obj: Any, ch: str) -> bool:
+    """Detect whether a Pillow font actually has a glyph for `ch` (rejecting .notdef tofu boxes)."""
+    if not ch:
+        return True
+    try:
+        # Compare rendered mask against an unassigned sentinel codepoint (\uffff) which always renders .notdef
+        m_ch = bytes(font_obj.getmask(ch))
+        m_missing = bytes(font_obj.getmask("\uffff"))
+        if not m_ch:
+            return False
+        if m_ch == m_missing:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _candidate_font_pairs() -> list[tuple[_Path, _Path]]:
+    """Ordered list of (bold_ttf_path, regular_ttf_path) candidates across repo, Linux, matplotlib, and Windows."""
+    app_dir = _Path(__file__).resolve().parents[1]
+    repo_dir = app_dir.parent
+    pairs: list[tuple[_Path, _Path]] = [
+        # 1. Repo-bundled DejaVuSans (100% consistent across Linux/Docker & Windows, includes U+20B9 Rupee)
+        (app_dir / "fonts" / "DejaVuSans-Bold.ttf", app_dir / "fonts" / "DejaVuSans.ttf"),
+        (repo_dir / "fonts" / "DejaVuSans-Bold.ttf", repo_dir / "fonts" / "DejaVuSans.ttf"),
+        # 2. Linux system fonts installed in Docker (fonts-dejavu-core / fonts-noto-core)
+        (_Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"), _Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")),
+        (_Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"), _Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")),
+        (_Path("/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"), _Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf")),
+        (_Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"), _Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")),
+    ]
+    try:
+        import matplotlib as _mpl
+        mpl_ttf = _Path(_mpl.get_data_path()) / "fonts" / "ttf"
+        pairs.append((mpl_ttf / "DejaVuSans-Bold.ttf", mpl_ttf / "DejaVuSans.ttf"))
+    except Exception:
+        pass
+    pairs.extend([
+        (_Path("C:/Windows/Fonts/arialbd.ttf"), _Path("C:/Windows/Fonts/arial.ttf")),
+        (_Path("C:/Windows/Fonts/segoeuib.ttf"), _Path("C:/Windows/Fonts/segoeui.ttf")),
+        (_Path("arialbd.ttf"), _Path("arial.ttf")),
+    ])
+    return pairs
+
+
+def resolve_thermal_font_paths(require_char: str = "₹") -> tuple[Optional[_Path], Optional[_Path]]:
+    """Return (bold_path, regular_path) prioritizing fonts that genuinely contain `require_char`."""
+    fallback_pair: tuple[Optional[_Path], Optional[_Path]] = (None, None)
+    for bold_p, reg_p in _candidate_font_pairs():
+        if not (bold_p.is_file() and reg_p.is_file()):
+            continue
+        if fallback_pair == (None, None):
+            fallback_pair = (bold_p, reg_p)
+        if not require_char or (_ttf_supports_char(reg_p, require_char) and _ttf_supports_char(bold_p, require_char)):
+            return bold_p, reg_p
+    return fallback_pair
+
+
+def load_thermal_pil_fonts(
+    sizes: dict[str, tuple[int, bool]],
+    require_char: str = "₹",
+) -> tuple[dict[str, Any], bool]:
+    """
+    Load Pillow TrueType fonts cleanly across Windows & Linux servers.
+    Returns (fonts_dict, supports_require_char).
+    """
+    from PIL import ImageFont
+
+    bold_p, reg_p = resolve_thermal_font_paths(require_char=require_char)
+    loaded: dict[str, Any] = {}
+    if bold_p and reg_p:
+        try:
+            for key, (sz, is_bold) in sizes.items():
+                loaded[key] = ImageFont.truetype(str(bold_p if is_bold else reg_p), sz)
+            sample = next(iter(loaded.values()))
+            return loaded, (pil_font_supports_char(sample, require_char) if require_char else True)
+        except Exception:
+            loaded.clear()
+
+    # Fallback: Pillow >= 10 supports sized load_default(size=...), Pillow < 10 does not
+    for key, (sz, _is_bold) in sizes.items():
+        try:
+            loaded[key] = ImageFont.load_default(size=sz)
+        except TypeError:
+            loaded[key] = ImageFont.load_default()
+    sample = next(iter(loaded.values()))
+    return loaded, (pil_font_supports_char(sample, require_char) if require_char else True)
+
+
+def register_reportlab_thermal_fonts(require_char: str = "₹") -> tuple[str, str, bool]:
+    """Register a verified Unicode TTFont pair with ReportLab for crisp vector PDF output."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    bold_p, reg_p = resolve_thermal_font_paths(require_char=require_char)
+    if bold_p and reg_p:
+        reg_name = "RetailThermalSans"
+        bold_name = "RetailThermalSans-Bold"
+        try:
+            registered = set(pdfmetrics.getRegisteredFontNames())
+            if reg_name not in registered:
+                pdfmetrics.registerFont(TTFont(reg_name, str(reg_p)))
+            if bold_name not in registered:
+                pdfmetrics.registerFont(TTFont(bold_name, str(bold_p)))
+            supports = (
+                _ttf_supports_char(reg_p, require_char) and _ttf_supports_char(bold_p, require_char)
+                if require_char
+                else True
+            )
+            return reg_name, bold_name, supports
+        except Exception:
+            pass
+    return "Helvetica", "Helvetica-Bold", False
+
+
 def render_thermal_png(
     ctx: dict[str, Any],
     logo_finder: Optional[Callable[[str], Optional[_Path]]] = None,
     paper_width: Optional[str] = None,
 ) -> bytes:
     """Render photo-matched 80mm (or 58mm) thermal POS receipt PNG from 100% dynamic context."""
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
     bd = _compute_thermal_breakdown(ctx)
@@ -578,26 +713,30 @@ def render_thermal_png(
     img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
 
-    try:
-        font_title = ImageFont.truetype("arialbd.ttf", 22)
-        font_head = ImageFont.truetype("arialbd.ttf", 17)
-        font_subhead = ImageFont.truetype("arialbd.ttf", 14)
-        font_bold = ImageFont.truetype("arialbd.ttf", 13)
-        font_regular = ImageFont.truetype("arial.ttf", 13)
-        font_small = ImageFont.truetype("arial.ttf", 12)
-        font_gt = ImageFont.truetype("arialbd.ttf", 20)
-    except Exception:
-        font_title = font_head = font_subhead = font_bold = font_regular = font_small = font_gt = ImageFont.load_default()
+    fonts, has_curr_glyph = load_thermal_pil_fonts(
+        {
+            "title": (21, True),
+            "head": (17, True),
+            "subhead": (14, True),
+            "bold": (13, True),
+            "regular": (13, False),
+            "small": (11, False),
+            "gt": (19, True),
+        },
+        require_char=(curr if len(curr.strip()) == 1 else ""),
+    )
+    font_title = fonts["title"]
+    font_head = fonts["head"]
+    font_subhead = fonts["subhead"]
+    font_bold = fonts["bold"]
+    font_regular = fonts["regular"]
+    font_small = fonts["small"]
+    font_gt = fonts["gt"]
 
-    # Probe Rupee glyph support in loaded font; fallback cleanly to Rs. only if glyph missing
-    if curr == "₹":
-        try:
-            if not font_regular.getbbox("₹"):
-                curr = "Rs. "
-        except Exception:
-            curr = "Rs. "
+    if curr == "₹" and not has_curr_glyph:
+        curr = "Rs. "
 
-    def draw_center(text: str, fnt, fill=(20, 20, 20), step: int = 20) -> None:
+    def draw_center(text: str, fnt, fill=(0, 0, 0), step: int = 20) -> None:
         nonlocal y
         bb = draw.textbbox((0, 0), text, font=fnt)
         draw.text(((width - (bb[2] - bb[0])) // 2, y), text, font=fnt, fill=fill)
@@ -606,25 +745,25 @@ def render_thermal_png(
     def draw_dashed(gap_after: int = 10) -> None:
         nonlocal y
         for x in range(24, width - 24, 10):
-            draw.line([(x, y), (min(x + 5, width - 24), y)], fill=(90, 90, 90), width=1)
+            draw.line([(x, y), (min(x + 5, width - 24), y)], fill=(0, 0, 0), width=1)
         y += gap_after
 
-    def draw_kv_right(label: str, val: str, fl=font_regular, fr=font_regular, cl=(30, 30, 30), cr=(20, 20, 20), step: int = 22) -> None:
+    def draw_kv_right(label: str, val: str, fl=font_regular, fr=font_regular, cl=(0, 0, 0), cr=(0, 0, 0), step: int = 22) -> None:
         nonlocal y
         draw.text((24, y), label, font=fl, fill=cl)
         bb = draw.textbbox((0, 0), val, font=fr)
         draw.text((width - 24 - (bb[2] - bb[0]), y), val, font=fr, fill=cr)
         y += step
 
-    def draw_right_at(x_right: int, top_y: int, val: str, fnt=font_regular, fill=(20, 20, 20)) -> None:
+    def draw_right_at(x_right: int, top_y: int, val: str, fnt=font_regular, fill=(0, 0, 0)) -> None:
         bb = draw.textbbox((0, 0), val, font=fnt)
         draw.text((x_right - (bb[2] - bb[0]), top_y), val, font=fnt, fill=fill)
 
     def draw_meta_colon(label: str, val: str, colon_x: int = 104, step: int = 20) -> None:
         nonlocal y
-        draw.text((24, y), label, font=font_regular, fill=(25, 25, 25))
-        draw.text((colon_x, y), ":", font=font_regular, fill=(25, 25, 25))
-        draw.text((colon_x + 12, y), val, font=font_regular, fill=(15, 15, 15))
+        draw.text((24, y), label, font=font_regular, fill=(0, 0, 0))
+        draw.text((colon_x, y), ":", font=font_regular, fill=(0, 0, 0))
+        draw.text((colon_x + 12, y), val, font=font_regular, fill=(0, 0, 0))
         y += step
 
     y = 22
@@ -666,13 +805,13 @@ def render_thermal_png(
 
     branch_name = str(ctx.get("branch_name") or "").strip()
     if branch_name and branch_name.lower() != store_txt.lower():
-        draw_center(f"Branch: {branch_name}", font_small, fill=(40, 40, 40), step=18)
+        draw_center(f"Branch: {branch_name}", font_small, fill=(0, 0, 0), step=18)
 
     for aln in addr_lines:
-        draw_center(aln, font_small, fill=(55, 55, 55), step=18)
+        draw_center(aln, font_small, fill=(0, 0, 0), step=18)
 
     if bd["contact_gstin_line"]:
-        draw_center(bd["contact_gstin_line"], font_small, fill=(40, 40, 40), step=19)
+        draw_center(bd["contact_gstin_line"], font_small, fill=(0, 0, 0), step=19)
 
     y += 4
     draw_center(bd["doc_title"], font_subhead, fill=(0, 0, 0), step=22)
@@ -725,7 +864,7 @@ def render_thermal_png(
     for it in items:
         wrapped_name = _wrap_text_lines(it["name"], 16) or ["Item"]
         first_y = y
-        draw.text((24, first_y), wrapped_name[0], font=font_regular, fill=(20, 20, 20))
+        draw.text((24, first_y), wrapped_name[0], font=font_regular, fill=(0, 0, 0))
         draw_right_at(col_qty_r, first_y, _fmt_qty(it["qty"]), fnt=font_regular)
         draw_right_at(col_gst_r, first_y, it["gst_label"], fnt=font_regular)
         draw_right_at(col_mrp_r, first_y, _fmt_indian_number(it["mrp"]), fnt=font_regular)
@@ -733,7 +872,7 @@ def render_thermal_png(
         draw_right_at(col_amt_r, first_y, _fmt_indian_number(it["amt"]), fnt=font_regular)
         y += 20
         for extra_ln in wrapped_name[1:3]:
-            draw.text((24, y), extra_ln, font=font_small, fill=(50, 50, 50))
+            draw.text((24, y), extra_ln, font=font_small, fill=(0, 0, 0))
             y += 18
 
     y += 4
@@ -787,7 +926,7 @@ def render_thermal_png(
                 qr_cap = "Scan for Digital Invoice / UPI"
             else:
                 qr_cap = "Scan to Verify Invoice"
-            draw_center(qr_cap, font_small, fill=(40, 40, 40), step=22)
+            draw_center(qr_cap, font_small, fill=(0, 0, 0), step=22)
         except Exception:
             pass
 
@@ -795,9 +934,9 @@ def render_thermal_png(
     foot_txt = bd["footer_note"]
     if foot_txt:
         for fln in _wrap_text_lines(foot_txt, 46):
-            draw_center(fln, font_bold, fill=(15, 15, 15), step=20)
+            draw_center(fln, font_bold, fill=(0, 0, 0), step=20)
     for tln in terms_lines:
-        draw_center(tln, font_small, fill=(65, 65, 65), step=18)
+        draw_center(tln, font_small, fill=(0, 0, 0), step=18)
 
     # 10. Crisp Code128 Barcode at Bottom + Doc Number
     if doc_num:
@@ -807,9 +946,9 @@ def render_thermal_png(
             bc_img = Image.open(io.BytesIO(bc_bytes)).convert("RGB")
             img.paste(bc_img, ((width - bc_img.width) // 2, y))
             y += bc_img.height + 6
-            draw_center(doc_num, font_small, fill=(20, 20, 20), step=20)
+            draw_center(doc_num, font_small, fill=(0, 0, 0), step=20)
         except Exception:
-            draw_center(doc_num, font_small, fill=(20, 20, 20), step=20)
+            draw_center(doc_num, font_small, fill=(0, 0, 0), step=20)
 
     actual_height = min(est_height, y + 16)
     cropped = img.crop((0, 0, width, actual_height))
@@ -824,6 +963,379 @@ def render_thermal_png(
     cropped.save(out, format="PNG")
     out.seek(0)
     return out.read()
+
+
+def render_thermal_pdf(
+    ctx: dict[str, Any],
+    logo_finder: Optional[Callable[[str], Optional[_Path]]] = None,
+    paper_width: Optional[str] = None,
+) -> bytes:
+    """
+    Render a 100% vector, print-sharp 80mm (or 58mm) Thermal POS Receipt PDF using ReportLab:
+    - Vector TrueType Unicode typography (guaranteed crisp ₹ symbol on Linux & Windows)
+    - Vector dashed dividers, pill savings box, QR matrix, and Code128 barcode
+    - Exact continuous-roll page height matching receipt content
+    """
+    from PIL import Image
+    import qrcode as _qr_mod
+    from reportlab.graphics.barcode import code128
+    from reportlab.lib import colors
+    from reportlab.lib.utils import ImageReader, simpleSplit
+    from reportlab.pdfgen import canvas
+
+    eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
+    mm_width = 58.0 if eff_pw == "58mm" else 80.0
+    page_width = mm_width / 25.4 * 72.0  # ~226.77pt for 80mm, ~164.41pt for 58mm
+    s = page_width / 226.77165  # Uniform scale factor (1.0 on 80mm, ~0.725 on 58mm)
+
+    bd = _compute_thermal_breakdown(ctx)
+    items = bd["items"]
+    curr = str(ctx.get("currency_symbol") or "₹")
+    reg_font, bold_font, has_curr = register_reportlab_thermal_fonts(
+        require_char=(curr if len(curr.strip()) == 1 else "")
+    )
+    if curr == "₹" and not has_curr:
+        curr = "Rs. "
+
+    doc_num = str(ctx.get("invoice_number") or ctx.get("order_number") or "")
+    doc_label = str(ctx.get("doc_number_label") or ("Bill No" if ctx.get("invoice_number") else "Order No"))
+
+    margin = 9.0 * s
+    content_w = page_width - 2.0 * margin
+
+    # Prepare logo bytes once if available
+    logo_reader = None
+    logo_dims = (0.0, 0.0)
+    logo_url = ctx.get("logo_url")
+    _finder = logo_finder or resolve_logo_file
+    if logo_url:
+        try:
+            logo_file = _finder(logo_url)
+            if logo_file and logo_file.is_file():
+                raw_logo = Image.open(str(logo_file))
+                if raw_logo.mode in ("RGBA", "LA") or (raw_logo.mode == "P" and "transparency" in raw_logo.info):
+                    rgba = raw_logo.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    flat = Image.alpha_composite(bg, rgba).convert("RGB")
+                else:
+                    flat = raw_logo.convert("RGB")
+                max_w, max_h = 100.0 * s, 28.0 * s
+                aspect = flat.width / float(flat.height or 1)
+                if (max_w / aspect) <= max_h:
+                    lw, lh = max_w, max_w / aspect
+                else:
+                    lh, lw = max_h, max_h * aspect
+                lbuf = io.BytesIO()
+                flat.save(lbuf, format="PNG")
+                lbuf.seek(0)
+                logo_reader = ImageReader(lbuf)
+                logo_dims = (lw, lh)
+        except Exception:
+            logo_reader = None
+
+    def _draw_pass(c: canvas.Canvas, start_y: float) -> float:
+        y = start_y
+
+        def draw_center(text: str, fnt: str, sz: float, fill=colors.black, step: float = 8.4) -> None:
+            nonlocal y
+            c.setFont(fnt, sz)
+            c.setFillColor(fill)
+            c.drawCentredString(page_width / 2.0, y, text)
+            y -= step * s
+
+        def draw_dashed(gap_after: float = 6.5) -> None:
+            nonlocal y
+            c.saveState()
+            c.setStrokeColor(colors.black)
+            c.setLineWidth(0.75 * s)
+            c.setDash(2.6 * s, 2.0 * s)
+            c.line(margin, y, page_width - margin, y)
+            c.restoreState()
+            y -= gap_after * s
+
+        def draw_kv_right(
+            label: str,
+            val: str,
+            fl: str = reg_font,
+            fr: str = bold_font,
+            sz: float = 6.1 * s,
+            step: float = 9.2,
+        ) -> None:
+            nonlocal y
+            c.setFont(fl, sz)
+            c.setFillColor(colors.black)
+            c.drawString(margin, y, label)
+            c.setFont(fr, sz)
+            c.setFillColor(colors.black)
+            c.drawRightString(page_width - margin, y, val)
+            y -= step * s
+
+        def draw_meta_colon(label: str, val: str, colon_x: float = 43.0 * s, step: float = 8.6) -> None:
+            nonlocal y
+            sz = 6.1 * s
+            c.setFont(reg_font, sz)
+            c.setFillColor(colors.black)
+            c.drawString(margin, y, label)
+            c.drawString(colon_x, y, ":")
+            val_x = colon_x + 4.5 * s
+            avail_w = max(40.0 * s, page_width - margin - val_x)
+            wrapped = simpleSplit(str(val or ""), reg_font, sz, avail_w) or [""]
+            for idx, ln in enumerate(wrapped[:2]):
+                c.drawString(val_x, y, ln)
+                y -= step * s
+
+        # 1. Logo or Vector Cart Icon
+        if logo_reader is not None:
+            lw, lh = logo_dims
+            c.drawImage(logo_reader, (page_width - lw) / 2.0, y - lh, width=lw, height=lh, mask="auto")
+            y -= lh + 9.0 * s
+        else:
+            cx = page_width / 2.0
+            c.saveState()
+            c.setStrokeColor(colors.black)
+            c.setLineWidth(1.15 * s)
+            c.setLineCap(1)
+            c.setLineJoin(1)
+            p = c.beginPath()
+            p.moveTo(cx - 10 * s, y - 2 * s)
+            p.lineTo(cx - 7 * s, y - 2 * s)
+            p.lineTo(cx - 4.5 * s, y - 10 * s)
+            p.lineTo(cx + 6.5 * s, y - 10 * s)
+            p.lineTo(cx + 9 * s, y - 4.5 * s)
+            p.lineTo(cx - 6 * s, y - 4.5 * s)
+            c.drawPath(p, stroke=1, fill=0)
+            c.arc(cx - 2.5 * s, y - 7 * s, cx + 4 * s, y - 1 * s, startAng=0, extent=180)
+            c.line(cx - 4.5 * s, y - 10 * s, cx - 5.2 * s, y - 12.2 * s)
+            c.line(cx - 5.2 * s, y - 12.2 * s, cx + 6.5 * s, y - 12.2 * s)
+            c.circle(cx - 3.2 * s, y - 14.2 * s, 1.5 * s, stroke=1, fill=0)
+            c.circle(cx + 4.8 * s, y - 14.2 * s, 1.5 * s, stroke=1, fill=0)
+            c.restoreState()
+            y -= 27.0 * s
+
+        # 2. Store Header
+        store_txt = str(ctx.get("store_name") or "RETAIL STORE").upper()
+        for sln in (simpleSplit(store_txt, bold_font, 9.4 * s, content_w) or [store_txt]):
+            draw_center(sln, bold_font, 9.4 * s, fill=colors.black, step=11.0)
+
+        branch_name = str(ctx.get("branch_name") or "").strip()
+        if branch_name and branch_name.lower() != store_txt.lower():
+            draw_center(f"Branch: {branch_name}", bold_font, 5.8 * s, fill=colors.black, step=8.0)
+
+        if bd["store_address_line"]:
+            for aln in simpleSplit(bd["store_address_line"], reg_font, 5.7 * s, content_w):
+                draw_center(aln, reg_font, 5.7 * s, fill=colors.black, step=7.8)
+
+        if bd["contact_gstin_line"]:
+            for cln in simpleSplit(bd["contact_gstin_line"], reg_font, 5.7 * s, content_w):
+                draw_center(cln, reg_font, 5.7 * s, fill=colors.black, step=8.0)
+
+        y -= 2.0 * s
+        draw_center(bd["doc_title"], bold_font, 6.6 * s, fill=colors.black, step=9.5)
+
+        if ctx.get("is_reprint"):
+            rep_txt = "*** DUPLICATE / REPRINT ***"
+            rw = c.stringWidth(rep_txt, bold_font, 5.5 * s) + 10.0 * s
+            rh = 10.5 * s
+            rx = (page_width - rw) / 2.0
+            c.saveState()
+            c.setFillColor(colors.HexColor("#FEE2E2"))
+            c.setStrokeColor(colors.HexColor("#991B1B"))
+            c.setLineWidth(0.6 * s)
+            c.rect(rx, y - 2.0 * s, rw, rh, fill=1, stroke=1)
+            c.setFillColor(colors.HexColor("#991B1B"))
+            c.setFont(bold_font, 5.5 * s)
+            c.drawCentredString(page_width / 2.0, y + 1.5 * s, rep_txt)
+            c.restoreState()
+            y -= 11.5 * s
+
+        draw_dashed(8.0)
+
+        # 3. Transaction Metadata
+        draw_meta_colon(doc_label, doc_num)
+        dt_str = _format_thermal_datetime(
+            ctx.get("created_at"),
+            date_format=str(ctx.get("date_format") or "DD-MM-YYYY"),
+            time_format=str(ctx.get("time_format") or "12h"),
+        )
+        if dt_str:
+            draw_meta_colon("Date", dt_str)
+        if ctx.get("cashier_name"):
+            draw_meta_colon("Cashier", str(ctx["cashier_name"]))
+        c_name = str(ctx.get("customer_name") or "Walk-in").strip()
+        c_mob = str(ctx.get("customer_mobile") or "").strip()
+        cust_disp = f"{c_name} / {c_mob}" if c_mob else c_name
+        draw_meta_colon("Customer", cust_disp, step=8.6)
+
+        draw_dashed(8.0)
+
+        # 4. 6-Column Item Table
+        col_qty_r = margin + content_w * 0.43
+        col_gst_r = margin + content_w * 0.54
+        col_mrp_r = margin + content_w * 0.69
+        col_rate_r = margin + content_w * 0.84
+        col_amt_r = page_width - margin
+        item_max_w = max(45.0 * s, col_qty_r - margin - 14.0 * s)
+
+        th_sz = 5.8 * s
+        c.setFont(bold_font, th_sz)
+        c.setFillColor(colors.black)
+        c.drawString(margin, y, "Item")
+        c.drawRightString(col_qty_r, y, "Qty")
+        c.drawRightString(col_gst_r, y, "GST")
+        c.drawRightString(col_mrp_r, y, "MRP")
+        c.drawRightString(col_rate_r, y, "Rate")
+        c.drawRightString(col_amt_r, y, "Amount")
+        y -= 5.2 * s
+        draw_dashed(8.5)
+
+        td_sz = 5.8 * s
+        for it in items:
+            wrapped_name = simpleSplit(it["name"], reg_font, td_sz, item_max_w) or ["Item"]
+            c.setFont(reg_font, td_sz)
+            c.setFillColor(colors.black)
+            c.drawString(margin, y, wrapped_name[0])
+            c.drawRightString(col_qty_r, y, _fmt_qty(it["qty"]))
+            c.drawRightString(col_gst_r, y, it["gst_label"])
+            c.drawRightString(col_mrp_r, y, _fmt_indian_number(it["mrp"]))
+            c.drawRightString(col_rate_r, y, _fmt_indian_number(it["rate"]))
+            c.drawRightString(col_amt_r, y, _fmt_indian_number(it["amt"]))
+            y -= 8.4 * s
+            for extra_ln in wrapped_name[1:3]:
+                c.setFont(reg_font, 5.3 * s)
+                c.setFillColor(colors.black)
+                c.drawString(margin, y, extra_ln)
+                y -= 7.6 * s
+
+        y -= 1.5 * s
+        draw_dashed(8.0)
+
+        # 5. Financial Breakdown
+        draw_kv_right("Subtotal:", _fmt_curr(bd["display_subtotal"], curr))
+        if bd["display_discount"] > Decimal("0.00"):
+            disc_lbl = "Item Discount:" if bd["has_mrp_savings"] else "Discount:"
+            draw_kv_right(disc_lbl, f"-{curr}{_fmt_indian_number(bd['display_discount'])}")
+        if bd["total_gst"] > Decimal("0.00"):
+            draw_kv_right("Taxable Value:", _fmt_curr(bd["taxable_value"], curr))
+            draw_kv_right("Total GST:", _fmt_curr(bd["total_gst"], curr))
+        if bd["round_off"] != Decimal("0.00"):
+            draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=True))
+
+        y -= 2.5 * s
+        c.setFont(bold_font, 8.8 * s)
+        c.setFillColor(colors.black)
+        c.drawString(margin, y, "GRAND TOTAL:")
+        c.drawRightString(page_width - margin, y, _fmt_curr(bd["grand_total"], curr))
+        y -= 13.5 * s
+
+        # 6. Pill Savings Box
+        if bd["total_mrp_savings"] > Decimal("0.00"):
+            sav_txt = f"YOU SAVED: {curr}{_fmt_indian_number(bd['total_mrp_savings'])} ON MRP!"
+            box_h = 14.0 * s
+            c.saveState()
+            c.setFillColor(colors.white)
+            c.setStrokeColor(colors.black)
+            c.setLineWidth(1.0 * s)
+            c.roundRect(margin, y - 3.0 * s, content_w, box_h, radius=3.0 * s, fill=1, stroke=1)
+            c.setFillColor(colors.black)
+            c.setFont(bold_font, 6.2 * s)
+            c.drawCentredString(page_width / 2.0, y + 1.5 * s, sav_txt)
+            c.restoreState()
+            y -= 15.5 * s
+
+        # 7. Payment Details
+        draw_meta_colon("Mode", bd["mode_str"], colon_x=34.0 * s)
+        draw_meta_colon(
+            "Paid",
+            f"{_fmt_curr(bd['paid_val'], curr)} | Change : {_fmt_curr(bd['change_val'], curr)}",
+            colon_x=34.0 * s,
+        )
+        if ctx.get("transaction_id"):
+            draw_meta_colon("Txn ID", str(ctx["transaction_id"])[:34], colon_x=34.0 * s)
+
+        y -= 1.5 * s
+        draw_dashed(9.0)
+
+        # 8. Pure Vector QR Code
+        if ctx.get("show_qr", True) and ctx.get("qr_data"):
+            try:
+                qr_obj = _qr_mod.QRCode(error_correction=_qr_mod.constants.ERROR_CORRECT_M, box_size=1, border=1)
+                qr_obj.add_data(str(ctx["qr_data"]))
+                qr_obj.make(fit=True)
+                matrix = qr_obj.modules
+                n_mod = len(matrix)
+                qr_target = 64.0 * s
+                mod_sz = qr_target / float(max(n_mod, 1))
+                qr_x0 = (page_width - qr_target) / 2.0
+                qr_top_y = y
+                c.saveState()
+                c.setFillColor(colors.black)
+                for r_idx, row in enumerate(matrix):
+                    for c_idx, cell in enumerate(row):
+                        if cell:
+                            rx = qr_x0 + c_idx * mod_sz
+                            ry = qr_top_y - (r_idx + 1) * mod_sz
+                            c.rect(rx, ry, mod_sz + 0.01, mod_sz + 0.01, fill=1, stroke=0)
+                c.restoreState()
+                y -= qr_target + 8.0 * s
+
+                qr_s = str(ctx["qr_data"])
+                if qr_s.startswith("upi://"):
+                    qr_cap = "Scan to Pay via UPI"
+                elif qr_s.startswith("http"):
+                    qr_cap = "Scan for Digital Invoice / UPI"
+                else:
+                    qr_cap = "Scan to Verify Invoice"
+                draw_center(qr_cap, reg_font, 5.6 * s, fill=colors.black, step=9.2)
+            except Exception:
+                pass
+
+        # 9. Bold Footer & Terms
+        foot_txt = bd["footer_note"]
+        if foot_txt:
+            for fln in simpleSplit(foot_txt, bold_font, 5.8 * s, content_w):
+                draw_center(fln, bold_font, 5.8 * s, fill=colors.black, step=8.2)
+        if ctx.get("terms_and_conditions"):
+            for raw_ln in str(ctx["terms_and_conditions"]).splitlines():
+                clean_ln = raw_ln.strip()
+                if not clean_ln:
+                    continue
+                for tln in simpleSplit(clean_ln, reg_font, 5.4 * s, content_w):
+                    draw_center(tln, reg_font, 5.4 * s, fill=colors.black, step=7.6)
+
+        # 10. Pure Vector Code128 Barcode + Doc Number
+        if doc_num:
+            try:
+                y -= 2.0 * s
+                bc_h = 18.0 * s
+                probe_bc = code128.Code128(doc_num, barHeight=bc_h, barWidth=1.0, quiet=False)
+                max_bc_w = content_w * 0.90
+                bar_w = min(0.85 * s, max_bc_w / float(max(probe_bc.width, 1.0)))
+                bar_w = max(0.32 * s, bar_w)
+                bc = code128.Code128(doc_num, barHeight=bc_h, barWidth=bar_w, quiet=False)
+                bc_x = (page_width - bc.width) / 2.0
+                bc.drawOn(c, bc_x, y - bc_h)
+                y -= bc_h + 7.5 * s
+                draw_center(doc_num, bold_font, 5.5 * s, fill=colors.black, step=6.5)
+            except Exception:
+                draw_center(doc_num, bold_font, 5.5 * s, fill=colors.black, step=6.5)
+
+        return y
+
+    # Two-pass exact height measurement so the thermal roll fits cleanly on a single page
+    top_pad = 12.0 * s
+    bottom_pad = 6.0 * s
+    measure_buf = io.BytesIO()
+    measure_canvas = canvas.Canvas(measure_buf, pagesize=(page_width, 1000.0))
+    end_y = _draw_pass(measure_canvas, 0.0)
+    page_height = max(120.0 * s, top_pad + abs(end_y) + bottom_pad)
+
+    out_buf = io.BytesIO()
+    c = canvas.Canvas(out_buf, pagesize=(page_width, page_height), pageCompression=0)
+    _draw_pass(c, page_height - top_pad)
+    c.showPage()
+    c.save()
+    out_buf.seek(0)
+    return out_buf.getvalue()
 
 
 def render_thermal_html(
@@ -985,16 +1497,16 @@ def render_thermal_html(
 <title>{_html.escape(doc_num)} - Thermal Receipt</title>
 <style>
   @page {{ size: {page_mm}mm auto; margin: 0mm; }}
-  * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Courier New', Consolas, monospace; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'DejaVu Sans Mono', 'Courier New', Consolas, 'DejaVu Sans', 'Noto Sans', Arial, monospace; }}
   body {{ background: #f1f5f9; display: flex; flex-direction: column; align-items: center; padding: 24px 12px; min-height: 100vh; }}
   .actions-bar {{ margin-bottom: 16px; display: flex; gap: 10px; }}
   .btn-print {{ background: #0f172a; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; font-weight: bold; font-size: 13px; cursor: pointer; }}
   .btn-print:hover {{ background: #334155; }}
   .receipt-box {{ background: #ffffff; width: {preview_px}px; padding: 20px 16px; box-shadow: 0 6px 20px rgba(0,0,0,0.08); border: 1px solid #e2e8f0; color: #111; font-size: {"10.5px" if eff_pw == "58mm" else "11.5px"}; line-height: 1.42; }}
   .header {{ text-align: center; padding-bottom: 8px; }}
-  .store-title {{ font-size: 16px; font-weight: 900; text-transform: uppercase; letter-spacing: 0.3px; margin-bottom: 2px; font-family: Arial, Helvetica, sans-serif; }}
+  .store-title {{ font-size: 16px; font-weight: 900; text-transform: uppercase; letter-spacing: 0.3px; margin-bottom: 2px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
   .store-meta {{ font-size: 11px; color: #333; margin-top: 1px; }}
-  .receipt-type {{ font-size: 12px; font-weight: 800; margin-top: 8px; letter-spacing: 0.4px; font-family: Arial, Helvetica, sans-serif; }}
+  .receipt-type {{ font-size: 12px; font-weight: 800; margin-top: 8px; letter-spacing: 0.4px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
   .reprint-badge {{ display: inline-block; margin-top: 6px; padding: 2px 8px; border: 1px solid #991b1b; font-weight: 800; font-size: 10.5px; background: #fee2e2; color: #991b1b; text-transform: uppercase; }}
   .divider {{ border-top: 1.5px dashed #444; margin: 8px 0; }}
   .meta-block {{ margin: 4px 0; }}
@@ -1004,20 +1516,20 @@ def render_thermal_html(
   .m-val {{ word-break: break-word; }}
   .meta-line {{ font-size: 11px; color: #111; margin-bottom: 2px; }}
   .items-table {{ width: 100%; border-collapse: collapse; font-size: 10.5px; }}
-  .items-table th {{ text-align: right; font-weight: 800; padding: 2px 0 4px; border-bottom: 1.5px dashed #444; font-family: Arial, Helvetica, sans-serif; }}
+  .items-table th {{ text-align: right; font-weight: 800; padding: 2px 0 4px; border-bottom: 1.5px dashed #444; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
   .items-table th:first-child {{ text-align: left; }}
   .items-table td {{ padding: 4px 0 2px; vertical-align: top; }}
   .c-item {{ text-align: left; width: 32%; word-break: break-word; padding-right: 4px !important; }}
   .c-num {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 3px !important; }}
-  .sum-row {{ display: flex; justify-content: space-between; margin-bottom: 2px; font-size: 11.5px; }}
-  .grand-row {{ display: flex; justify-content: space-between; font-size: 15.5px; font-weight: 900; margin: 8px 0 6px; font-family: Arial, Helvetica, sans-serif; }}
+  .sum-row {{ display: flex; justify-content: space-between; margin-bottom: 2px; font-size: 11.5px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
+  .grand-row {{ display: flex; justify-content: space-between; font-size: 15.5px; font-weight: 900; margin: 8px 0 6px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
   .savings-box {{
     margin: 8px 0 10px;
     padding: 7px 6px;
     text-align: center;
     font-weight: 800;
     font-size: 11.5px;
-    font-family: Arial, Helvetica, sans-serif;
+    font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif;
     border: 1.5px solid #222;
     border-radius: 8px;
     background: #fafafa;

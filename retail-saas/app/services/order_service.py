@@ -2508,27 +2508,8 @@ class OrderService:
         return render_thermal_html(ctx, auto_print=auto_print)
 
     def _generate_order_thermal_pdf(self, ctx: dict) -> bytes:
-        import io
-        from PIL import Image
-        from reportlab.lib.utils import ImageReader
-        from reportlab.pdfgen import canvas
-        from app.utils.thermal_printer import resolve_paper_width
-
-        img_bytes = self._generate_order_thermal_image(ctx)
-        pil_img = Image.open(io.BytesIO(img_bytes))
-        img_w, img_h = pil_img.size
-
-        eff_pw = resolve_paper_width(ctx.get("paper_width"), ctx.get("document_template"))
-        mm_width = 58.0 if eff_pw == "58mm" else 80.0
-        page_width = mm_width / 25.4 * 72.0
-        page_height = page_width * (img_h / img_w)
-
-        pdf_buf = io.BytesIO()
-        c = canvas.Canvas(pdf_buf, pagesize=(page_width, page_height))
-        c.drawImage(ImageReader(io.BytesIO(img_bytes)), 0, 0, width=page_width, height=page_height)
-        c.showPage()
-        c.save()
-        return pdf_buf.getvalue()
+        from app.utils.thermal_printer import render_thermal_pdf
+        return render_thermal_pdf(ctx, paper_width=ctx.get("paper_width"))
 
     @staticmethod
     def _build_order_qr_html(ctx: dict) -> str:

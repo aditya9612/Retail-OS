@@ -270,15 +270,20 @@ def generate_thermal_sticker_image(
     draw.rectangle([(2, 2), (width - 3, height - 3)], outline=(60, 60, 60), width=2)
 
     # Fonts
-    has_ttf = True
-    try:
-        font_store = ImageFont.truetype("arialbd.ttf", 20)
-        font_prod = ImageFont.truetype("arial.ttf", 17)
-        font_price = ImageFont.truetype("arialbd.ttf", 20)
-        font_mrp = ImageFont.truetype("arial.ttf", 16)
-    except Exception:
-        has_ttf = False
-        font_store = font_prod = font_price = font_mrp = ImageFont.load_default()
+    from app.utils.thermal_printer import load_thermal_pil_fonts
+    _fonts, has_ttf = load_thermal_pil_fonts(
+        {
+            "store": (20, True),
+            "prod": (17, False),
+            "price": (20, True),
+            "mrp": (16, False),
+        },
+        require_char="₹",
+    )
+    font_store = _fonts["store"]
+    font_prod = _fonts["prod"]
+    font_price = _fonts["price"]
+    font_mrp = _fonts["mrp"]
 
     # 2. Store Name (Centered)
     st_title = (store_name or "RETAIL STORE").strip().upper()
@@ -382,15 +387,20 @@ def generate_thermal_shipping_label_image(
     # 1. Outer label border
     draw.rectangle([(8, 8), (width - 9, height - 9)], outline=(0, 0, 0), width=3)
 
-    has_ttf = True
-    try:
-        font_lg = ImageFont.truetype("arialbd.ttf", 18)
-        font_md = ImageFont.truetype("arialbd.ttf", 14)
-        font_sm = ImageFont.truetype("arial.ttf", 12)
-        font_xs = ImageFont.truetype("arial.ttf", 10)
-    except Exception:
-        has_ttf = False
-        font_lg = font_md = font_sm = font_xs = ImageFont.load_default()
+    from app.utils.thermal_printer import load_thermal_pil_fonts
+    _fonts, has_ttf = load_thermal_pil_fonts(
+        {
+            "lg": (18, True),
+            "md": (14, True),
+            "sm": (12, False),
+            "xs": (10, False),
+        },
+        require_char="₹",
+    )
+    font_lg = _fonts["lg"]
+    font_md = _fonts["md"]
+    font_sm = _fonts["sm"]
+    font_xs = _fonts["xs"]
 
     # 2. Header: Carrier title & Badge
     c_title = (carrier_name or "STANDARD FLEET").strip().upper()
@@ -543,14 +553,21 @@ def generate_order_return_slip_image(
     # 1. Outer border
     draw.rectangle([(8, 8), (width - 9, height - 9)], outline=(0, 0, 0), width=3)
 
-    try:
-        font_xl = ImageFont.truetype("arialbd.ttf", 20)
-        font_lg = ImageFont.truetype("arialbd.ttf", 15)
-        font_md = ImageFont.truetype("arialbd.ttf", 13)
-        font_sm = ImageFont.truetype("arial.ttf", 11)
-        font_xs = ImageFont.truetype("arial.ttf", 9)
-    except Exception:
-        font_xl = font_lg = font_md = font_sm = font_xs = ImageFont.load_default()
+    from app.utils.thermal_printer import load_thermal_pil_fonts
+    _fonts, _ = load_thermal_pil_fonts(
+        {
+            "xl": (20, True),
+            "lg": (15, True),
+            "md": (13, True),
+            "sm": (11, False),
+            "xs": (9, False),
+        }
+    )
+    font_xl = _fonts["xl"]
+    font_lg = _fonts["lg"]
+    font_md = _fonts["md"]
+    font_sm = _fonts["sm"]
+    font_xs = _fonts["xs"]
 
     # 2. Header
     header_title = f"{(store_name or 'RETAIL-OS').strip().upper()[:20]} RMA SLIP"

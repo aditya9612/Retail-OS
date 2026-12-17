@@ -982,14 +982,21 @@ class POSShiftService:
         img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
 
-        try:
-            font_title = ImageFont.truetype("arialbd.ttf", 22)
-            font_head = ImageFont.truetype("arialbd.ttf", 16)
-            font_bold = ImageFont.truetype("arialbd.ttf", 14)
-            font_regular = ImageFont.truetype("arial.ttf", 13)
-            font_small = ImageFont.truetype("arial.ttf", 11)
-        except Exception:
-            font_title = font_head = font_bold = font_regular = font_small = ImageFont.load_default()
+        from app.utils.thermal_printer import load_thermal_pil_fonts
+        _fonts, _ = load_thermal_pil_fonts(
+            {
+                "title": (22, True),
+                "head": (16, True),
+                "bold": (14, True),
+                "regular": (13, False),
+                "small": (11, False),
+            }
+        )
+        font_title = _fonts["title"]
+        font_head = _fonts["head"]
+        font_bold = _fonts["bold"]
+        font_regular = _fonts["regular"]
+        font_small = _fonts["small"]
 
         y = 20
 
