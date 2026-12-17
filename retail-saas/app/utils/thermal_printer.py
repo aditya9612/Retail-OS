@@ -736,6 +736,8 @@ def render_thermal_png(
     if curr == "₹" and not has_curr_glyph:
         curr = "Rs. "
 
+    pad_x = 34
+
     def draw_center(text: str, fnt, fill=(0, 0, 0), step: int = 20) -> None:
         nonlocal y
         bb = draw.textbbox((0, 0), text, font=fnt)
@@ -744,26 +746,27 @@ def render_thermal_png(
 
     def draw_dashed(gap_after: int = 10) -> None:
         nonlocal y
-        for x in range(24, width - 24, 10):
-            draw.line([(x, y), (min(x + 5, width - 24), y)], fill=(0, 0, 0), width=1)
+        for x in range(pad_x, width - pad_x, 10):
+            draw.line([(x, y), (min(x + 5, width - pad_x), y)], fill=(0, 0, 0), width=1)
         y += gap_after
 
     def draw_kv_right(label: str, val: str, fl=font_regular, fr=font_regular, cl=(0, 0, 0), cr=(0, 0, 0), step: int = 22) -> None:
         nonlocal y
-        draw.text((24, y), label, font=fl, fill=cl)
+        draw.text((pad_x, y), label, font=fl, fill=cl)
         bb = draw.textbbox((0, 0), val, font=fr)
-        draw.text((width - 24 - (bb[2] - bb[0]), y), val, font=fr, fill=cr)
+        draw.text((width - pad_x - (bb[2] - bb[0]), y), val, font=fr, fill=cr)
         y += step
 
     def draw_right_at(x_right: int, top_y: int, val: str, fnt=font_regular, fill=(0, 0, 0)) -> None:
         bb = draw.textbbox((0, 0), val, font=fnt)
         draw.text((x_right - (bb[2] - bb[0]), top_y), val, font=fnt, fill=fill)
 
-    def draw_meta_colon(label: str, val: str, colon_x: int = 104, step: int = 20) -> None:
+    def draw_meta_colon(label: str, val: str, colon_x: Optional[int] = None, step: int = 20) -> None:
         nonlocal y
-        draw.text((24, y), label, font=font_regular, fill=(0, 0, 0))
-        draw.text((colon_x, y), ":", font=font_regular, fill=(0, 0, 0))
-        draw.text((colon_x + 12, y), val, font=font_regular, fill=(0, 0, 0))
+        cx = (pad_x + 80) if colon_x is None else colon_x
+        draw.text((pad_x, y), label, font=font_regular, fill=(0, 0, 0))
+        draw.text((cx, y), ":", font=font_regular, fill=(0, 0, 0))
+        draw.text((cx + 12, y), val, font=font_regular, fill=(0, 0, 0))
         y += step
 
     y = 22
@@ -846,13 +849,13 @@ def render_thermal_png(
     draw_dashed(10)
 
     # 4. 6-Column Item Table (Item | Qty | GST | MRP | Rate | Amount)
-    col_qty_r = 258
-    col_gst_r = 314
-    col_mrp_r = 390
-    col_rate_r = 470
-    col_amt_r = width - 24
+    col_qty_r = 256
+    col_gst_r = 308
+    col_mrp_r = 380
+    col_rate_r = 460
+    col_amt_r = width - pad_x
 
-    draw.text((24, y), "Item", font=font_bold, fill=(0, 0, 0))
+    draw.text((pad_x, y), "Item", font=font_bold, fill=(0, 0, 0))
     draw_right_at(col_qty_r, y, "Qty", fnt=font_bold, fill=(0, 0, 0))
     draw_right_at(col_gst_r, y, "GST", fnt=font_bold, fill=(0, 0, 0))
     draw_right_at(col_mrp_r, y, "MRP", fnt=font_bold, fill=(0, 0, 0))
@@ -862,9 +865,9 @@ def render_thermal_png(
     draw_dashed(10)
 
     for it in items:
-        wrapped_name = _wrap_text_lines(it["name"], 16) or ["Item"]
+        wrapped_name = _wrap_text_lines(it["name"], 15) or ["Item"]
         first_y = y
-        draw.text((24, first_y), wrapped_name[0], font=font_regular, fill=(0, 0, 0))
+        draw.text((pad_x, first_y), wrapped_name[0], font=font_regular, fill=(0, 0, 0))
         draw_right_at(col_qty_r, first_y, _fmt_qty(it["qty"]), fnt=font_regular)
         draw_right_at(col_gst_r, first_y, it["gst_label"], fnt=font_regular)
         draw_right_at(col_mrp_r, first_y, _fmt_indian_number(it["mrp"]), fnt=font_regular)
@@ -872,7 +875,7 @@ def render_thermal_png(
         draw_right_at(col_amt_r, first_y, _fmt_indian_number(it["amt"]), fnt=font_regular)
         y += 20
         for extra_ln in wrapped_name[1:3]:
-            draw.text((24, y), extra_ln, font=font_small, fill=(0, 0, 0))
+            draw.text((pad_x, y), extra_ln, font=font_small, fill=(0, 0, 0))
             y += 18
 
     y += 4
@@ -891,24 +894,24 @@ def render_thermal_png(
         draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=True))
 
     y += 4
-    draw.text((24, y + 1), "GRAND TOTAL:", font=font_gt, fill=(0, 0, 0))
-    draw_right_at(width - 24, y, _fmt_curr(bd["grand_total"], curr), fnt=font_gt, fill=(0, 0, 0))
+    draw.text((pad_x, y + 1), "GRAND TOTAL:", font=font_gt, fill=(0, 0, 0))
+    draw_right_at(width - pad_x, y, _fmt_curr(bd["grand_total"], curr), fnt=font_gt, fill=(0, 0, 0))
     y += 34
 
     # 6. Rounded Pill Savings Box (Photo style)
     if bd["total_mrp_savings"] > Decimal("0.00"):
         sav_txt = f"YOU SAVED: {curr}{_fmt_indian_number(bd['total_mrp_savings'])} ON MRP!"
-        bx0, bx1, by0, by1 = 24, width - 24, y, y + 34
+        bx0, bx1, by0, by1 = pad_x, width - pad_x, y, y + 34
         draw.rounded_rectangle([(bx0, by0), (bx1, by1)], radius=8, fill=(250, 250, 250), outline=(30, 30, 30), width=2)
         sbb = draw.textbbox((0, 0), sav_txt, font=font_subhead)
         draw.text(((width - (sbb[2] - sbb[0])) // 2, by0 + 9), sav_txt, font=font_subhead, fill=(10, 10, 10))
         y += 44
 
     # 7. Payment Details (aligned colons matching photo)
-    draw_meta_colon("Mode", bd["mode_str"], colon_x=86)
-    draw_meta_colon("Paid", f"{_fmt_curr(bd['paid_val'], curr)} | Change : {_fmt_curr(bd['change_val'], curr)}", colon_x=86)
+    draw_meta_colon("Mode", bd["mode_str"], colon_x=pad_x + 62)
+    draw_meta_colon("Paid", f"{_fmt_curr(bd['paid_val'], curr)} | Change : {_fmt_curr(bd['change_val'], curr)}", colon_x=pad_x + 62)
     if ctx.get("transaction_id"):
-        draw_meta_colon("Txn ID", str(ctx["transaction_id"])[:34], colon_x=86)
+        draw_meta_colon("Txn ID", str(ctx["transaction_id"])[:34], colon_x=pad_x + 62)
 
     y += 4
     draw_dashed(12)
@@ -1000,7 +1003,9 @@ def render_thermal_pdf(
     doc_num = str(ctx.get("invoice_number") or ctx.get("order_number") or "")
     doc_label = str(ctx.get("doc_number_label") or ("Bill No" if ctx.get("invoice_number") else "Order No"))
 
-    margin = 9.0 * s
+    # Leave >= 5.5mm horizontal margin so content (~68.7mm on 80mm / ~47mm on 58mm) fits
+    # safely inside thermal print heads (72mm on Epson TM-T82X 80mm, 48mm on 58mm) without edge clipping.
+    margin = 16.0 if eff_pw == "80mm" else 15.5
     content_w = page_width - 2.0 * margin
 
     # Prepare logo bytes once if available
@@ -1070,14 +1075,15 @@ def render_thermal_pdf(
             c.drawRightString(page_width - margin, y, val)
             y -= step * s
 
-        def draw_meta_colon(label: str, val: str, colon_x: float = 43.0 * s, step: float = 8.6) -> None:
+        def draw_meta_colon(label: str, val: str, colon_x: Optional[float] = None, step: float = 8.6) -> None:
             nonlocal y
+            cx = (margin + 34.0 * s) if colon_x is None else colon_x
             sz = 6.1 * s
             c.setFont(reg_font, sz)
             c.setFillColor(colors.black)
             c.drawString(margin, y, label)
-            c.drawString(colon_x, y, ":")
-            val_x = colon_x + 4.5 * s
+            c.drawString(cx, y, ":")
+            val_x = cx + 4.5 * s
             avail_w = max(40.0 * s, page_width - margin - val_x)
             wrapped = simpleSplit(str(val or ""), reg_font, sz, avail_w) or [""]
             for idx, ln in enumerate(wrapped[:2]):
@@ -1243,14 +1249,14 @@ def render_thermal_pdf(
             y -= 15.5 * s
 
         # 7. Payment Details
-        draw_meta_colon("Mode", bd["mode_str"], colon_x=34.0 * s)
+        draw_meta_colon("Mode", bd["mode_str"], colon_x=margin + 25.0 * s)
         draw_meta_colon(
             "Paid",
             f"{_fmt_curr(bd['paid_val'], curr)} | Change : {_fmt_curr(bd['change_val'], curr)}",
-            colon_x=34.0 * s,
+            colon_x=margin + 25.0 * s,
         )
         if ctx.get("transaction_id"):
-            draw_meta_colon("Txn ID", str(ctx["transaction_id"])[:34], colon_x=34.0 * s)
+            draw_meta_colon("Txn ID", str(ctx["transaction_id"])[:34], colon_x=margin + 25.0 * s)
 
         y -= 1.5 * s
         draw_dashed(9.0)
@@ -1347,7 +1353,7 @@ def render_thermal_html(
     """Render photo-matched 80mm/58mm thermal POS receipt HTML with browser & thermal driver @page CSS."""
     eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
     page_mm = 58 if eff_pw == "58mm" else 80
-    printable_mm = 48 if eff_pw == "58mm" else 72
+    printable_mm = 46 if eff_pw == "58mm" else 69
     preview_px = 260 if eff_pw == "58mm" else 344
     bd = _compute_thermal_breakdown(ctx)
     curr_raw = str(ctx.get("currency_symbol") or "₹")
@@ -1557,7 +1563,7 @@ def render_thermal_html(
       border: none !important;
       width: {printable_mm}mm !important;
       max-width: 100% !important;
-      padding: 2mm 1mm !important;
+      padding: 2mm 1.5mm !important;
       margin: 0 auto !important;
       color: #000 !important;
       break-inside: avoid;
