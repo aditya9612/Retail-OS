@@ -47,6 +47,8 @@ router = APIRouter(prefix="/variants", tags=["product-variants"])
 def list_variants(
     product_id: Optional[int] = Query(None, gt=0, description="Filter variants by parent product ID"),
     search: Optional[str] = Query(None, description="Search by variant name, SKU, barcode, or product name"),
+    sku: Optional[str] = Query(None, description="Filter variants by exact SKU"),
+    barcode: Optional[str] = Query(None, description="Filter variants by exact barcode"),
     size: Optional[str] = Query(None, description="Filter by size (e.g. S, M, L, XL)"),
     color: Optional[str] = Query(None, description="Filter by color (e.g. Red, Blue, Black)"),
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
@@ -71,6 +73,8 @@ def list_variants(
         tenant_id=user.tenant_id,
         product_id=product_id,
         search=search,
+        sku=sku,
+        barcode=barcode,
         size=size,
         color=color,
         is_active=is_active,
@@ -149,50 +153,6 @@ def generate_missing_variant_barcodes(
     return ProductVariantService(db).generate_missing_barcodes(
         tenant_id=user.tenant_id,
         product_id=product_id,
-        store_id=store_id,
-        user=user,
-    )
-
-
-@router.get(
-    "/by-barcode/{barcode}",
-    response_model=ProductVariantResponse,
-    summary="Get Variant By Barcode",
-    description="Scans and looks up a product variant by barcode with store isolation.",
-)
-def get_variant_by_barcode(
-    barcode: str = Path(..., min_length=1, max_length=100, description="Barcode number to scan"),
-    include_inactive: bool = Query(True, description="Set false at POS to ignore deactivated variants"),
-    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID to enforce store access"),
-    user: User = Depends(require_permission("products:read")),
-    db: Session = Depends(get_db),
-):
-    return ProductVariantService(db).get_variant_by_barcode(
-        tenant_id=user.tenant_id,
-        barcode=barcode,
-        include_inactive=include_inactive,
-        store_id=store_id,
-        user=user,
-    )
-
-
-@router.get(
-    "/by-sku/{sku}",
-    response_model=ProductVariantResponse,
-    summary="Get Variant By SKU",
-    description="Looks up a product variant by its unique SKU with store isolation.",
-)
-def get_variant_by_sku(
-    sku: str = Path(..., min_length=1, max_length=100, description="Variant SKU to lookup"),
-    include_inactive: bool = Query(True, description="Set false to ignore deactivated variants"),
-    store_id: Optional[int] = Query(None, gt=0, description="Optional store ID to enforce store access"),
-    user: User = Depends(require_permission("products:read")),
-    db: Session = Depends(get_db),
-):
-    return ProductVariantService(db).get_variant_by_sku(
-        tenant_id=user.tenant_id,
-        sku=sku,
-        include_inactive=include_inactive,
         store_id=store_id,
         user=user,
     )

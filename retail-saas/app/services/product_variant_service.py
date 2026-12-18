@@ -344,6 +344,8 @@ class ProductVariantService:
         tenant_id: int,
         product_id: Optional[int] = None,
         search: Optional[str] = None,
+        sku: Optional[str] = None,
+        barcode: Optional[str] = None,
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
@@ -368,6 +370,8 @@ class ProductVariantService:
             )
 
         cleaned_search = self._clean_search(search)
+        cleaned_sku = self._clean_optional_filter(sku)
+        cleaned_barcode = self._clean_optional_filter(barcode)
         cleaned_size = self._clean_optional_filter(size)
         cleaned_color = self._clean_optional_filter(color)
 
@@ -387,6 +391,8 @@ class ProductVariantService:
             tenant_id=tenant_id,
             product_id=product_id,
             search=cleaned_search,
+            sku=cleaned_sku,
+            barcode=cleaned_barcode,
             size=cleaned_size,
             color=cleaned_color,
             is_active=is_active,
@@ -403,6 +409,8 @@ class ProductVariantService:
             tenant_id=tenant_id,
             product_id=product_id,
             search=cleaned_search,
+            sku=cleaned_sku,
+            barcode=cleaned_barcode,
             size=cleaned_size,
             color=cleaned_color,
             is_active=is_active,
