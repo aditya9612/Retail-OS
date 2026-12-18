@@ -1056,6 +1056,8 @@ class ProductRepository:
         tenant_id: int,
         product_id: Optional[int] = None,
         search: Optional[str] = None,
+        sku: Optional[str] = None,
+        barcode: Optional[str] = None,
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
@@ -1084,6 +1086,12 @@ class ProductRepository:
 
         if product_id is not None:
             query = query.filter(ProductVariant.product_id == product_id)
+
+        if sku and sku.strip():
+            query = query.filter(func.lower(ProductVariant.sku) == sku.strip().lower())
+
+        if barcode and barcode.strip():
+            query = query.filter(ProductVariant.barcode == barcode.strip())
 
         if is_active is not None:
             query = query.filter(ProductVariant.is_active.is_(is_active))
@@ -1129,6 +1137,8 @@ class ProductRepository:
         tenant_id: int,
         product_id: Optional[int] = None,
         search: Optional[str] = None,
+        sku: Optional[str] = None,
+        barcode: Optional[str] = None,
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
@@ -1145,6 +1155,8 @@ class ProductRepository:
             tenant_id=tenant_id,
             product_id=product_id,
             search=search,
+            sku=sku,
+            barcode=barcode,
             size=size,
             color=color,
             is_active=is_active,
@@ -1179,6 +1191,8 @@ class ProductRepository:
         tenant_id: int,
         product_id: Optional[int] = None,
         search: Optional[str] = None,
+        sku: Optional[str] = None,
+        barcode: Optional[str] = None,
         size: Optional[str] = None,
         color: Optional[str] = None,
         is_active: Optional[bool] = None,
@@ -1192,6 +1206,8 @@ class ProductRepository:
             tenant_id=tenant_id,
             product_id=product_id,
             search=search,
+            sku=sku,
+            barcode=barcode,
             size=size,
             color=color,
             is_active=is_active,
