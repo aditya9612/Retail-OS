@@ -19,6 +19,7 @@ from app.schemas.staff_attendance import (
     StaffAttendanceListResponse,
     StaffAttendanceMarkRequest,
     StaffAttendanceResponse,
+    StaffAttendanceSummaryResponse,
     StaffCheckInRequest,
     StaffCheckOutRequest,
 )
@@ -68,8 +69,11 @@ def staff_check_out(
 def list_staff_attendance(
     store_id: Optional[int] = Query(default=None, gt=0),
     user_id: Optional[int] = Query(default=None, gt=0),
+    staff_id: Optional[int] = Query(default=None, gt=0),
     date_from: Optional[date] = Query(default=None),
     date_to: Optional[date] = Query(default=None),
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -80,12 +84,33 @@ def list_staff_attendance(
         user.tenant_id,
         user,
         store_id=store_id,
-        user_id=user_id,
-        date_from=date_from,
-        date_to=date_to,
+        user_id=staff_id if staff_id is not None else user_id,
+        date_from=from_date if from_date is not None else date_from,
+        date_to=to_date if to_date is not None else date_to,
         status=status_filter,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get(
+    "/summary",
+    response_model=StaffAttendanceSummaryResponse,
+    summary="Get Staff Attendance Summary",
+)
+def get_staff_attendance_summary(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    user: User = Depends(require_permission("users:read", "pos:shift_manage")),
+    db: Session = Depends(get_db),
+):
+    return StaffAttendanceService(db).get_attendance_summary(
+        user.tenant_id,
+        user,
+        store_id=store_id,
+        from_date=from_date,
+        to_date=to_date,
     )
 
 
@@ -126,8 +151,11 @@ def create_shift_schedule(
 def list_shift_schedules(
     store_id: Optional[int] = Query(default=None, gt=0),
     user_id: Optional[int] = Query(default=None, gt=0),
+    staff_id: Optional[int] = Query(default=None, gt=0),
     date_from: Optional[date] = Query(default=None),
     date_to: Optional[date] = Query(default=None),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -142,14 +170,15 @@ def list_shift_schedules(
         or "pos:shift_manage" in perms
         or role_name in {"admin", "owner", "superadmin", "manager"}
     )
-    scoped_user_id = user_id if can_view_all else user.id
+    requested_user_id = staff_id if staff_id is not None else user_id
+    scoped_user_id = requested_user_id if can_view_all else user.id
     return StaffAttendanceService(db).list_schedules(
         user.tenant_id,
         user,
         store_id=store_id,
         user_id=scoped_user_id,
-        date_from=date_from,
-        date_to=date_to,
+        date_from=start_date if start_date is not None else date_from,
+        date_to=end_date if end_date is not None else date_to,
         status=status_filter,
         page=page,
         page_size=page_size,
@@ -187,3 +216,20 @@ def delete_shift_schedule(
     db: Session = Depends(get_db),
 ):
     return StaffAttendanceService(db).delete_schedule(user.tenant_id, user, schedule_id)
+
+
+@router.get(
+    "/{attendance_id}",
+    response_model=StaffAttendanceResponse,
+    summary="Get Staff Attendance Details",
+)
+def get_staff_attendance_detail(
+    attendance_id: int = Path(..., gt=0),
+    user: User = Depends(require_permission("users:read", "pos:shift_manage")),
+    db: Session = Depends(get_db),
+):
+    return StaffAttendanceService(db).get_attendance_detail(
+        user.tenant_id,
+        user,
+        attendance_id,
+    )

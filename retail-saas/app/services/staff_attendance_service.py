@@ -1,7 +1,8 @@
 from datetime import date, datetime
 from typing import Optional
 
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
 from app.core.security import enforce_single_store_access, resolve_effective_store_id
@@ -15,6 +16,48 @@ from app.utils.pagination import compute_total_pages
 class StaffAttendanceService:
     def __init__(self, db: Session):
         self.db = db
+
+    @staticmethod
+    def _serialize_schedule(schedule: ShiftSchedule) -> dict:
+        return {
+            "id": schedule.id,
+            "tenant_id": schedule.tenant_id,
+            "store_id": schedule.store_id,
+            "user_id": schedule.user_id,
+            "staff_name": schedule.user.full_name if schedule.user else None,
+            "shift_date": schedule.shift_date,
+            "shift_name": schedule.shift_name,
+            "start_time": schedule.start_time,
+            "end_time": schedule.end_time,
+            "status": schedule.status,
+            "notes": schedule.notes,
+            "created_by": schedule.created_by,
+            "created_at": schedule.created_at,
+        }
+
+    @staticmethod
+    def _serialize_attendance(record: StaffAttendance) -> dict:
+        worked_mins = record.worked_minutes
+        working_hours = round(worked_mins / 60.0, 2) if worked_mins is not None else None
+        return {
+            "id": record.id,
+            "tenant_id": record.tenant_id,
+            "store_id": record.store_id,
+            "user_id": record.user_id,
+            "staff_name": record.user.full_name if record.user else None,
+            "schedule_id": record.schedule_id,
+            "attendance_date": record.attendance_date,
+            "check_in_at": record.check_in_at,
+            "check_out_at": record.check_out_at,
+            "worked_minutes": worked_mins,
+            "working_hours": working_hours,
+            "status": record.status,
+            "is_late": record.status == "late",
+            "notes": record.notes,
+            "marked_by": record.marked_by,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at,
+        }
 
     def _validate_target_staff(
         self,
@@ -120,14 +163,15 @@ class StaffAttendanceService:
             query = query.filter(ShiftSchedule.status == status.strip().lower())
 
         total = query.count()
-        items = (
-            query.order_by(ShiftSchedule.shift_date.desc(), ShiftSchedule.start_time.asc())
+        rows = (
+            query.options(joinedload(ShiftSchedule.user))
+            .order_by(ShiftSchedule.shift_date.desc(), ShiftSchedule.start_time.asc())
             .offset((page - 1) * page_size)
             .limit(page_size)
             .all()
         )
         return {
-            "items": items,
+            "items": [self._serialize_schedule(s) for s in rows],
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -399,12 +443,171 @@ class StaffAttendanceService:
             query = query.filter(StaffAttendance.status == status.strip().lower())
 
         total = query.count()
-        items = (
-            query.order_by(StaffAttendance.attendance_date.desc(), StaffAttendance.id.desc())
+        rows = (
+            query.options(joinedload(StaffAttendance.user))
+            .order_by(StaffAttendance.attendance_date.desc(), StaffAttendance.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
             .all()
         )
+        return {
+            "items": [self._serialize_attendance(r) for r in rows],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": compute_total_pages(total, page_size),
+        }
+
+    def get_attendance_detail(
+        self,
+        tenant_id: int,
+        actor: User,
+        attendance_id: int,
+    ) -> dict:
+        record = (
+            self.db.query(StaffAttendance)
+            .options(joinedload(StaffAttendance.user))
+            .filter(
+                StaffAttendance.id == attendance_id,
+                StaffAttendance.tenant_id == tenant_id,
+            )
+            .first()
+        )
+        if record is None:
+            raise NotFoundException("Attendance record not found")
+
+        enforce_single_store_access(
+            self.db,
+            actor,
+            record.store_id,
+            not_found_msg="Attendance record not found",
+            cross_store_msg="Access denied: attendance record belongs to another store",
+        )
+        return self._serialize_attendance(record)
+
+    def get_attendance_summary(
+        self,
+        tenant_id: int,
+        actor: User,
+        *,
+        store_id: Optional[int] = None,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+    ) -> dict:
+        effective_store_id = resolve_effective_store_id(self.db, actor, store_id)
+
+        staff_query = self.db.query(func.count(User.id)).filter(
+            User.tenant_id == tenant_id,
+            User.is_deleted.is_(False),
+            User.is_active.is_(True),
+        )
+        if effective_store_id is not None:
+            staff_query = staff_query.filter(User.store_id == effective_store_id)
+        total_staff = int(staff_query.scalar() or 0)
+
+        att_query = self.db.query(
+            StaffAttendance.status,
+            func.count(StaffAttendance.id),
+        ).filter(StaffAttendance.tenant_id == tenant_id)
+        if effective_store_id is not None:
+            att_query = att_query.filter(StaffAttendance.store_id == effective_store_id)
+        if from_date is not None:
+            att_query = att_query.filter(StaffAttendance.attendance_date >= from_date)
+        if to_date is not None:
+            att_query = att_query.filter(StaffAttendance.attendance_date <= to_date)
+
+        counts = {status_key: int(cnt) for status_key, cnt in att_query.group_by(StaffAttendance.status).all()}
+        return {
+            "store_id": effective_store_id,
+            "from_date": from_date,
+            "to_date": to_date,
+            "total_staff": total_staff,
+            "present": counts.get("present", 0),
+            "absent": counts.get("absent", 0),
+            "late": counts.get("late", 0),
+            "half_day": counts.get("half_day", 0),
+            "on_leave": counts.get("on_leave", 0),
+        }
+
+    def get_staff_activity_report(
+        self,
+        tenant_id: int,
+        actor: User,
+        *,
+        store_id: Optional[int] = None,
+        staff_id: Optional[int] = None,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        effective_store_id = resolve_effective_store_id(self.db, actor, store_id)
+
+        staff_query = self.db.query(User).filter(
+            User.tenant_id == tenant_id,
+            User.is_deleted.is_(False),
+        )
+        if effective_store_id is not None:
+            staff_query = staff_query.filter(User.store_id == effective_store_id)
+        if staff_id is not None:
+            staff_query = staff_query.filter(User.id == staff_id)
+
+        total = staff_query.count()
+        staff_members = (
+            staff_query.order_by(User.id.asc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .all()
+        )
+        if not staff_members:
+            return {
+                "items": [],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": compute_total_pages(total, page_size),
+            }
+
+        staff_ids = [u.id for u in staff_members]
+        att_query = self.db.query(StaffAttendance).filter(
+            StaffAttendance.tenant_id == tenant_id,
+            StaffAttendance.user_id.in_(staff_ids),
+        )
+        if effective_store_id is not None:
+            att_query = att_query.filter(StaffAttendance.store_id == effective_store_id)
+        if from_date is not None:
+            att_query = att_query.filter(StaffAttendance.attendance_date >= from_date)
+        if to_date is not None:
+            att_query = att_query.filter(StaffAttendance.attendance_date <= to_date)
+
+        records_by_user: dict[int, list[StaffAttendance]] = {uid: [] for uid in staff_ids}
+        for rec in att_query.all():
+            records_by_user.setdefault(rec.user_id, []).append(rec)
+
+        items = []
+        for u in staff_members:
+            recs = records_by_user.get(u.id, [])
+            worked_mins = sum(int(r.worked_minutes or 0) for r in recs)
+            check_ins = [r.check_in_at for r in recs if r.check_in_at is not None]
+            check_outs = [r.check_out_at for r in recs if r.check_out_at is not None]
+            items.append(
+                {
+                    "staff_id": u.id,
+                    "staff_name": u.full_name,
+                    "store_id": u.store_id,
+                    "total_days": len(recs),
+                    "present_days": sum(1 for r in recs if r.status == "present"),
+                    "late_days": sum(1 for r in recs if r.status == "late"),
+                    "half_days": sum(1 for r in recs if r.status == "half_day"),
+                    "absent_days": sum(1 for r in recs if r.status == "absent"),
+                    "on_leave_days": sum(1 for r in recs if r.status == "on_leave"),
+                    "total_worked_minutes": worked_mins,
+                    "total_working_hours": round(worked_mins / 60.0, 2),
+                    "last_check_in_at": max(check_ins) if check_ins else None,
+                    "last_check_out_at": max(check_outs) if check_outs else None,
+                }
+            )
+
         return {
             "items": items,
             "total": total,

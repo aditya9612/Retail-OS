@@ -48,6 +48,7 @@ class ShiftScheduleResponse(BaseModel):
     tenant_id: int
     store_id: int
     user_id: int
+    staff_name: Optional[str] = None
     shift_date: date
     shift_name: str
     start_time: time
@@ -98,21 +99,61 @@ class StaffAttendanceResponse(BaseModel):
     tenant_id: int
     store_id: int
     user_id: int
+    staff_name: Optional[str] = None
     schedule_id: Optional[int] = None
     attendance_date: date
     check_in_at: Optional[datetime] = None
     check_out_at: Optional[datetime] = None
     worked_minutes: Optional[int] = None
+    working_hours: Optional[float] = None
     status: str
+    is_late: bool = False
     notes: Optional[str] = None
     marked_by: Optional[int] = None
     created_at: datetime
+    updated_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
 
 
 class StaffAttendanceListResponse(BaseModel):
     items: list[StaffAttendanceResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int = 0
+
+
+class StaffAttendanceSummaryResponse(BaseModel):
+    store_id: Optional[int] = None
+    from_date: Optional[date] = None
+    to_date: Optional[date] = None
+    total_staff: int = 0
+    present: int = 0
+    absent: int = 0
+    late: int = 0
+    half_day: int = 0
+    on_leave: int = 0
+
+
+class StaffActivityReportItem(BaseModel):
+    staff_id: int
+    staff_name: str
+    store_id: Optional[int] = None
+    total_days: int = 0
+    present_days: int = 0
+    late_days: int = 0
+    half_days: int = 0
+    absent_days: int = 0
+    on_leave_days: int = 0
+    total_worked_minutes: int = 0
+    total_working_hours: float = 0.0
+    last_check_in_at: Optional[datetime] = None
+    last_check_out_at: Optional[datetime] = None
+
+
+class StaffActivityReportResponse(BaseModel):
+    items: list[StaffActivityReportItem]
     total: int
     page: int
     page_size: int

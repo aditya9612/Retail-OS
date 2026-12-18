@@ -605,3 +605,32 @@ def get_cashier_performance(
         start_date=start_date,
         end_date=end_date,
     )
+
+
+@router.get(
+    "/staff-activity",
+    summary="Staff Activity & Attendance Report",
+    description="Provides staff-wise attendance and working hours metrics within the authorized store and date range.",
+)
+def get_staff_activity_report(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    staff_id: Optional[int] = Query(default=None, gt=0),
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    user: User = Depends(require_permission("reports:read", "users:read", "pos:shift_manage")),
+    db: Session = Depends(get_db),
+):
+    from app.services.staff_attendance_service import StaffAttendanceService
+
+    return StaffAttendanceService(db).get_staff_activity_report(
+        user.tenant_id,
+        user,
+        store_id=store_id,
+        staff_id=staff_id,
+        from_date=from_date,
+        to_date=to_date,
+        page=page,
+        page_size=page_size,
+    )
