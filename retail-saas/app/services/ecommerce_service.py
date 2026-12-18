@@ -22,11 +22,15 @@ class EcommerceService:
         tenant_id: int,
         store_id: Optional[int] = None,
         period: str = "this_year",
+        recent_orders_limit: int = 10,
+        top_products_limit: int = 10,
     ) -> EcommerceDashboardResponse:
         return self.repo.get_full_dashboard(
             tenant_id=tenant_id,
             store_id=store_id,
             period=period,
+            recent_orders_limit=recent_orders_limit,
+            top_products_limit=top_products_limit,
         )
 
     def get_kpis(

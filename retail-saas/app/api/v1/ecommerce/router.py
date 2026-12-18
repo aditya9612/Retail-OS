@@ -7,14 +7,7 @@ from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
 from app.core.security import get_current_user, is_tenant_wide_authorized, resolve_effective_store_id
 from app.models.user import User
-from app.schemas.ecommerce import (
-    EcommerceDashboardResponse,
-    EcommerceKPIsResponse,
-    OrderStatusBreakdownResponse,
-    RecentOnlineOrdersResponse,
-    RevenueComparisonResponse,
-    TopSellingProductsResponse,
-)
+from app.schemas.ecommerce import EcommerceDashboardResponse
 from app.schemas.storefront import (
     PublicStorefrontSettingResponse,
     StorefrontAdvancedSettingsResponse,
@@ -79,7 +72,7 @@ def _resolve_effective_store_id(
 @router.get(
     "/dashboard",
     response_model=EcommerceDashboardResponse,
-    summary="Get full e-commerce dashboard overview (KPIs, Charts, Orders, Top Products)",
+    summary="Get complete e-commerce dashboard overview (KPIs, Charts, Orders, Top Products)",
 )
 def get_ecommerce_dashboard(
     period: str = Query(
@@ -92,6 +85,18 @@ def get_ecommerce_dashboard(
         gt=0,
         description="Optional store ID filter for outlet-specific analytics",
     ),
+    recent_orders_limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Number of recent online orders to fetch",
+    ),
+    top_products_limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Number of top selling online products to fetch",
+    ),
     user: User = Depends(require_ecommerce_access),
     db: Session = Depends(get_db),
 ):
@@ -100,143 +105,8 @@ def get_ecommerce_dashboard(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
         period=period,
-    )
-
-
-@router.get(
-    "/dashboard/kpis",
-    response_model=EcommerceKPIsResponse,
-    summary="Get 8 e-commerce KPI metrics cards",
-)
-def get_ecommerce_kpis(
-    period: str = Query(
-        default="this_year",
-        description="KPI period: today, this_week, this_month, last_month, this_year, or all_time",
-        pattern="^(today|this_week|this_month|last_month|this_year|all_time)$",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter for outlet-specific analytics",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id, db)
-    return EcommerceService(db).get_kpis(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        period=period,
-    )
-
-
-@router.get(
-    "/dashboard/revenue-comparison",
-    response_model=RevenueComparisonResponse,
-    summary="Get online vs offline POS revenue comparison timeseries chart",
-)
-def get_revenue_comparison(
-    period: str = Query(
-        default="this_year",
-        description="Period: today, this_week, this_month, last_month, this_year, or all_time",
-        pattern="^(today|this_week|this_month|last_month|this_year|all_time)$",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id, db)
-    return EcommerceService(db).get_revenue_comparison(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        period=period,
-    )
-
-
-@router.get(
-    "/dashboard/order-status-breakdown",
-    response_model=OrderStatusBreakdownResponse,
-    summary="Get online order status breakdown donut chart data",
-)
-def get_order_status_breakdown(
-    period: str = Query(
-        default="this_year",
-        description="Period: today, this_week, this_month, last_month, this_year, or all_time",
-        pattern="^(today|this_week|this_month|last_month|this_year|all_time)$",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id, db)
-    return EcommerceService(db).get_order_status_breakdown(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        period=period,
-    )
-
-
-@router.get(
-    "/dashboard/recent-orders",
-    response_model=RecentOnlineOrdersResponse,
-    summary="Get recent online orders for dashboard table",
-)
-def get_recent_orders(
-    limit: int = Query(
-        default=10,
-        ge=1,
-        le=100,
-        description="Number of recent orders to fetch",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id, db)
-    return EcommerceService(db).get_recent_online_orders(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        limit=limit,
-    )
-
-
-@router.get(
-    "/dashboard/top-products",
-    response_model=TopSellingProductsResponse,
-    summary="Get top selling products online with visual progress rankings",
-)
-def get_top_products(
-    limit: int = Query(
-        default=10,
-        ge=1,
-        le=100,
-        description="Number of top products to fetch",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id, db)
-    return EcommerceService(db).get_top_selling_products(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        limit=limit,
+        recent_orders_limit=recent_orders_limit,
+        top_products_limit=top_products_limit,
     )
 
 
