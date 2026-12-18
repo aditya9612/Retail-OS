@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import AppException, NotFoundException
 from app.models.invoice import Invoice
-from models.order import Order
+from app.models.order import Order
 from app.models.printer import PrintJob, Printer
 from app.schemas.printer import (
     DiscoveredPrinter,
