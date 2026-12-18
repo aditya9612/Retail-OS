@@ -907,3 +907,95 @@ class RazorpayPaymentVerifyResponse(BaseModel):
     payment_id: int
     razorpay_payment_id: str
     status: str
+
+
+class UPIIntentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: int = Field(..., gt=0)
+    amount: Decimal = Field(..., gt=0, max_digits=12, decimal_places=2)
+    provider: Optional[str] = Field(default=None, pattern="^(phonepe|cashfree|razorpay|google_pay|paytm|bharatpe)$")
+    store_id: Optional[int] = Field(default=None, gt=0)
+    customer_vpa: Optional[str] = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$")
+
+
+class UPIIntentResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str
+    merchant_order_id: str
+    amount: float
+    payload: Optional[dict] = None
+    checksum: Optional[str] = None
+    api_endpoint: Optional[str] = None
+    redirect_url: Optional[str] = None
+    intent_url: Optional[str] = None
+    payee_vpa: Optional[str] = None
+    key_id: Optional[str] = None
+    razorpay_order_endpoint: Optional[str] = None
+    app_id: Optional[str] = None
+
+
+class UPICollectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: int = Field(..., gt=0)
+    amount: Decimal = Field(..., gt=0, max_digits=12, decimal_places=2)
+    customer_vpa: str = Field(..., max_length=100, pattern=r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$")
+    provider: Optional[str] = Field(default=None, pattern="^(phonepe|cashfree)$")
+    store_id: Optional[int] = Field(default=None, gt=0)
+
+
+class UPICollectResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str
+    merchant_order_id: str
+    amount: float
+    payload: Optional[dict] = None
+    checksum: Optional[str] = None
+    api_endpoint: Optional[str] = None
+    app_id: Optional[str] = None
+    vpa: Optional[str] = None
+
+
+class UPIStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    raw_state: Optional[str] = None
+    transaction_id: Optional[str] = None
+    amount: Optional[float] = None
+    provider: Optional[str] = None
+    error: Optional[str] = None
+    payment_id: Optional[int] = None
+    gateway_transaction_id: Optional[str] = None
+    paid_at: Optional[str] = None
+
+
+class UPIRefundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payment_id: int = Field(..., gt=0)
+    amount: Optional[Decimal] = Field(default=None, gt=0, max_digits=12, decimal_places=2)
+    reason: str = Field(default="Customer request", max_length=200)
+
+
+class UPIRefundResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    success: bool
+    refund_id: Optional[str] = None
+    status: Optional[str] = None
+    error: Optional[str] = None
+    refund: Optional[dict] = None
+
+
+class UPIProviderStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    name: str
+    provider: str
+    store_id: Optional[int] = None
+    config_keys: list[str] = []
