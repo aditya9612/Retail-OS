@@ -29,6 +29,10 @@ from app.api.v1.invoices.router import router as invoices_router
 from app.api.v1.orders.router import router as orders_router
 from app.api.v1.order_returns.router import router as order_returns_router
 from app.api.v1.payments.router import router as payments_router
+from app.api.v1.printer.router import router as printer_router
+from app.api.v1.realtime.router import router as realtime_router
+from app.api.v1.settlements.router import router as settlements_router
+from app.api.v1.upi.router import router as upi_router
 from app.api.v1.products.router import router as products_router
 from app.api.v1.categories.router import router as categories_router
 from app.api.v1.purchase_orders.router import router as purchase_orders_router
@@ -869,7 +873,11 @@ app.include_router(invoices_router, prefix=API_PREFIX)
 app.include_router(gst_rates_router, prefix=API_PREFIX)
 app.include_router(refunds_router, prefix=API_PREFIX)
 app.include_router(credit_notes_router, prefix=API_PREFIX)
+app.include_router(upi_router, prefix=API_PREFIX)
+app.include_router(realtime_router, prefix=API_PREFIX)
 app.include_router(payments_router, prefix=API_PREFIX)
+app.include_router(settlements_router, prefix=API_PREFIX)
+app.include_router(printer_router, prefix=API_PREFIX)
 app.include_router(customers_router, prefix=API_PREFIX)
 app.include_router(whatsapp_router, prefix=API_PREFIX)
 app.include_router(sms_router, prefix=API_PREFIX)

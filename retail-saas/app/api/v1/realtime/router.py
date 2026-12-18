@@ -4,11 +4,11 @@ import logging
 from datetime import datetime
 from typing import Dict, List, Optional, Set
 
-from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, WebSocketException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user_ws
+from app.core.security import get_current_user, get_current_user_ws
 from app.models.payment import Payment
 from app.models.user import User
 
@@ -102,14 +102,10 @@ async def get_websocket_user(
     token: str = Query(...),
     db: Session = Depends(get_db),
 ) -> User:
-    from app.core.security import get_current_user
-    from app.core.exceptions import NotFoundException
-
     try:
-        user = await get_current_user(token=token, db=db)
-        return user
-    except Exception as e:
-        raise NotFoundException("Invalid or expired token")
+        return get_current_user_ws(token=token, db=db)
+    except Exception:
+        raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
 
 
 @router.websocket("/ws/payment-status")

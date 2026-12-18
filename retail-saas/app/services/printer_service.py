@@ -206,52 +206,54 @@ class PrinterService:
         
         return PrinterDiscoverResponse(printers=discovered)
 
-    def print_document(
+    def _resolve_printer(
         self,
         tenant_id: int,
         user_id: int,
-        data: PrintJobRequest,
-    ) -> PrintJobResponse:
-        printer = None
-        if data.printer_id:
-            printer = self.get_printer(tenant_id, user_id, data.printer_id)
-        else:
-            printer = self.get_default_printer(tenant_id, user_id)
-            if not printer:
-                raise AppException(
-                    "No default printer configured. Please configure a printer first.",
-                    status_code=400,
-                )
-        
-        content = self._generate_document_content(tenant_id, user_id, data)
-        if not content:
+        printer_id: Optional[int] = None,
+    ) -> Printer:
+        if printer_id:
+            return self.get_printer(tenant_id, user_id, printer_id)
+        printer = self.get_default_printer(tenant_id, user_id)
+        if not printer:
             raise AppException(
-                f"Could not generate content for {data.document_type}",
-                status_code=422,
+                "No default printer configured. Please configure a printer first.",
+                status_code=400,
             )
-        
+        return printer
+
+    def _execute_print_job(
+        self,
+        tenant_id: int,
+        user_id: int,
+        printer: Printer,
+        document_type: str,
+        document_id: Optional[int],
+        content: str,
+        copies: int = 1,
+    ) -> PrintJobResponse:
         job = PrintJob(
             printer_id=printer.id,
             user_id=user_id,
             tenant_id=tenant_id,
-            document_type=data.document_type,
-            document_id=data.document_id,
+            document_type=document_type,
+            document_id=document_id,
             content_hash=hashlib.sha256(content.encode()).hexdigest(),
-            copies=data.copies,
+            copies=copies,
             status="pending",
         )
         self.db.add(job)
         self.db.commit()
         self.db.refresh(job)
-        
-        for _ in range(data.copies):
+
+        for _ in range(copies):
             success, error = self._send_to_printer(printer, content)
             if not success:
                 job.status = "failed"
                 job.error_message = error
                 self.db.commit()
                 return PrintJobResponse.model_validate(job)
-        
+
         job.status = "completed"
         job.sent_at = datetime.utcnow()
         job.completed_at = datetime.utcnow()
@@ -259,8 +261,91 @@ class PrinterService:
         printer.last_error = None
         self.db.commit()
         self.db.refresh(job)
-        
+
         return PrintJobResponse.model_validate(job)
+
+    def print_document(
+        self,
+        tenant_id: int,
+        user_id: int,
+        data: PrintJobRequest,
+    ) -> PrintJobResponse:
+        printer = self._resolve_printer(tenant_id, user_id, data.printer_id)
+
+        content = self._generate_document_content(tenant_id, user_id, data)
+        if not content:
+            raise AppException(
+                f"Could not generate content for {data.document_type}",
+                status_code=422,
+            )
+
+        return self._execute_print_job(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            printer=printer,
+            document_type=data.document_type,
+            document_id=data.document_id,
+            content=content,
+            copies=data.copies,
+        )
+
+    def print_cart_receipt(
+        self,
+        tenant_id: int,
+        user_id: int,
+        cart: dict,
+        copies: int = 1,
+        printer_id: Optional[int] = None,
+    ) -> PrintJobResponse:
+        """Render and send a thermal receipt for an active POS cart."""
+        printer = self._resolve_printer(tenant_id, user_id, printer_id)
+        width = printer.chars_per_line if printer else 48
+        items = cart.get("items") or []
+
+        lines = [
+            "=" * width,
+            "CART RECEIPT".center(width),
+            "=" * width,
+            f"Date: {datetime.utcnow().strftime('%d-%m-%Y %H:%M')}".ljust(width),
+            "-" * width,
+            f"{'Item':<20}{'Qty':>4}{'Rate':>10}{'Amt':>10}",
+            "-" * width,
+        ]
+
+        for item in items:
+            name = str(item.get("product_name") or item.get("name") or "Item")[:20]
+            qty_val = Decimal(str(item.get("quantity", "1")))
+            qty = f"{qty_val:.3f}" if qty_val != int(qty_val) else str(int(qty_val))
+            rate = f"{Decimal(str(item.get('unit_price', '0.00'))):>10.2f}"
+            amt = f"{Decimal(str(item.get('total_amount', '0.00'))):>10.2f}"
+            lines.append(f"{name:<20}{qty:>4}{rate}{amt}")
+
+        subtotal = Decimal(str(cart.get("subtotal", "0.00")))
+        discount = Decimal(str(cart.get("discount_amount", "0.00")))
+        tax_total = Decimal(str(cart.get("gst_amount", "0.00")))
+        grand_total = Decimal(str(cart.get("total_amount", "0.00")))
+
+        lines.extend([
+            "-" * width,
+            f"{'Subtotal':<34}{subtotal:>10.2f}",
+            f"{'Discount':<34}{discount:>10.2f}",
+            f"{'Tax':<34}{tax_total:>10.2f}",
+            "=" * width,
+            f"{'TOTAL':<34}{grand_total:>10.2f}",
+            "=" * width,
+            "Thank you!".center(width),
+            "\n\n\n",
+        ])
+
+        return self._execute_print_job(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            printer=printer,
+            document_type="receipt",
+            document_id=cart.get("cart_id"),
+            content="\n".join(lines),
+            copies=copies,
+        )
 
     def list_print_jobs(
         self,
@@ -439,14 +524,14 @@ class PrinterService:
         
         lines.extend([
             "-" * width,
-            f"{'Subtotal':<34}{invoice.subtotal:.2f:>10}",
-            f"{'Discount':<34}{invoice.discount_amount:.2f:>10}",
-            f"{'Taxable':<34}{invoice.taxable_amount:.2f:>10}",
-            f"{'CGST':<34}{invoice.cgst_amount:.2f:>10}",
-            f"{'SGST':<34}{invoice.sgst_amount:.2f:>10}",
-            f"{'IGST':<34}{invoice.igst_amount:.2f:>10}",
+            f"{'Subtotal':<34}{invoice.subtotal:>10.2f}",
+            f"{'Discount':<34}{invoice.discount_amount:>10.2f}",
+            f"{'Taxable':<34}{invoice.taxable_amount:>10.2f}",
+            f"{'CGST':<34}{invoice.cgst_amount:>10.2f}",
+            f"{'SGST':<34}{invoice.sgst_amount:>10.2f}",
+            f"{'IGST':<34}{invoice.igst_amount:>10.2f}",
             "=" * width,
-            f"{'GRAND TOTAL':<34}{invoice.total_amount:.2f:>10}",
+            f"{'GRAND TOTAL':<34}{invoice.total_amount:>10.2f}",
             "=" * width,
             f"Payment: {invoice.payment_method or 'Cash'}".ljust(width),
             "Thank you for your business!".center(width),
@@ -487,8 +572,8 @@ class PrinterService:
         
         lines.extend([
             "-" * width,
-            f"{'TOTAL':<34}{invoice.total_amount:.2f:>10}",
-            f"{'Paid':<34}{invoice.total_amount:.2f:>10}",
+            f"{'TOTAL':<34}{invoice.total_amount:>10.2f}",
+            f"{'Paid':<34}{invoice.total_amount:>10.2f}",
             "=" * width,
             "Thank you!".center(width),
             "\n\n\n",
@@ -515,7 +600,7 @@ class PrinterService:
             "=" * width,
             f"Order: {order.order_number}".ljust(width),
             f"Time: {order.created_at.strftime('%H:%M') if order.created_at else ''}".ljust(width),
-            f"Table: {order.table_number or 'N/A'}".ljust(width),
+            f"Table: {getattr(order, 'table_number', None) or 'N/A'}".ljust(width),
             "-" * width,
         ]
         

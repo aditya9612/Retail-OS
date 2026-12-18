@@ -494,6 +494,14 @@ class POSShiftService:
             .count()
         )
 
+        shift.closed_at = now_ts
+        shift.status = "closed"
+        shift.closed_by = user.id
+        shift.closing_cash_counted = data.closing_cash_counted
+        shift.closing_denominations = data.denominations
+        shift.expected_cash = expected_cash
+        shift.cash_variance = cash_variance
+
         reason_note = f"[FORCE CLOSED by Manager {user.full_name} (ID: {user.id}): {data.reason}]"
         if data.notes:
             reason_note += f" - {data.notes}"
