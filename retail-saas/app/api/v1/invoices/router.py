@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Optional, Literal
 
 from celery.exceptions import CeleryError
-from fastapi import APIRouter, Depends, Query, HTTPException, Request, Request
+from fastapi import APIRouter, Depends, Query, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 

@@ -482,48 +482,6 @@ def get_settlement(
     return result
 
 
-@router.get("/{payment_id}", response_model=PaymentResponse)
-def get_payment(payment_id: int, user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
-    result = service.get_payment(payment_id, user=user)
-    if result is None:
-        raise HTTPException(status_code=404, detail="Payment not found")
-    return result
-
-
-@router.post("/{payment_id}/verify", response_model=PaymentResponse)
-def verify_payment(payment_id: int, data: PaymentVerify, user: User = Depends(require_permission("payments:create")), service: PaymentService = Depends(get_payment_service)):
-    return service.verify_payment_service(payment_id, data, user=user)
-
-
-@router.post(
-    "/razorpay/order",
-    response_model=RazorpayOrderResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Create Razorpay order for checkout",
-    description="Creates a Razorpay order that the frontend can use with Razorpay Checkout. Returns the razorpay_order_id, amount, currency, and key_id needed to initialize Razorpay payment.",
-)
-def create_razorpay_order(
-    data: RazorpayOrderCreate,
-    user: User = Depends(require_permission("payments:create")),
-    service: RazorpayService = Depends(get_razorpay_service),
-):
-    return service.create_order(data, user=user)
-
-
-@router.post(
-    "/razorpay/verify",
-    response_model=RazorpayPaymentVerifyResponse,
-    summary="Verify Razorpay payment signature",
-    description="Verifies the Razorpay payment signature returned by the frontend after a successful checkout, and records the payment against the internal order.",
-)
-def verify_razorpay_payment(
-    data: RazorpayPaymentVerify,
-    user: User = Depends(require_permission("payments:create")),
-    service: RazorpayService = Depends(get_razorpay_service),
-):
-    return service.verify_payment(data, user=user)
-
-
 @router.get(
     "/methods",
     summary="Get Available Payment Methods for Store",
@@ -593,3 +551,45 @@ def get_payment_methods(
             for g in gateways
         ],
     }
+
+
+@router.get("/{payment_id}", response_model=PaymentResponse)
+def get_payment(payment_id: int, user: User = Depends(require_permission("payments:read")), service: PaymentService = Depends(get_payment_service)):
+    result = service.get_payment(payment_id, user=user)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    return result
+
+
+@router.post("/{payment_id}/verify", response_model=PaymentResponse)
+def verify_payment(payment_id: int, data: PaymentVerify, user: User = Depends(require_permission("payments:create")), service: PaymentService = Depends(get_payment_service)):
+    return service.verify_payment_service(payment_id, data, user=user)
+
+
+@router.post(
+    "/razorpay/order",
+    response_model=RazorpayOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create Razorpay order for checkout",
+    description="Creates a Razorpay order that the frontend can use with Razorpay Checkout. Returns the razorpay_order_id, amount, currency, and key_id needed to initialize Razorpay payment.",
+)
+def create_razorpay_order(
+    data: RazorpayOrderCreate,
+    user: User = Depends(require_permission("payments:create")),
+    service: RazorpayService = Depends(get_razorpay_service),
+):
+    return service.create_order(data, user=user)
+
+
+@router.post(
+    "/razorpay/verify",
+    response_model=RazorpayPaymentVerifyResponse,
+    summary="Verify Razorpay payment signature",
+    description="Verifies the Razorpay payment signature returned by the frontend after a successful checkout, and records the payment against the internal order.",
+)
+def verify_razorpay_payment(
+    data: RazorpayPaymentVerify,
+    user: User = Depends(require_permission("payments:create")),
+    service: RazorpayService = Depends(get_razorpay_service),
+):
+    return service.verify_payment(data, user=user)

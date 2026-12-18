@@ -1292,11 +1292,10 @@ def print_cart_receipt(
         raise HTTPException(status_code=400, detail="Cart is empty")
     
     printer_service = PrinterService(db)
-    print_data = PrintJobRequest(
-        document_type="receipt",
-        document_id=cart.get("cart_id"),
+    return printer_service.print_cart_receipt(
+        user.tenant_id,
+        user.id,
+        cart,
         copies=copies,
     )
-    
-    return printer_service.print_document(user.tenant_id, user.id, print_data)
 

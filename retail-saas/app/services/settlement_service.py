@@ -2,13 +2,17 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, List, Optional
 
+from fastapi import Depends
 from sqlalchemy import and_, func
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.database import get_db
 from app.core.exceptions import NotFoundException
+from app.core.security import get_current_user
 from app.models.payment import Payment, PaymentGateway, Settlement
 from app.models.store import Store
+from app.models.user import User
 
 settings = get_settings()
 
@@ -320,6 +324,8 @@ class SettlementService:
         }
 
 
-def get_settlement_service(db: Session, user=None) -> SettlementService:
-    tenant_id = user.tenant_id if user else 1
-    return SettlementService(db, tenant_id)
+def get_settlement_service(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> SettlementService:
+    return SettlementService(db, user.tenant_id)

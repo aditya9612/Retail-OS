@@ -359,6 +359,70 @@ def get_current_user(
     return user
 
 
+def get_current_user_ws(token: str, db: Session) -> User:
+    """Authenticate a staff user from a WebSocket query token."""
+    if not token:
+        raise UnauthorizedException("Missing authentication token")
+
+    payload = decode_token(token)
+
+    if payload.get("type") != "access":
+        raise UnauthorizedException("Invalid token type")
+
+    if not payload.get("jti"):
+        raise UnauthorizedException("Invalid access token")
+
+    if is_token_blacklisted(token):
+        raise UnauthorizedException("Token has been revoked")
+
+    user_id = payload.get("sub")
+    tenant_id = payload.get("tenant_id")
+
+    if not user_id:
+        raise UnauthorizedException()
+
+    if str(payload.get("role", "")).lower() == "customer":
+        raise ForbiddenException("Customer tokens cannot access staff endpoints")
+
+    try:
+        user_id = int(user_id)
+        if tenant_id is not None:
+            tenant_id = int(tenant_id)
+    except (TypeError, ValueError) as exc:
+        raise UnauthorizedException("Invalid token claims") from exc
+
+    user = (
+        db.query(User)
+        .filter(
+            User.id == user_id,
+            User.is_active.is_(True),
+            User.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if not user or user.tenant_id is None or user.tenant_id != tenant_id:
+        raise UnauthorizedException("User not found or invalid tenant context")
+
+    from app.models.tenant import Tenant
+
+    tenant = (
+        db.query(Tenant)
+        .filter(
+            Tenant.id == user.tenant_id,
+            Tenant.is_active.is_(True),
+        )
+        .first()
+    )
+    if not tenant:
+        raise UnauthorizedException("Tenant account is disabled")
+
+    set_current_user_id(user.id)
+    set_current_tenant_id(user.tenant_id)
+    set_current_store_id(user.store_id)
+
+    return user
+
+
 def get_current_super_admin(
     credentials: Optional[
         HTTPAuthorizationCredentials

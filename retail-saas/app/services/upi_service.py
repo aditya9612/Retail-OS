@@ -7,16 +7,18 @@ from decimal import Decimal
 from typing import Any, Optional
 
 import httpx
-from fastapi import HTTPException, status
+from fastapi import Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.database import get_db
 from app.core.exceptions import AppException, ConflictException, NotFoundException
-from app.core.security import enforce_single_store_access, resolve_authorized_store_id
+from app.core.security import enforce_single_store_access, get_current_user, resolve_authorized_store_id
 from app.models.order import Order
 from app.models.payment import Payment, PaymentGateway
 from app.models.store import Store
+from app.models.user import User
 from app.repositories.payment_repo import get_payment_by_transaction_id
 from app.schemas.payment import (
     PaymentCreate,
@@ -673,11 +675,15 @@ class UPIStatusService:
         }
 
 
-def get_upi_service(db: Session, user=None) -> UPIService:
-    tenant_id = user.tenant_id if user else 1
-    return UPIService(db, tenant_id)
+def get_upi_service(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> UPIService:
+    return UPIService(db, user.tenant_id)
 
 
-def get_upi_status_service(db: Session, user=None) -> UPIStatusService:
-    tenant_id = user.tenant_id if user else 1
-    return UPIStatusService(db, tenant_id)
+def get_upi_status_service(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> UPIStatusService:
+    return UPIStatusService(db, user.tenant_id)
