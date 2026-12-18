@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Optional, Literal
 
 from celery.exceptions import CeleryError
-from fastapi import APIRouter, Depends, Query, HTTPException, Request
+from fastapi import APIRouter, Depends, Query, HTTPException, Request, Request
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,7 @@ from app.schemas.billing import (
     InvoiceThermalResponse,
     InvoiceVoidRequest,
 )
+from app.schemas.printer import PrintJobRequest, PrintJobResponse
 from app.schemas.order import InvoiceResponse
 from app.services.billing_service import BillingService
 from app.tasks.invoice_tasks import generate_invoice_pdf_task
@@ -43,6 +44,7 @@ router = APIRouter(prefix="/invoices", tags=["invoices"])
 )
 def create_invoice(
     payload: InvoiceCreate,
+    request: Request,
     user: User = Depends(require_permission("invoices:create")),
     db: Session = Depends(get_db),
 ):
@@ -53,6 +55,12 @@ def create_invoice(
         allow_tenant_default=True,
         cross_store_msg="Access denied: cannot create invoice for another store",
     )
+
+    # Read Idempotency-Key header if not in payload
+    if not payload.idempotency_key:
+        idem_key = request.headers.get("Idempotency-Key") or request.headers.get("idempotency-key")
+        if idem_key:
+            payload.idempotency_key = idem_key
 
     return BillingService(db).create_invoice_from_cart(
         user.tenant_id,
@@ -678,3 +686,37 @@ def void_invoice(
         reason=payload.reason,
         user=user,
     )
+
+
+@router.post(
+    "/{invoice_id}/print",
+    response_model=PrintJobResponse,
+    status_code=202,
+    dependencies=[Depends(require_operational_write)],
+    summary="Print Invoice or Receipt",
+    description="Prints the invoice or receipt using the user's default thermal printer. Supports single-click printing with configured USB/Bluetooth printer.",
+)
+def print_invoice(
+    invoice_id: int,
+    payload: Optional[PrintJobRequest] = None,
+    user: User = Depends(require_permission("invoices:print", "printer:print")),
+    db: Session = Depends(get_db),
+):
+    from app.services.printer_service import PrinterService
+    
+    printer_service = PrinterService(db)
+    
+    # Determine print type - default to receipt for thermal printers
+    doc_type = "receipt"
+    if payload and payload.document_type:
+        doc_type = payload.document_type
+    
+    print_data = PrintJobRequest(
+        document_type=doc_type,
+        document_id=invoice_id,
+        copies=payload.copies if payload else 1,
+        printer_id=payload.printer_id if payload else None,
+    )
+    
+    return printer_service.print_document(user.tenant_id, user.id, print_data)
+

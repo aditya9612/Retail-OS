@@ -33,8 +33,13 @@ from app.schemas.payment import (
     PaymentWebhookLogResponse,
     PaymentWebhookRequest,
     PaymentMethodValue,
+    RazorpayOrderCreate,
+    RazorpayOrderResponse,
+    RazorpayPaymentVerify,
+    RazorpayPaymentVerifyResponse,
 )
 from app.services.payment_service import PaymentService
+from app.services.razorpay_service import RazorpayService
 
 
 router = APIRouter(
@@ -48,6 +53,13 @@ def get_payment_service(
     user: User = Depends(get_current_user),
 ) -> PaymentService:
     return PaymentService(db, user.tenant_id)
+
+
+def get_razorpay_service(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> RazorpayService:
+    return RazorpayService(db, user.tenant_id)
 
 
 @router.post("", response_model=PaymentResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_operational_write)])
@@ -481,3 +493,103 @@ def get_payment(payment_id: int, user: User = Depends(require_permission("paymen
 @router.post("/{payment_id}/verify", response_model=PaymentResponse)
 def verify_payment(payment_id: int, data: PaymentVerify, user: User = Depends(require_permission("payments:create")), service: PaymentService = Depends(get_payment_service)):
     return service.verify_payment_service(payment_id, data, user=user)
+
+
+@router.post(
+    "/razorpay/order",
+    response_model=RazorpayOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create Razorpay order for checkout",
+    description="Creates a Razorpay order that the frontend can use with Razorpay Checkout. Returns the razorpay_order_id, amount, currency, and key_id needed to initialize Razorpay payment.",
+)
+def create_razorpay_order(
+    data: RazorpayOrderCreate,
+    user: User = Depends(require_permission("payments:create")),
+    service: RazorpayService = Depends(get_razorpay_service),
+):
+    return service.create_order(data, user=user)
+
+
+@router.post(
+    "/razorpay/verify",
+    response_model=RazorpayPaymentVerifyResponse,
+    summary="Verify Razorpay payment signature",
+    description="Verifies the Razorpay payment signature returned by the frontend after a successful checkout, and records the payment against the internal order.",
+)
+def verify_razorpay_payment(
+    data: RazorpayPaymentVerify,
+    user: User = Depends(require_permission("payments:create")),
+    service: RazorpayService = Depends(get_razorpay_service),
+):
+    return service.verify_payment(data, user=user)
+
+
+@router.get(
+    "/methods",
+    summary="Get Available Payment Methods for Store",
+    description="Returns list of enabled payment methods and gateways for a specific store.",
+)
+def get_payment_methods(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    user: User = Depends(require_permission("payments:read")),
+    db: Session = Depends(get_db),
+):
+    from app.core.security import resolve_authorized_store_id
+    from app.models.payment import PaymentGateway
+    from app.models.store import Store
+
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        store_id,
+        allow_tenant_default=True,
+        cross_store_msg="Access denied: cannot view payment methods for another store",
+    )
+
+    store = db.query(Store).filter(Store.id == effective_store_id).first()
+    store_upi_vpa = store.upi_id if store else None
+    store_upi_payee = store.upi_payee_name if store else None
+
+    gateways = db.query(PaymentGateway).filter(
+        PaymentGateway.tenant_id == user.tenant_id,
+        PaymentGateway.is_active == True,
+        (PaymentGateway.store_id == effective_store_id) | (PaymentGateway.store_id.is_(None)),
+    ).all()
+
+    methods = {
+        "cash": {"enabled": True, "label": "Cash"},
+        "card": {"enabled": True, "label": "Card"},
+        "wallet": {"enabled": True, "label": "Wallet"},
+    }
+
+    for g in gateways:
+        if g.provider in ["razorpay", "phonepe", "cashfree", "google_pay", "paytm", "bharatpe"]:
+            methods["upi"] = {
+                "enabled": True,
+                "label": "UPI",
+                "providers": methods.get("upi", {}).get("providers", []) + [g.provider],
+            }
+        if g.provider in ["razorpay", "paytm", "phonepe", "cashfree"]:
+            methods["card"] = {
+                "enabled": True,
+                "label": "Card",
+                "providers": methods.get("card", {}).get("providers", []) + [g.provider],
+            }
+
+    return {
+        "store_id": effective_store_id,
+        "upi_vpa": store_upi_vpa,
+        "upi_payee_name": store_upi_payee,
+        "methods": methods,
+        "gateways": [
+            {
+                "id": g.id,
+                "name": g.name,
+                "provider": g.provider,
+                "supports_upi": g.provider in ["razorpay", "phonepe", "cashfree", "google_pay", "paytm", "bharatpe"],
+                "supports_card": g.provider in ["razorpay", "paytm", "phonepe", "cashfree"],
+                "supports_refund": g.provider in ["razorpay", "phonepe", "cashfree"],
+            }
+            for g in gateways
+        ],
+    }

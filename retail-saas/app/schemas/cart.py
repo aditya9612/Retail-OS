@@ -20,6 +20,11 @@ VALID_DISCOUNT_TYPES = {
 
 
 class CartItemCreate(BaseModel):
+    cart_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional cart identifier to target a specific cart",
+    )
     product_id: int = Field(gt=0)
     variant_id: Optional[int] = Field(default=None, gt=0)
     quantity: Decimal = Field(gt=0, max_digits=12, decimal_places=3)
@@ -74,6 +79,11 @@ class CartItemCreate(BaseModel):
 
 
 class CartScanRequest(BaseModel):
+    cart_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional cart identifier to target a specific cart",
+    )
     barcode: Optional[str] = Field(
         default=None,
         max_length=100,
@@ -217,10 +227,17 @@ class CartItemUpdate(BaseModel):
 
 
 class CartItemRemove(BaseModel):
+    cart_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Cart identifier to target a specific cart",
+    )
     product_id: int = Field(gt=0)
 
 
 class CartItemResponse(BaseModel):
+    cart_item_id: Optional[int] = 0
+    cart_id: Optional[int] = None
     product_id: int
     variant_id: Optional[int] = None
     variant_name: Optional[str] = None
@@ -241,6 +258,11 @@ class CartItemResponse(BaseModel):
 
 
 class CartDiscountApply(BaseModel):
+    cart_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Cart identifier to target a specific cart",
+    )
     discount_type: str
     value: Decimal = Field(
         ge=0,
@@ -276,6 +298,7 @@ class CartDiscountApply(BaseModel):
 
 
 class CartSummaryResponse(BaseModel):
+    cart_id: Optional[int] = None
     store_id: int
     customer_id: Optional[int]
     items: list[CartItemResponse]
@@ -341,6 +364,11 @@ class CartBillInfoUpdate(BaseModel):
 
 
 class CartCustomerSetRequest(BaseModel):
+    cart_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Cart identifier to target a specific cart",
+    )
     customer_id: Optional[int] = Field(default=None, gt=0)
     phone: Optional[str] = Field(
         default=None,
@@ -370,7 +398,15 @@ class CartStockValidationItem(BaseModel):
 
 
 class CartStockValidationResponse(BaseModel):
+    cart_id: Optional[int] = None
     store_id: int
     is_valid: bool
     items: list[CartStockValidationItem]
     insufficient_items_count: int
+
+
+class CartItemListResponse(BaseModel):
+    cart_id: int
+    store_id: int
+    total_items: int
+    items: list[CartItemResponse]

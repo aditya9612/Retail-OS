@@ -31,6 +31,8 @@ from app.schemas.pos_shift import (
     POSForceCloseRequest,
     POSShiftCloseRequest,
     POSShiftCloseResponse,
+    POSShiftEditRequest,
+    POSShiftEditResponse,
     POSShiftOpenRequest,
     POSShiftResponse,
     POSShiftThermalMode,
@@ -322,16 +324,38 @@ class POSShiftService:
                 POSShift.status == "open",
             )
         )
-        eff_store = resolve_effective_store_id(
-            self.db,
-            user,
-            cross_store_msg="Access denied: cannot record cash movement for another store",
-        )
-        if eff_store is not None:
-            shift_q = shift_q.filter(POSShift.store_id == eff_store)
+
+        # If shift_id is provided, use it to identify the exact shift
+        if data.shift_id is not None:
+            shift_q = shift_q.filter(POSShift.id == data.shift_id)
+        else:
+            # Otherwise, resolve effective store and filter by it
+            eff_store = resolve_effective_store_id(
+                self.db,
+                user,
+                cross_store_msg="Access denied: cannot close shift for another store",
+            )
+            if eff_store is not None:
+                shift_q = shift_q.filter(POSShift.store_id == eff_store)
+
         shift = shift_q.with_for_update().first()
         if not shift:
             raise NotFoundException("No active open shift found to close")
+
+        # Validate that the shift's store matches the user's authorized store
+        from app.core.security import resolve_authorized_store_id
+        try:
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                shift.store_id,
+                allow_tenant_default=False,
+                require_active=True,
+                missing_store_msg="Shift's store not found or is inactive",
+                cross_store_msg="Access denied: cannot close shift for another store",
+            )
+        except Exception:
+            raise ForbiddenException("Access denied: cannot close shift for another store")
 
         now_ts = datetime.utcnow()
         financials = self._calculate_shift_financials(shift, end_time=now_ts)
@@ -458,17 +482,24 @@ class POSShiftService:
         cash_variance = data.closing_cash_counted - expected_cash
         variance_status = "exact" if cash_variance == Decimal("0.00") else ("over" if cash_variance > Decimal("0.00") else "short")
 
-        shift.closed_at = now_ts
-        shift.status = "closed"
-        shift.closed_by = user.id
-        shift.closing_cash_counted = data.closing_cash_counted
-        shift.closing_denominations = data.denominations
-        shift.expected_cash = expected_cash
-        shift.cash_variance = cash_variance
+        # Check for unfinalized held carts
+        held_carts_count = (
+            self.db.query(POSHeldCart)
+            .filter(
+                POSHeldCart.tenant_id == user.tenant_id,
+                POSHeldCart.store_id == shift.store_id,
+                POSHeldCart.user_id == user.id,
+                POSHeldCart.status == "held",
+            )
+            .count()
+        )
 
         reason_note = f"[FORCE CLOSED by Manager {user.full_name} (ID: {user.id}): {data.reason}]"
         if data.notes:
             reason_note += f" - {data.notes}"
+        if held_carts_count > 0:
+            held_note = f"[Notice: {held_carts_count} held cart(s) remained unfinalized at force close]"
+            reason_note = f"{reason_note}\n{held_note}".strip()
         shift.notes = (f"{shift.notes}\n{reason_note}").strip() if shift.notes else reason_note
 
         self.db.commit()
@@ -489,7 +520,7 @@ class POSShiftService:
             register_id=shift.register_id,
             closing_denominations=data.denominations,
             closed_by=user.id,
-            held_carts_warning=None,
+            held_carts_warning=held_carts_count if held_carts_count > 0 else None,
         )
 
     def get_x_report(self, user: User, shift_id: int) -> POSXReportResponse:
@@ -1424,3 +1455,57 @@ class POSShiftService:
 
     def export_z_report_excel(self, user: User, shift_id: int) -> Response:
         return self.export_z_report(user, shift_id, format="excel", mode="download")
+
+    def edit_shift(self, user: User, shift_id: int, data: POSShiftEditRequest) -> POSShiftEditResponse:
+        if user.tenant_id is None:
+            raise NotFoundException("Tenant context required")
+
+        shift = (
+            self.db.query(POSShift)
+            .filter(
+                POSShift.id == shift_id,
+                POSShift.tenant_id == user.tenant_id,
+            )
+            .first()
+        )
+        if not shift:
+            raise NotFoundException("Shift not found")
+
+        # Only allow editing open shifts
+        if shift.status != "open":
+            raise AppException("Only open shifts can be edited")
+
+        # Validate store/cashier access
+        from app.core.security import resolve_authorized_store_id
+        try:
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                shift.store_id,
+                allow_tenant_default=False,
+                require_active=True,
+                missing_store_msg="Shift's store not found or is inactive",
+                cross_store_msg="Access denied: cannot edit shift for another store",
+            )
+        except Exception:
+            raise ForbiddenException("Access denied: cannot edit shift for another store")
+
+        # Validate cashier is the shift owner or a manager/admin
+        user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
+        is_manager = user_role_name == "manager"
+        if shift.cashier_id != user.id and not (is_admin_or_owner or is_manager):
+            raise ForbiddenException("Only the shift cashier or a manager/administrator can edit this shift")
+
+        # Update register_id if provided
+        if data.register_id is not None:
+            shift.register_id = data.register_id.strip() if data.register_id.strip() else None
+
+        # Update notes if provided
+        if data.notes is not None:
+            shift.notes = data.notes.strip() if data.notes.strip() else None
+
+        self.db.commit()
+        self.db.refresh(shift)
+
+        return POSShiftEditResponse.model_validate(shift)
