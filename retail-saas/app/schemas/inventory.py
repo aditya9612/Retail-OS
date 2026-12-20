@@ -71,6 +71,8 @@ class InventoryResponse(BaseModel):
     expiry_date: Optional[date] = None
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
+    category_id: Optional[int] = None
+    category_name: Optional[str] = None
     store_name: Optional[str] = None
     supplier_name: Optional[str] = None
     cost_price: Optional[Decimal] = Field(default=None, ge=Decimal("0.00"), examples=[Decimal("100.00")])
@@ -530,6 +532,8 @@ class NearExpiryItem(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
+    category_id: Optional[int] = None
+    category_name: Optional[str] = None
     batch_number: Optional[str] = None
     expiry_date: date
     days_until_expiry: int

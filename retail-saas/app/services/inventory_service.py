@@ -1275,6 +1275,11 @@ class InventoryService:
 
         query = (
             self.db.query(Inventory)
+            .options(
+                joinedload(Inventory.product).joinedload(Product.category),
+                joinedload(Inventory.store),
+                joinedload(Inventory.supplier),
+            )
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
@@ -1376,7 +1381,7 @@ class InventoryService:
         query = (
             self.db.query(Inventory)
             .options(
-                joinedload(Inventory.product),
+                joinedload(Inventory.product).joinedload(Product.category),
                 joinedload(Inventory.store),
                 joinedload(Inventory.supplier),
             )
@@ -1385,7 +1390,6 @@ class InventoryService:
                 Inventory.batch_id.is_(None),
             )
         )
-
         if store_id is not None:
             query = query.filter(Inventory.store_id == store_id)
 
@@ -1560,7 +1564,7 @@ class InventoryService:
         query = (
             self.db.query(Inventory)
             .options(
-                joinedload(Inventory.product),
+                joinedload(Inventory.product).joinedload(Product.category),
                 joinedload(Inventory.store),
                 joinedload(Inventory.supplier),
             )
@@ -1687,10 +1691,18 @@ class InventoryService:
     ):
         self._get_product(tenant_id, product_id)
 
-        query = self.db.query(Inventory).filter(
-            Inventory.tenant_id == tenant_id,
-            Inventory.product_id == product_id,
-            Inventory.batch_id.is_(None),
+        query = (
+            self.db.query(Inventory)
+            .options(
+                joinedload(Inventory.product).joinedload(Product.category),
+                joinedload(Inventory.store),
+                joinedload(Inventory.supplier),
+            )
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.product_id == product_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
@@ -2021,6 +2033,11 @@ class InventoryService:
         # 1. Non-batch-tracked products: canonical Inventory (batch_id IS NULL) only
         non_batch_q = (
             self.db.query(Inventory)
+            .options(
+                joinedload(Inventory.product).joinedload(Product.category),
+                joinedload(Inventory.store),
+                joinedload(Inventory.supplier),
+            )
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
@@ -2040,8 +2057,9 @@ class InventoryService:
 
         # 2. Batch-tracked products: active ProductBatch records with remaining_quantity > 0
         batch_q = (
-            self.db.query(ProductBatch, Product, Store)
+            self.db.query(ProductBatch, Product, Store, Category)
             .join(Product, ProductBatch.product_id == Product.id)
+            .outerjoin(Category, Product.category_id == Category.id)
             .join(Store, ProductBatch.store_id == Store.id)
             .filter(
                 ProductBatch.tenant_id == tenant_id,
@@ -2057,10 +2075,10 @@ class InventoryService:
             batch_q = batch_q.filter(ProductBatch.store_id == store_id)
 
         batch_rows = batch_q.all()
-        batch_pids = {int(b.product_id) for b, _p, _s in batch_rows}
+        batch_pids = {int(b.product_id) for b, _p, _s, _c in batch_rows}
         canonical_map, mirror_map = self._build_batch_inventory_maps(tenant_id, store_id, batch_pids)
 
-        for batch, prod, store_obj in batch_rows:
+        for batch, prod, store_obj, cat_obj in batch_rows:
             exp = self._coerce_date(batch.expiry_date)
             if exp is None or exp >= today:
                 continue
@@ -2090,6 +2108,8 @@ class InventoryService:
                 expiry_date=exp,
                 product_name=prod.name if prod else None,
                 product_sku=prod.sku if prod else None,
+                category_id=prod.category_id if prod else None,
+                category_name=cat_obj.name if cat_obj else None,
                 store_name=store_obj.name if store_obj else None,
                 supplier_name=base_inv.supplier_name,
                 cost_price=unit_cost,
@@ -2507,6 +2527,10 @@ class InventoryService:
         # 1. Non-batch-tracked products: canonical Inventory (batch_id IS NULL) only
         non_batch_query = (
             self.db.query(Inventory)
+            .options(
+                joinedload(Inventory.product).joinedload(Product.category),
+                joinedload(Inventory.store),
+            )
             .join(Product, Inventory.product_id == Product.id)
             .join(Store, Inventory.store_id == Store.id)
             .filter(
@@ -2536,6 +2560,12 @@ class InventoryService:
                 "product_id": inv.product_id,
                 "product_name": inv.product.name if inv.product else None,
                 "product_sku": inv.product.sku if inv.product else None,
+                "category_id": inv.product.category_id if inv.product else None,
+                "category_name": (
+                    inv.product.category.name
+                    if inv.product and inv.product.category
+                    else None
+                ),
                 "batch_number": inv.batch_number,
                 "expiry_date": exp,
                 "days_until_expiry": days_left,
@@ -2545,8 +2575,9 @@ class InventoryService:
 
         # 2. Batch-tracked products: active ProductBatch records with remaining_quantity > 0
         batch_query = (
-            self.db.query(ProductBatch, Product, Store)
+            self.db.query(ProductBatch, Product, Store, Category)
             .join(Product, ProductBatch.product_id == Product.id)
+            .outerjoin(Category, Product.category_id == Category.id)
             .join(Store, ProductBatch.store_id == Store.id)
             .filter(
                 ProductBatch.tenant_id == tenant_id,
@@ -2563,10 +2594,10 @@ class InventoryService:
             batch_query = batch_query.filter(ProductBatch.store_id == store_id)
 
         batch_rows = batch_query.order_by(ProductBatch.expiry_date.asc(), ProductBatch.id.asc()).all()
-        batch_pids = {int(b.product_id) for b, _p, _s in batch_rows}
+        batch_pids = {int(b.product_id) for b, _p, _s, _c in batch_rows}
         canonical_map, mirror_map = self._build_batch_inventory_maps(tenant_id, store_id, batch_pids)
 
-        for batch, prod, store_obj in batch_rows:
+        for batch, prod, store_obj, cat_obj in batch_rows:
             exp = self._coerce_date(batch.expiry_date)
             if exp is None:
                 continue
@@ -2581,6 +2612,8 @@ class InventoryService:
                 "product_id": batch.product_id,
                 "product_name": prod.name if prod else None,
                 "product_sku": prod.sku if prod else None,
+                "category_id": prod.category_id if prod else None,
+                "category_name": cat_obj.name if cat_obj else None,
                 "batch_number": batch.batch_number,
                 "expiry_date": exp,
                 "days_until_expiry": (exp - today).days,
