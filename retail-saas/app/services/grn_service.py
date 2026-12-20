@@ -17,7 +17,7 @@ from app.models.purchase_order import PurchaseOrder
 from app.models.store import Store
 from app.models.warehouse import Warehouse
 from app.repositories.grn_repo import GRNRepository
-from app.schemas.grn import GRNCreate, GRNQualityCheckRequest, GRNUpdate
+from app.schemas.grn import GRNCreate, GRNQualityCheckRequest, GRNUpdate, validate_rejection_reason_strict
 from app.schemas.inventory import StockInRequest
 from app.services.inventory_service import InventoryService
 from app.services.receiving_validation import (
@@ -822,6 +822,11 @@ class GRNService:
         user_id: Optional[int] = None,
         user=None,
     ) -> GRN:
+        try:
+            validated_reason = validate_rejection_reason_strict(reason)
+        except ValueError as exc:
+            raise AppException(str(exc), status_code=422) from exc
+
         self.get(
             tenant_id=tenant_id,
             grn_id=grn_id,
@@ -832,22 +837,23 @@ class GRNService:
         try:
             grn, _po = validator.lock_grn_and_linked_po(tenant_id, grn_id)
 
-            if grn.status == "received":
+            current_status = (grn.status or "").strip().lower()
+            if current_status == "received":
                 raise ConflictException("Cannot reject a GRN that has already been received into inventory")
-            if grn.status == "rejected":
+            if current_status == "rejected":
                 raise ConflictException("GRN has already been rejected")
+            if current_status != "pending":
+                raise ConflictException(f"Cannot reject a GRN with status '{grn.status}'")
 
             grn.status = "rejected"
-            if reason:
-                grn.rejection_reason = reason
+            grn.rejection_reason = validated_reason
             if user_id:
                 grn.received_by_id = user_id
 
             for item in grn.items:
                 item.rejected_quantity = item.received_quantity
                 item.accepted_quantity = 0
-                if reason:
-                    item.damage_reason = reason
+                item.damage_reason = validated_reason
 
             return self.repo.update(grn)
         except Exception:
