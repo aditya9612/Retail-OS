@@ -31,7 +31,7 @@ router = APIRouter(
 def create_store_expense(
     expense: StoreExpenseCreate,
     user: User = Depends(
-        require_permission("store_expenses:write")
+        require_permission("store_expenses:create")
     ),
     db: Session = Depends(get_db),
 ):
@@ -40,6 +40,7 @@ def create_store_expense(
         data=expense,
         created_by=user.id,
         tenant_id=user.tenant_id,
+        user=user,
     )
 
 
@@ -95,6 +96,7 @@ def get_store_expenses(
         end_date=end_date,
         skip=skip,
         limit=limit,
+        user=user,
     )
 
 
@@ -133,6 +135,7 @@ def get_store_expenses_summary(
         category=category,
         start_date=start_date,
         end_date=end_date,
+        user=user,
     )
 
 
@@ -161,6 +164,7 @@ def get_store_expenses_daily_report(
         tenant_id=user.tenant_id,
         store_id=store_id,
         report_date=report_date,
+        user=user,
     )
 
 
@@ -187,6 +191,7 @@ def get_store_expense(
         db=db,
         expense_id=expense_id,
         tenant_id=user.tenant_id,
+        user=user,
     )
 @router.put(
     "/{expense_id}",
@@ -196,7 +201,7 @@ def update_store_expense(
     expense_id: int,
     expense: StoreExpenseUpdate,
     user: User = Depends(
-        require_permission("store_expenses:write")
+        require_permission("store_expenses:update")
     ),
     db: Session = Depends(get_db),
 ):
@@ -211,6 +216,7 @@ def update_store_expense(
         expense_id=expense_id,
         data=expense,
         tenant_id=user.tenant_id,
+        user=user,
     )
 
 
@@ -224,7 +230,7 @@ def update_store_expense(
 def delete_store_expense(
     expense_id: int,
     user: User = Depends(
-        require_permission("store_expenses:write")
+        require_permission("store_expenses:delete")
     ),
     db: Session = Depends(get_db),
 ):
@@ -238,6 +244,7 @@ def delete_store_expense(
         db=db,
         expense_id=expense_id,
         tenant_id=user.tenant_id,
+        user=user,
     )
 
     return None

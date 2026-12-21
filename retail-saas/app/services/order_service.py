@@ -1,3 +1,4 @@
+import html
 import uuid
 from typing import Any, Dict, List, Optional, Union
 from datetime import date, datetime
@@ -7,8 +8,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from sqlalchemy import extract, func
 
+from app.core.export_utils import build_csv_bytes, sanitize_csv_cell
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.excel_export_service import ExcelExportService
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
@@ -17,7 +20,12 @@ from app.core.exceptions import (
     NotFoundException,
     ConflictException,
 )
-from app.core.security import is_tenant_wide_authorized
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.customer import (
     Customer,
     CustomerFeedback,
@@ -28,14 +36,17 @@ from app.models.customer import (
     CustomerReferral,
     CustomerNote,
 )
+from app.models.inventory import Inventory
 from app.models.invoice import Invoice
 from app.models.store import Store
 from app.models.user import User
 from app.models.coupon import Coupon
 from app.models.order import Order, OrderTracking
 from app.models.order_item import OrderItem
+from app.models.order_return import OrderReturn
 from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 from app.models.product import Product
+from app.utils.validators import validate_quantity_for_uom
 from app.models.product_batch import ProductBatch
 from app.models.product_variant import ProductVariant
 from app.models.delivery import Delivery
@@ -63,17 +74,7 @@ class OrderService:
     def _is_batch_managed(
         self, product: Product, store_id: int, variant_id: int | None = None
     ) -> bool:
-        if getattr(product, "track_batch", False):
-            return True
-        query = self.db.query(ProductBatch.id).filter(
-            ProductBatch.tenant_id == product.tenant_id,
-            ProductBatch.store_id == store_id,
-            ProductBatch.product_id == product.id,
-            ProductBatch.is_active.is_(True),
-        )
-        if variant_id is not None:
-            query = query.filter(ProductBatch.variant_id == variant_id)
-        return query.first() is not None
+        return bool(getattr(product, "track_batch", False))
 
     def _generate_order_number(
         self,
@@ -453,11 +454,15 @@ class OrderService:
         if not user:
             raise ForbiddenException("Access denied: user context required")
 
-        if user.store_id is not None and data.store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot create order for another store")
-
-        if user.store_id is None and not is_tenant_wide_authorized(user, self.db):
-            raise ForbiddenException("Access denied: user has no assigned store")
+        data.store_id = resolve_authorized_store_id(
+            self.db,
+            user,
+            data.store_id,
+            allow_tenant_default=False,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot create order for another store",
+            not_found_msg="Store not found",
+        )
 
         self._get_store(
             tenant_id,
@@ -521,7 +526,25 @@ class OrderService:
             if hasattr(product, "is_active") and not product.is_active:
                 raise AppException(f"Product {product.id} is inactive")
 
-            if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+            try:
+                validated_qty = validate_quantity_for_uom(
+                    item_data.quantity,
+                    unit=getattr(product, "unit", "pcs"),
+                    field_name=f"Quantity (product {product.id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("10000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+            item_data.quantity = validated_qty
+
+            if (
+                getattr(product, "track_expiry", False)
+                and not getattr(product, "track_batch", False)
+                and getattr(product, "expiry_date", None)
+                and product.expiry_date < date.today()
+            ):
                 raise AppException(f"Product {product.id} has expired")
 
             variant_id = getattr(item_data, "variant_id", None)
@@ -656,6 +679,7 @@ class OrderService:
         self,
         tenant_id: int,
         order_id: int,
+        user: Optional[User] = None,
     ) -> Order:
 
         order = self.repo.get_by_id(
@@ -668,13 +692,76 @@ class OrderService:
                 "Order not found"
             )
 
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                order.store_id,
+                cross_store_msg="Access denied: order belongs to another store",
+                not_found_msg="Order not found",
+            )
+
         return order
+
+    @staticmethod
+    def _validate_date_range(
+        date_from: Optional[datetime],
+        date_to: Optional[datetime],
+    ) -> None:
+        if date_from is not None and date_to is not None:
+            df_cmp = date_from.replace(tzinfo=None) if date_from.tzinfo is not None else date_from
+            dt_cmp = date_to.replace(tzinfo=None) if date_to.tzinfo is not None else date_to
+            if df_cmp > dt_cmp:
+                raise AppException("date_from cannot be greater than date_to", status_code=422)
+
+    def _validate_order_filters(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        status: Optional[str] = None,
+        order_type: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
+        if store_id is not None:
+            if isinstance(store_id, bool) or not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+            self._get_store(tenant_id, store_id)
+
+        from app.schemas.order import VALID_ORDER_STATUSES, VALID_ORDER_TYPES
+
+        normalized_status: Optional[str] = None
+        if status is not None:
+            s_clean = status.strip().lower()
+            allowed_list_statuses = set(VALID_ORDER_STATUSES) | {"completed"}
+            if not s_clean or s_clean not in allowed_list_statuses:
+                raise AppException(
+                    f"Invalid order status filter '{status}'",
+                    status_code=422,
+                )
+            normalized_status = s_clean
+
+        normalized_order_type: Optional[str] = None
+        if order_type is not None:
+            ot_clean = order_type.strip().lower()
+            allowed_order_types = set(VALID_ORDER_TYPES) | {"exchange"}
+            if not ot_clean or ot_clean not in allowed_order_types:
+                raise AppException(
+                    f"Invalid order_type filter '{order_type}'",
+                    status_code=422,
+                )
+            normalized_order_type = ot_clean
+
+        self._validate_date_range(date_from, date_to)
+        return normalized_status, normalized_order_type
 
     def list_orders(
         self,
         tenant_id: int,
         store_id: int | None = None,
         status: str | None = None,
+        payment_status: str | None = None,
+        payment_method: str | None = None,
         customer_id: int | None = None,
         order_type: str | None = None,
         date_from: datetime | None = None,
@@ -694,11 +781,14 @@ class OrderService:
                 "Page size must be greater than 0"
             )
 
-        if store_id is not None:
-            self._get_store(
-                tenant_id,
-                store_id,
-            )
+        status, order_type = self._validate_order_filters(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            status=status,
+            order_type=order_type,
+            date_from=date_from,
+            date_to=date_to,
+        )
 
         skip = (
             page - 1
@@ -708,6 +798,8 @@ class OrderService:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,
@@ -722,6 +814,8 @@ class OrderService:
         tenant_id: int,
         store_id: int | None = None,
         status: str | None = None,
+        payment_status: str | None = None,
+        payment_method: str | None = None,
         customer_id: int | None = None,
         order_type: str | None = None,
         date_from: datetime | None = None,
@@ -735,6 +829,8 @@ class OrderService:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,
@@ -747,6 +843,8 @@ class OrderService:
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
             customer_id=customer_id,
             order_type=order_type,
             date_from=date_from,
@@ -770,11 +868,13 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         data: OrderUpdate,
+        user: Optional[User] = None,
     ) -> Order:
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         if order.status not in (
@@ -795,11 +895,15 @@ class OrderService:
             )
 
         if "status" in update_data:
-            raise AppException(
-                "Order status must be updated "
-                "using the order status endpoint"
-            )
+            requested_status = update_data["status"]
+            if requested_status is not None and requested_status != order.status:
+                raise AppException(
+                    "Order status must be updated using the order status endpoint",
+                    status_code=422,
+                )
+            del update_data["status"]
 
+        items_replaced = False
         if "items" in update_data and update_data["items"] is not None:
             if order.status != OrderStatus.DRAFT.value:
                 raise AppException("Line items can only be modified for draft orders")
@@ -826,11 +930,18 @@ class OrderService:
                         )
                         .first()
                     )
-                    if not variant or variant.product_id != product.id:
+                    if not variant:
+                        raise NotFoundException(f"ProductVariant {variant_id} not found")
+                    if variant.product_id != product.id:
                         raise AppException(f"ProductVariant {variant_id} does not belong to product {product.id}")
                 order.items.append(
                     self._calculate_item_totals(product, item_data, same_state=same_state)
                 )
+            order.subtotal = sum(
+                (item.unit_price * item.quantity - item.discount for item in order.items),
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01"))
+            items_replaced = True
             del update_data["items"]
 
         if "customer_id" in update_data:
@@ -912,6 +1023,13 @@ class OrderService:
                     )
                 )
 
+        elif items_replaced and order.coupon_code:
+            self._validate_coupon(
+                tenant_id=tenant_id,
+                coupon_code=order.coupon_code,
+                order_amount=order.subtotal,
+            )
+
         if "delivery_address" in update_data and "delivery_pincode" not in update_data:
             import re
             match = re.search(r"\b([1-9]\d{5})\b", update_data["delivery_address"] or "")
@@ -955,11 +1073,13 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         commit: bool = True,
+        user: Optional[User] = None,
     ) -> Order:
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         if order.status != OrderStatus.DRAFT.value:
@@ -982,23 +1102,84 @@ class OrderService:
 
         try:
             with self.db.begin_nested():
-                for item in order.items:
-                    product = (
+                # 1. Lock Order row first, re-verify DRAFT state, and claim status transition atomically
+                order = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if not order:
+                    raise NotFoundException("Order not found")
+
+                if order.status != OrderStatus.DRAFT.value:
+                    raise AppException("Only draft orders can be confirmed")
+
+                claimed = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                        Order.status == OrderStatus.DRAFT.value,
+                    )
+                    .update({Order.status: OrderStatus.CONFIRMED.value}, synchronize_session=False)
+                )
+                if claimed == 0:
+                    raise ConflictException("Order confirmation conflict: order status was already modified")
+
+                order.status = OrderStatus.CONFIRMED.value
+
+                # 2. Pre-lock distinct Product rows -> canonical Inventory rows in deterministic order
+                sorted_product_ids = sorted({int(it.product_id) for it in order.items})
+                prod_map: dict[int, Product] = {}
+                if sorted_product_ids:
+                    locked_products = (
                         self.db.query(Product)
                         .filter(
-                            Product.id == item.product_id,
                             Product.tenant_id == tenant_id,
+                            Product.id.in_(sorted_product_ids),
                         )
-                        .first()
+                        .order_by(Product.id.asc())
+                        .with_for_update()
+                        .all()
                     )
+                    prod_map = {p.id: p for p in locked_products}
+                    (
+                        self.db.query(Inventory)
+                        .filter(
+                            Inventory.tenant_id == tenant_id,
+                            Inventory.store_id == order.store_id,
+                            Inventory.product_id.in_(sorted_product_ids),
+                            Inventory.batch_id.is_(None),
+                        )
+                        .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+
+                for item in sorted(
+                    order.items,
+                    key=lambda it: (order.store_id, it.product_id, it.id or 0),
+                ):
+                    product = prod_map.get(item.product_id)
                     if not product:
                         raise NotFoundException(f"Product {item.product_id} not found")
 
                     variant_id = getattr(item, "variant_id", None)
 
                     if self._is_batch_managed(product, order.store_id, variant_id=variant_id):
+                        if variant_id is None:
+                            self.inventory_service.reconcile_unbatched_inventory_for_sale(
+                                tenant_id=tenant_id,
+                                store_id=order.store_id,
+                                product_id=item.product_id,
+                            )
                         # Batch allocation path:
-                        alloc_result = self.batch_allocation_service.allocate(
+                        alloc_svc = BatchAllocationService(self.db, user=user)
+                        alloc_result = alloc_svc.allocate(
                             tenant_id=tenant_id,
                             store_id=order.store_id,
                             product_id=item.product_id,
@@ -1030,6 +1211,7 @@ class OrderService:
                                 quantity=item.quantity,
                             ),
                             commit=False,
+                            created_by=getattr(user, "id", None) if user else None,
                         )
 
                 if order.coupon_code and order.discount_amount == Decimal("0.00"):
@@ -1045,8 +1227,6 @@ class OrderService:
                     order.discount_amount = coupon_discount
                     self._recalculate_order(order)
                     coupon.used_count += 1
-
-                order.status = OrderStatus.CONFIRMED.value
 
                 if order.order_type == "ecommerce" or order.delivery_address:
                     existing_delivery = (
@@ -1094,9 +1274,37 @@ class OrderService:
             if commit:
                 self.db.commit()
                 self.db.refresh(order)
+                if order.customer_id is not None:
+                    try:
+                        from app.services.sms_service import SMSService
+
+                        sms_svc = SMSService(self.db)
+                        if sms_svc.is_automation_enabled(
+                            tenant_id,
+                            "auto_send_order_confirm",
+                            store_id=order.store_id,
+                        ):
+                            store_name = order.store.name if getattr(order, "store", None) else "Retail Store"
+                            sms_svc.send_order_confirmation_sms(
+                                tenant_id=tenant_id,
+                                store_id=order.store_id,
+                                customer_id=order.customer_id,
+                                order_id=order.id,
+                                order_number=order.order_number,
+                                total_amount=order.total_amount,
+                                phone=None,
+                                store_name=store_name,
+                            )
+                    except Exception:
+                        pass
             else:
                 self.db.flush()
             return order
+        except OperationalError as exc:
+            if commit:
+                self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
         except Exception:
             if commit:
                 self.db.rollback()
@@ -1107,92 +1315,189 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         restore_stock: bool = False,
+        user: Optional[User] = None,
     ) -> Order:
 
-        order = self.get_order(
+        self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
-        if order.status not in (
+        cancellable_statuses = [
             OrderStatus.DRAFT.value,
+            OrderStatus.PENDING.value,
             OrderStatus.CONFIRMED.value,
             OrderStatus.PROCESSING.value,
-        ):
-            raise AppException(
-                "Order cannot be cancelled in current status"
-            )
+        ]
 
-        previous_status = order.status
-        order.status = OrderStatus.CANCELLED.value
-
-        if restore_stock and previous_status in (
-            OrderStatus.CONFIRMED.value,
-            OrderStatus.PROCESSING.value,
-        ):
-            from app.schemas.inventory import StockInRequest
-            from app.models.product_batch import ProductBatch
-            for item in order.items:
-                product = (
-                    self.db.query(Product)
-                    .filter(
-                        Product.id == item.product_id,
-                        Product.tenant_id == tenant_id,
-                    )
-                    .first()
+        try:
+            # 1. Lock Order row first, validate status, and prepare cancellation
+            order = (
+                self.db.query(Order)
+                .filter(
+                    Order.id == order_id,
+                    Order.tenant_id == tenant_id,
                 )
-                if not product:
-                    continue
+                .with_for_update()
+                .first()
+            )
+            if not order:
+                raise NotFoundException("Order not found")
 
-                variant_id = getattr(item, "variant_id", None)
-                if self._is_batch_managed(product, order.store_id, variant_id=variant_id):
+            if order.status not in cancellable_statuses:
+                raise AppException(
+                    "Order cannot be cancelled in current status"
+                )
+
+            previous_status = order.status
+            if (
+                previous_status == OrderStatus.PENDING.value
+                and (order.order_type or "").strip().lower() == "online"
+                and order.customer_id is not None
+            ):
+                # Route online PENDING orders through StorefrontService.cancel_order() so inventory,
+                # batch allocations, wallet refund, and delivery cancellation stay atomic & consistent.
+                from app.schemas.storefront import StorefrontOrderCancelRequest
+                from app.services.storefront_service import StorefrontService
+
+                StorefrontService(self.db).cancel_order(
+                    tenant_id=tenant_id,
+                    customer_id=order.customer_id,
+                    order_id=order.id,
+                    payload=StorefrontOrderCancelRequest(reason="Cancelled by store staff"),
+                    user=user,
+                    user_id=getattr(user, "id", None) if user else None,
+                )
+                self.db.expire_all()
+                return self.get_order(tenant_id, order_id, user=user)
+
+            claimed = (
+                self.db.query(Order)
+                .filter(
+                    Order.id == order_id,
+                    Order.tenant_id == tenant_id,
+                    Order.status.in_(cancellable_statuses),
+                )
+                .update({Order.status: OrderStatus.CANCELLED.value}, synchronize_session=False)
+            )
+            if claimed == 0:
+                self.db.rollback()
+                raise ConflictException("Order cancellation conflict: order status was already modified")
+
+            order.status = OrderStatus.CANCELLED.value
+
+            if restore_stock and previous_status in (
+                OrderStatus.CONFIRMED.value,
+                OrderStatus.PROCESSING.value,
+            ):
+                from app.schemas.inventory import StockInRequest
+
+                actor_id = getattr(user, "id", None) if user else None
+                alloc_svc = BatchAllocationService(self.db, user=user)
+
+                # 2. Pre-lock Product -> canonical Inventory BEFORE locking OrderItemBatchAllocation rows
+                sorted_product_ids = sorted({int(it.product_id) for it in order.items})
+                prod_map: dict[int, Product] = {}
+                if sorted_product_ids:
+                    locked_products = (
+                        self.db.query(Product)
+                        .filter(
+                            Product.tenant_id == tenant_id,
+                            Product.id.in_(sorted_product_ids),
+                        )
+                        .order_by(Product.id.asc())
+                        .with_for_update()
+                        .all()
+                    )
+                    prod_map = {p.id: p for p in locked_products}
+                    if order.store_id is not None:
+                        (
+                            self.db.query(Inventory)
+                            .filter(
+                                Inventory.tenant_id == tenant_id,
+                                Inventory.store_id == order.store_id,
+                                Inventory.product_id.in_(sorted_product_ids),
+                                Inventory.batch_id.is_(None),
+                            )
+                            .order_by(Inventory.store_id.asc(), Inventory.product_id.asc(), Inventory.id.asc())
+                            .with_for_update()
+                            .all()
+                        )
+
+                for item in sorted(
+                    order.items,
+                    key=lambda it: (order.store_id, it.product_id, it.id or 0),
+                ):
+                    product = prod_map.get(item.product_id)
+                    if not product:
+                        continue
+
                     allocations = (
                         self.db.query(OrderItemBatchAllocation)
                         .filter(OrderItemBatchAllocation.order_item_id == item.id)
+                        .order_by(OrderItemBatchAllocation.id.asc())
+                        .with_for_update()
                         .all()
                     )
                     if allocations:
-                        for alloc in allocations:
-                            b = (
-                                self.db.query(ProductBatch)
-                                .filter(
-                                    ProductBatch.id == alloc.batch_id,
-                                    ProductBatch.tenant_id == tenant_id,
-                                )
-                                .first()
+                        unreturned = sum(
+                            (
+                                max(Decimal("0"), a.quantity - (getattr(a, "returned_quantity", None) or Decimal("0")))
+                                for a in allocations
+                            ),
+                            Decimal("0"),
+                        )
+                        if unreturned > Decimal("0"):
+                            alloc_svc.restore_batch_allocation(
+                                tenant_id=tenant_id,
+                                store_id=order.store_id,
+                                order_item_id=item.id,
+                                quantity_to_restore=unreturned,
+                                condition="sellable",
+                                reference_id=order.id,
+                                reference_type="ORDER_CANCEL",
+                                notes=f"Order {order.order_number} cancelled (batch stock restored)",
+                                commit=False,
                             )
-                            if b:
-                                b.remaining_quantity += alloc.quantity
                     else:
+                        is_batch_tracked = bool(getattr(product, "track_batch", False))
+                        if is_batch_tracked:
+                            raise ConflictException(
+                                f"Cannot safely cancel order #{order.order_number}: batch-tracked product "
+                                f"#{item.product_id} has no batch allocation records."
+                            )
                         self.inventory_service.stock_in(
                             tenant_id,
                             StockInRequest(
                                 store_id=order.store_id,
                                 product_id=item.product_id,
                                 quantity=item.quantity,
+                                notes=f"Order {order.order_number} cancelled (stock restored)",
                             ),
                             commit=False,
+                            movement_type=StockMovementType.RETURN.value,
+                            reference_id=order.id,
+                            reference_type="ORDER_CANCEL",
+                            created_by=actor_id,
                         )
-                else:
-                    self.inventory_service.stock_in(
-                        tenant_id,
-                        StockInRequest(
-                            store_id=order.store_id,
-                            product_id=item.product_id,
-                            quantity=item.quantity,
-                        ),
-                        commit=False,
-                    )
 
-        tracking = OrderTracking(
-            order_id=order.id,
-            status=OrderStatus.CANCELLED.value,
-            remarks="Order cancelled" + (" (stock restored)" if restore_stock else ""),
-        )
+            tracking = OrderTracking(
+                order_id=order.id,
+                status=OrderStatus.CANCELLED.value,
+                remarks="Order cancelled" + (" (stock restored)" if restore_stock else ""),
+            )
 
-        self.db.add(tracking)
+            self.db.add(tracking)
 
-        return self.repo.update(order)
+            return self.repo.update(order)
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 
     def update_order_status(
         self,
@@ -1200,39 +1505,40 @@ class OrderService:
         order_id: int,
         status: str,
         remarks: str | None = None,
+        user: Optional[User] = None,
+        commit: bool = True,
     ):
 
-        order = self.get_order(
+        self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
-        current_status = order.status
-
         allowed_transitions = {
-            OrderStatus.DRAFT.value: {
-                OrderStatus.CONFIRMED.value,
-                OrderStatus.CANCELLED.value,
-            },
+            OrderStatus.DRAFT.value: set(),
             OrderStatus.PENDING.value: {
                 OrderStatus.CONFIRMED.value,
                 OrderStatus.PROCESSING.value,
-                OrderStatus.CANCELLED.value,
             },
             OrderStatus.CONFIRMED.value: {
                 OrderStatus.PROCESSING.value,
                 OrderStatus.SHIPPED.value,
-                OrderStatus.CANCELLED.value,
             },
             OrderStatus.PROCESSING.value: {
                 OrderStatus.SHIPPED.value,
-                OrderStatus.CANCELLED.value,
             },
             OrderStatus.SHIPPED.value: {
                 OrderStatus.DELIVERED.value,
+                OrderStatus.PARTIALLY_RETURNED.value,
                 OrderStatus.RETURNED.value,
             },
             OrderStatus.DELIVERED.value: {
+                OrderStatus.PARTIALLY_RETURNED.value,
+                OrderStatus.RETURNED.value,
+                OrderStatus.REFUNDED.value,
+            },
+            OrderStatus.PARTIALLY_RETURNED.value: {
                 OrderStatus.RETURNED.value,
                 OrderStatus.REFUNDED.value,
             },
@@ -1243,73 +1549,144 @@ class OrderService:
             OrderStatus.REFUNDED.value: set(),
         }
 
-        if status == current_status:
-            raise AppException(
-                f"Order is already {current_status}"
-            )
+        cancellable_via_cancel_endpoint = {
+            OrderStatus.DRAFT.value,
+            OrderStatus.PENDING.value,
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+        }
 
-        if status not in allowed_transitions.get(
-            current_status,
-            set(),
-        ):
-            raise AppException(
-                f"Cannot change order status "
-                f"from '{current_status}' to '{status}'"
-            )
-
-        if current_status == OrderStatus.DRAFT.value and status == OrderStatus.CONFIRMED.value:
-            if order.coupon_code and order.discount_amount == Decimal("0.00"):
-                coupon = self._validate_coupon(
-                    tenant_id=tenant_id,
-                    coupon_code=order.coupon_code,
-                    order_amount=order.subtotal,
+        try:
+            with self.db.begin_nested():
+                # 1. Lock Order row first (Order -> Customer lock discipline)
+                order = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
                 )
-                coupon_discount = self._calculate_coupon_discount(
-                    coupon,
-                    order.subtotal,
+                if not order:
+                    raise NotFoundException("Order not found")
+
+                current_status = order.status
+
+                if current_status == OrderStatus.DRAFT.value and status == OrderStatus.CONFIRMED.value:
+                    raise AppException(
+                        "Draft orders cannot be confirmed via /status; use POST /api/v1/orders/{order_id}/confirm",
+                        status_code=422,
+                    )
+
+                if status == OrderStatus.CANCELLED.value and current_status in cancellable_via_cancel_endpoint:
+                    raise AppException(
+                        f"Orders in '{current_status}' status cannot be cancelled via /status; use POST /api/v1/orders/{{order_id}}/cancel",
+                        status_code=422,
+                    )
+
+                if status == current_status:
+                    raise AppException(
+                        f"Order is already {current_status}"
+                    )
+
+                if status not in allowed_transitions.get(
+                    current_status,
+                    set(),
+                ):
+                    raise AppException(
+                        f"Cannot change order status "
+                        f"from '{current_status}' to '{status}'"
+                    )
+
+                # 2. Tenant-scoped atomic conditional transition
+                claimed = (
+                    self.db.query(Order)
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == tenant_id,
+                        Order.status == current_status,
+                    )
+                    .update({Order.status: status}, synchronize_session=False)
                 )
-                order.discount_amount = coupon_discount
-                self._recalculate_order(order)
-                coupon.used_count += 1
+                if claimed == 0:
+                    raise ConflictException(
+                        "Order status update conflict: order status was already modified"
+                    )
 
-        order.status = status
+                order.status = status
 
-        if status == OrderStatus.DELIVERED.value and order.customer_id is not None:
-            try:
-                from app.models.customer import Customer, LoyaltyPoint
-                customer = self.db.query(Customer).filter(Customer.id == order.customer_id, Customer.tenant_id == tenant_id).first()
-                if customer:
-                    pts = int(order.total_amount // Decimal("100"))
-                    if pts > 0:
-                        customer.loyalty_points = (customer.loyalty_points or 0) + pts
-                        loyalty_entry = LoyaltyPoint(
-                            customer_id=customer.id,
-                            points_earned=pts,
-                            points_redeemed=0,
+                if status == OrderStatus.DELIVERED.value and order.customer_id is not None:
+                    customer = (
+                        self.db.query(Customer)
+                        .filter(
+                            Customer.id == order.customer_id,
+                            Customer.tenant_id == tenant_id,
                         )
-                        self.db.add(loyalty_entry)
-            except Exception:
-                pass
+                        .with_for_update()
+                        .first()
+                    )
+                    if customer:
+                        pts = int(order.total_amount // Decimal("100"))
+                        if pts > 0:
+                            customer.loyalty_points = (customer.loyalty_points or 0) + pts
+                            loyalty_entry = LoyaltyPoint(
+                                customer_id=customer.id,
+                                points_earned=pts,
+                                points_redeemed=0,
+                                balance_points=customer.loyalty_points,
+                            )
+                            self.db.add(loyalty_entry)
 
-        tracking = OrderTracking(
-            order_id=order.id,
-            status=status,
-            remarks=remarks,
-        )
+                tracking = OrderTracking(
+                    order_id=order.id,
+                    status=status,
+                    remarks=remarks,
+                )
+                self.db.add(tracking)
+                self.db.flush()
 
-        self.db.add(tracking)
+            if commit:
+                self.db.commit()
+                self.db.refresh(order)
+                if status in {OrderStatus.SHIPPED.value, OrderStatus.DELIVERED.value}:
+                    try:
+                        from app.services.sms_service import SMSService
 
-        return self.repo.update(order)
+                        SMSService(self.db).send_delivery_status_sms(
+                            tenant_id=tenant_id,
+                            store_id=order.store_id,
+                            customer_id=order.customer_id,
+                            order_id=order.id,
+                            order_number=order.order_number,
+                            delivery_status=status,
+                        )
+                    except Exception:
+                        pass
+            else:
+                self.db.flush()
+            return order
+        except OperationalError as exc:
+            if commit:
+                self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            if commit:
+                self.db.rollback()
+            raise
 
     def get_order_tracking(
         self,
         tenant_id: int,
         order_id: int,
+        user: Optional[User] = None,
     ):
 
         order = self.get_order(
             tenant_id,
             order_id,
+            user=user,
         )
 
         return (
@@ -1328,6 +1705,8 @@ class OrderService:
         self,
         tenant_id: int,
         customer_id: int,
+        store_id: Optional[int] = None,
+        user: Optional[User] = None,
     ):
 
         self._get_customer(
@@ -1335,12 +1714,25 @@ class OrderService:
             customer_id,
         )
 
-        orders = (
-            self.db.query(Order)
-            .filter(
-                Order.tenant_id == tenant_id,
-                Order.customer_id == customer_id,
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view customer history for another store",
             )
+            if user is not None
+            else store_id
+        )
+
+        orders_query = self.db.query(Order).filter(
+            Order.tenant_id == tenant_id,
+            Order.customer_id == customer_id,
+        )
+        if effective_store_id is not None:
+            orders_query = orders_query.filter(Order.store_id == effective_store_id)
+        orders = (
+            orders_query
             .order_by(
                 Order.created_at.desc()
             )
@@ -1368,8 +1760,9 @@ class OrderService:
         tenant_id: int,
         order_id: int,
         items: list[OrderItemCreate],
+        user: Optional[User] = None,
     ) -> Order:
-        order = self.get_order(tenant_id, order_id)
+        order = self.get_order(tenant_id, order_id, user=user)
         if order.status != OrderStatus.DRAFT.value:
             raise AppException("Line items can only be added to draft orders")
 
@@ -1438,11 +1831,15 @@ class OrderService:
         if not user:
             raise ForbiddenException("Access denied: user context required")
 
-        if user.store_id is not None and data.store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot create order for another store")
-
-        if user.store_id is None and not is_tenant_wide_authorized(user, self.db):
-            raise ForbiddenException("Access denied: user has no assigned store")
+        data.store_id = resolve_authorized_store_id(
+            self.db,
+            user,
+            data.store_id,
+            allow_tenant_default=False,
+            missing_store_msg="Access denied: user has no assigned store",
+            cross_store_msg="Access denied: cannot create order for another store",
+            not_found_msg="Store not found",
+        )
 
         store = self._get_store(tenant_id, data.store_id)
         if data.customer_id is not None:
@@ -1483,7 +1880,12 @@ class OrderService:
                     if hasattr(product, "is_active") and not product.is_active:
                         raise AppException(f"Product {product.id} is inactive")
 
-                    if getattr(product, "expiry_date", None) and product.expiry_date < date.today():
+                    if (
+                        getattr(product, "track_expiry", False)
+                        and not getattr(product, "track_batch", False)
+                        and getattr(product, "expiry_date", None)
+                        and product.expiry_date < date.today()
+                    ):
                         raise AppException(f"Product {product.id} has expired")
 
                     variant_id = getattr(item_data, "variant_id", None)
@@ -1528,9 +1930,12 @@ class OrderService:
                 self.db.add(order)
                 self.db.flush()
 
-                # Deduct inventory immediately
+                # Deduct inventory immediately in deterministic (store_id, product_id, order_item_id) order
                 from app.schemas.inventory import StockOutRequest
-                for item in order.items:
+                for item in sorted(
+                    order.items,
+                    key=lambda it: (order.store_id, it.product_id, it.id or 0),
+                ):
                     product = (
                         self.db.query(Product)
                         .filter(Product.id == item.product_id, Product.tenant_id == tenant_id)
@@ -1538,7 +1943,7 @@ class OrderService:
                     )
                     variant_id = getattr(item, "variant_id", None)
                     if self._is_batch_managed(product, order.store_id, variant_id=variant_id):
-                        alloc_result = self.batch_allocation_service.allocate(
+                        alloc_result = BatchAllocationService(self.db, user=user).allocate(
                             tenant_id=tenant_id,
                             store_id=order.store_id,
                             product_id=item.product_id,
@@ -1567,6 +1972,7 @@ class OrderService:
                                 quantity=item.quantity,
                             ),
                             commit=False,
+                            created_by=user_id,
                         )
 
                 # Coupon redemption increment
@@ -1587,6 +1993,7 @@ class OrderService:
                         pass
 
                 # Customer spend increment
+                customer = None
                 if order.customer_id is not None:
                     customer = self._get_customer(tenant_id, order.customer_id)
                     customer.total_spend = int((customer.total_spend or 0) + round(order.total_amount))
@@ -1605,6 +2012,7 @@ class OrderService:
                         .filter(
                             POSShift.tenant_id == tenant_id,
                             POSShift.cashier_id == user_id,
+                            POSShift.store_id == data.store_id,
                             POSShift.status == "open",
                         )
                         .first()
@@ -1635,13 +2043,18 @@ class OrderService:
                 invoice = None
                 if data.generate_invoice:
                     from app.models.invoice_item import InvoiceItem
-                    invoice_number = f"INV-{order.order_number}"
+                    from app.services.document_number_service import DocumentNumberService
+
+                    invoice_number = DocumentNumberService(self.db).generate_invoice_number(
+                        tenant_id=tenant_id,
+                        store_id=order.store_id,
+                    )
                     invoice = Invoice(
                         tenant_id=tenant_id,
                         store_id=order.store_id,
                         order_id=order.id,
                         invoice_number=invoice_number,
-                        status="issued",
+                        status="paid",
                         subtotal=order.subtotal,
                         discount_amount=order.discount_amount,
                         tax_amount=order.tax_amount,
@@ -1649,9 +2062,11 @@ class OrderService:
                         sgst_amount=order.sgst_amount,
                         igst_amount=order.igst_amount,
                         total_amount=order.total_amount,
+                        is_b2b=bool(customer and getattr(customer, "gstin", None)),
                     )
                     self.db.add(invoice)
                     self.db.flush()
+                    invoice.pdf_url = f"/api/v1/invoices/{invoice.id}/pdf"
 
                     for item in order.items:
                         item_prod = (
@@ -1720,6 +2135,15 @@ class OrderService:
             self.db.rollback()
             raise
 
+    _REVENUE_ORDER_STATUSES = {
+        OrderStatus.CONFIRMED.value,
+        OrderStatus.PROCESSING.value,
+        OrderStatus.SHIPPED.value,
+        OrderStatus.DELIVERED.value,
+        OrderStatus.PARTIALLY_RETURNED.value,
+        "completed",
+    }
+
     def get_order_stats(
         self,
         tenant_id: int,
@@ -1727,7 +2151,28 @@ class OrderService:
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
     ) -> dict:
-        query = self.db.query(Order).filter(Order.tenant_id == tenant_id)
+        if store_id is not None:
+            if isinstance(store_id, bool) or not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+            store = (
+                self.db.query(Store.id)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store:
+                raise NotFoundException(f"Store with ID {store_id} not found")
+
+        self._validate_date_range(date_from, date_to)
+
+        status_expr = func.lower(func.trim(func.coalesce(Order.status, "")))
+        query = (
+            self.db.query(
+                status_expr.label("status_key"),
+                func.count(Order.id).label("order_count"),
+                func.coalesce(func.sum(Order.total_amount), Decimal("0.00")).label("revenue_sum"),
+            )
+            .filter(Order.tenant_id == tenant_id)
+        )
         if store_id is not None:
             query = query.filter(Order.store_id == store_id)
         if date_from is not None:
@@ -1735,28 +2180,111 @@ class OrderService:
         if date_to is not None:
             query = query.filter(Order.created_at <= date_to)
 
-        orders = query.all()
-        total_orders = len(orders)
-        draft_orders = sum(1 for o in orders if o.status == OrderStatus.DRAFT.value)
-        confirmed_orders = sum(1 for o in orders if o.status == OrderStatus.CONFIRMED.value)
-        completed_orders = sum(1 for o in orders if o.status in (OrderStatus.DELIVERED.value, "completed"))
-        cancelled_orders = sum(1 for o in orders if o.status == OrderStatus.CANCELLED.value)
+        grouped_rows = query.group_by(status_expr).all()
 
-        revenue_orders = [o for o in orders if o.status not in (OrderStatus.CANCELLED.value, OrderStatus.DRAFT.value)]
-        total_revenue = sum((o.total_amount for o in revenue_orders), Decimal("0.00")).quantize(Decimal("0.01"))
+        counts_by_status: dict[str, int] = {}
+        revenue_order_count = 0
+        total_revenue = Decimal("0.00")
+
+        for status_key, count_val, rev_val in grouped_rows:
+            norm_key = (status_key or "").strip().lower()
+            count_int = int(count_val or 0)
+            counts_by_status[norm_key] = counts_by_status.get(norm_key, 0) + count_int
+            if norm_key in self._REVENUE_ORDER_STATUSES:
+                revenue_order_count += count_int
+                total_revenue += Decimal(str(rev_val or 0))
+
+        total_revenue = total_revenue.quantize(Decimal("0.01"))
         avg_order_value = (
-            (total_revenue / Decimal(len(revenue_orders))).quantize(Decimal("0.01"))
-            if revenue_orders
+            (total_revenue / Decimal(revenue_order_count)).quantize(Decimal("0.01"))
+            if revenue_order_count > 0
             else Decimal("0.00")
+        )
+
+        draft_orders = counts_by_status.get(OrderStatus.DRAFT.value, 0)
+        pending_orders = counts_by_status.get(OrderStatus.PENDING.value, 0)
+        confirmed_orders = counts_by_status.get(OrderStatus.CONFIRMED.value, 0)
+        processing_orders = counts_by_status.get(OrderStatus.PROCESSING.value, 0)
+        shipped_orders = counts_by_status.get(OrderStatus.SHIPPED.value, 0)
+        completed_orders = (
+            counts_by_status.get(OrderStatus.DELIVERED.value, 0)
+            + counts_by_status.get("completed", 0)
+        )
+        cancelled_orders = counts_by_status.get(OrderStatus.CANCELLED.value, 0)
+        partially_returned_orders = counts_by_status.get(OrderStatus.PARTIALLY_RETURNED.value, 0)
+        returned_orders = counts_by_status.get(OrderStatus.RETURNED.value, 0)
+        refunded_orders = counts_by_status.get(OrderStatus.REFUNDED.value, 0)
+
+        # Deduct completed refunds for partially_returned orders so total_revenue reflects net retained sales
+        if partially_returned_orders > 0:
+            refund_query = (
+                self.db.query(func.coalesce(func.sum(OrderReturn.refund_amount), Decimal("0.00")))
+                .join(Order, Order.id == OrderReturn.order_id)
+                .filter(
+                    OrderReturn.tenant_id == tenant_id,
+                    Order.tenant_id == tenant_id,
+                    OrderReturn.status == "completed",
+                    status_expr == OrderStatus.PARTIALLY_RETURNED.value,
+                )
+            )
+            if store_id is not None:
+                refund_query = refund_query.filter(Order.store_id == store_id)
+            if date_from is not None:
+                refund_query = refund_query.filter(Order.created_at >= date_from)
+            if date_to is not None:
+                refund_query = refund_query.filter(Order.created_at <= date_to)
+            partial_refund_sum = Decimal(str(refund_query.scalar() or 0))
+            total_revenue = max(Decimal("0.00"), total_revenue - partial_refund_sum).quantize(Decimal("0.01"))
+            avg_order_value = (
+                (total_revenue / Decimal(revenue_order_count)).quantize(Decimal("0.01"))
+                if revenue_order_count > 0
+                else Decimal("0.00")
+            )
+
+        known_statuses = {
+            OrderStatus.DRAFT.value,
+            OrderStatus.PENDING.value,
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+            OrderStatus.SHIPPED.value,
+            OrderStatus.DELIVERED.value,
+            "completed",
+            OrderStatus.CANCELLED.value,
+            OrderStatus.PARTIALLY_RETURNED.value,
+            OrderStatus.RETURNED.value,
+            OrderStatus.REFUNDED.value,
+        }
+        other_orders = sum(
+            cnt for key, cnt in counts_by_status.items() if key not in known_statuses
+        )
+        total_orders = (
+            draft_orders
+            + pending_orders
+            + confirmed_orders
+            + processing_orders
+            + shipped_orders
+            + completed_orders
+            + cancelled_orders
+            + partially_returned_orders
+            + returned_orders
+            + refunded_orders
+            + other_orders
         )
 
         return {
             "total_orders": total_orders,
             "total_revenue": total_revenue,
             "draft_orders": draft_orders,
+            "pending_orders": pending_orders,
             "confirmed_orders": confirmed_orders,
+            "processing_orders": processing_orders,
+            "shipped_orders": shipped_orders,
             "completed_orders": completed_orders,
             "cancelled_orders": cancelled_orders,
+            "partially_returned_orders": partially_returned_orders,
+            "returned_orders": returned_orders,
+            "refunded_orders": refunded_orders,
+            "other_orders": other_orders,
             "average_order_value": avg_order_value,
         }
 
@@ -1764,12 +2292,24 @@ class OrderService:
         self,
         tenant_id: int,
         order_id: int,
+        user: Optional[User] = None,
+        base_url: Optional[str] = None,
     ) -> dict:
-        order = self.get_order(tenant_id, order_id)
+        order = self.get_order(tenant_id, order_id, user=user)
         store = self.db.query(Store).filter(Store.id == order.store_id, Store.tenant_id == tenant_id).first()
-        store_name = store.name if store else "Retail Store"
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=order.store_id,
+        )
+        store_name = branding.business_name or (store.name if store else "Retail Store")
+        branch_name = branding.branch_name or (store.name if store else "")
         store_code = store.code if store else None
-        store_address = f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        store_address = branding.address or (
+            f"{store.city or ''}, {store.state or ''} {store.pincode or ''}".strip(", ") if store else None
+        )
+        store_phone = branding.phone or (store.phone if store else None)
+        gstin = branding.gstin if branding.show_gstin else None
+        footer_text = branding.footer_text or f"Thank you for shopping with {store_name}."
 
         customer_name = None
         customer_phone = None
@@ -1778,16 +2318,55 @@ class OrderService:
             customer_phone = order.customer.phone
 
         items_receipt = []
+        mrp_savings_total = Decimal("0.00")
         for it in order.items:
             p_name = it.product_name or (it.product.name if it.product else f"Product #{it.product_id}")
+            u_price = Decimal(str(it.unit_price or 0))
+            qty_d = Decimal(str(it.quantity or 1))
+            mrp_val = (
+                Decimal(str(it.product.mrp))
+                if (it.product and getattr(it.product, "mrp", None) is not None)
+                else u_price
+            )
+            if mrp_val < u_price:
+                mrp_val = u_price
+            mrp_savings_total += max(Decimal("0.00"), (mrp_val - u_price) * qty_d)
+            disc_d = Decimal(str(it.discount_amount or 0))
+            tax_amt_d = Decimal(str(it.tax_amount or 0))
+            item_gst_rate = getattr(it, "tax_rate", None)
+            if item_gst_rate is None and prod is not None:
+                item_gst_rate = getattr(prod, "tax_rate", None)
             items_receipt.append({
                 "name": p_name,
                 "quantity": it.quantity,
-                "unit_price": it.unit_price,
+                "gst_rate": item_gst_rate if item_gst_rate is not None else Decimal("0.00"),
+                "gst_amount": tax_amt_d,
+                "mrp": mrp_val,
+                "unit_price": u_price,
                 "tax_amount": it.tax_amount,
                 "discount_amount": it.discount_amount,
+                "line_amount": max(Decimal("0.00"), (qty_d * u_price - disc_d)).quantize(Decimal("0.01")),
                 "total_amount": it.total_amount,
             })
+
+        from app.models.payment import Payment
+        payments = self.db.query(Payment).filter(Payment.order_id == order.id).all()
+        completed_pmts = [
+            p for p in payments
+            if str(getattr(p, "status", "") or "").lower() in ("completed", "paid", "captured", "success")
+        ]
+        paid_sum = sum(Decimal(str(p.amount or 0)) for p in completed_pmts)
+        tendered_vals = [Decimal(str(p.amount_tendered)) for p in payments if getattr(p, "amount_tendered", None) is not None]
+        change_vals = [Decimal(str(p.change_due)) for p in payments if getattr(p, "change_due", None) is not None]
+        txn_ids = [str(p.transaction_id) for p in payments if getattr(p, "transaction_id", None)]
+
+        cashier = self.db.query(User).filter(User.id == order.user_id).first() if order.user_id else user
+        cashier_name = (
+            cashier.full_name.strip()
+            if cashier and getattr(cashier, "full_name", None) and cashier.full_name.strip()
+            else (cashier.email if cashier and getattr(cashier, "email", None) else None)
+        )
+        total_mrp_savings = (mrp_savings_total + Decimal(str(order.discount_amount or 0))).quantize(Decimal("0.01"))
 
         lines = []
         lines.append("=" * 40)
@@ -1795,7 +2374,11 @@ class OrderService:
         if store_code:
             lines.append(f"Store Code: {store_code}".center(40))
         if store_address:
-            lines.append(store_address.center(40))
+            lines.append(store_address[:40].center(40))
+        if store_phone:
+            lines.append(f"Tel: {store_phone}".center(40))
+        if gstin:
+            lines.append(f"GSTIN: {gstin}".center(40))
         lines.append("-" * 40)
         lines.append(f"Order #: {order.order_number}")
         created_str = order.created_at.strftime("%Y-%m-%d %H:%M:%S") if order.created_at else ""
@@ -1826,22 +2409,75 @@ class OrderService:
         if order.payment_method:
             lines.append(f"Payment Method: {order.payment_method.upper()}")
         lines.append("=" * 40)
-        lines.append("Thank you for shopping with us!".center(40))
+        lines.append(footer_text[:40].center(40))
         lines.append("=" * 40)
+        lines.append("\n\n\n\x1b\x69")  # ESC/POS cut paper command
 
         formatted_receipt = "\n".join(lines)
 
+        qr_data = None
+        if branding.show_qr:
+            from urllib.parse import urlencode
+            from app.models.invoice import Invoice
+            from app.utils.public_links import create_public_invoice_token
+
+            pay_st = str(order.payment_status or "").lower().strip()
+            total_dec = Decimal(str(order.total_amount or 0))
+            if branding.upi_id and total_dec > Decimal("0.00") and pay_st in ("unpaid", "partial", "pending", ""):
+                payee = str(branding.upi_payee_name or store_name).strip()
+                qr_data = "upi://pay?" + urlencode(
+                    {
+                        "pa": branding.upi_id,
+                        "pn": payee[:50],
+                        "am": f"{total_dec:.2f}",
+                        "cu": "INR",
+                        "tn": f"Ord {order.order_number}"[:40],
+                    }
+                )
+            else:
+                linked_inv = (
+                    self.db.query(Invoice)
+                    .filter(Invoice.order_id == order.id, Invoice.tenant_id == tenant_id)
+                    .first()
+                )
+                if linked_inv and base_url:
+                    tok = create_public_invoice_token(linked_inv.id, tenant_id)
+                    qr_data = f"{base_url.rstrip('/')}/api/v1/invoices/{linked_inv.id}/public-pdf?token={tok}&document_type=bill"
+                else:
+                    qr_data = f"ORDER:{order.order_number}|TOTAL:{total_dec:.2f}|STORE:{store_code or order.store_id}"
+
+        from app.utils.thermal_printer import resolve_paper_width
         return {
             "order_id": order.id,
             "order_number": order.order_number,
+            "doc_number_label": "Order No",
+            "document_template": branding.document_template,
+            "paper_width": resolve_paper_width(None, branding.document_template),
             "store_name": store_name,
+            "branch_name": branch_name,
             "store_code": store_code,
             "store_address": store_address,
+            "store_city": branding.city or (store.city if store else None),
+            "store_state": branding.state or (store.state if store else None),
+            "store_pincode": branding.pincode or (store.pincode if store else None),
+            "store_phone": store_phone,
+            "gstin": gstin,
+            "logo_url": branding.logo_url,
+            "currency_symbol": branding.currency_symbol or "₹",
+            "date_format": branding.date_format or "DD/MM/YYYY",
+            "time_format": branding.time_format or "12h",
+            "footer_text": footer_text,
+            "terms_and_conditions": branding.terms_and_conditions,
+            "show_qr": branding.show_qr,
+            "qr_data": qr_data,
+            "cashier_name": cashier_name,
             "customer_name": customer_name,
+            "customer_mobile": customer_phone,
             "customer_phone": customer_phone,
             "items": items_receipt,
             "subtotal": order.subtotal,
             "discount_amount": order.discount_amount,
+            "total_mrp_savings": total_mrp_savings,
             "cgst_amount": order.cgst_amount,
             "sgst_amount": order.sgst_amount,
             "igst_amount": order.igst_amount,
@@ -1850,303 +2486,56 @@ class OrderService:
             "total_amount": order.total_amount,
             "payment_status": order.payment_status,
             "payment_method": order.payment_method,
+            "payment_modes": (
+                [p.payment_method for p in payments]
+                if payments
+                else ([order.payment_method] if order.payment_method else ["UNPAID"])
+            ),
+            "paid_amount": paid_sum,
+            "amount_tendered": sum(tendered_vals) if tendered_vals else None,
+            "change_due": sum(change_vals) if change_vals else None,
+            "transaction_id": txn_ids[0] if txn_ids else None,
             "created_at": order.created_at,
             "formatted_receipt": formatted_receipt,
         }
 
     def _generate_order_thermal_image(self, ctx: dict) -> bytes:
-        import io
-        from PIL import Image, ImageDraw, ImageFont
-
-        width = 576  # Standard 80mm printable width at 203 DPI
-        items = ctx.get("items", [])
-        est_height = 550 + max(len(items), 1) * 32
-
-        img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
-        draw = ImageDraw.Draw(img)
-
-        try:
-            font_title = ImageFont.truetype("arialbd.ttf", 22)
-            font_head = ImageFont.truetype("arialbd.ttf", 16)
-            font_bold = ImageFont.truetype("arialbd.ttf", 14)
-            font_regular = ImageFont.truetype("arial.ttf", 13)
-            font_small = ImageFont.truetype("arial.ttf", 11)
-            font_big = ImageFont.truetype("arialbd.ttf", 18)
-        except Exception:
-            font_title = font_head = font_bold = font_regular = font_small = font_big = ImageFont.load_default()
-
-        # Outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
-
-        y = 20
-
-        # Store Title centered
-        store_txt = str(ctx.get("store_name", "RETAIL STORE")).upper()
-        bbox = draw.textbbox((0, 0), store_txt, font=font_title)
-        draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
-        y += 28
-
-        if ctx.get("store_address"):
-            addr_txt = str(ctx.get("store_address"))[:65]
-            abbox = draw.textbbox((0, 0), addr_txt, font=font_small)
-            draw.text(((width - (abbox[2] - abbox[0])) // 2, y), addr_txt, font=font_small, fill=(100, 100, 100))
-            y += 18
-        if ctx.get("store_code"):
-            sc_txt = f"Store Code: {ctx.get('store_code')}"
-            scbbox = draw.textbbox((0, 0), sc_txt, font=font_small)
-            draw.text(((width - (scbbox[2] - scbbox[0])) // 2, y), sc_txt, font=font_small, fill=(100, 100, 100))
-            y += 18
-
-        # Header centered
-        rep_txt = "SALES ORDER RECEIPT"
-        bbox = draw.textbbox((0, 0), rep_txt, font=font_head)
-        draw.text(((width - (bbox[2] - bbox[0])) // 2, y), rep_txt, font=font_head, fill=(22, 101, 52))
-        y += 24
-
-        def draw_dashed_line(draw_ctx, cur_y, w):
-            for x in range(20, w - 20, 10):
-                draw_ctx.line([(x, cur_y), (x + 5, cur_y)], fill=(120, 120, 120), width=1)
-
-        draw_dashed_line(draw, y, width)
-        y += 12
-
-        def draw_kv(label: str, val: str, font_l=font_regular, font_r=font_bold, fill_l=(70, 70, 70), fill_r=(0, 0, 0)):
-            nonlocal y
-            draw.text((24, y), label, font=font_l, fill=fill_l)
-            r_bbox = draw.textbbox((0, 0), str(val), font=font_r)
-            r_w = r_bbox[2] - r_bbox[0]
-            draw.text((width - 24 - r_w, y), str(val), font=font_r, fill=fill_r)
-            y += 22
-
-        # Order Details
-        draw_kv("Order Number", str(ctx.get("order_number", "")))
-        created_at = ctx.get("created_at")
-        dt_str = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else str(created_at or "")
-        draw_kv("Date & Time", dt_str)
-        if ctx.get("customer_name"):
-            draw_kv("Customer", f"{ctx.get('customer_name')} ({ctx.get('customer_phone') or 'N/A'})")
-
-        y += 4
-        draw_dashed_line(draw, y, width)
-        y += 10
-
-        # Items Header
-        draw.text((24, y), "ITEM", font=font_bold, fill=(50, 50, 50))
-        draw.text((260, y), "QTY", font=font_bold, fill=(50, 50, 50))
-        draw.text((360, y), "PRICE", font=font_bold, fill=(50, 50, 50))
-        tot_hdr = "TOTAL"
-        tot_bbox = draw.textbbox((0, 0), tot_hdr, font=font_bold)
-        draw.text((width - 24 - (tot_bbox[2] - tot_bbox[0]), y), tot_hdr, font=font_bold, fill=(50, 50, 50))
-        y += 20
-        draw_dashed_line(draw, y, width)
-        y += 10
-
-        # Item Rows
-        for it in items:
-            name_txt = str(it.get("name", "Item"))[:22]
-            draw.text((24, y), name_txt, font=font_regular, fill=(20, 20, 20))
-            draw.text((265, y), str(it.get("quantity", 1)), font=font_regular, fill=(20, 20, 20))
-            draw.text((360, y), f"{Decimal(str(it.get('unit_price', 0))):.2f}", font=font_regular, fill=(20, 20, 20))
-            t_str = f"{Decimal(str(it.get('total_amount', 0))):.2f}"
-            t_bbox = draw.textbbox((0, 0), t_str, font=font_bold)
-            draw.text((width - 24 - (t_bbox[2] - t_bbox[0]), y), t_str, font=font_bold, fill=(0, 0, 0))
-            y += 22
-
-        y += 4
-        draw_dashed_line(draw, y, width)
-        y += 12
-
-        # Subtotals & Tax
-        draw_kv("Subtotal", f"Rs. {Decimal(str(ctx.get('subtotal', 0))):.2f}")
-        if ctx.get("discount_amount") and Decimal(str(ctx.get("discount_amount"))) > 0:
-            draw_kv("Discount", f"-Rs. {Decimal(str(ctx.get('discount_amount'))):.2f}", fill_r=(185, 28, 28))
-        if ctx.get("cgst_amount") and Decimal(str(ctx.get("cgst_amount"))) > 0:
-            draw_kv("CGST", f"Rs. {Decimal(str(ctx.get('cgst_amount'))):.2f}")
-        if ctx.get("sgst_amount") and Decimal(str(ctx.get("sgst_amount"))) > 0:
-            draw_kv("SGST", f"Rs. {Decimal(str(ctx.get('sgst_amount'))):.2f}")
-        if ctx.get("igst_amount") and Decimal(str(ctx.get("igst_amount"))) > 0:
-            draw_kv("IGST", f"Rs. {Decimal(str(ctx.get('igst_amount'))):.2f}")
-
-        y += 6
-
-        # Total Box
-        tot_box_top = y
-        draw.rectangle([(20, tot_box_top), (width - 20, tot_box_top + 42)], fill=(240, 253, 244), outline=(34, 197, 94), width=1)
-        draw.text((32, tot_box_top + 10), "TOTAL AMOUNT", font=font_bold, fill=(22, 101, 52))
-        amt_str = f"Rs. {Decimal(str(ctx.get('total_amount', 0))):.2f}"
-        amt_bbox = draw.textbbox((0, 0), amt_str, font=font_big)
-        amt_w = amt_bbox[2] - amt_bbox[0]
-        draw.text((width - 32 - amt_w, tot_box_top + 10), amt_str, font=font_big, fill=(22, 101, 52))
-        y += 54
-
-        draw_kv("Payment Status", str(ctx.get("payment_status", "PAID")).upper(), fill_r=(22, 101, 52))
-        if ctx.get("payment_method"):
-            draw_kv("Payment Method", str(ctx.get("payment_method")).upper())
-
-        y += 4
-        draw_dashed_line(draw, y, width)
-        y += 20
-
-        ty_txt = "Thank you for shopping with us!"
-        ty_bbox = draw.textbbox((0, 0), ty_txt, font=font_small)
-        draw.text(((width - (ty_bbox[2] - ty_bbox[0])) // 2, y), ty_txt, font=font_small, fill=(100, 100, 100))
-        y += 26
-
-        # Final crop to actual height
-        final_height = y + 15
-        final_img = img.crop((0, 0, width, final_height))
-        draw_final = ImageDraw.Draw(final_img)
-        draw_final.rectangle([(6, 6), (width - 7, final_height - 7)], outline=(200, 200, 200), width=1)
-
-        buf = io.BytesIO()
-        final_img.save(buf, format="PNG")
-        return buf.getvalue()
+        from app.utils.thermal_printer import render_thermal_png
+        return render_thermal_png(ctx)
 
     def _generate_order_thermal_html(self, ctx: dict, auto_print: bool = False) -> str:
-        created_at = ctx.get("created_at")
-        dt_str = created_at.strftime("%Y-%m-%d %H:%M") if isinstance(created_at, datetime) else str(created_at or "")
-        items = ctx.get("items", [])
-        auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
-
-        items_rows = ""
-        for it in items:
-            items_rows += f'''
-            <div class="row">
-                <span class="lbl">{it.get("name", "Item")} x{it.get("quantity", 1)}</span>
-                <span class="val">Rs. {Decimal(str(it.get("total_amount", 0))):.2f}</span>
-            </div>'''
-
-        store_addr_html = f'<div class="store-sub">{ctx["store_address"]}</div>' if ctx.get("store_address") else ""
-        store_code_html = f'<div class="store-sub">Store: {ctx["store_code"]}</div>' if ctx.get("store_code") else ""
-
-        return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Order Receipt {ctx.get('order_number')}</title>
-<style>
-  body {{
-    font-family: 'Courier New', Courier, monospace, system-ui;
-    background-color: #f3f4f6;
-    margin: 0;
-    padding: 20px;
-    display: flex;
-    justify-content: center;
-  }}
-  .ticket {{
-    width: 320px;
-    background: #ffffff;
-    border: 1px solid #e5e7eb;
-    padding: 16px 14px;
-    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
-    font-size: 13px;
-    color: #111827;
-    line-height: 1.35;
-  }}
-  .center {{ text-align: center; }}
-  .store-title {{ font-size: 16px; font-weight: bold; text-transform: uppercase; margin-bottom: 2px; }}
-  .store-sub {{ font-size: 11px; color: #4b5563; }}
-  .doc-title {{
-    font-size: 14px;
-    font-weight: bold;
-    color: #15803d;
-    margin: 8px 0 2px 0;
-    letter-spacing: 0.5px;
-  }}
-  .divider {{
-    border-top: 1px dashed #9ca3af;
-    margin: 8px 0;
-  }}
-  .row {{
-    display: flex;
-    justify-content: space-between;
-    margin-bottom: 3px;
-  }}
-  .lbl {{ color: #4b5563; }}
-  .val {{ font-weight: 600; text-align: right; }}
-  .highlight-box {{
-    background: #f0fdf4;
-    border: 1px solid #22c55e;
-    padding: 8px 10px;
-    margin: 8px 0;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }}
-  .hl-title {{ font-size: 12px; font-weight: bold; color: #166534; }}
-  .hl-val {{ font-size: 16px; font-weight: bold; color: #166534; }}
-  @media print {{
-    body {{ background: transparent; padding: 0; }}
-    .ticket {{ box-shadow: none; border: none; width: 100%; padding: 0; }}
-  }}
-</style>
-{auto_print_script}
-</head>
-<body>
-<div class="ticket">
-  <div class="center">
-    <div class="store-title">{ctx.get('store_name', 'Retail Store')}</div>
-    {store_addr_html}
-    {store_code_html}
-    <div class="doc-title">SALES ORDER RECEIPT</div>
-  </div>
-
-  <div class="divider"></div>
-
-  <div class="row"><span class="lbl">Order Number</span><span class="val">{ctx.get('order_number')}</span></div>
-  <div class="row"><span class="lbl">Date</span><span class="val">{dt_str}</span></div>
-  {f'<div class="row"><span class="lbl">Customer</span><span class="val">{ctx.get("customer_name")}</span></div>' if ctx.get("customer_name") else ''}
-
-  <div class="divider"></div>
-
-  {items_rows}
-
-  <div class="divider"></div>
-
-  <div class="row"><span class="lbl">Subtotal</span><span class="val">Rs. {Decimal(str(ctx.get('subtotal', 0))):.2f}</span></div>
-  {f'<div class="row"><span class="lbl">Discount</span><span class="val" style="color:#b91c1c">-Rs. {Decimal(str(ctx.get("discount_amount"))):.2f}</span></div>' if ctx.get("discount_amount") and Decimal(str(ctx.get("discount_amount"))) > 0 else ''}
-  {f'<div class="row"><span class="lbl">CGST</span><span class="val">Rs. {Decimal(str(ctx.get("cgst_amount"))):.2f}</span></div>' if ctx.get("cgst_amount") and Decimal(str(ctx.get("cgst_amount"))) > 0 else ''}
-  {f'<div class="row"><span class="lbl">SGST</span><span class="val">Rs. {Decimal(str(ctx.get("sgst_amount"))):.2f}</span></div>' if ctx.get("sgst_amount") and Decimal(str(ctx.get("sgst_amount"))) > 0 else ''}
-  {f'<div class="row"><span class="lbl">IGST</span><span class="val">Rs. {Decimal(str(ctx.get("igst_amount"))):.2f}</span></div>' if ctx.get("igst_amount") and Decimal(str(ctx.get("igst_amount"))) > 0 else ''}
-
-  <div class="highlight-box">
-    <span class="hl-title">TOTAL AMOUNT</span>
-    <span class="hl-val">Rs. {Decimal(str(ctx.get('total_amount', 0))):.2f}</span>
-  </div>
-
-  <div class="row"><span class="lbl">Status</span><span class="val">{str(ctx.get('payment_status', 'PAID')).upper()}</span></div>
-  {f'<div class="row"><span class="lbl">Method</span><span class="val">{str(ctx.get("payment_method")).upper()}</span></div>' if ctx.get("payment_method") else ''}
-
-  <div class="divider"></div>
-
-  <div class="center store-sub" style="margin-top: 10px;">
-    Thank you for shopping with us!
-  </div>
-</div>
-</body>
-</html>"""
+        from app.utils.thermal_printer import render_thermal_html
+        return render_thermal_html(ctx, auto_print=auto_print)
 
     def _generate_order_thermal_pdf(self, ctx: dict) -> bytes:
-        import io
-        from PIL import Image
-        from reportlab.lib.utils import ImageReader
-        from reportlab.pdfgen import canvas
+        from app.utils.thermal_printer import render_thermal_pdf
+        return render_thermal_pdf(ctx, paper_width=ctx.get("paper_width"))
 
-        img_bytes = self._generate_order_thermal_image(ctx)
-        pil_img = Image.open(io.BytesIO(img_bytes))
-        img_w, img_h = pil_img.size
+    @staticmethod
+    def _build_order_qr_html(ctx: dict) -> str:
+        if not ctx.get("show_qr", True) or not ctx.get("qr_data"):
+            return ""
+        try:
+            import base64
+            import io
+            import qrcode as _qr_mod
 
-        # 80mm roll in points: 80 / 25.4 * 72 = 226.77 points
-        page_width = 80.0 / 25.4 * 72.0
-        page_height = page_width * (img_h / img_w)
-
-        pdf_buf = io.BytesIO()
-        c = canvas.Canvas(pdf_buf, pagesize=(page_width, page_height))
-        c.drawImage(ImageReader(io.BytesIO(img_bytes)), 0, 0, width=page_width, height=page_height)
-        c.showPage()
-        c.save()
-        return pdf_buf.getvalue()
+            qr_obj = _qr_mod.QRCode(box_size=4, border=1)
+            qr_obj.add_data(str(ctx["qr_data"]))
+            qr_obj.make(fit=True)
+            qr_img = qr_obj.make_image(fill_color="black", back_color="white")
+            buf = io.BytesIO()
+            qr_img.save(buf, format="PNG")
+            qb64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+            cap = "Scan to Pay via UPI" if str(ctx["qr_data"]).startswith("upi://") else "Scan for Digital Order Receipt"
+            return (
+                f'<div style="text-align:center;margin:10px 0 4px;">'
+                f'<img src="data:image/png;base64,{qb64}" alt="QR Code" style="width:110px;height:110px;" />'
+                f'<div style="font-size:10px;color:#4b5563;margin-top:2px;">{cap}</div>'
+                f"</div>"
+            )
+        except Exception:
+            return ""
 
     def export_order_thermal(
         self,
@@ -2154,8 +2543,13 @@ class OrderService:
         order_id: int,
         mode: Any = "preview",
         user: Optional[User] = None,
+        base_url: Optional[str] = None,
+        paper_width: Optional[str] = None,
     ) -> Response:
-        data = self.get_order_receipt(tenant_id, order_id)
+        from app.utils.thermal_printer import resolve_paper_width
+        data = self.get_order_receipt(tenant_id, order_id, user=user, base_url=base_url)
+        if paper_width:
+            data["paper_width"] = resolve_paper_width(paper_width, data.get("document_template"))
         mode_val = str(getattr(mode, "value", mode) or "preview").lower().strip()
         ord_num = data.get("order_number", f"ORD-{order_id}")
 
@@ -2168,6 +2562,7 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"inline; filename=order_{ord_num}_thermal.png",
                     "X-Order-Print-Type": "80mm-PNG-Preview",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -2189,6 +2584,7 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"attachment; filename=order_{ord_num}_thermal.txt",
                     "X-Order-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -2201,6 +2597,7 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"attachment; filename=order_{ord_num}_thermal.pdf",
                     "X-Order-Print-Type": "80mm-PDF",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
@@ -2225,10 +2622,18 @@ class OrderService:
                 headers={
                     "Content-Disposition": f"inline; filename=order_{ord_num}_thermal.txt",
                     "X-Order-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
         raise AppException(f"Unsupported delivery mode: '{mode_val}'")
+
+    @staticmethod
+    def _sanitize_csv_cell(value: Any) -> Any:
+        """Neutralize CSV formula injection and strip null bytes."""
+        if isinstance(value, str):
+            value = value.replace("\x00", "")
+        return sanitize_csv_cell(value)
 
     def export_orders(
         self,
@@ -2240,6 +2645,26 @@ class OrderService:
         date_from: Optional[datetime] = None,
         date_to: Optional[datetime] = None,
     ) -> tuple[BytesIO, str, str]:
+        if not isinstance(format, str):
+            raise AppException("Export format must be a string", status_code=422)
+        f_clean = format.strip().lower()
+        if not f_clean:
+            raise AppException("Export format cannot be empty or whitespace", status_code=422)
+        if f_clean not in {"excel", "csv"}:
+            raise AppException(
+                f"Unsupported export format: '{format}'. Supported formats are: excel, csv",
+                status_code=422,
+            )
+
+        status, order_type = self._validate_order_filters(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            status=status,
+            order_type=order_type,
+            date_from=date_from,
+            date_to=date_to,
+        )
+
         orders = self.repo.list_orders(
             tenant_id=tenant_id,
             store_id=store_id,
@@ -2251,10 +2676,20 @@ class OrderService:
             limit=10000,
         )
 
+        store_ids = {o.store_id for o in orders if o.store_id is not None}
+        store_names: dict[int, str] = {}
+        if store_ids:
+            store_rows = (
+                self.db.query(Store.id, Store.name)
+                .filter(Store.tenant_id == tenant_id, Store.id.in_(store_ids))
+                .all()
+            )
+            store_names = {sid: sname for sid, sname in store_rows if sname}
+
         headers = [
             "Order ID",
             "Order Number",
-            "Store ID",
+            "Store Name",
             "Order Type",
             "Status",
             "Payment Status",
@@ -2272,45 +2707,61 @@ class OrderService:
             rows.append([
                 o.id,
                 o.order_number,
-                o.store_id,
+                store_names.get(o.store_id) or "-",
                 o.order_type,
                 o.status,
                 o.payment_status,
-                o.payment_method or "",
+                o.payment_method or "-",
                 len(o.items),
                 float(o.subtotal),
                 float(o.discount_amount),
                 float(o.tax_amount),
                 float(o.total_amount),
-                o.created_at.strftime("%Y-%m-%d %H:%M:%S") if o.created_at else "",
+                o.created_at.strftime("%Y-%m-%d %H:%M:%S") if o.created_at else "-",
             ])
 
-        if format == "excel":
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        export_meta = {
+            "Store": store_names.get(store_id) if store_id else "All Stores",
+            "Status": status or "All",
+            "Order Type": order_type or "All",
+            "Total Records": len(rows),
+        }
+
+        if f_clean == "excel":
             output = ExcelExportService().export_to_stream(
                 sheet_title="Orders",
                 headers=headers,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 "orders.xlsx",
             )
-        elif format == "csv":
-            import csv
-            from io import StringIO
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow(headers)
-            writer.writerows(rows)
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
-            bytes_output.seek(0)
-            return (
-                bytes_output,
-                "text/csv",
-                "orders.csv",
-            )
-        else:
-            raise AppException("Unsupported export format", status_code=400)
+
+        clean_rows = [
+            [c.replace("\x00", "") if isinstance(c, str) else c for c in r]
+            for r in rows
+        ]
+        csv_bytes = build_csv_bytes(
+            headers=headers,
+            rows=clean_rows,
+            branding=branding,
+            title="Orders Export",
+            metadata=export_meta,
+        )
+        bytes_output = BytesIO(csv_bytes)
+        bytes_output.seek(0)
+        return (
+            bytes_output,
+            "text/csv; charset=utf-8",
+            "orders.csv",
+        )
 
 from app.services.customer_service import CustomerService

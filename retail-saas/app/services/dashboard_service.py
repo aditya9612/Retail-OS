@@ -16,11 +16,15 @@ class DashboardService:
         tenant_id: int,
         store_id: Optional[int] = None,
         period: str = "this_month",
+        overview_period: str = "this_year",
+        top_products_limit: int = 10,
     ):
         return self.repo.get_dashboard(
             tenant_id=tenant_id,
             store_id=store_id,
             period=period,
+            overview_period=overview_period,
+            top_products_limit=top_products_limit,
         )
 
     def get_dashboard_overview(

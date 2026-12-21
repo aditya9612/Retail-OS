@@ -5,17 +5,11 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import get_current_user
+from app.core.security import get_current_user, is_tenant_wide_authorized, resolve_effective_store_id
 from app.models.user import User
-from app.schemas.ecommerce import (
-    EcommerceDashboardResponse,
-    EcommerceKPIsResponse,
-    OrderStatusBreakdownResponse,
-    RecentOnlineOrdersResponse,
-    RevenueComparisonResponse,
-    TopSellingProductsResponse,
-)
+from app.schemas.ecommerce import EcommerceDashboardResponse
 from app.schemas.storefront import (
+    PublicStorefrontSettingResponse,
     StorefrontAdvancedSettingsResponse,
     StorefrontAdvancedSettingsUpdate,
     StorefrontContactSocialResponse,
@@ -35,23 +29,23 @@ from app.services.storefront_service import StorefrontService
 router = APIRouter(prefix="/ecommerce", tags=["E-Commerce"])
 
 
-def require_ecommerce_access(user: User = Depends(get_current_user)) -> User:
+def require_ecommerce_access(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
     perms = user.role.permissions if user.role else []
-    if "*" in perms or "ecommerce:read" in perms:
-        return user
-
-    if user.role and user.role.name in ["admin", "owner"]:
+    if is_tenant_wide_authorized(user, db) or "*" in perms or "ecommerce:read" in perms:
         return user
 
     raise ForbiddenException("Missing permission: ecommerce:read")
 
 
-def require_storefront_write(user: User = Depends(get_current_user)) -> User:
+def require_storefront_write(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
     perms = user.role.permissions if user.role else []
-    if any(p in perms for p in ["*", "ecommerce:write", "ecommerce:create", "ecommerce:update", "ecommerce:delete"]):
-        return user
-
-    if user.role and user.role.name in ["admin", "owner"]:
+    if is_tenant_wide_authorized(user, db) or any(p in perms for p in ["*", "ecommerce:write", "ecommerce:create", "ecommerce:update", "ecommerce:delete"]):
         return user
 
     raise ForbiddenException("Missing permission: ecommerce:update")
@@ -60,14 +54,15 @@ def require_storefront_write(user: User = Depends(get_current_user)) -> User:
 def _resolve_effective_store_id(
     user: User,
     store_id: Optional[int],
+    db: Session,
 ) -> Optional[int]:
-    if user.store_id is not None:
-        if store_id is not None and store_id != user.store_id:
-            raise ForbiddenException(
-                "Store staff are not authorized to access other stores' dashboard data"
-            )
-        return user.store_id
-    return store_id
+    return resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Store staff are not authorized to access other stores' dashboard data",
+        not_found_msg="Store not found",
+    )
 
 
 # ============================================================
@@ -77,7 +72,7 @@ def _resolve_effective_store_id(
 @router.get(
     "/dashboard",
     response_model=EcommerceDashboardResponse,
-    summary="Get full e-commerce dashboard overview (KPIs, Charts, Orders, Top Products)",
+    summary="Get complete e-commerce dashboard overview (KPIs, Charts, Orders, Top Products)",
 )
 def get_ecommerce_dashboard(
     period: str = Query(
@@ -90,151 +85,28 @@ def get_ecommerce_dashboard(
         gt=0,
         description="Optional store ID filter for outlet-specific analytics",
     ),
+    recent_orders_limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Number of recent online orders to fetch",
+    ),
+    top_products_limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Number of top selling online products to fetch",
+    ),
     user: User = Depends(require_ecommerce_access),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return EcommerceService(db).get_full_dashboard(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
         period=period,
-    )
-
-
-@router.get(
-    "/dashboard/kpis",
-    response_model=EcommerceKPIsResponse,
-    summary="Get 8 e-commerce KPI metrics cards",
-)
-def get_ecommerce_kpis(
-    period: str = Query(
-        default="this_year",
-        description="KPI period: today, this_week, this_month, last_month, this_year, or all_time",
-        pattern="^(today|this_week|this_month|last_month|this_year|all_time)$",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter for outlet-specific analytics",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
-    return EcommerceService(db).get_kpis(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        period=period,
-    )
-
-
-@router.get(
-    "/dashboard/revenue-comparison",
-    response_model=RevenueComparisonResponse,
-    summary="Get online vs offline POS revenue comparison timeseries chart",
-)
-def get_revenue_comparison(
-    period: str = Query(
-        default="this_year",
-        description="Period: today, this_week, this_month, last_month, this_year, or all_time",
-        pattern="^(today|this_week|this_month|last_month|this_year|all_time)$",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
-    return EcommerceService(db).get_revenue_comparison(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        period=period,
-    )
-
-
-@router.get(
-    "/dashboard/order-status-breakdown",
-    response_model=OrderStatusBreakdownResponse,
-    summary="Get online order status breakdown donut chart data",
-)
-def get_order_status_breakdown(
-    period: str = Query(
-        default="this_year",
-        description="Period: today, this_week, this_month, last_month, this_year, or all_time",
-        pattern="^(today|this_week|this_month|last_month|this_year|all_time)$",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
-    return EcommerceService(db).get_order_status_breakdown(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        period=period,
-    )
-
-
-@router.get(
-    "/dashboard/recent-orders",
-    response_model=RecentOnlineOrdersResponse,
-    summary="Get recent online orders for dashboard table",
-)
-def get_recent_orders(
-    limit: int = Query(
-        default=10,
-        ge=1,
-        le=100,
-        description="Number of recent orders to fetch",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
-    return EcommerceService(db).get_recent_online_orders(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        limit=limit,
-    )
-
-
-@router.get(
-    "/dashboard/top-products",
-    response_model=TopSellingProductsResponse,
-    summary="Get top selling products online with visual progress rankings",
-)
-def get_top_products(
-    limit: int = Query(
-        default=10,
-        ge=1,
-        le=100,
-        description="Number of top products to fetch",
-    ),
-    store_id: Optional[int] = Query(
-        default=None,
-        gt=0,
-        description="Optional store ID filter",
-    ),
-    user: User = Depends(require_ecommerce_access),
-    db: Session = Depends(get_db),
-):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
-    return EcommerceService(db).get_top_selling_products(
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-        limit=limit,
+        recent_orders_limit=recent_orders_limit,
+        top_products_limit=top_products_limit,
     )
 
 
@@ -258,7 +130,7 @@ def get_storefront_settings(
     user: User = Depends(require_ecommerce_access),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).get_settings(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -281,7 +153,7 @@ def update_storefront_settings(
     user: User = Depends(require_storefront_write),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).update_settings(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -305,7 +177,7 @@ def toggle_store_online_status(
     user: User = Depends(require_storefront_write),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).toggle_online_status(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -330,7 +202,7 @@ async def upload_storefront_asset(
     user: User = Depends(require_storefront_write),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     content = await file.read()
     return StorefrontService(db).upload_asset(
         tenant_id=user.tenant_id,
@@ -353,7 +225,7 @@ def get_seo_domain_settings(
     user: User = Depends(require_ecommerce_access),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).get_seo_domain(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -372,7 +244,7 @@ def update_seo_domain_settings(
     user: User = Depends(require_storefront_write),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).update_seo_domain(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -392,7 +264,7 @@ def get_store_pages(
     user: User = Depends(require_ecommerce_access),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).get_pages(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -411,7 +283,7 @@ def update_store_pages(
     user: User = Depends(require_storefront_write),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).update_pages(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -431,7 +303,7 @@ def get_contact_social_settings(
     user: User = Depends(require_ecommerce_access),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).get_contact_social(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -450,7 +322,7 @@ def update_contact_social_settings(
     user: User = Depends(require_storefront_write),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).update_contact_social(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -470,7 +342,7 @@ def get_advanced_settings(
     user: User = Depends(require_ecommerce_access),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).get_advanced_settings(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -489,7 +361,7 @@ def update_advanced_settings(
     user: User = Depends(require_storefront_write),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = _resolve_effective_store_id(user, store_id)
+    effective_store_id = _resolve_effective_store_id(user, store_id, db)
     return StorefrontService(db).update_advanced_settings(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
@@ -500,16 +372,18 @@ def update_advanced_settings(
 # Public Storefront Profile
 @router.get(
     "/storefront/public",
-    response_model=StorefrontSettingResponse,
+    response_model=PublicStorefrontSettingResponse,
     summary="Get public storefront profile (Customer-facing, no authentication)",
     include_in_schema=False,
 )
 def get_public_storefront(
     subdomain: Optional[str] = Query(default=None, description="Subdomain slug of store"),
+    custom_domain: Optional[str] = Query(default=None, description="Verified/configured custom domain"),
     store_id: Optional[int] = Query(default=None, description="Store ID"),
     db: Session = Depends(get_db),
 ):
     return StorefrontService(db).get_public_storefront(
         subdomain=subdomain,
+        custom_domain=custom_domain,
         store_id=store_id,
     )

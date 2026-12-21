@@ -1,7 +1,7 @@
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, JSON, Numeric, String
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, JSON, Numeric, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin
@@ -15,7 +15,14 @@ class ProductVariant(Base, TimestampMixin):
     __tablename__ = "product_variants"
     __table_args__ = (
         Index("ix_product_variants_tenant_sku", "tenant_id", "sku", unique=True),
-        Index("ix_product_variants_tenant_barcode", "tenant_id", "barcode"),
+        Index(
+            "ix_product_variants_tenant_barcode_unique",
+            "tenant_id",
+            "barcode",
+            unique=True,
+            sqlite_where=text("barcode IS NOT NULL AND barcode != ''"),
+            postgresql_where=text("barcode IS NOT NULL AND barcode != ''"),
+        ),
         Index("ix_product_variants_product_active", "product_id", "is_active"),
     )
 
@@ -29,7 +36,7 @@ class ProductVariant(Base, TimestampMixin):
 
     variant_name: Mapped[str] = mapped_column(String(255), nullable=False)
     sku: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    barcode: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    barcode: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
 
     size: Mapped[str | None] = mapped_column(String(50), nullable=True)
     color: Mapped[str | None] = mapped_column(String(50), nullable=True)

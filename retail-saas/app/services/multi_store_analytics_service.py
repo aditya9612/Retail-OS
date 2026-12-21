@@ -5,6 +5,8 @@ from fastapi import HTTPException, status
 from sqlalchemy import case, distinct, func
 from sqlalchemy.orm import Session
 
+from app.core.security import is_tenant_wide_authorized
+from app.core.tenant import get_request_store_id_ctx
 from app.models.invoice import Invoice
 from app.models.inventory import Inventory
 from app.models.order import Order
@@ -14,6 +16,7 @@ from app.models.refund import Refund
 from app.models.store import Store
 from app.models.store_expense import StoreExpense
 from app.models.user import User
+from app.schemas._decimal import to_decimal_quantity
 from app.schemas.multi_store_analytics import (
     StoreCustomerComparisonItem,
     StoreCustomerComparisonResponse,
@@ -58,8 +61,19 @@ class MultiStoreAnalyticsService:
         )
         tenant_store_map = {s.id: s for s in all_tenant_stores}
 
-        # Store-assigned manager / staff restriction
-        if user.store_id is not None:
+        # Store-assigned manager / staff restriction (including unassigned non-admin staff)
+        if not is_tenant_wide_authorized(user, self.db):
+            if user.store_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: user has no assigned store",
+                )
+            ctx_store_id = get_request_store_id_ctx()
+            if ctx_store_id is not None and ctx_store_id != user.store_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: store-assigned users cannot view comparison across other stores",
+                )
             if store_ids is not None:
                 if any(sid != user.store_id for sid in store_ids):
                     raise HTTPException(
@@ -75,16 +89,28 @@ class MultiStoreAnalyticsService:
             return [assigned_store]
 
         # Tenant Owner / Admin path
-        if store_ids is not None:
-            if not store_ids:
+        effective_store_ids = store_ids
+        if effective_store_ids is None:
+            ctx_store_id = get_request_store_id_ctx()
+            if ctx_store_id is not None:
+                effective_store_ids = [ctx_store_id]
+
+        if effective_store_ids is not None:
+            if not effective_store_ids:
                 return []
-            for sid in store_ids:
+            deduped_ids = list(dict.fromkeys(effective_store_ids))
+            for sid in deduped_ids:
+                if sid <= 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="store_ids must contain positive integers",
+                    )
                 if sid not in tenant_store_map:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"Store not found: {sid}",
                     )
-            return [tenant_store_map[sid] for sid in store_ids]
+            return [tenant_store_map[sid] for sid in deduped_ids]
 
         # Default to all active stores
         return [s for s in all_tenant_stores if s.is_active is True]
@@ -436,7 +462,7 @@ class MultiStoreAnalyticsService:
         if not stores:
             return StoreInventoryComparisonResponse(
                 as_of_date=today,
-                total_tenant_units=0,
+                total_tenant_units=Decimal("0"),
                 total_tenant_cost_valuation=Decimal("0.00"),
                 total_tenant_retail_valuation=Decimal("0.00"),
                 store_count=0,
@@ -481,6 +507,7 @@ class MultiStoreAnalyticsService:
             .filter(
                 Inventory.tenant_id == user.tenant_id,
                 Inventory.store_id.in_(target_sids),
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
             .group_by(Inventory.store_id)
@@ -492,7 +519,7 @@ class MultiStoreAnalyticsService:
         for s in stores:
             inv_data = inv_map.get(s.id)
             total_products = int(inv_data[1]) if inv_data else 0
-            total_units = int(inv_data[2]) if inv_data else 0
+            total_units = to_decimal_quantity(inv_data[2]) if inv_data else Decimal("0")
             cost_valuation = Decimal(str(inv_data[3])) if inv_data else Decimal("0.00")
             retail_valuation = Decimal(str(inv_data[4])) if inv_data else Decimal("0.00")
             low_stock_count = int(inv_data[5]) if inv_data else 0
@@ -514,7 +541,7 @@ class MultiStoreAnalyticsService:
                 )
             )
 
-        total_tenant_units = sum(it.total_units for it in store_items)
+        total_tenant_units = sum((it.total_units for it in store_items), Decimal("0"))
         total_tenant_cost_valuation = sum(it.cost_valuation for it in store_items)
         total_tenant_retail_valuation = sum(it.retail_valuation for it in store_items)
 

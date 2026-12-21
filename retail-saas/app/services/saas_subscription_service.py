@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Optional
 
 from dateutil.relativedelta import relativedelta
@@ -555,4 +556,184 @@ class SaaSSubscriptionService:
             }
 
         raise AppException("No pending or scheduled plan change found for this subscription")
+
+    def resume_subscription(self, tenant_id: int) -> SaaSSubscription:
+        """
+        Resumes a subscription that was scheduled for cancellation at period end
+        (sets cancel_at_period_end=False and clears cancelled_at).
+        """
+        tenant = (
+            self.db.query(Tenant)
+            .filter(Tenant.id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not tenant:
+            raise NotFoundException(f"Tenant {tenant_id} not found")
+
+        sub = (
+            self.db.query(SaaSSubscription)
+            .filter(SaaSSubscription.tenant_id == tenant_id)
+            .order_by(
+                SaaSSubscription.created_at.desc(),
+                SaaSSubscription.id.desc(),
+            )
+            .with_for_update()
+            .first()
+        )
+        if not sub:
+            raise NotFoundException(f"No subscription found for tenant {tenant_id}")
+
+        if sub.status in ("cancelled", "expired"):
+            raise AppException(
+                f"Cannot resume a subscription that is already '{sub.status}'"
+            )
+
+        if sub.cancel_at_period_end:
+            sub.cancel_at_period_end = False
+            sub.cancelled_at = None
+            self.db.flush()
+            self.sync_tenant_projection(sub)
+            self.db.flush()
+
+        return sub
+
+    def request_trial_activation(self, tenant_id: int) -> dict:
+        """
+        Generates or reuses an unpaid trial_conversion invoice so a trialing
+        (or past_due) tenant can pay and activate their current plan immediately.
+        Free plans (unit_price <= 0) activate immediately without an invoice.
+        """
+        tenant = (
+            self.db.query(Tenant)
+            .filter(Tenant.id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not tenant:
+            raise NotFoundException(f"Tenant {tenant_id} not found")
+
+        sub = None
+        if tenant.current_subscription_id:
+            sub = (
+                self.db.query(SaaSSubscription)
+                .filter(
+                    SaaSSubscription.id == tenant.current_subscription_id,
+                    SaaSSubscription.tenant_id == tenant_id,
+                )
+                .with_for_update()
+                .first()
+            )
+        if not sub:
+            sub = (
+                self.db.query(SaaSSubscription)
+                .filter(SaaSSubscription.tenant_id == tenant_id)
+                .order_by(
+                    SaaSSubscription.created_at.desc(),
+                    SaaSSubscription.id.desc(),
+                )
+                .with_for_update()
+                .first()
+            )
+        if not sub:
+            raise NotFoundException("No subscription found for tenant")
+
+        if sub.status in ("cancelled", "expired"):
+            raise AppException(f"Cannot activate a subscription in '{sub.status}' status")
+
+        plan = (
+            self.db.query(SaaSPlan)
+            .filter(SaaSPlan.id == sub.plan_id)
+            .first()
+        )
+        if not plan or not plan.is_active:
+            raise AppException("Current subscription plan is inactive or unavailable")
+
+        from app.models.saas_billing import SaaSInvoice
+        from app.services.saas_invoice_service import SaaSInvoiceService
+
+        if sub.status == "active":
+            existing_cycle_inv = (
+                self.db.query(SaaSInvoice)
+                .filter(
+                    SaaSInvoice.subscription_id == sub.id,
+                    SaaSInvoice.tenant_id == tenant_id,
+                    SaaSInvoice.status == "unpaid",
+                )
+                .order_by(SaaSInvoice.created_at.desc(), SaaSInvoice.id.desc())
+                .first()
+            )
+            if not existing_cycle_inv:
+                raise AppException(f"Subscription is already active on plan '{plan.name}'")
+            return {
+                "subscription_id": sub.id,
+                "plan_id": plan.id,
+                "plan_name": plan.name,
+                "status": "pending_payment",
+                "invoice_id": existing_cycle_inv.id,
+                "invoice_number": existing_cycle_inv.invoice_number,
+                "amount_due": existing_cycle_inv.total_amount,
+                "currency": existing_cycle_inv.currency,
+                "message": f"Unpaid invoice {existing_cycle_inv.invoice_number} is ready for payment.",
+            }
+
+        if sub.unit_price <= Decimal("0.00"):
+            now = datetime.utcnow()
+            sub.status = "active"
+            sub.trial_end_date = None
+            sub.current_period_start = now
+            if sub.billing_interval.strip().lower() == "yearly":
+                sub.current_period_end = now + relativedelta(years=1)
+            else:
+                sub.current_period_end = now + relativedelta(months=1)
+            tenant.current_subscription_id = sub.id
+            self.db.flush()
+            self.sync_tenant_projection(sub)
+            self.db.flush()
+            return {
+                "subscription_id": sub.id,
+                "plan_id": plan.id,
+                "plan_name": plan.name,
+                "status": "active",
+                "invoice_id": None,
+                "invoice_number": None,
+                "amount_due": Decimal("0.00"),
+                "currency": sub.currency,
+                "message": f"Subscription activated immediately on free plan '{plan.name}'.",
+            }
+
+        existing_unpaid = (
+            self.db.query(SaaSInvoice)
+            .filter(
+                SaaSInvoice.subscription_id == sub.id,
+                SaaSInvoice.tenant_id == tenant_id,
+                SaaSInvoice.billing_reason.in_(["trial_conversion", "subscription_cycle"]),
+                SaaSInvoice.status == "unpaid",
+            )
+            .order_by(SaaSInvoice.created_at.desc(), SaaSInvoice.id.desc())
+            .first()
+        )
+        if existing_unpaid:
+            invoice = existing_unpaid
+        else:
+            invoice = SaaSInvoiceService(self.db).create_invoice(
+                subscription_id=sub.id,
+                billing_reason="trial_conversion",
+                amount=sub.unit_price,
+                notes=f"Early activation invoice for {plan.name} plan",
+                idempotent=False,
+            )
+            self.db.flush()
+
+        return {
+            "subscription_id": sub.id,
+            "plan_id": plan.id,
+            "plan_name": plan.name,
+            "status": "pending_payment",
+            "invoice_id": invoice.id,
+            "invoice_number": invoice.invoice_number,
+            "amount_due": invoice.total_amount,
+            "currency": invoice.currency,
+            "message": f"Activation invoice {invoice.invoice_number} generated for '{plan.name}'. Complete UPI payment to activate immediately.",
+        }
 

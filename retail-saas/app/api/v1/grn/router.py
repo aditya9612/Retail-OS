@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import re
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Response, status
@@ -48,6 +49,7 @@ def create_grn(
         tenant_id=user.tenant_id,
         data=data,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -85,6 +87,7 @@ def list_grn(
         page_size=page_size,
         skip=skip,
         limit=limit,
+        user=user,
     )
 
 
@@ -97,7 +100,7 @@ def grn_stats(
     user: User = Depends(require_permission("grn:read")),
     db: Session = Depends(get_db),
 ):
-    return GRNService(db).stats(tenant_id=user.tenant_id, store_id=store_id)
+    return GRNService(db).stats(tenant_id=user.tenant_id, store_id=store_id, user=user)
 
 
 @router.get(
@@ -107,6 +110,7 @@ def export_grn(
     from_date: Optional[date] = Query(None, description="Filter from date (YYYY-MM-DD)"),
     to_date: Optional[date] = Query(None, description="Filter to date (YYYY-MM-DD)"),
     status: Optional[str] = Query(None, description="Filter by status"),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
     user: User = Depends(require_permission("grn:read")),
     db: Session = Depends(get_db),
 ):
@@ -115,12 +119,17 @@ def export_grn(
         from_date=from_date,
         to_date=to_date,
         status=status,
+        store_id=store_id,
+        user=user,
     )
     filename = f"grn_export_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
     return Response(
         content=csv_content,
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -136,6 +145,7 @@ def get_grn(
     return GRNService(db).get(
         tenant_id=user.tenant_id,
         grn_id=grn_id,
+        user=user,
     )
 
 
@@ -155,6 +165,7 @@ def update_grn(
         grn_id=grn_id,
         data=data,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -173,6 +184,7 @@ def quality_check_grn(
         tenant_id=user.tenant_id,
         grn_id=grn_id,
         data=data,
+        user=user,
     )
 
 
@@ -190,6 +202,7 @@ def receive_grn(
         tenant_id=user.tenant_id,
         grn_id=grn_id,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -225,6 +238,7 @@ def reject_grn(
         grn_id=grn_id,
         reason=cleaned_q,
         user_id=user.id,
+        user=user,
     )
 
 
@@ -241,6 +255,7 @@ def delete_grn(
     return GRNService(db).delete(
         tenant_id=user.tenant_id,
         grn_id=grn_id,
+        user=user,
     )
 
 
@@ -256,6 +271,7 @@ def grn_history(
     return GRNService(db).history(
         tenant_id=user.tenant_id,
         grn_id=grn_id,
+        user=user,
     )
 
 
@@ -271,6 +287,7 @@ def print_grn_slip(
     html_content = GRNService(db).generate_slip_html(
         tenant_id=user.tenant_id,
         grn_id=grn_id,
+        user=user,
     )
     return HTMLResponse(content=html_content)
 
@@ -304,31 +321,36 @@ def download_grn_pdf(
     user: User = Depends(require_permission("grn:read")),
     db: Session = Depends(get_db),
 ):
-    grn = GRNService(db).get(user.tenant_id, grn_id)
+    grn = GRNService(db).get(user.tenant_id, grn_id, user=user)
     disposition = "inline" if mode == "preview" else "attachment"
 
     if format == "pdf":
-        file_bytes = GRNService(db).generate_pdf(tenant_id=user.tenant_id, grn_id=grn_id)
+        file_bytes = GRNService(db).generate_pdf(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
         return render_pdf_or_preview(
             pdf_content=file_bytes,
             filename_base=grn.grn_number,
             mode=mode,
         )
     elif format == "excel":
-        file_bytes = GRNService(db).generate_excel(tenant_id=user.tenant_id, grn_id=grn_id)
+        file_bytes = GRNService(db).generate_excel(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
+        disposition = "attachment"
     elif format == "csv":
-        file_bytes = GRNService(db).generate_single_csv(tenant_id=user.tenant_id, grn_id=grn_id)
-        media_type = "text/csv"
+        file_bytes = GRNService(db).generate_single_csv(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
+        media_type = "text/csv; charset=utf-8"
         ext = "csv"
     else:
         raise AppException(f"Unsupported export format '{format}'. Choose from: pdf, excel, csv")
 
-    filename = f"{grn.grn_number}.{ext}"
+    safe_base = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(grn.grn_number or f"GRN-{grn_id}")).strip("_") or f"GRN-{grn_id}"
+    filename = f"{safe_base}.{ext}"
     return Response(
         content=file_bytes,
         media_type=media_type,
-        headers={"Content-Disposition": f"{disposition}; filename={filename}"},
+        headers={
+            "Content-Disposition": f"{disposition}; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 

@@ -1,5 +1,7 @@
+
 from datetime import datetime
 from typing import Optional
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -15,7 +17,14 @@ AVAILABLE_PERMISSIONS: list[dict] = [
             {"code": "billing:refund", "label": "Process Refunds", "description": "Process invoice returns and issue refunds"},
             {"code": "billing:price_override", "label": "Price Override", "description": "Override item prices or discounts during checkout"},
             {"code": "billing:gst_config", "label": "GST Configuration", "description": "Manage GST settings and tax slabs"},
+            {"code": "gst_rates:create", "label": "Create GST Rates", "description": "Create, seed, and bulk-import HSN/SAC GST tax rates"},
+            {"code": "gst_rates:read", "label": "View GST Rates", "description": "View GST tax rates and HSN/SAC slab configurations"},
+            {"code": "gst_rates:update", "label": "Edit GST Rates", "description": "Update GST rates, HSN codes, and slab settings"},
+            {"code": "gst_rates:delete", "label": "Delete GST Rates", "description": "Delete unused GST tax rate configurations"},
+            {"code": "invoices:create", "label": "Create Invoices", "description": "Create, preview, and queue tax invoice generation"},
             {"code": "invoices:read", "label": "View Invoices", "description": "View generated tax invoices"},
+            {"code": "invoices:update", "label": "Edit Invoices", "description": "Update invoice details and print settings"},
+            {"code": "invoices:delete", "label": "Void Invoices", "description": "Void or cancel issued tax invoices"},
             {"code": "credit_notes:create", "label": "Issue Credit Notes", "description": "Generate and issue credit notes"},
             {"code": "credit_notes:read", "label": "View Credit Notes", "description": "View issued credit notes"},
             {"code": "credit_notes:update", "label": "Edit Credit Notes", "description": "Update or adjust credit note details"},
@@ -156,6 +165,32 @@ AVAILABLE_PERMISSIONS: list[dict] = [
         ],
     },
     {
+        "module": "store_targets",
+        "label": "Store Targets",
+        "permissions": [
+            {
+                "code": "store_targets:create",
+                "label": "Create Store Targets",
+                "description": "Create sales and performance targets for the assigned store",
+            },
+            {
+                "code": "store_targets:read",
+                "label": "View Store Targets",
+                "description": "View store targets, progress, summary, and leaderboard",
+            },
+            {
+                "code": "store_targets:update",
+                "label": "Update Store Targets",
+                "description": "Modify assigned store targets",
+            },
+            {
+                "code": "store_targets:delete",
+                "label": "Delete Store Targets",
+                "description": "Delete store targets for the assigned store",
+            },
+        ],
+    },
+    {
         "module": "stores",
         "label": "Store Branches & Expenses",
         "permissions": [
@@ -197,6 +232,18 @@ AVAILABLE_PERMISSIONS: list[dict] = [
             {"code": "dashboard:read", "label": "Read Dashboard Analytics", "description": "Read store analytics cards and KPIs"},
         ],
     },
+    {
+        "module": "notifications",
+        "label": "Notifications & Templates",
+        "permissions": [
+            {"code": "notifications:read", "label": "View Notifications", "description": "View tenant and store notifications and templates"},
+            {"code": "notifications:create", "label": "Create Notifications", "description": "Create and schedule tenant or store notifications"},
+            {"code": "notifications:update", "label": "Update Notifications", "description": "Edit draft or scheduled notifications"},
+            {"code": "notifications:delete", "label": "Delete Notifications", "description": "Soft-delete tenant or store notifications"},
+            {"code": "notifications:manage", "label": "Manage Notification Templates", "description": "Create, update, and delete tenant notification templates"},
+            {"code": "notifications:logs", "label": "View Delivery Logs", "description": "View per-channel notification delivery logs"},
+        ],
+    },
 ]
 
 
@@ -206,46 +253,57 @@ def get_all_valid_permission_codes() -> set[str]:
         for group in AVAILABLE_PERMISSIONS
         for p in group["permissions"]
     }
-    # Allow wildcard for superadmin / owner administrative permissions
+
+    # Allow wildcard for superadmin / owner administrative permissions.
     valid.add("*")
-    # Backward compatibility: accept broad :write permissions as valid codes
+
+    # Backward compatibility: accept broad :write permissions as valid codes.
     for group in AVAILABLE_PERMISSIONS:
         for p in group["permissions"]:
             parts = p["code"].split(":")
             if len(parts) == 2:
                 valid.add(f"{parts[0]}:write")
+
     return valid
 
 
 def validate_role_name_string(value: str) -> str:
     val = value.strip()
+
     if not val:
         raise ValueError("Role name cannot be empty")
+
     if len(val) < 2 or len(val) > 50:
         raise ValueError("Role name must be between 2 and 50 characters")
 
-    # Allowed characters: alphanumeric, spaces, hyphens, and underscores
+    # Allowed characters: alphanumeric, spaces, hyphens, and underscores.
     if not all(c.isalnum() or c in ("_", "-", " ") for c in val):
-        raise ValueError("Role name can only contain letters, numbers, spaces, hyphens, and underscores")
+        raise ValueError(
+            "Role name can only contain letters, numbers, spaces, hyphens, and underscores"
+        )
 
-    # Cannot start or end with a hyphen or underscore
     if val.startswith(("-", "_")):
         raise ValueError("Role name cannot start with a hyphen or underscore")
+
     if val.endswith(("-", "_")):
         raise ValueError("Role name cannot end with a hyphen or underscore")
 
-    # Must contain at least 2 alphabetic letters (cannot be purely numeric like '000', '123' or symbols like '---')
+    # Require at least two alphabetic letters.
     alpha_count = sum(1 for c in val if c.isalpha())
     if alpha_count < 2:
         raise ValueError(
-            "Role name must contain at least 2 alphabetic letters and cannot be purely numeric or special characters (e.g., 'cashier', 'inventory_supervisor')"
+            "Role name must contain at least 2 alphabetic letters and cannot be "
+            "purely numeric or special characters (e.g., 'cashier', "
+            "'inventory_supervisor')"
         )
 
-    # Check reserved system role names
     normalized = val.lower().replace(" ", "_").replace("-", "_")
     reserved_system_names = {"superadmin", "admin", "owner"}
+
     if normalized in reserved_system_names or val.lower() in reserved_system_names:
-        raise ValueError(f"'{val}' is a reserved system role name and cannot be used for custom roles")
+        raise ValueError(
+            f"'{val}' is a reserved system role name and cannot be used for custom roles"
+        )
 
     return val.lower()
 
@@ -256,19 +314,25 @@ def validate_permissions_list(value: list[str]) -> list[str]:
 
     valid_codes = get_all_valid_permission_codes()
     cleaned: list[str] = []
+
     for item in value:
         if not isinstance(item, str):
             raise ValueError("Permission code must be a string")
+
         code = item.strip()
+
         if not code:
             raise ValueError("Permission code cannot be empty")
+
         if code not in valid_codes:
             raise ValueError(
                 f"Invalid permission '{code}'. Must be a valid system permission code. "
                 "Use GET /api/v1/roles/permissions to view available permissions."
             )
+
         if code not in cleaned:
             cleaned.append(code)
+
     return cleaned
 
 
@@ -284,7 +348,9 @@ class RoleCreate(BaseModel):
         default=None,
         max_length=255,
         description="Optional human-readable description of this role",
-        examples=["Oversees store inventory counts, stock adjustments, and product transfers"],
+        examples=[
+            "Oversees store inventory counts, stock adjustments, and product transfers"
+        ],
     )
     permissions: list[str] = Field(
         default_factory=list,
@@ -298,7 +364,11 @@ class RoleCreate(BaseModel):
             "example": {
                 "name": "inventory_supervisor",
                 "description": "Oversees store inventory counts, stock adjustments, and product transfers",
-                "permissions": ["products:read", "inventory:read", "inventory:write"],
+                "permissions": [
+                    "products:read",
+                    "inventory:read",
+                    "inventory:write",
+                ],
             }
         }
     )
@@ -331,8 +401,10 @@ class RoleUpdate(BaseModel):
     permissions: Optional[list[str]] = Field(
         default=None,
         max_length=200,
-        description="Updated list of permission strings (must be valid system permissions)",
-        examples=[["products:read", "inventory:read", "inventory:write", "batches:read"]],
+        description="Replacement list of permission strings (must be valid system permissions)",
+        examples=[
+            ["products:read", "inventory:read", "inventory:write", "batches:read"]
+        ],
     )
 
     model_config = ConfigDict(
@@ -340,7 +412,12 @@ class RoleUpdate(BaseModel):
             "example": {
                 "name": "senior_supervisor",
                 "description": "Updated responsibilities for store inventory management",
-                "permissions": ["products:read", "inventory:read", "inventory:write", "batches:read"],
+                "permissions": [
+                    "products:read",
+                    "inventory:read",
+                    "inventory:write",
+                    "batches:read",
+                ],
             }
         }
     )
@@ -354,7 +431,9 @@ class RoleUpdate(BaseModel):
 
     @field_validator("permissions")
     @classmethod
-    def validate_permissions(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+    def validate_permissions(
+        cls, value: Optional[list[str]]
+    ) -> Optional[list[str]]:
         if value is None:
             return None
         return validate_permissions_list(value)
@@ -364,20 +443,38 @@ class RoleDetailResponse(BaseModel):
     id: int = Field(..., description="Role ID", examples=[1])
     tenant_id: Optional[int] = Field(None, description="Tenant ID", examples=[1])
     name: str = Field(..., description="Role name", examples=["cashier"])
-    description: Optional[str] = Field(None, description="Role description", examples=["Handles POS checkout and customer billing"])
-    is_system: bool = Field(False, description="Whether this is a core system role", examples=[True])
-    permissions: list[str] = Field(default_factory=list, description="Assigned permissions", examples=[["products:read", "billing:write"]])
-    user_count: int = Field(0, description="Number of active users assigned to this role", examples=[3])
+    description: Optional[str] = Field(
+        None,
+        description="Role description",
+        examples=["Handles POS checkout and customer billing"],
+    )
+    is_system: bool = Field(
+        False,
+        description="Whether this is a core system role",
+        examples=[True],
+    )
+    permissions: list[str] = Field(
+        default_factory=list,
+        description="Assigned permissions",
+        examples=[["products:read", "billing:write"]],
+    )
+    user_count: int = Field(
+        0,
+        description="Number of active users assigned to this role",
+        examples=[3],
+    )
     created_at: Optional[datetime] = Field(None, description="Role creation date")
 
-    model_config = ConfigDict(
-        from_attributes=True,
-    )
+    model_config = ConfigDict(from_attributes=True)
 
 
 class RoleDeleteResponse(BaseModel):
-    message: str = Field(..., description="Success message", examples=["Role 'inventory_supervisor' deleted successfully"])
-    deleted_role_id: int = Field(..., description="ID of deleted role", examples=[5])
+    message: str = Field(
+        ...,
+        description="Success message",
+        examples=["Role 'inventory_supervisor' deleted successfully"],
+    )
+    deleted_role_id: int = Field(..., description="ID of deleted role")
 
 
 class RoleUserItem(BaseModel):
@@ -390,9 +487,7 @@ class RoleUserItem(BaseModel):
     is_active: bool = Field(True, description="Account active status", examples=[True])
     created_at: Optional[datetime] = Field(None, description="User creation date")
 
-    model_config = ConfigDict(
-        from_attributes=True,
-    )
+    model_config = ConfigDict(from_attributes=True)
 
 
 class RoleUsersResponse(BaseModel):
@@ -403,9 +498,7 @@ class RoleUsersResponse(BaseModel):
     page_size: int = Field(20, description="Items per page", examples=[20])
     users: list[RoleUserItem] = Field(default_factory=list)
 
-    model_config = ConfigDict(
-        from_attributes=True,
-    )
+    model_config = ConfigDict(from_attributes=True)
 
 
 class RoleReassignUsersRequest(BaseModel):
@@ -417,24 +510,40 @@ class RoleReassignUsersRequest(BaseModel):
 
 
 class RoleReassignUsersResponse(BaseModel):
-    message: str = Field(..., description="Status message", examples=["Successfully reassigned 3 user(s) to role 'staff'"])
-    source_role_id: int = Field(..., description="Source Role ID", examples=[5])
-    source_role_name: str = Field(..., description="Source Role Name", examples=["temp_cashier"])
-    target_role_id: int = Field(..., description="Target Role ID", examples=[2])
-    target_role_name: str = Field(..., description="Target Role Name", examples=["staff"])
-    reassigned_count: int = Field(..., description="Number of users reassigned", examples=[3])
+    message: str = Field(
+        ...,
+        description="Status message",
+        examples=["Successfully reassigned 3 user(s) to role 'staff'"],
+    )
+    source_role_id: int = Field(..., description="Source Role ID")
+    source_role_name: str = Field(..., description="Source Role Name")
+    target_role_id: int = Field(..., description="Target Role ID")
+    target_role_name: str = Field(..., description="Target Role Name")
+    reassigned_count: int = Field(
+        ...,
+        description="Number of users reassigned",
+        examples=[3],
+    )
 
 
 class RoleMatrixColumn(BaseModel):
     id: int = Field(..., description="Role ID", examples=[1])
     name: str = Field(..., description="Role name", examples=["cashier"])
-    is_system: bool = Field(False, description="Whether this is a core system role", examples=[False])
+    is_system: bool = Field(
+        False,
+        description="Whether this is a core system role",
+        examples=[False],
+    )
 
 
 class PermissionMatrixRow(BaseModel):
     code: str = Field(..., description="Permission code", examples=["billing:read"])
     label: str = Field(..., description="Human-readable label", examples=["View Bills"])
-    description: str = Field(..., description="Permission description", examples=["View bills and billing history"])
+    description: str = Field(
+        ...,
+        description="Permission description",
+        examples=["View bills and billing history"],
+    )
     role_access: dict[str, bool] = Field(
         default_factory=dict,
         description="Map of role name to boolean indicating if the role has access",
@@ -469,3 +578,18 @@ class RoleCounts(BaseModel):
     total: int = 0
     system_roles: int = 0
     custom_roles: int = 0
+
+
+class RolePermissionsModifyRequest(BaseModel):
+    permissions: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="One or more valid system permission codes to add or remove from this role",
+        examples=[["inventory:read", "customers:update"]],
+    )
+
+    @field_validator("permissions")
+    @classmethod
+    def validate_permissions(cls, value: list[str]) -> list[str]:
+        return validate_permissions_list(value)

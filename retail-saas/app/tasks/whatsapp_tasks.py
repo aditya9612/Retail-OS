@@ -86,6 +86,9 @@ def send_whatsapp_message_task(
     message: str,
     tenant_id: Optional[int] = None,
     store_id: Optional[int] = None,
+    communication_id: Optional[int] = None,
+    document_url: Optional[str] = None,
+    document_filename: Optional[str] = None,
 ) -> dict:
     """Sends a general text WhatsApp message."""
     db = SessionLocal()
@@ -95,7 +98,31 @@ def send_whatsapp_message_task(
             tenant_id=tenant_id,
             store_id=store_id,
         )
-        return service.send_message(phone, message)
+        if document_url:
+            payload = service.build_document_payload(
+                to_phone=phone,
+                document_url=document_url,
+                filename=document_filename or "document.pdf",
+                caption=message,
+            )
+            result = service.send_raw_payload_sync(payload)
+            service._record_log(
+                recipient_phone=phone,
+                message_type="custom",
+                template_name=None,
+                result=result,
+            )
+        else:
+            result = service.send_message(phone, message)
+        if communication_id:
+            from app.models.customer import CustomerCommunication
+            communication = db.query(CustomerCommunication).filter(
+                CustomerCommunication.id == communication_id
+            ).first()
+            if communication:
+                communication.delivery_status = "SENT" if result.get("status") == "success" else "FAILED"
+                db.commit()
+        return result
     finally:
         db.close()
 

@@ -34,6 +34,8 @@ class Store(Base, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_warehouse: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     reference_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    upi_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    upi_payee_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
 
     @property
     def gstin(self) -> str | None:

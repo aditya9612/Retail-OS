@@ -1,17 +1,36 @@
+
 import uuid
 from pathlib import Path as FilePath
 from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.exceptions import RequestValidationError
-from pydantic import EmailStr, ValidationError
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import get_current_user, require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    get_current_user,
+    is_tenant_wide_authorized,
+    require_permission,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.user import User
-from app.schemas.common import BasicStatusCounts, ListWithCountsResponse
+from app.schemas.common import ActiveStatusUpdate, BasicStatusCounts, ListWithCountsResponse
 from app.schemas.user import (
     MyProfileUpdate,
     RoleResponse,
@@ -25,7 +44,6 @@ from app.schemas.user import (
     UsersByStoreResponse,
 )
 from app.services.user_service import UserService
-from app.utils.validators import validate_pan_number, validate_aadhaar_number, validate_email_address
 from app.utils.constants import RoleEnum, OFFICIAL_ROLES
 
 
@@ -121,6 +139,7 @@ async def _save_user_file(
 ) -> Optional[str]:
     if not file:
         return None
+
     content = await file.read()
     if not content:
         return None
@@ -160,10 +179,65 @@ async def _save_user_file(
     unique_filename = f"{prefix}_{uuid.uuid4().hex[:12]}{ext}"
     user_upload_dir = FilePath("uploads") / "users"
     user_upload_dir.mkdir(parents=True, exist_ok=True)
+
     file_path = user_upload_dir / unique_filename
     with open(file_path, "wb") as f:
         f.write(content)
+
     return f"/uploads/users/{unique_filename}"
+
+
+def _resolve_user_create_store_id(
+    db: Session,
+    current_user: User,
+    requested_store_id: Optional[int],
+) -> tuple[Optional[int], Optional[int]]:
+    if not is_tenant_wide_authorized(current_user, db):
+        if current_user.store_id is None:
+            raise ForbiddenException("Access denied: user has no assigned store")
+
+        if requested_store_id is not None and requested_store_id != current_user.store_id:
+            raise ForbiddenException("Access denied: cannot create user for another store")
+
+        return current_user.store_id, current_user.store_id
+
+    effective_store_id = resolve_authorized_store_id(
+        db,
+        current_user,
+        requested_store_id,
+        allow_tenant_default=False,
+        allow_unscoped_if_tenant_wide=True,
+        require_active=False,
+    )
+
+    return effective_store_id, None
+
+
+def _get_authorized_target_user(
+    db: Session,
+    current_user: User,
+    user_id: int,
+) -> tuple[User, Optional[int]]:
+    target_user = UserService(db).get_user(
+        current_user.tenant_id,
+        user_id,
+    )
+
+    enforce_single_store_access(
+        db,
+        current_user,
+        target_user.store_id,
+        cross_store_msg="Access denied to user of another store",
+        not_found_msg="User not found",
+    )
+
+    staff_scope = (
+        None
+        if is_tenant_wide_authorized(current_user, db)
+        else current_user.store_id
+    )
+
+    return target_user, staff_scope
 
 
 @router.post(
@@ -181,7 +255,7 @@ async def create_user(
 ):
     ct = request.headers.get("content-type", "")
 
-    # 1. JSON Request handling
+    # JSON request handling
     if "application/json" in ct:
         try:
             body = await request.json()
@@ -189,24 +263,34 @@ async def create_user(
             raise HTTPException(status_code=400, detail="Invalid JSON body") from e
 
         if not isinstance(body, dict):
-            raise HTTPException(status_code=422, detail="Request body must be a JSON object")
+            raise HTTPException(
+                status_code=422,
+                detail="Request body must be a JSON object",
+            )
 
         try:
             user_data = UserCreate.model_validate(body)
         except ValidationError as e:
             raise RequestValidationError(e.errors())
 
-        effective_store_id = current_user.store_id if current_user.store_id is not None else user_data.store_id
+        effective_store_id, scoped_store_id = _resolve_user_create_store_id(
+            db,
+            current_user,
+            user_data.store_id,
+        )
+
         if effective_store_id != user_data.store_id:
-            user_data = user_data.model_copy(update={"store_id": effective_store_id})
+            user_data = user_data.model_copy(
+                update={"store_id": effective_store_id}
+            )
 
         return UserService(db).create_user(
             current_user.tenant_id,
             user_data,
-            current_user_store_id=current_user.store_id,
+            current_user_store_id=scoped_store_id,
         )
 
-    # 2. Multipart/Form-data and URL-encoded handling
+    # Multipart/form-data and URL-encoded handling
     form = await request.form()
 
     email_raw = form.get("email")
@@ -223,27 +307,50 @@ async def create_user(
     addhar_card_val = form.get("addhar_card")
     profile_photo_val = form.get("profile_photo")
 
-    # Save uploaded files if present
+    # Save PAN card
     pancard_path = None
-    if hasattr(pancard_val, "filename") and hasattr(pancard_val, "read") and getattr(pancard_val, "filename", None):
+    if (
+        hasattr(pancard_val, "filename")
+        and hasattr(pancard_val, "read")
+        and getattr(pancard_val, "filename", None)
+    ):
         pancard_path = await _save_user_file(
-            pancard_val, "pancard", max_size=5 * 1024 * 1024, allowed_exts={".pdf", ".jpg", ".jpeg", ".png"}
+            pancard_val,
+            "pancard",
+            max_size=5 * 1024 * 1024,
+            allowed_exts={".pdf", ".jpg", ".jpeg", ".png"},
         )
     elif isinstance(pancard_val, str) and pancard_val.strip():
         pancard_path = pancard_val.strip()
 
+    # Save Aadhaar card
     addhar_card_path = None
-    if hasattr(addhar_card_val, "filename") and hasattr(addhar_card_val, "read") and getattr(addhar_card_val, "filename", None):
+    if (
+        hasattr(addhar_card_val, "filename")
+        and hasattr(addhar_card_val, "read")
+        and getattr(addhar_card_val, "filename", None)
+    ):
         addhar_card_path = await _save_user_file(
-            addhar_card_val, "addhar_card", max_size=5 * 1024 * 1024, allowed_exts={".pdf", ".jpg", ".jpeg", ".png"}
+            addhar_card_val,
+            "addhar_card",
+            max_size=5 * 1024 * 1024,
+            allowed_exts={".pdf", ".jpg", ".jpeg", ".png"},
         )
     elif isinstance(addhar_card_val, str) and addhar_card_val.strip():
         addhar_card_path = addhar_card_val.strip()
 
+    # Save profile photo
     profile_photo_path = None
-    if hasattr(profile_photo_val, "filename") and hasattr(profile_photo_val, "read") and getattr(profile_photo_val, "filename", None):
+    if (
+        hasattr(profile_photo_val, "filename")
+        and hasattr(profile_photo_val, "read")
+        and getattr(profile_photo_val, "filename", None)
+    ):
         profile_photo_path = await _save_user_file(
-            profile_photo_val, "profile_photo", max_size=2 * 1024 * 1024, allowed_exts={".jpg", ".jpeg", ".png", ".webp"}
+            profile_photo_val,
+            "profile_photo",
+            max_size=2 * 1024 * 1024,
+            allowed_exts={".jpg", ".jpeg", ".png", ".webp"},
         )
     elif isinstance(profile_photo_val, str) and profile_photo_val.strip():
         profile_photo_path = profile_photo_val.strip()
@@ -254,16 +361,27 @@ async def create_user(
         try:
             parsed_store_id = int(str(store_id_raw).strip())
         except ValueError:
-            raise HTTPException(status_code=422, detail="store_id must be an integer")
+            raise HTTPException(
+                status_code=422,
+                detail="store_id must be an integer",
+            )
 
     parsed_role_id = None
     if role_id_raw is not None and str(role_id_raw).strip() != "":
         try:
             parsed_role_id = int(str(role_id_raw).strip())
         except ValueError:
-            raise HTTPException(status_code=422, detail="role_id must be an integer")
+            raise HTTPException(
+                status_code=422,
+                detail="role_id must be an integer",
+            )
 
-    clean_role_raw = role_raw.strip() if (role_raw and isinstance(role_raw, str) and role_raw.strip()) else None
+    clean_role_raw = (
+        role_raw.strip()
+        if role_raw and isinstance(role_raw, str) and role_raw.strip()
+        else None
+    )
+
     if not clean_role_raw and not parsed_role_id:
         clean_role_raw = "cashier"
 
@@ -287,16 +405,22 @@ async def create_user(
     except ValidationError as e:
         raise RequestValidationError(e.errors())
 
-    effective_store_id = current_user.store_id if current_user.store_id is not None else user_data.store_id
+    effective_store_id, scoped_store_id = _resolve_user_create_store_id(
+        db,
+        current_user,
+        user_data.store_id,
+    )
+
     if effective_store_id != user_data.store_id:
-        user_data = user_data.model_copy(update={"store_id": effective_store_id})
+        user_data = user_data.model_copy(
+            update={"store_id": effective_store_id}
+        )
 
     return UserService(db).create_user(
         current_user.tenant_id,
         user_data,
-        current_user_store_id=current_user.store_id,
+        current_user_store_id=scoped_store_id,
     )
-
 
 
 @router.get(
@@ -311,11 +435,13 @@ def list_users(
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
-    effective_store_id = store_id
-    if current_user.store_id is not None:
-        if store_id is not None and store_id != current_user.store_id:
-            raise ForbiddenException("Access denied to users of this store")
-        effective_store_id = current_user.store_id
+    effective_store_id = resolve_effective_store_id(
+        db,
+        current_user,
+        store_id,
+        cross_store_msg="Access denied to users of this store",
+        not_found_msg="Store not found",
+    )
 
     return UserService(db).list_users_with_counts(
         tenant_id=current_user.tenant_id,
@@ -324,7 +450,6 @@ def list_users(
         include_inactive=include_inactive,
         store_id=effective_store_id,
     )
-
 
 
 @router.get(
@@ -378,10 +503,24 @@ def get_users_by_store(
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
+    staff_scope = (
+        None
+        if is_tenant_wide_authorized(current_user, db)
+        else current_user.store_id
+    )
+
+    effective_store_id = resolve_effective_store_id(
+        db,
+        current_user,
+        store_id,
+        cross_store_msg="Access denied to another store",
+        not_found_msg="Store not found or inactive",
+    )
+
     return UserService(db).get_users_by_store(
         tenant_id=current_user.tenant_id,
-        current_user_store_id=current_user.store_id,
-        store_id=store_id,
+        current_user_store_id=staff_scope,
+        store_id=effective_store_id,
         role=role,
         role_id=role_id,
         is_active=is_active,
@@ -399,12 +538,11 @@ def get_user(
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
-    user = UserService(db).get_user(
-        current_user.tenant_id,
+    user, _ = _get_authorized_target_user(
+        db,
+        current_user,
         user_id,
     )
-    if current_user.store_id is not None and user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
     return user
 
 
@@ -423,64 +561,62 @@ def update_user(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
+    _, scoped_store_id = _get_authorized_target_user(
+        db,
+        current_user,
         user_id,
     )
-    if current_user.store_id is not None:
-        if target_user.store_id != current_user.store_id:
-            raise ForbiddenException("Access denied to user of another store")
-        if data.store_id is not None and data.store_id != current_user.store_id:
-            raise ForbiddenException("Cannot reassign user to another store")
+
+    if (
+        scoped_store_id is not None
+        and data.store_id is not None
+        and data.store_id != scoped_store_id
+    ):
+        raise ForbiddenException("Cannot reassign user to another store")
+
+    if data.store_id is not None and scoped_store_id is None:
+        resolve_authorized_store_id(
+            db,
+            current_user,
+            data.store_id,
+            allow_tenant_default=False,
+            allow_unscoped_if_tenant_wide=True,
+            require_active=False,
+            not_found_msg="Store not found",
+        )
+
     return UserService(db).update_user(
         current_user.tenant_id,
         user_id,
         data,
-        current_user_store_id=current_user.store_id,
-        current_user_id=current_user.id,
+        current_user_store_id=scoped_store_id,
     )
 
 
 @router.patch(
-    "/{user_id}/activate",
+    "/{user_id}/status",
     response_model=UserResponse,
+    summary="Update User Status",
+    description="Activates or deactivates a user based on the is_active value.",
 )
-def activate_user(
+def update_user_status(
     user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
+    data: ActiveStatusUpdate,
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
-    if current_user.store_id is not None and target_user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
-    return UserService(db).activate_user(
-        current_user.tenant_id,
+    _, scoped_store_id = _get_authorized_target_user(
+        db,
+        current_user,
         user_id,
     )
 
-
-@router.patch(
-    "/{user_id}/deactivate",
-    response_model=UserResponse,
-)
-def deactivate_user(
-    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
-    current_user: User = Depends(require_permission("users:update")),
-    db: Session = Depends(get_db),
-):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
-        user_id,
-    )
-    if current_user.store_id is not None and target_user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
-    return UserService(db).deactivate_user(
+    return UserService(db).set_user_active(
         current_user.tenant_id,
         user_id,
         current_user.id,
+        data.is_active,
+        current_user_store_id=scoped_store_id,
     )
 
 
@@ -494,16 +630,17 @@ def delete_user(
     current_user: User = Depends(require_permission("users:delete")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
+    _, scoped_store_id = _get_authorized_target_user(
+        db,
+        current_user,
         user_id,
     )
-    if current_user.store_id is not None and target_user.store_id != current_user.store_id:
-        raise ForbiddenException("Access denied to user of another store")
+
     UserService(db).delete_user(
         current_user.tenant_id,
         user_id,
         current_user.id,
+        current_user_store_id=scoped_store_id,
     )
 
 
@@ -524,13 +661,40 @@ def assign_store(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None:
-        raise ForbiddenException("Only Store Owner or Tenant Admin can assign users to stores")
+    if not is_tenant_wide_authorized(current_user, db):
+        raise ForbiddenException(
+            "Only Store Owner or Tenant Admin can assign users to stores"
+        )
+
+    target_user = UserService(db).get_user(
+        current_user.tenant_id,
+        user_id,
+    )
+
+    if target_user.store_id is not None:
+        enforce_single_store_access(
+            db,
+            current_user,
+            target_user.store_id,
+            cross_store_msg="Access denied to user of another store",
+            not_found_msg="User not found",
+        )
+
+    authorized_store_id = resolve_authorized_store_id(
+        db,
+        current_user,
+        data.store_id,
+        allow_tenant_default=False,
+        allow_unscoped_if_tenant_wide=False,
+        require_active=False,
+        cross_store_msg="Only Store Owner or Tenant Admin can assign users to stores",
+        not_found_msg="Store not found",
+    )
 
     user = UserService(db).assign_store(
         tenant_id=current_user.tenant_id,
         user_id=user_id,
-        store_id=data.store_id,
+        store_id=authorized_store_id,
     )
 
     store_name = user.store.name if getattr(user, "store", None) else None
@@ -562,24 +726,34 @@ def remove_store(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    target_user = UserService(db).get_user(
-        current_user.tenant_id,
+    _, staff_scope = _get_authorized_target_user(
+        db,
+        current_user,
         user_id,
     )
 
     effective_store_id = data.store_id if data else None
 
-    if current_user.store_id is not None:
-        if target_user.store_id != current_user.store_id:
-            raise ForbiddenException("Access denied to user of another store")
-        if effective_store_id is not None and effective_store_id != current_user.store_id:
-            raise ForbiddenException("You can only remove users from your assigned store")
-        effective_store_id = current_user.store_id
+    if staff_scope is not None:
+        if effective_store_id is not None and effective_store_id != staff_scope:
+            raise ForbiddenException(
+                "You can only remove users from your assigned store"
+            )
+        effective_store_id = staff_scope
+
+    elif effective_store_id is None:
+        effective_store_id = resolve_effective_store_id(
+            db,
+            current_user,
+            None,
+            not_found_msg="Store not found",
+        )
 
     user, previous_store_id = UserService(db).remove_store(
         tenant_id=current_user.tenant_id,
         user_id=user_id,
         store_id=effective_store_id,
+        current_user_store_id=staff_scope,
     )
 
     role_name = user.role.name if getattr(user, "role", None) else None

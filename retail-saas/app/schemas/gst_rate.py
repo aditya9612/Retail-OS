@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 VALID_GST_SLABS = [
     Decimal("0"),
@@ -154,6 +154,8 @@ class GstBulkImportItem(BaseModel):
         s = v.strip()
         if not s.isdigit():
             raise ValueError("HSN code must contain digits only")
+        if not s.strip("0"):
+            raise ValueError("HSN code cannot consist only of zeroes")
         return s
 
     @field_validator("gst_rate")
@@ -166,6 +168,20 @@ class GstBulkImportItem(BaseModel):
 
 class GstBulkImportRequest(BaseModel):
     items: list[GstBulkImportItem] = Field(..., min_length=1, max_length=500, description="List of HSN/SAC rate items to import (max 500)")
+
+    @model_validator(mode="after")
+    def validate_unique_hsn_codes(self) -> "GstBulkImportRequest":
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for item in self.items:
+            if item.hsn_code in seen and item.hsn_code not in duplicates:
+                duplicates.append(item.hsn_code)
+            seen.add(item.hsn_code)
+        if duplicates:
+            raise ValueError(
+                f"Duplicate HSN/SAC code(s) in bulk import payload: {', '.join(duplicates)}"
+            )
+        return self
 
     model_config = {
         "json_schema_extra": {

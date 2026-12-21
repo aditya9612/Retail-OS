@@ -1,9 +1,12 @@
 from datetime import datetime
 from decimal import Decimal
 import re
-from typing import Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input
 
 
 DISALLOWED_RETURN_PLACEHOLDERS = {
@@ -107,11 +110,22 @@ class PurchaseOrderReturnItemCreate(BaseModel):
         gt=0,
         description="Purchase Order Item ID must be positive",
     )
-    quantity: int = Field(
+    quantity: Decimal = Field(
         gt=0,
         le=100000,
-        description="Return quantity must be between 1 and 100000",
+        description="Return quantity must be greater than 0 and at most 100000",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
     batch_number: Optional[str] = Field(
         default=None,
         max_length=100,
@@ -243,42 +257,60 @@ class PurchaseOrderReturnUpdate(BaseModel):
         return self
 
 
-class PurchaseOrderReturnRejectRequest(BaseModel):
-    rejection_reason: str = Field(
+class PurchaseOrderReturnStatusUpdate(BaseModel):
+    status: Literal["approved", "rejected", "completed"] = Field(
+        description="Target return status: 'approved', 'rejected', or 'completed'",
+    )
+    rejection_reason: Optional[str] = Field(
+        default=None,
         min_length=3,
         max_length=500,
-        description="Mandatory explanation for rejecting the purchase order return",
+        description="Mandatory explanation when status is 'rejected' (must be omitted/null for 'approved' or 'completed')",
     )
 
-    @field_validator("rejection_reason")
+    @field_validator("status", mode="before")
     @classmethod
-    def validate_rejection(cls, value: str) -> str:
-        return validate_text(value, "Rejection reason", 3, 500, required=True)
+    def validate_status(cls, value: Any) -> str:
+        if value is None or not isinstance(value, str):
+            raise ValueError("Status must be 'approved', 'rejected', or 'completed'")
 
-
-class PurchaseOrderReturnStatusUpdate(BaseModel):
-    status: str = Field(
-        min_length=1,
-        max_length=30,
-    )
-
-    @field_validator("status")
-    @classmethod
-    def validate_status(cls, value: str):
-        value = value.strip().lower()
-        allowed = {
-            "requested",
-            "approved",
-            "rejected",
-            "completed",
-        }
-
-        if value not in allowed:
+        cleaned = value.strip().lower()
+        if not cleaned or cleaned in DISALLOWED_RETURN_PLACEHOLDERS:
             raise ValueError(
-                "Status must be requested, approved, rejected or completed"
+                "Status cannot be empty or a placeholder; must be 'approved', 'rejected', or 'completed'"
             )
 
-        return value
+        if cleaned == "requested":
+            raise ValueError(
+                "Cannot transition return status to 'requested'; status must be 'approved', 'rejected', or 'completed'"
+            )
+
+        if cleaned not in {"approved", "rejected", "completed"}:
+            raise ValueError(
+                "Status must be approved, rejected, or completed"
+            )
+
+        return cleaned
+
+    @field_validator("rejection_reason", mode="before")
+    @classmethod
+    def validate_rejection_reason_raw(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_text(value, "Rejection reason", 3, 500, required=False)
+
+    @model_validator(mode="after")
+    def validate_status_and_rejection_reason(self) -> "PurchaseOrderReturnStatusUpdate":
+        if self.status == "rejected":
+            if not self.rejection_reason or not self.rejection_reason.strip():
+                raise ValueError(
+                    "Rejection reason is required when status is 'rejected'"
+                )
+        elif self.rejection_reason is not None:
+            raise ValueError(
+                f"Rejection reason is only allowed when status is 'rejected' (not '{self.status}')"
+            )
+        return self
 
 
 class PurchaseOrderReturnItemResponse(BaseModel):
@@ -287,7 +319,7 @@ class PurchaseOrderReturnItemResponse(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal
     total: Decimal
     batch_number: Optional[str] = None

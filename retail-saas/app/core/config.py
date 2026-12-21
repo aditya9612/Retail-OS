@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_BUSINESS_ACCOUNT_ID: str = ""
     WHATSAPP_WEBHOOK_VERIFY_TOKEN: str = "retail_os_webhook_verify_token"
+    WHATSAPP_APP_SECRET: str = ""
     APP_BASE_URL: str = "https://testing.myretailos.com"
 
     # Gemini GenAI configuration
@@ -68,18 +69,43 @@ class Settings(BaseSettings):
     AUTH_FIXED_OTP_ENABLED: bool = False
     AUTH_FIXED_OTP: str = "123456"
     
-    # SMS provider configuration (development defaults to mock)
+    # SMS provider configuration (development defaults to mock; supports mock | twilio | exotel)
     SMS_PROVIDER: str = "mock"
+    INVOICE_SMS_PROVIDER: str = "mock"
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_FROM_NUMBER: str = ""
+    TWILIO_MESSAGING_SERVICE_SID: str = ""
     SMS_API_KEY: str = ""
     SMS_API_SECRET: str = ""
+    SMS_ACCOUNT_SID: str = ""
     SMS_SENDER_ID: str = ""
-    SMS_BASE_URL: str = ""
+    SMS_BASE_URL: str = "https://api.in.exotel.com"
+    SMS_DLT_ENTITY_ID: str = ""
+    SMS_DLT_TEMPLATE_ID: str = ""
+    SMS_OTP_DLT_TEMPLATE_ID: str = ""
+    SMS_GENERAL_DLT_TEMPLATE_ID: str = ""
+    SMS_PUBLIC_API_URL: str = ""
+    SMS_STATUS_CALLBACK_TOKEN: str = ""
+    SMS_AUTO_SEND_INVOICES: bool = False
 
     SAAS_UPI_VPA: str = "retailos@icici"
     SAAS_UPI_PAYEE_NAME: str = "RetailOS"
     SAAS_UPI_CHECKOUT_REUSE_WINDOW_SECONDS: int = 900
+
+    # Razorpay Payment Gateway configuration
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
     SAAS_SUBSCRIPTION_GRACE_PERIOD_DAYS: int = 7
     SAAS_INVOICE_ADVANCE_DAYS: int = 7
+
+    # Initial Root Super Admin bootstrap configuration (loaded from .env / environment)
+    SUPER_ADMIN_EMAIL: str = ""
+    SUPER_ADMIN_NAME: str = "Platform Admin"
+    SUPER_ADMIN_PHONE: str = ""
+    SUPER_ADMIN_PIN: str = ""
+    SUPER_ADMIN_PASSWORD: str = ""
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod

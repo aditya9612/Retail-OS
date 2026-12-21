@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import TYPE_CHECKING, List, Optional
 
 from sqlalchemy import ForeignKey, Integer, Numeric, String, Text
@@ -25,7 +25,7 @@ class OrderItem(Base, TimestampMixin):
         index=True,
     )
     _variant_col: Mapped[Optional[str]] = mapped_column("variant", String(100), nullable=True)
-    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     discount_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
     tax_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
@@ -77,7 +77,8 @@ class OrderItem(Base, TimestampMixin):
     def total(self) -> Decimal:
         if self.unit_price is not None and self.quantity is not None:
             disc = self.discount_amount if self.discount_amount is not None else Decimal("0.00")
-            return (self.unit_price * self.quantity - disc).quantize(Decimal("0.01"))
+            raw_total = Decimal(str(self.unit_price)) * Decimal(str(self.quantity)) - Decimal(str(disc))
+            return raw_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         return self.total_amount
 
     @total.setter

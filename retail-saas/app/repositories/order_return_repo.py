@@ -204,9 +204,13 @@ class OrderReturnRepository:
     def update(
         db: Session,
         order_return: OrderReturn,
+        commit: bool = True,
     ) -> OrderReturn:
-        db.commit()
-        db.refresh(order_return)
+        if commit:
+            db.commit()
+            db.refresh(order_return)
+        else:
+            db.flush()
         return order_return
 
     @staticmethod

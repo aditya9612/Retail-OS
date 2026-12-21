@@ -23,12 +23,14 @@ from app.schemas.storefront import (
     StorefrontCartItemUpdate,
     StorefrontCartResponse,
     StorefrontCategoryItem,
+    StorefrontCategoryListResponse,
     StorefrontCheckoutRequest,
     StorefrontCheckoutResponse,
     StorefrontCustomerProfileResponse,
     StorefrontCustomerProfileUpdate,
     StorefrontFeedbackRequest,
     StorefrontNotificationListResponse,
+    StorefrontProductItem,
     StorefrontOrderCancelRequest,
     StorefrontOrderCancelResponse,
     StorefrontOrderCounts,
@@ -50,9 +52,9 @@ router = APIRouter(prefix="/storefront", tags=["Customer Storefront & Online Sho
 
 @router.get(
     "/categories",
-    response_model=ListWithCountsResponse[StorefrontCategoryItem, TotalCountOnly],
+    response_model=StorefrontCategoryListResponse,
     summary="List Store Categories",
-    description="Browse all available product categories in the store.",
+    description="Browse active product categories and subcategories separated cleanly for the storefront.",
 )
 def list_categories(
     customer: Customer = Depends(get_current_customer),
@@ -294,10 +296,12 @@ def cancel_my_order(
 )
 def download_order_pdf(
     order_id: int,
+    mode: Literal["download", "preview"] = Query(default="download", description="Delivery mode: 'download' or 'preview'"),
+    document_type: Literal["invoice", "bill"] = Query(default="invoice", description="Document layout: 'invoice' or 'bill'"),
     customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ):
-    order_detail = StorefrontService(db).get_order_details(
+    StorefrontService(db).get_order_details(
         tenant_id=customer.tenant_id,
         customer_id=customer.id,
         order_id=order_id,
@@ -318,13 +322,15 @@ def download_order_pdf(
     pdf_bytes = BillingService(db).generate_pdf(
         tenant_id=customer.tenant_id,
         invoice_id=invoice.id,
+        document_type=document_type,
         system_context=True,
     )
 
+    prefix = "bill" if document_type == "bill" else "invoice"
     return render_pdf_or_preview(
         pdf_content=pdf_bytes,
-        filename_base=f"invoice_{invoice.invoice_number}",
-        mode="download",
+        filename_base=f"{prefix}_{invoice.invoice_number}",
+        mode=mode,
     )
 
 
@@ -546,3 +552,48 @@ def get_my_notifications(
     return StorefrontService(db).get_my_notifications(
         customer.tenant_id, customer.id, page=page, page_size=page_size
     )
+
+
+# ==============================================================================
+# 12. CUSTOMER WISHLIST (Feature-Flag Controlled)
+# ==============================================================================
+
+@router.get(
+    "/wishlist",
+    response_model=List[StorefrontProductItem],
+    summary="Get Customer Wishlist",
+)
+def get_wishlist(
+    store_id: Optional[int] = Query(default=None, gt=0),
+    customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+):
+    return StorefrontService(db).get_wishlist(customer.tenant_id, customer.id, store_id=store_id)
+
+
+@router.post(
+    "/wishlist/{product_id}",
+    response_model=List[StorefrontProductItem],
+    summary="Add Product to Wishlist",
+)
+def add_to_wishlist(
+    product_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+):
+    return StorefrontService(db).add_to_wishlist(customer.tenant_id, customer.id, product_id, store_id=store_id)
+
+
+@router.delete(
+    "/wishlist/{product_id}",
+    response_model=List[StorefrontProductItem],
+    summary="Remove Product from Wishlist",
+)
+def remove_from_wishlist(
+    product_id: int,
+    store_id: Optional[int] = Query(default=None, gt=0),
+    customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+):
+    return StorefrontService(db).remove_from_wishlist(customer.tenant_id, customer.id, product_id, store_id=store_id)

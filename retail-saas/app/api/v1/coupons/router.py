@@ -52,7 +52,8 @@ def list_coupons(
     page_size: Optional[int] = Query(None, ge=1, le=100, description="Page size"),
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
     search: Optional[str] = Query(None, description="Search by code or description"),
-    user: User = Depends(require_permission("products:read")),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).list_coupons_with_counts(
@@ -61,6 +62,8 @@ def list_coupons(
         page_size=page_size,
         is_active=is_active,
         search=search,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -72,12 +75,13 @@ def list_coupons(
 )
 def create_coupon(
     data: CouponCreate,
-    user: User = Depends(require_permission("products:create")),
+    user: User = Depends(require_permission("coupons:create")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).create_coupon(
         tenant_id=user.tenant_id,
         data=data,
+        user=user,
     )
 
 
@@ -87,11 +91,14 @@ def create_coupon(
     summary="Get active coupons",
 )
 def get_active_coupons(
-    user: User = Depends(require_permission("products:read")),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).get_active_coupons_with_counts(
-        tenant_id=user.tenant_id
+        tenant_id=user.tenant_id,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -101,11 +108,14 @@ def get_active_coupons(
     summary="Get expired coupons",
 )
 def get_expired_coupons(
-    user: User = Depends(require_permission("products:read")),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).get_expired_coupons_with_counts(
-        tenant_id=user.tenant_id
+        tenant_id=user.tenant_id,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -115,11 +125,14 @@ def get_expired_coupons(
     summary="Get coupon statistics",
 )
 def get_coupon_stats(
-    user: User = Depends(require_permission("products:read")),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).get_coupon_stats(
-        tenant_id=user.tenant_id
+        tenant_id=user.tenant_id,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -130,10 +143,10 @@ def get_coupon_stats(
 )
 def get_applicable_coupons(
     order_amount: Decimal = Query(..., gt=0, description="Current cart/order amount"),
-    customer_id: Optional[int] = Query(None, description="Customer ID"),
+    customer_id: Optional[int] = Query(None, gt=0, description="Customer ID"),
     customer_phone: Optional[str] = Query(None, description="Customer phone number"),
-    store_id: Optional[int] = Query(None, description="Store ID"),
-    user: User = Depends(require_permission("products:read")),
+    store_id: Optional[int] = Query(None, gt=0, description="Store ID"),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).get_applicable_coupons(
@@ -142,28 +155,52 @@ def get_applicable_coupons(
         customer_id=customer_id,
         customer_phone=customer_phone,
         store_id=store_id,
+        user=user,
     )
 
 
 @router.get(
     "/export",
     summary="Export coupons report to Excel, CSV or PDF",
+    description=(
+        "Exports tenant coupons as Excel (.xlsx), structured CSV (.csv), or PDF (.pdf). "
+        "Supports optional status filtering ('active', 'expired', 'inactive', 'scheduled', 'all')."
+    ),
+    responses={
+        200: {
+            "content": {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {},
+                "text/csv": {},
+                "application/pdf": {},
+            },
+            "description": "Exported coupons report stream (Excel, CSV, or PDF).",
+        }
+    },
 )
 def export_coupons(
     format: str = Query("excel", description="Export format: excel, csv or pdf"),
-    status: Optional[str] = Query(None, description="Filter status: active, expired, inactive, scheduled"),
-    user: User = Depends(require_permission("products:read")),
+    status: Optional[str] = Query(
+        None,
+        description="Filter status: active, expired, inactive, scheduled, all",
+    ),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter by store ID"),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     buffer, media_type, filename = CouponService(db).export_coupons(
         tenant_id=user.tenant_id,
         status=status,
         format=format,
+        store_id=store_id,
+        user=user,
     )
     return StreamingResponse(
         buffer,
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -175,12 +212,13 @@ def export_coupons(
 )
 def bulk_generate_coupons(
     data: BulkGenerateCouponsRequest,
-    user: User = Depends(require_permission("products:create")),
+    user: User = Depends(require_permission("coupons:create")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).bulk_generate(
         tenant_id=user.tenant_id,
         data=data,
+        user=user,
     )
 
 
@@ -191,7 +229,7 @@ def bulk_generate_coupons(
 )
 def validate_coupon(
     data: ValidateCouponRequest,
-    user: User = Depends(require_permission("orders:create")),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).validate_coupon(
@@ -201,6 +239,7 @@ def validate_coupon(
         customer_id=data.customer_id,
         customer_phone=data.customer_phone,
         store_id=data.store_id,
+        user=user,
     )
 
 
@@ -211,7 +250,7 @@ def validate_coupon(
 )
 def apply_coupon(
     data: ApplyCouponRequest,
-    user: User = Depends(require_permission("orders:create")),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).apply_coupon(
@@ -221,6 +260,7 @@ def apply_coupon(
         customer_id=data.customer_id,
         customer_phone=data.customer_phone,
         store_id=data.store_id,
+        user=user,
     )
 
 
@@ -233,7 +273,8 @@ def list_coupon_redemptions(
     coupon_id: int = Path(..., gt=0, description="Coupon ID must be a positive integer"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(20, ge=1, le=100, description="Items per page"),
-    user: User = Depends(require_permission("products:read")),
+    store_id: Optional[int] = Query(None, gt=0, description="Filter redemptions by store ID"),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).list_redemptions(
@@ -241,6 +282,8 @@ def list_coupon_redemptions(
         coupon_id=coupon_id,
         page=page,
         page_size=page_size,
+        store_id=store_id,
+        user=user,
     )
 
 
@@ -255,12 +298,13 @@ def get_coupon(
         gt=0,
         description="Coupon ID must be a positive integer",
     ),
-    user: User = Depends(require_permission("products:read")),
+    user: User = Depends(require_permission("coupons:read")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).get_coupon(
         tenant_id=user.tenant_id,
         coupon_id=coupon_id,
+        user=user,
     )
 
 
@@ -276,13 +320,14 @@ def update_coupon_status(
         gt=0,
         description="Coupon ID must be a positive integer",
     ),
-    user: User = Depends(require_permission("products:update")),
+    user: User = Depends(require_permission("coupons:update")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).update_coupon_status(
         tenant_id=user.tenant_id,
         coupon_id=coupon_id,
         is_active=data.is_active,
+        user=user,
     )
 
 
@@ -298,13 +343,14 @@ def update_coupon(
         gt=0,
         description="Coupon ID must be a positive integer",
     ),
-    user: User = Depends(require_permission("products:update")),
+    user: User = Depends(require_permission("coupons:update")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).update_coupon(
         tenant_id=user.tenant_id,
         coupon_id=coupon_id,
         data=data,
+        user=user,
     )
 
 
@@ -319,10 +365,11 @@ def delete_coupon(
         gt=0,
         description="Coupon ID must be a positive integer",
     ),
-    user: User = Depends(require_permission("products:delete")),
+    user: User = Depends(require_permission("coupons:delete")),
     db: Session = Depends(get_db),
 ):
     return CouponService(db).delete_coupon(
         tenant_id=user.tenant_id,
         coupon_id=coupon_id,
+        user=user,
     )

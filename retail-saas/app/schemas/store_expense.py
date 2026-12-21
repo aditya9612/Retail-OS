@@ -459,9 +459,10 @@ def validate_reference_number_date(
 # ============================================================
 
 class StoreExpenseCreate(BaseModel):
-    store_id: StrictInt = Field(
-        ...,
-        description="ID of the store where the expense occurred",
+    store_id: Optional[StrictInt] = Field(
+        default=None,
+        gt=0,
+        description="ID of the store where the expense occurred (falls back to X-Store-Id header if omitted)",
     )
     amount: Decimal = Field(
         ...,

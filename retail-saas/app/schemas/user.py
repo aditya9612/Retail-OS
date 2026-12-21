@@ -318,12 +318,6 @@ class UserUpdate(BaseModel):
         examples=[2],
     )
 
-    is_active: Optional[bool] = Field(
-        default=None,
-        description="Account active status",
-        examples=[True],
-    )
-
     password: Optional[str] = Field(
         default=None,
         min_length=8,

@@ -9,6 +9,7 @@ from pydantic import (
     Field,
     field_validator,
 )
+from app.schemas.saas_entitlement import LimitItemDetail
 
 
 class SaaSPlanBase(BaseModel):
@@ -129,6 +130,10 @@ class SaaSPlanUpdate(BaseModel):
         return value
 
 
+class SaaSPlanStatusUpdate(BaseModel):
+    is_active: bool
+
+
 class SaaSPlanResponse(BaseModel):
     id: int
     name: str
@@ -141,6 +146,9 @@ class SaaSPlanResponse(BaseModel):
     is_active: bool
     max_stores: Optional[int] = None
     max_users: Optional[int] = None
+    max_products: Optional[int] = None
+    max_monthly_orders: Optional[int] = None
+    entitlements: list[LimitItemDetail] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

@@ -1,19 +1,21 @@
 import csv
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import io
 import secrets
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
-from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
+from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.purchase_order import (
     PurchaseOrder,
     PurchaseOrderItem,
 )
+from app.models.inventory import StockMovement
 from app.models.product import Product
 from app.models.store import Store
 from app.models.supplier import Supplier
@@ -25,8 +27,14 @@ from app.repositories.purchase_order_repo import (
 )
 from app.services.document_number_service import DocumentNumberService
 from app.services.inventory_service import InventoryService
+from app.services.receiving_validation import (
+    ReceivingValidationService,
+    to_decimal,
+    validate_and_resolve_receiving_item,
+)
 from app.schemas.inventory import StockInRequest
 from app.utils.gst_engine import resolve_gst_rate
+from app.utils.validators import normalize_uom, validate_quantity_for_uom
 
 from app.schemas.purchase_order import (
     PurchaseOrderApproveRequest,
@@ -101,7 +109,34 @@ class PurchaseOrderService:
         tenant_id: int,
         data: PurchaseOrderCreate,
         user_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrder:
+        if user is not None:
+            resolved_wh_store = None
+            if data.warehouse_id is not None:
+                wh = (
+                    self.db.query(Warehouse)
+                    .filter(Warehouse.id == data.warehouse_id, Warehouse.tenant_id == tenant_id)
+                    .first()
+                )
+                if not wh:
+                    raise NotFoundException("Warehouse not found")
+                resolved_wh_store = wh.store_id
+                if data.store_id is not None and resolved_wh_store is not None and data.store_id != resolved_wh_store:
+                    raise ConflictException("Selected store_id does not match warehouse's assigned store")
+            effective_store = resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id if data.store_id is not None else resolved_wh_store,
+                allow_tenant_default=False,
+                require_active=True,
+                allow_unscoped_if_tenant_wide=(data.warehouse_id is not None),
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create purchase order for another store",
+                not_found_msg="Store not found",
+            )
+            if data.store_id is None and effective_store is not None:
+                data.store_id = effective_store
         supplier = (
             self.db.query(Supplier)
             .filter(
@@ -240,11 +275,35 @@ class PurchaseOrderService:
                     f"Product #{item.product_id} not found"
                 )
 
+            product_uom = normalize_uom(getattr(product, "unit", None) or "pcs", allow_unknown=True)
+            if "unit_of_measure" in item.model_fields_set and item.unit_of_measure is not None:
+                req_uom = normalize_uom(item.unit_of_measure, allow_unknown=False)
+                if req_uom != product_uom:
+                    raise AppException(
+                        f"Purchase order item unit_of_measure '{req_uom}' does not match product '{product.name}' unit '{product_uom}'",
+                        status_code=422,
+                    )
+                resolved_uom = req_uom
+            else:
+                resolved_uom = product_uom
+
+            try:
+                validated_qty = validate_quantity_for_uom(
+                    item.quantity,
+                    unit=product_uom,
+                    field_name=f"Quantity (product {item.product_id})",
+                    allow_zero=False,
+                    max_decimal_places=3,
+                    max_value=Decimal("100000"),
+                )
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+
             unit_cost = item.unit_cost if item.unit_cost is not None else item.unit_price
             if unit_cost is None:
                 unit_cost = product.cost_price or Decimal("0.00")
 
-            line_cost = Decimal(str(item.quantity)) * unit_cost
+            line_cost = validated_qty * unit_cost
             if "tax_rate" in item.model_fields_set and item.tax_rate is not None:
                 tax_rate = Decimal(str(item.tax_rate))
             else:
@@ -253,15 +312,11 @@ class PurchaseOrderService:
             line_total = line_cost + line_tax
 
             resolved_hsn = item.hsn_code if item.hsn_code else getattr(product, "hsn_code", None)
-            if "unit_of_measure" in item.model_fields_set and item.unit_of_measure:
-                resolved_uom = item.unit_of_measure
-            else:
-                resolved_uom = getattr(product, "unit", None) or "pcs"
 
             po.items.append(
                 PurchaseOrderItem(
                     product_id=item.product_id,
-                    quantity=item.quantity,
+                    quantity=validated_qty,
                     unit_cost=unit_cost,
                     total_cost=line_total,
                     tax_rate=tax_rate,
@@ -304,7 +359,15 @@ class PurchaseOrderService:
         to_date: Optional[date] = None,
         delivery_from_date: Optional[date] = None,
         delivery_to_date: Optional[date] = None,
+        user=None,
     ) -> list[PurchaseOrder]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase orders for another store",
+            )
         skip = (page - 1) * page_size
 
         return self.repo.list_purchase_orders(
@@ -336,8 +399,16 @@ class PurchaseOrderService:
         to_date: Optional[date] = None,
         delivery_from_date: Optional[date] = None,
         delivery_to_date: Optional[date] = None,
+        user=None,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase orders for another store",
+            )
         items = self.list_purchase_orders(
             tenant_id=tenant_id,
             page=page,
@@ -388,7 +459,15 @@ class PurchaseOrderService:
         to_date: Optional[date] = None,
         delivery_from_date: Optional[date] = None,
         delivery_to_date: Optional[date] = None,
+        user=None,
     ) -> int:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase orders for another store",
+            )
         return self.repo.count_purchase_orders(
             tenant_id=tenant_id,
             status=status,
@@ -402,10 +481,51 @@ class PurchaseOrderService:
             delivery_to_date=delivery_to_date,
         )
 
+    def _enrich_po_received_batches(self, po: PurchaseOrder) -> PurchaseOrder:
+        """Attach received batch_number, expiry_date, and batch breakdown from PO_RECEIVED stock movements."""
+        if not po or not po.items:
+            return po
+
+        movements = (
+            self.db.query(StockMovement)
+            .options(joinedload(StockMovement.batch))
+            .filter(
+                StockMovement.tenant_id == po.tenant_id,
+                StockMovement.movement_type == "PO_RECEIVED",
+                StockMovement.reference_id == po.id,
+            )
+            .order_by(StockMovement.id.asc())
+            .all()
+        )
+
+        batches_by_product: dict[int, list[dict]] = {}
+        for mv in movements:
+            b_no = mv.batch_number
+            if not b_no:
+                continue
+            batches_by_product.setdefault(mv.product_id, []).append({
+                "batch_number": b_no,
+                "expiry_date": mv.expiry_date,
+                "quantity": Decimal(str(mv.quantity or 0)),
+            })
+
+        for item in po.items:
+            prod_batches = batches_by_product.get(item.product_id, [])
+            item.received_batches = prod_batches
+            if prod_batches:
+                item.batch_number = prod_batches[-1]["batch_number"]
+                item.expiry_date = prod_batches[-1]["expiry_date"]
+            else:
+                item.batch_number = None
+                item.expiry_date = None
+
+        return po
+
     def get_purchase_order(
         self,
         tenant_id: int,
         purchase_order_id: int,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.repo.get_by_id(
             purchase_order_id,
@@ -417,18 +537,43 @@ class PurchaseOrderService:
                 "Purchase Order not found"
             )
 
-        return purchase_order
+        if user is not None:
+            po_store_id = purchase_order.store_id or (
+                purchase_order.warehouse.store_id if getattr(purchase_order, "warehouse", None) else None
+            )
+            enforce_single_store_access(
+                self.db,
+                user,
+                po_store_id,
+                cross_store_msg="Access denied: purchase order belongs to another store",
+                not_found_msg="Purchase Order not found",
+            )
+
+        return self._enrich_po_received_batches(purchase_order)
 
     def update_purchase_order(
         self,
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderUpdate,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
+        if user is not None and data.store_id is not None:
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id,
+                allow_tenant_default=False,
+                require_active=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot move purchase order to another store",
+                not_found_msg="Store not found",
+            )
 
         if purchase_order.status != "draft":
             raise ConflictException(
@@ -478,7 +623,20 @@ class PurchaseOrderService:
                 raise NotFoundException("Warehouse not found")
             if not warehouse.is_active:
                 raise ConflictException(f"Warehouse '{warehouse.name}' is inactive or disabled")
+            if user is not None and warehouse.store_id is not None:
+                resolve_authorized_store_id(
+                    self.db,
+                    user,
+                    warehouse.store_id,
+                    allow_tenant_default=False,
+                    require_active=True,
+                    missing_store_msg="Access denied: user has no assigned store",
+                    cross_store_msg="Access denied: cannot move purchase order to another store",
+                    not_found_msg="Store not found",
+                )
             purchase_order.warehouse_id = data.warehouse_id
+            if data.store_id is None and warehouse.store_id is not None:
+                purchase_order.store_id = warehouse.store_id
 
         if data.notes is not None:
             purchase_order.notes = data.notes
@@ -541,11 +699,35 @@ class PurchaseOrderService:
                 if not prod:
                     raise NotFoundException(f"Product #{item.product_id} not found")
 
+                product_uom = normalize_uom(getattr(prod, "unit", None) or "pcs", allow_unknown=True)
+                if "unit_of_measure" in item.model_fields_set and item.unit_of_measure is not None:
+                    req_uom = normalize_uom(item.unit_of_measure, allow_unknown=False)
+                    if req_uom != product_uom:
+                        raise AppException(
+                            f"Purchase order item unit_of_measure '{req_uom}' does not match product '{prod.name}' unit '{product_uom}'",
+                            status_code=422,
+                        )
+                    resolved_uom = req_uom
+                else:
+                    resolved_uom = product_uom
+
+                try:
+                    validated_qty = validate_quantity_for_uom(
+                        item.quantity,
+                        unit=product_uom,
+                        field_name=f"Quantity (product {item.product_id})",
+                        allow_zero=False,
+                        max_decimal_places=3,
+                        max_value=Decimal("100000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
+
                 cost = item.unit_cost if item.unit_cost is not None else item.unit_price
                 if cost is None:
                     cost = prod.cost_price or Decimal("0.00")
 
-                line_cost = Decimal(str(item.quantity)) * cost
+                line_cost = validated_qty * cost
                 rate = item.tax_rate if item.tax_rate is not None else Decimal("0.00")
                 line_tax = (line_cost * rate / Decimal("100.00")).quantize(Decimal("0.01"))
                 line_tot = line_cost + line_tax
@@ -553,13 +735,13 @@ class PurchaseOrderService:
                 purchase_order.items.append(
                     PurchaseOrderItem(
                         product_id=item.product_id,
-                        quantity=item.quantity,
+                        quantity=validated_qty,
                         unit_cost=cost,
                         total_cost=line_tot,
                         tax_rate=rate,
                         tax_amount=line_tax,
                         hsn_code=item.hsn_code,
-                        unit_of_measure=item.unit_of_measure or "pcs",
+                        unit_of_measure=resolved_uom,
                     )
                 )
 
@@ -593,68 +775,137 @@ class PurchaseOrderService:
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderReceive,
+        user=None,
     ) -> PurchaseOrder:
-        purchase_order = self.get_purchase_order(
+        # 0. Authorization & existence pre-check
+        self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
-        if purchase_order.status == "received":
-            raise ConflictException(
-                f"Purchase order '{purchase_order.order_number}' has already been received in full"
+        validator = ReceivingValidationService(self.db)
+        try:
+            # 1. Lock PO & PO items deterministically
+            purchase_order = validator.lock_purchase_order_and_items(tenant_id, purchase_order_id)
+
+            po_status = (purchase_order.status or "").strip().lower()
+            if po_status == "received":
+                raise ConflictException(
+                    f"Purchase order '{purchase_order.order_number}' has already been received in full"
+                )
+
+            if po_status == "cancelled":
+                raise ConflictException(
+                    f"Cannot receive cancelled purchase order '{purchase_order.order_number}'"
+                )
+
+            # 2. Block direct PO receipt whenever a GRN workflow exists for this PO
+            validator.ensure_no_grn_for_direct_po_receive(tenant_id, purchase_order.id)
+
+            breakdown_map = validator.get_po_quantities_map(
+                tenant_id,
+                purchase_order,
+                lock_grns=True,
             )
 
-        if purchase_order.status == "cancelled":
-            raise ConflictException(
-                f"Cannot receive cancelled purchase order '{purchase_order.order_number}'"
-            )
+            if getattr(data, "invoice_number", None) is not None:
+                purchase_order.invoice_number = data.invoice_number
 
-        if getattr(data, "invoice_number", None) is not None:
-            purchase_order.invoice_number = data.invoice_number
+            target_store_id = self._resolve_receiving_store_id(tenant_id, purchase_order)
+            inventory_service = InventoryService(self.db)
+            resolved_notes = getattr(data, "notes", None)
 
-        target_store_id = self._resolve_receiving_store_id(tenant_id, purchase_order)
-        inventory_service = InventoryService(self.db)
+            # 3. Validate all requested items (quantities, batch/expiry flags, unit_cost) before mutating inventory or PO items
+            items_to_receive: list[tuple] = []
 
-        resolved_notes = getattr(data, "notes", None)
+            if data.items:
+                po_items_by_product = {po_item.product_id: po_item for po_item in purchase_order.items}
+                for rec_item in data.items:
+                    if rec_item.product_id not in po_items_by_product:
+                        raise NotFoundException(
+                            f"Product #{rec_item.product_id} is not part of purchase order '{purchase_order.order_number}'"
+                        )
 
-        # Partial receiving by specific item list vs receiving remaining balance
-        if data.items:
-            # Explicit item list provided
-            item_map = {it.product_id: it for it in data.items}
-            for po_item in purchase_order.items:
-                if po_item.product_id not in item_map:
-                    continue
-
-                rec_item = item_map[po_item.product_id]
-                already_received = po_item.received_quantity or 0
-                remaining = max(0, po_item.quantity - already_received)
-
-                if rec_item.quantity <= 0:
-                    continue
-
-                if rec_item.quantity > remaining:
-                    raise ConflictException(
-                        f"Receive quantity {rec_item.quantity} exceeds unreceived balance {remaining} for product #{po_item.product_id}"
+                    po_item = po_items_by_product[rec_item.product_id]
+                    qty_dec = validator.validate_requested_quantity(
+                        breakdown_map[po_item.product_id],
+                        rec_item.quantity,
                     )
 
-                qty_to_receive = rec_item.quantity
-                po_item.received_quantity = already_received + qty_to_receive
+                    product = po_item.product or (
+                        self.db.query(Product)
+                        .filter(Product.id == po_item.product_id, Product.tenant_id == tenant_id)
+                        .first()
+                    )
+                    if not product:
+                        raise NotFoundException(f"Product #{po_item.product_id} not found")
 
-                batch_no = rec_item.batch_number or data.batch_number or f"PO-{purchase_order.order_number[-6:]}-{po_item.product_id}"
-                cost = po_item.unit_price if po_item.unit_price and po_item.unit_price >= Decimal("1.00") else Decimal("10.00")
+                    validated_item = validate_and_resolve_receiving_item(
+                        product=product,
+                        batch_number=rec_item.batch_number,
+                        expiry_date=rec_item.expiry_date,
+                        po_item=po_item,
+                    )
+                    items_to_receive.append((po_item, qty_dec, validated_item))
+            else:
+                for po_item in purchase_order.items:
+                    remaining = breakdown_map[po_item.product_id].remaining_quantity
+                    if remaining <= Decimal("0"):
+                        continue
+
+                    product = po_item.product or (
+                        self.db.query(Product)
+                        .filter(Product.id == po_item.product_id, Product.tenant_id == tenant_id)
+                        .first()
+                    )
+                    if not product:
+                        raise NotFoundException(f"Product #{po_item.product_id} not found")
+
+                    validated_item = validate_and_resolve_receiving_item(
+                        product=product,
+                        batch_number=None,
+                        expiry_date=None,
+                        po_item=po_item,
+                    )
+                    items_to_receive.append((po_item, remaining, validated_item))
+
+            if not items_to_receive:
+                raise ConflictException(
+                    "Received quantity exceeds the remaining purchase order quantity. No receivable balance remains."
+                )
+
+            # 4. Perform atomic stock-in and update PO item received_quantity
+            for po_item, qty_dec, validated_item in items_to_receive:
+                prod_obj = po_item.product or (
+                    self.db.query(Product)
+                    .filter(Product.id == po_item.product_id, Product.tenant_id == tenant_id)
+                    .first()
+                )
+                try:
+                    qty_dec = validate_quantity_for_uom(
+                        qty_dec,
+                        unit=getattr(prod_obj, "unit", "pcs") if prod_obj else "pcs",
+                        field_name=f"Receive quantity (product {po_item.product_id})",
+                        allow_zero=False,
+                        max_decimal_places=3,
+                        max_value=Decimal("100000"),
+                    )
+                except ValueError as exc:
+                    raise AppException(str(exc), status_code=422) from exc
 
                 stock_req_data = {
                     "store_id": target_store_id,
                     "product_id": po_item.product_id,
-                    "quantity": qty_to_receive,
+                    "quantity": qty_dec,
                     "supplier_id": purchase_order.supplier_id,
-                    "unit_cost": cost,
-                    "batch_number": batch_no,
+                    "unit_cost": validated_item.unit_cost,
                     "notes": resolved_notes or f"PO Received: {purchase_order.order_number}",
                 }
-                exp_date = rec_item.expiry_date or data.expiry_date
-                if exp_date is not None:
-                    stock_req_data["expiry_date"] = exp_date
+                if validated_item.batch_number is not None:
+                    stock_req_data["batch_number"] = validated_item.batch_number
+                if validated_item.expiry_date is not None:
+                    stock_req_data["expiry_date"] = validated_item.expiry_date
 
                 inventory_service.stock_in(
                     tenant_id,
@@ -663,85 +914,102 @@ class PurchaseOrderService:
                     movement_type="PO_RECEIVED",
                     reference_id=purchase_order.id,
                     reference_type=purchase_order.order_number,
+                    created_by=getattr(user, "id", None) if user else None,
                 )
-        else:
-            # Receive all remaining unreceived quantities (fixes over-crediting bug!)
-            for item in purchase_order.items:
-                already_received = item.received_quantity or 0
-                remaining = max(0, item.quantity - already_received)
-                if remaining <= 0:
-                    continue
 
-                batch_no = data.batch_number or f"PO-{purchase_order.order_number[-6:]}-{item.product_id}"
-                cost = item.unit_price if item.unit_price and item.unit_price >= Decimal("1.00") else Decimal("10.00")
+                updated_received = to_decimal(po_item.received_quantity) + qty_dec
+                po_item.received_quantity = updated_received
 
-                stock_req_data = {
-                    "store_id": target_store_id,
-                    "product_id": item.product_id,
-                    "quantity": remaining,
-                    "supplier_id": purchase_order.supplier_id,
-                    "unit_cost": cost,
-                    "batch_number": batch_no,
-                    "notes": resolved_notes or f"PO Received: {purchase_order.order_number}",
-                }
-                if data.expiry_date is not None:
-                    stock_req_data["expiry_date"] = data.expiry_date
+            # 5. Synchronize PO status strictly from accepted/received quantities
+            purchase_order.status = ReceivingValidationService.compute_po_status(purchase_order)
 
-                inventory_service.stock_in(
-                    tenant_id,
-                    StockInRequest(**stock_req_data),
-                    commit=False,
-                    movement_type="PO_RECEIVED",
-                    reference_id=purchase_order.id,
-                    reference_type=purchase_order.order_number,
-                )
-                item.received_quantity = item.quantity
+            if resolved_notes:
+                purchase_order.notes = resolved_notes
 
-        # Synchronize status based on actual receipts
-        total_ordered = sum(it.quantity for it in purchase_order.items)
-        total_received = sum(it.received_quantity or 0 for it in purchase_order.items)
-
-        if total_received >= total_ordered:
-            purchase_order.status = "received"
-        elif total_received > 0:
-            purchase_order.status = "partially_received"
-
-        if resolved_notes:
-            purchase_order.notes = resolved_notes
-
-        self.db.commit()
-        return self.repo.update(purchase_order)
+            self.db.commit()
+            self.db.refresh(purchase_order)
+            return self._enrich_po_received_batches(purchase_order)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def update_purchase_order_status(
         self,
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderStatusUpdate,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         current_status = purchase_order.status
         new_status = data.status
 
-        if current_status == "received" and new_status != "received":
+        if new_status == "approved":
+            raise ConflictException(
+                "Use POST /purchase-orders/{purchase_order_id}/approve to approve a purchase order"
+            )
+
+        if new_status in ("partially_received", "received"):
+            raise ConflictException(
+                "Use POST /purchase-orders/{purchase_order_id}/receive to receive items and update inventory"
+            )
+
+        if new_status == "cancelled":
+            raise ConflictException(
+                "Use POST /purchase-orders/{purchase_order_id}/cancel with a mandatory reason to cancel a purchase order"
+            )
+
+        if current_status == "received":
             raise ConflictException(
                 f"Cannot change status of purchase order '{purchase_order.order_number}' from 'received' to '{new_status}'. Inwarded inventory cannot be reverted via status update."
             )
 
-        if current_status == "cancelled" and new_status != "cancelled":
+        if current_status == "cancelled":
             raise ConflictException(
                 f"Cannot change status of cancelled purchase order '{purchase_order.order_number}'"
             )
 
-        if current_status == "partially_received" and new_status in ("draft", "cancelled"):
+        if current_status == "partially_received":
             raise ConflictException(
                 f"Cannot revert purchase order in '{current_status}' status back to '{new_status}' as partial stock has already been inwarded"
             )
 
-        purchase_order.status = new_status
+        if current_status == "draft":
+            raise ConflictException(
+                f"Purchase order '{purchase_order.order_number}' is already in 'draft' status"
+            )
+
+        if current_status != "approved" or new_status != "draft":
+            raise ConflictException(
+                f"Invalid status transition from '{current_status}' to '{new_status}'"
+            )
+
+        if purchase_order.total_received_quantity > 0:
+            raise ConflictException(
+                f"Cannot reopen purchase order '{purchase_order.order_number}' to 'draft' because stock has already been received"
+            )
+
+        grn_count = (
+            self.db.query(GRN)
+            .filter(
+                GRN.tenant_id == tenant_id,
+                GRN.purchase_order_id == purchase_order_id,
+            )
+            .count()
+        )
+        if grn_count > 0:
+            raise ConflictException(
+                f"Cannot reopen purchase order '{purchase_order.order_number}' to 'draft': {grn_count} Goods Receipt Note(s) are linked to it"
+            )
+
+        purchase_order.status = "draft"
+        purchase_order.approved_by_id = None
+        purchase_order.approved_at = None
         return self.repo.update(purchase_order)
 
     def approve_purchase_order(
@@ -750,10 +1018,12 @@ class PurchaseOrderService:
         purchase_order_id: int,
         data: PurchaseOrderApproveRequest,
         user_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         if purchase_order.status != "draft":
@@ -776,10 +1046,12 @@ class PurchaseOrderService:
         tenant_id: int,
         purchase_order_id: int,
         data: PurchaseOrderCancelRequest,
+        user=None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         if purchase_order.status in ("received", "partially_received"):
@@ -816,10 +1088,12 @@ class PurchaseOrderService:
         self,
         tenant_id: int,
         purchase_order_id: int,
+        user=None,
     ) -> dict:
         purchase_order = self.get_purchase_order(
             tenant_id,
             purchase_order_id,
+            user=user,
         )
 
         if purchase_order.status in ("received", "partially_received"):
@@ -867,7 +1141,15 @@ class PurchaseOrderService:
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
+        user=None,
     ) -> PurchaseOrderStatsResponse:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view purchase order stats for another store",
+            )
         q = (
             self.db.query(PurchaseOrder)
             .filter(
@@ -919,9 +1201,10 @@ class PurchaseOrderService:
         self,
         tenant_id: int,
         purchase_order_id: int,
+        user=None,
     ) -> list:
         # Verify PO exists
-        self.get_purchase_order(tenant_id, purchase_order_id)
+        self.get_purchase_order(tenant_id, purchase_order_id, user=user)
 
         grns = (
             self.db.query(GRN)
@@ -943,7 +1226,15 @@ class PurchaseOrderService:
         warehouse_id: Optional[int] = None,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        user=None,
     ) -> str:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export purchase orders for another store",
+            )
         orders = self.repo.list_purchase_orders(
             tenant_id=tenant_id,
             skip=0,
@@ -998,13 +1289,63 @@ class PurchaseOrderService:
 
         return output.getvalue()
 
-    def generate_pdf(self, tenant_id: int, purchase_order_id: int) -> bytes:
+    @staticmethod
+    def _to_decimal(value: Any, default: str = "0.00") -> Decimal:
+        """Safely convert numeric values to Decimal for export rendering."""
+        if value is None or value == "":
+            return Decimal(default)
+        try:
+            return Decimal(str(value))
+        except (InvalidOperation, ValueError, TypeError):
+            return Decimal(default)
+
+    @staticmethod
+    def _sanitize_csv_cell(value: Any) -> Any:
+        """Neutralize spreadsheet formula prefixes and strip null bytes in CSV cells."""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            cleaned = value.replace("\x00", "")
+            if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r"):
+                return f"'{cleaned}"
+            return cleaned
+        return value
+
+    def _validate_exportable_po(self, tenant_id: int, purchase_order_id: int, user=None) -> PurchaseOrder:
+        """Validate PO ID, tenant ownership, order number, and line-item integrity prior to export."""
+        if not isinstance(purchase_order_id, int) or purchase_order_id <= 0:
+            raise BadRequestException("Purchase order ID must be a positive integer")
+
+        po = self.get_purchase_order(tenant_id, purchase_order_id, user=user)
+
+        if not po.order_number or not str(po.order_number).strip():
+            raise BadRequestException("Purchase order is missing an order number and cannot be exported")
+
+        if not po.items or len(po.items) == 0:
+            raise BadRequestException(
+                f"Purchase order '{po.order_number}' has no line items to export"
+            )
+
+        for item in po.items:
+            if item.quantity is None or item.quantity <= 0:
+                raise BadRequestException(
+                    f"Purchase order '{po.order_number}' contains an item with invalid quantity"
+                )
+            unit_cost = self._to_decimal(item.unit_cost)
+            if unit_cost < Decimal("0.00"):
+                raise BadRequestException(
+                    f"Purchase order '{po.order_number}' contains an item with negative unit cost"
+                )
+
+        return po
+
+    def generate_pdf(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
 
-        po = self.get_purchase_order(tenant_id, purchase_order_id)
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
         supplier = po.supplier
-        store_id = po.store_id
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
 
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,
@@ -1019,10 +1360,10 @@ class PurchaseOrderService:
                 "product_name": product_name,
                 "sku": sku,
                 "quantity": item.quantity,
-                "unit_cost": float(item.unit_cost),
-                "total_cost": float(item.total_cost),
-                "tax_rate": float(item.tax_rate or 0),
-                "tax_amount": float(item.tax_amount or 0),
+                "unit_cost": float(self._to_decimal(item.unit_cost)),
+                "total_cost": float(self._to_decimal(item.total_cost)),
+                "tax_rate": float(self._to_decimal(item.tax_rate)),
+                "tax_amount": float(self._to_decimal(item.tax_amount)),
                 "unit_of_measure": item.unit_of_measure or "pcs",
             })
 
@@ -1030,13 +1371,16 @@ class PurchaseOrderService:
             "order_number": po.order_number,
             "po_number": po.order_number,
             "order_date": po.created_at,
-            "status": po.status,
+            "expected_delivery_date": po.expected_delivery_date,
+            "destination": po.store.name if po.store else (po.warehouse.name if po.warehouse else None),
+            "invoice_number": po.invoice_number,
+            "status": po.status or "draft",
             "notes": po.notes,
-            "subtotal": float(po.subtotal or 0),
-            "tax_amount": float(po.tax_amount or 0),
-            "discount_amount": float(po.discount_amount or 0),
-            "shipping_charges": float(po.shipping_charges or 0),
-            "total_amount": float(po.total_amount),
+            "subtotal": float(self._to_decimal(po.subtotal)),
+            "tax_amount": float(self._to_decimal(po.tax_amount)),
+            "discount_amount": float(self._to_decimal(po.discount_amount)),
+            "shipping_charges": float(self._to_decimal(po.shipping_charges)),
+            "total_amount": float(self._to_decimal(po.total_amount)),
             "supplier": {
                 "name": supplier.name if supplier else "Vendor",
                 "phone": supplier.phone if supplier else "",
@@ -1050,27 +1394,294 @@ class PurchaseOrderService:
         renderer = DocumentRenderer()
         return renderer.render("purchase_order", data, branding)
 
-    def generate_excel(self, tenant_id: int, purchase_order_id: int) -> bytes:
-        from app.services.excel_export_service import ExcelExportService
+    def generate_excel(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+        import openpyxl
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+        from app.services.document_settings_service import DocumentSettingsService
 
-        po = self.get_purchase_order(tenant_id, purchase_order_id)
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        supplier_name = po.supplier.name if po.supplier else "N/A"
+        destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
+        status_text = (po.status or "draft").upper()
+        order_date_str = po.created_at.strftime("%Y-%m-%d %H:%M") if po.created_at else "N/A"
+        expected_delivery_str = (
+            po.expected_delivery_date.strftime("%Y-%m-%d") if po.expected_delivery_date else "N/A"
+        )
+        invoice_str = po.invoice_number or "N/A"
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        safe_title = f"PO-{po.order_number[-12:]}"
+        for bad_ch in (":", "/", "\\", "?", "*", "[", "]"):
+            safe_title = safe_title.replace(bad_ch, "_")
+        ws.title = safe_title[:31] or "Purchase Order"
+        ws.views.sheetView[0].showGridLines = True
+
+        # Purple Indigo Purchase Order theme palette
+        primary_fill = PatternFill(start_color="6D28D9", end_color="6D28D9", fill_type="solid")
+        secondary_fill = PatternFill(start_color="581C87", end_color="581C87", fill_type="solid")
+        meta_lbl_fill = PatternFill(start_color="FAF5FF", end_color="FAF5FF", fill_type="solid")
+        zebra_fill = PatternFill(start_color="F9FAFB", end_color="F9FAFB", fill_type="solid")
+        grand_total_fill = PatternFill(start_color="EDE9FE", end_color="EDE9FE", fill_type="solid")
+
+        title_font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+        sub_banner_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        section_font = Font(name="Calibri", size=10.5, bold=True, color="FFFFFF")
+        header_font = Font(name="Calibri", size=10.5, bold=True, color="FFFFFF")
+        meta_lbl_font = Font(name="Calibri", size=10, bold=True, color="4C1D95")
+        meta_val_font = Font(name="Calibri", size=10, bold=False, color="111827")
+        data_font = Font(name="Calibri", size=10, bold=False, color="111827")
+        total_lbl_font = Font(name="Calibri", size=10, bold=True, color="374151")
+        grand_total_font = Font(name="Calibri", size=11, bold=True, color="4C1D95")
+
+        thin_gray = Side(style="thin", color="CBD5E1")
+        med_purple = Side(style="medium", color="6D28D9")
+        cell_border = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
+        grand_border = Border(left=thin_gray, right=thin_gray, top=med_purple, bottom=med_purple)
+
+        merged_full_rows: set[int] = set()
+
+        # 1. Title & Sub-banner
+        ws.merge_cells("A1:I1")
+        biz_label = f"{branding.business_name} - PURCHASE ORDER" if getattr(branding, "business_name", None) else "PURCHASE ORDER"
+        c_title = ws.cell(row=1, column=1, value=biz_label)
+        c_title.font = title_font
+        c_title.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 28
+        for col_i in range(1, 10):
+            ws.cell(row=1, column=col_i).fill = primary_fill
+        merged_full_rows.add(1)
+
+        ws.merge_cells("A2:I2")
+        sub_parts = [f"PO Number: {po.order_number}", f"Status: {status_text}"]
+        if getattr(branding, "address", None):
+            sub_parts.append(str(branding.address))
+        if getattr(branding, "phone", None):
+            sub_parts.append(f"Tel: {branding.phone}")
+        if getattr(branding, "email", None):
+            sub_parts.append(f"Email: {branding.email}")
+        if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+            sub_parts.append(f"GSTIN: {branding.gstin}")
+        c_sub = ws.cell(row=2, column=1, value="   |   ".join(sub_parts))
+        c_sub.font = sub_banner_font
+        c_sub.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[2].height = 20
+        for col_i in range(1, 10):
+            ws.cell(row=2, column=col_i).fill = secondary_fill
+        merged_full_rows.add(2)
+
+        # 2. Order Metadata Block
+        curr_row = 4
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=9)
+        c_meta_hdr = ws.cell(row=curr_row, column=1, value="ORDER DETAILS")
+        c_meta_hdr.font = section_font
+        c_meta_hdr.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[curr_row].height = 22
+        for col_i in range(1, 10):
+            ws.cell(row=curr_row, column=col_i).fill = secondary_fill
+        merged_full_rows.add(curr_row)
+        curr_row += 1
+
+        meta_pairs = [
+            ("PO Number", po.order_number, "Order Date", order_date_str),
+            ("Supplier", supplier_name, "Expected Delivery", expected_delivery_str),
+            ("Destination", destination, "Invoice / DC No", invoice_str),
+            ("Status", status_text, "Total Quantity", po.total_quantity),
+        ]
+        for lbl_l, val_l, lbl_r, val_r in meta_pairs:
+            ws.row_dimensions[curr_row].height = 20
+            ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=2)
+            ws.merge_cells(start_row=curr_row, start_column=3, end_row=curr_row, end_column=5)
+            ws.merge_cells(start_row=curr_row, start_column=6, end_row=curr_row, end_column=7)
+            ws.merge_cells(start_row=curr_row, start_column=8, end_row=curr_row, end_column=9)
+
+            c1 = ws.cell(row=curr_row, column=1, value=lbl_l)
+            c1.font = meta_lbl_font
+            c1.fill = meta_lbl_fill
+            c1.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+            c2 = ws.cell(row=curr_row, column=3, value=val_l)
+            c2.font = meta_val_font
+            c2.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+            c3 = ws.cell(row=curr_row, column=6, value=lbl_r)
+            c3.font = meta_lbl_font
+            c3.fill = meta_lbl_fill
+            c3.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+            c4 = ws.cell(row=curr_row, column=8, value=val_r)
+            c4.font = meta_val_font
+            c4.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+            for col_i in range(1, 10):
+                ws.cell(row=curr_row, column=col_i).border = cell_border
+                if col_i in (1, 2, 6, 7):
+                    ws.cell(row=curr_row, column=col_i).fill = meta_lbl_fill
+            merged_full_rows.add(curr_row)
+            curr_row += 1
+
+        curr_row += 1  # Blank spacer row
+
+        # 3. Line Items Section Header + Highlighted Column Headings
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=9)
+        c_items_sec = ws.cell(row=curr_row, column=1, value="LINE ITEMS")
+        c_items_sec.font = section_font
+        c_items_sec.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[curr_row].height = 22
+        for col_i in range(1, 10):
+            ws.cell(row=curr_row, column=col_i).fill = secondary_fill
+        merged_full_rows.add(curr_row)
+        curr_row += 1
+
+        headers = [
+            "S.No",
+            "Product Name",
+            "SKU",
+            "Quantity",
+            "Unit of Measure",
+            "Unit Cost (INR)",
+            "Tax Rate (%)",
+            "Tax Amount (INR)",
+            "Total Cost (INR)",
+        ]
+        header_row = curr_row
+        ws.row_dimensions[header_row].height = 25
+        for col_idx, h_text in enumerate(headers, start=1):
+            cell = ws.cell(row=header_row, column=col_idx, value=h_text)
+            cell.font = header_font
+            cell.fill = primary_fill
+            cell.border = cell_border
+            if col_idx in (1, 5):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_idx in (4, 6, 7, 8, 9):
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+        curr_row += 1
+        ws.freeze_panes = f"A{curr_row}"
+
+        for idx, item in enumerate(po.items, 1):
+            p_name = item.product.name if item.product else f"Product #{item.product_id}"
+            sku = (item.product.sku if item.product else "") or "-"
+            unit_cost = float(self._to_decimal(item.unit_cost))
+            tax_rate = float(self._to_decimal(item.tax_rate))
+            tax_amt = float(self._to_decimal(item.tax_amount))
+            total_cost = float(self._to_decimal(item.total_cost))
+
+            row_vals = [
+                idx,
+                p_name,
+                sku,
+                Decimal(str(item.quantity or 0)),
+                item.unit_of_measure or "pcs",
+                unit_cost,
+                tax_rate,
+                tax_amt,
+                total_cost,
+            ]
+            ws.row_dimensions[curr_row].height = 20
+            use_zebra = (idx % 2 == 0)
+
+            for col_idx, val in enumerate(row_vals, start=1):
+                cell = ws.cell(row=curr_row, column=col_idx, value=val)
+                cell.font = data_font
+                cell.border = cell_border
+                if use_zebra:
+                    cell.fill = zebra_fill
+
+                if col_idx == 1:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                    cell.number_format = "#,##0"
+                elif col_idx == 4:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0.###"
+                elif col_idx == 5:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_idx in (6, 8, 9):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "₹#,##0.00"
+                elif col_idx == 7:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "0.00"
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+            curr_row += 1
+
+        curr_row += 1  # Blank spacer row
+
+        # 4. Summary Totals Section
+        subtotal = float(self._to_decimal(po.subtotal))
+        tax_amount = float(self._to_decimal(po.tax_amount))
+        discount_amount = float(self._to_decimal(po.discount_amount))
+        shipping_charges = float(self._to_decimal(po.shipping_charges))
+        total_amount = float(self._to_decimal(po.total_amount))
+
+        summary_rows = [
+            ("Subtotal (INR)", subtotal, False),
+            ("Tax Amount (INR)", tax_amount, False),
+            ("Discount (INR)", discount_amount, False),
+            ("Shipping Charges (INR)", shipping_charges, False),
+            ("Grand Total (INR)", total_amount, True),
+        ]
+        for lbl, amt, is_grand in summary_rows:
+            ws.row_dimensions[curr_row].height = 23 if is_grand else 20
+            ws.merge_cells(start_row=curr_row, start_column=7, end_row=curr_row, end_column=8)
+            c_lbl = ws.cell(row=curr_row, column=7, value=lbl)
+            c_val = ws.cell(row=curr_row, column=9, value=amt)
+
+            c_lbl.font = grand_total_font if is_grand else total_lbl_font
+            c_val.font = grand_total_font if is_grand else data_font
+            c_lbl.alignment = Alignment(horizontal="right", vertical="center")
+            c_val.alignment = Alignment(horizontal="right", vertical="center")
+            c_val.number_format = "₹#,##0.00"
+
+            for col_i in (7, 8, 9):
+                cell_s = ws.cell(row=curr_row, column=col_i)
+                cell_s.border = grand_border if is_grand else cell_border
+                if is_grand:
+                    cell_s.fill = grand_total_fill
+                else:
+                    cell_s.fill = meta_lbl_fill
+            merged_full_rows.add(curr_row)
+            curr_row += 1
+
+        # 5. Auto-fit column widths (ignoring full-width merged banners)
+        min_widths = {1: 8, 2: 26, 3: 16, 4: 12, 5: 16, 6: 16, 7: 14, 8: 18, 9: 18}
+        for col_idx in range(1, 10):
+            max_len = 0
+            for row_idx in range(header_row, curr_row):
+                if row_idx in merged_full_rows and col_idx < 7:
+                    continue
+                val = ws.cell(row=row_idx, column=col_idx).value
+                if val is not None:
+                    max_len = max(max_len, len(str(val)))
+            col_letter = get_column_letter(col_idx)
+            ws.column_dimensions[col_letter].width = min(max(max_len + 4, min_widths.get(col_idx, 12)), 48)
+
+        stream = io.BytesIO()
+        wb.save(stream)
+        return stream.getvalue()
+
+    def generate_single_csv(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+        from app.core.export_utils import build_csv_bytes
+        from app.services.document_settings_service import DocumentSettingsService
+
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
         supplier_name = po.supplier.name if po.supplier else "N/A"
         destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
 
-        metadata = {
-            "PO Number": po.order_number,
-            "Supplier": supplier_name,
-            "Destination": destination,
-            "Status": po.status.upper(),
-            "Order Date": po.created_at.strftime("%Y-%m-%d %H:%M") if po.created_at else "N/A",
-            "Expected Delivery": po.expected_delivery_date.strftime("%Y-%m-%d") if po.expected_delivery_date else "N/A",
-        }
-        kpis = [
-            {"label": "Total Quantity", "value": po.total_quantity},
-            {"label": "Received Quantity", "value": po.total_received_quantity},
-            {"label": "Subtotal", "value": float(po.subtotal or 0)},
-            {"label": "Grand Total", "value": float(po.total_amount)},
-        ]
         headers = [
             "S.No",
             "Product Name",
@@ -1085,86 +1696,41 @@ class PurchaseOrderService:
         rows = []
         for idx, item in enumerate(po.items, 1):
             p_name = item.product.name if item.product else f"Product #{item.product_id}"
-            sku = item.product.sku if item.product else ""
+            sku = (item.product.sku if item.product else "") or "-"
+            unit_cost = self._to_decimal(item.unit_cost)
+            tax_rate = self._to_decimal(item.tax_rate)
+            tax_amt = self._to_decimal(item.tax_amount)
+            total_cost = self._to_decimal(item.total_cost)
             rows.append([
                 idx,
                 p_name,
                 sku,
                 item.quantity,
                 item.unit_of_measure or "pcs",
-                float(item.unit_cost),
-                float(item.tax_rate or 0),
-                float(item.tax_amount or 0),
-                float(item.total_cost),
+                f"{unit_cost:.2f}",
+                f"{tax_rate:.2f}",
+                f"{tax_amt:.2f}",
+                f"{total_cost:.2f}",
             ])
 
-        rows.append([
-            "Total",
-            "",
-            "",
-            po.total_quantity,
-            "",
-            "",
-            "",
-            float(po.tax_amount or 0),
-            float(po.total_amount),
-        ])
-
-        sheet_title = f"PO-{po.order_number[-12:]}"
-        wb = ExcelExportService().create_report_workbook(
-            sheet_title=sheet_title,
+        metadata = {
+            "PO Number": po.order_number,
+            "Supplier": supplier_name,
+            "Destination": destination,
+            "Status": (po.status or "draft").upper(),
+            "Order Date": po.created_at.strftime("%Y-%m-%d %H:%M:%S") if po.created_at else "N/A",
+            "Expected Delivery": po.expected_delivery_date.strftime("%Y-%m-%d") if po.expected_delivery_date else "N/A",
+            "Invoice / DC Number": po.invoice_number or "N/A",
+            "Subtotal (INR)": f"{self._to_decimal(po.subtotal):.2f}",
+            "Tax Amount (INR)": f"{self._to_decimal(po.tax_amount):.2f}",
+            "Discount (INR)": f"{self._to_decimal(po.discount_amount):.2f}",
+            "Shipping Charges (INR)": f"{self._to_decimal(po.shipping_charges):.2f}",
+            "Grand Total (INR)": f"{self._to_decimal(po.total_amount):.2f}",
+        }
+        return build_csv_bytes(
             headers=headers,
             rows=rows,
+            branding=branding,
+            title=f"PURCHASE ORDER - {po.order_number}",
             metadata=metadata,
-            kpis=kpis,
-            report_type="purple",
         )
-        stream = io.BytesIO()
-        wb.save(stream)
-        return stream.getvalue()
-
-    def generate_single_csv(self, tenant_id: int, purchase_order_id: int) -> bytes:
-        po = self.get_purchase_order(tenant_id, purchase_order_id)
-        supplier_name = po.supplier.name if po.supplier else "N/A"
-        destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
-
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(["PURCHASE ORDER"])
-        writer.writerow(["PO Number", po.order_number])
-        writer.writerow(["Supplier", supplier_name])
-        writer.writerow(["Destination", destination])
-        writer.writerow(["Status", po.status.upper()])
-        writer.writerow(["Order Date", po.created_at.strftime("%Y-%m-%d %H:%M:%S") if po.created_at else ""])
-        writer.writerow(["Expected Delivery", po.expected_delivery_date.strftime("%Y-%m-%d") if po.expected_delivery_date else ""])
-        writer.writerow([])
-        writer.writerow([
-            "S.No",
-            "Product Name",
-            "SKU",
-            "Quantity",
-            "Unit of Measure",
-            "Unit Cost (INR)",
-            "Tax Rate (%)",
-            "Tax Amount (INR)",
-            "Total Cost (INR)",
-        ])
-        for idx, item in enumerate(po.items, 1):
-            p_name = item.product.name if item.product else f"Product #{item.product_id}"
-            sku = item.product.sku if item.product else ""
-            writer.writerow([
-                idx,
-                p_name,
-                sku,
-                item.quantity,
-                item.unit_of_measure or "pcs",
-                f"{item.unit_cost:.2f}",
-                f"{item.tax_rate or 0:.2f}",
-                f"{item.tax_amount or 0:.2f}",
-                f"{item.total_cost:.2f}",
-            ])
-        writer.writerow([])
-        writer.writerow(["Subtotal", "", "", "", "", "", "", "", f"{po.subtotal:.2f}"])
-        writer.writerow(["Tax Amount", "", "", "", "", "", "", "", f"{po.tax_amount:.2f}"])
-        writer.writerow(["Grand Total", "", "", "", "", "", "", "", f"{po.total_amount:.2f}"])
-        return output.getvalue().encode("utf-8")

@@ -39,7 +39,6 @@ def create_refund(
         payload.refund_method,
         payload.reason,
         user=user,
-        approved_by=payload.approved_by,
     )
 
 
@@ -48,6 +47,15 @@ def list_refunds(
     invoice_id: Optional[int] = Query(default=None),
     store_id: Optional[int] = Query(default=None, gt=0, description="Filter refunds by store ID"),
     status: Optional[str] = Query(default=None, description="Filter by status: 'pending', 'approved', 'rejected'"),
+    refund_method: Optional[Literal["cash", "upi", "store_credit"]] = Query(
+        default=None, description="Filter by refund method (cash, upi, store_credit)"
+    ),
+    search: Optional[str] = Query(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="Search by invoice number, refund reason, or customer name/phone",
+    ),
     page: Optional[int] = Query(default=1, ge=1, description="Page number"),
     page_size: Optional[int] = Query(default=50, ge=1, le=100, description="Page size"),
     date_from: Optional[datetime] = Query(default=None, description="Filter refunds created on or after date"),
@@ -60,6 +68,8 @@ def list_refunds(
         invoice_id=invoice_id,
         store_id=store_id,
         status=status,
+        refund_method=refund_method,
+        search=search,
         page=page,
         page_size=page_size,
         date_from=date_from,

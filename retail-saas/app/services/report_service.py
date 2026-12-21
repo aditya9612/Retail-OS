@@ -1,17 +1,18 @@
 from app.core.exceptions import NotFoundException
+from app.core.security import resolve_effective_store_id
 import csv
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import io
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-from sqlalchemy import case, distinct, func
+from sqlalchemy import case, distinct, func, or_
 from sqlalchemy.orm import Session
 
 from app.services.excel_export_service import ExcelExportService
@@ -24,8 +25,12 @@ from app.models.invoice import Invoice
 from app.models.invoice_item import InvoiceItem
 from app.models.order import Order
 from app.models.order_item import OrderItem
+from app.models.order_item_batch_allocation import OrderItemBatchAllocation
 from app.models.payment import Payment
 from app.models.product import Product
+from app.models.product_batch import ProductBatch
+from app.models.product_variant import ProductVariant
+from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.refund import Refund
 from app.models.store import Store
 from app.models.store_expense import StoreExpense
@@ -78,7 +83,7 @@ class ReportService:
             - omitted store_id => force user.store_id
             - requested foreign store_id => 403 Forbidden
         - Tenant Owner / Tenant Admin (user.store_id is None):
-            - omitted store_id => tenant-wide (None)
+            - omitted store_id => tenant-wide (None), or active X-Store-Id context
             - requested store_id => verify Store.tenant_id == current_user.tenant_id; foreign/invalid => 404 Not Found
         """
         if isinstance(user_or_tenant, int):
@@ -90,30 +95,41 @@ class ReportService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="User has no tenant assigned",
             )
-        tenant_id = user.tenant_id
 
-        if user.store_id is not None:
-            if requested_store_id is not None and requested_store_id != user.store_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Access denied to requested store",
-                )
-            return tenant_id, user.store_id
+        resolved_store_id = resolve_effective_store_id(
+            self.db,
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied to requested store",
+            not_found_msg="Store not found",
+        )
+        return user.tenant_id, resolved_store_id
 
-        if requested_store_id is not None:
-            store = (
-                self.db.query(Store)
-                .filter(Store.id == requested_store_id, Store.tenant_id == tenant_id)
-                .first()
+    def _scoped_customer_ids_subquery(self, tenant_id: int, store_id: int):
+        """Returns distinct customer IDs assigned to the store OR having placed an order in the given store."""
+        order_subq = (
+            self.db.query(Order.customer_id)
+            .filter(
+                Order.tenant_id == tenant_id,
+                Order.store_id == store_id,
+                Order.customer_id.isnot(None),
             )
-            if not store:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Store not found",
-                )
-            return tenant_id, requested_store_id
+        )
+        return (
+            self.db.query(Customer.id.label("customer_id"))
+            .filter(
+                Customer.tenant_id == tenant_id,
+                or_(
+                    Customer.store_id == store_id,
+                    Customer.id.in_(order_subq),
+                ),
+            )
+            .distinct()
+            .subquery()
+        )
 
-        return tenant_id, None
+    _MIN_REPORT_DATE = date(2000, 1, 1)
+    _IST_OFFSET = timezone(timedelta(hours=5, minutes=30))
 
     def _validate_date_range(self, start_date: date, end_date: date) -> None:
         if start_date > end_date:
@@ -121,6 +137,38 @@ class ReportService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="start_date must be before or equal to end_date",
             )
+
+    def _validate_optional_report_date_range(
+        self,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        disallow_future: bool = True,
+    ) -> None:
+        """Validate optional report start/end dates against ordering, historical bounds, and future IST dates."""
+        if start_date is not None and end_date is not None:
+            self._validate_date_range(start_date, end_date)
+        today_ist = datetime.now(self._IST_OFFSET).date()
+        if start_date is not None and start_date < self._MIN_REPORT_DATE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"start_date cannot be earlier than {self._MIN_REPORT_DATE.isoformat()}",
+            )
+        if end_date is not None and end_date < self._MIN_REPORT_DATE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"end_date cannot be earlier than {self._MIN_REPORT_DATE.isoformat()}",
+            )
+        if disallow_future:
+            if start_date is not None and start_date > today_ist:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="start_date cannot be a future date",
+                )
+            if end_date is not None and end_date > today_ist:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="end_date cannot be a future date",
+                )
 
     # =========================================================================
     # A. SALES REPORTS
@@ -333,7 +381,7 @@ class ReportService:
             {
                 "product_id": r[0],
                 "product_name": r[1],
-                "quantity_sold": int(r[2]),
+                "quantity_sold": Decimal(str(r[2] or 0)),
                 "revenue": Decimal(str(r[3])),
             }
             for r in top_rows
@@ -450,7 +498,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -545,7 +593,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -618,6 +666,7 @@ class ReportService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
         )
@@ -669,6 +718,7 @@ class ReportService:
             .join(Product, Inventory.product_id == Product.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
                 Inventory.quantity <= Inventory.min_stock_level,
             )
@@ -686,7 +736,7 @@ class ReportService:
                 "quantity": inv.quantity,
                 "min_stock_level": inv.min_stock_level,
                 "reorder_point": inv.reorder_point,
-                "deficit": max(0, inv.min_stock_level - inv.quantity),
+                "deficit": max(Decimal("0"), Decimal(str(inv.min_stock_level or 0)) - Decimal(str(inv.quantity or 0))),
             }
             for inv, prod in rows
         ]
@@ -723,6 +773,7 @@ class ReportService:
             .outerjoin(Category, Product.category_id == Category.id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Product.is_active == True,
             )
         )
@@ -731,7 +782,7 @@ class ReportService:
 
         rows = items_query.all()
 
-        total_units = 0
+        total_units = Decimal("0")
         cost_valuation = Decimal("0.00")
         retail_valuation = Decimal("0.00")
         seen_products = set()
@@ -746,15 +797,15 @@ class ReportService:
             p_sku = r[2]
             p_hsn = r[3] or ""
             cat_name = r[4] or "Grocery"
-            qty = int(r[5] or 0)
+            qty = Decimal(str(r[5] or 0))
             min_stock = int(r[6] or 0)
             c_price = Decimal(str(r[7] or "0.00"))
             s_price = Decimal(str(r[8] or "0.00"))
 
             seen_products.add(p_id)
             total_units += qty
-            item_cost_val = qty * c_price
-            item_retail_val = qty * s_price
+            item_cost_val = (qty * c_price).quantize(Decimal("0.01"))
+            item_retail_val = (qty * s_price).quantize(Decimal("0.01"))
             cost_valuation += item_cost_val
             retail_valuation += item_retail_val
 
@@ -762,7 +813,7 @@ class ReportService:
                 "product_id": p_id,
                 "product_name": p_name,
                 "sku": p_sku,
-                "hsn_sac": p_hsn or "1234",
+                "hsn_sac": p_hsn or "-",
                 "category": cat_name,
                 "stock_qty": qty,
                 "cost_price": c_price,
@@ -776,7 +827,7 @@ class ReportService:
                 category_data[cat_name] = {
                     "category": cat_name,
                     "products_set": set(),
-                    "units": 0,
+                    "units": Decimal("0"),
                     "cost_value": Decimal("0.00"),
                     "retail_value": Decimal("0.00"),
                 }
@@ -835,8 +886,7 @@ class ReportService:
         limit: int = 10,
         store_id: Optional[int] = None,
     ) -> dict:
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -876,7 +926,7 @@ class ReportService:
                 "product_id": r[0],
                 "product_name": r[1],
                 "sku": r[2],
-                "quantity_sold": int(r[3]),
+                "quantity_sold": Decimal(str(r[3] or 0)),
                 "revenue": Decimal(str(r[4])),
                 "orders_count": int(r[5]),
             }
@@ -885,6 +935,12 @@ class ReportService:
 
         return {
             "limit": limit,
+            "data_found": bool(products),
+            "message": (
+                "Top selling products retrieved successfully"
+                if products
+                else "No data found"
+            ),
             "products": products,
             "store_id": resolved_store_id,
         }
@@ -896,23 +952,27 @@ class ReportService:
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
         store_id: Optional[int] = None,
+        include_zero_sales: bool = False,
     ) -> dict:
         """
         Returns products with sales quantity <= caller-supplied threshold.
-        No hardcoded default threshold is used.
+        By default excludes zero-sales catalog items unless include_zero_sales=True.
         """
         if threshold is None or threshold < 0:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Threshold must be a non-negative integer",
             )
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        if threshold > 100000:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Threshold cannot exceed 100000",
+            )
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
 
-        # Build subquery or join for quantity sold per product in confirmed orders
         sold_q = (
             self.db.query(
                 OrderItem.product_id,
@@ -935,24 +995,49 @@ class ReportService:
 
         sold_subq = sold_q.group_by(OrderItem.product_id).subquery()
 
-        # Join active products with sold subquery
-        prod_q = (
-            self.db.query(
-                Product.id,
-                Product.name,
-                Product.sku,
-                func.coalesce(sold_subq.c.qty_sold, 0),
-                func.coalesce(sold_subq.c.rev, Decimal("0.00")),
-                func.coalesce(sold_subq.c.ord_cnt, 0),
+        filters = [
+            Product.tenant_id == tenant_id,
+            Product.is_active == True,
+            func.coalesce(sold_subq.c.qty_sold, 0) <= threshold,
+        ]
+        if not include_zero_sales:
+            filters.append(func.coalesce(sold_subq.c.qty_sold, 0) > 0)
+
+        if resolved_store_id is not None:
+            from app.models.inventory import Inventory
+            prod_q = (
+                self.db.query(
+                    Product.id,
+                    Product.name,
+                    Product.sku,
+                    func.coalesce(sold_subq.c.qty_sold, 0),
+                    func.coalesce(sold_subq.c.rev, Decimal("0.00")),
+                    func.coalesce(sold_subq.c.ord_cnt, 0),
+                )
+                .join(
+                    Inventory,
+                    (Inventory.product_id == Product.id)
+                    & (Inventory.tenant_id == tenant_id)
+                    & (Inventory.store_id == resolved_store_id),
+                )
+                .outerjoin(sold_subq, Product.id == sold_subq.c.product_id)
+                .filter(*filters)
+                .order_by(func.coalesce(sold_subq.c.qty_sold, 0).asc())
             )
-            .outerjoin(sold_subq, Product.id == sold_subq.c.product_id)
-            .filter(
-                Product.tenant_id == tenant_id,
-                Product.is_active == True,
-                func.coalesce(sold_subq.c.qty_sold, 0) <= threshold,
+        else:
+            prod_q = (
+                self.db.query(
+                    Product.id,
+                    Product.name,
+                    Product.sku,
+                    func.coalesce(sold_subq.c.qty_sold, 0),
+                    func.coalesce(sold_subq.c.rev, Decimal("0.00")),
+                    func.coalesce(sold_subq.c.ord_cnt, 0),
+                )
+                .outerjoin(sold_subq, Product.id == sold_subq.c.product_id)
+                .filter(*filters)
+                .order_by(func.coalesce(sold_subq.c.qty_sold, 0).asc())
             )
-            .order_by(func.coalesce(sold_subq.c.qty_sold, 0).asc())
-        )
 
         rows = prod_q.all()
         products = [
@@ -960,7 +1045,7 @@ class ReportService:
                 "product_id": r[0],
                 "product_name": r[1],
                 "sku": r[2],
-                "quantity_sold": int(r[3]),
+                "quantity_sold": Decimal(str(r[3] or 0)),
                 "revenue": Decimal(str(r[4])),
                 "orders_count": int(r[5]),
             }
@@ -969,9 +1054,56 @@ class ReportService:
 
         return {
             "threshold": threshold,
+            "data_found": bool(products),
+            "message": (
+                "Slow moving products retrieved successfully"
+                if products
+                else "No data found"
+            ),
             "products": products,
             "store_id": resolved_store_id,
         }
+
+    def _resolve_fallback_product_cost_map(
+        self, tenant_id: int, product_ids: set[int]
+    ) -> dict[int, Decimal]:
+        """Resolve latest positive unit cost from batches or purchase orders for products missing cost_price."""
+        cost_map: dict[int, Decimal] = {}
+        if not product_ids:
+            return cost_map
+
+        batch_rows = (
+            self.db.query(ProductBatch.product_id, ProductBatch.unit_cost)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                ProductBatch.product_id.in_(product_ids),
+                ProductBatch.unit_cost > 0,
+            )
+            .order_by(ProductBatch.id.desc())
+            .all()
+        )
+        for pid, ucost in batch_rows:
+            if pid not in cost_map and ucost is not None:
+                cost_map[pid] = Decimal(str(ucost))
+
+        missing_ids = product_ids - set(cost_map.keys())
+        if missing_ids:
+            po_rows = (
+                self.db.query(PurchaseOrderItem.product_id, PurchaseOrderItem.unit_cost)
+                .join(PurchaseOrder, PurchaseOrderItem.purchase_order_id == PurchaseOrder.id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrderItem.product_id.in_(missing_ids),
+                    PurchaseOrderItem.unit_cost > 0,
+                )
+                .order_by(PurchaseOrderItem.id.desc())
+                .all()
+            )
+            for pid, ucost in po_rows:
+                if pid not in cost_map and ucost is not None:
+                    cost_map[pid] = Decimal(str(ucost))
+
+        return cost_map
 
     def product_profitability(
         self,
@@ -981,26 +1113,28 @@ class ReportService:
         store_id: Optional[int] = None,
     ) -> dict:
         """
-        Computes product-level profitability using current Product.cost_price * quantity sold.
-        Historical unit cost snapshots are not available in current database schema.
+        Computes product-level profitability using batch allocation unit_cost when present,
+        else variant/product cost_price, with fallback to latest batch or PO purchase cost.
         """
-        if start_date and end_date:
-            self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
 
         q = (
             self.db.query(
+                OrderItem.id,
                 Product.id,
                 Product.name,
                 Product.sku,
                 Product.cost_price,
-                func.coalesce(func.sum(OrderItem.quantity), 0),
-                func.coalesce(func.sum(OrderItem.total_amount), Decimal("0.00")),
+                ProductVariant.cost_price,
+                OrderItem.quantity,
+                OrderItem.total_amount,
             )
-            .join(OrderItem, Product.id == OrderItem.product_id)
             .join(Order, OrderItem.order_id == Order.id)
+            .join(Product, OrderItem.product_id == Product.id)
+            .outerjoin(ProductVariant, OrderItem.variant_id == ProductVariant.id)
             .filter(
                 Order.tenant_id == tenant_id,
                 Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
@@ -1013,19 +1147,80 @@ class ReportService:
         if end_date:
             q = q.filter(Order.created_at <= datetime.combine(end_date, datetime.max.time()))
 
-        rows = q.group_by(Product.id, Product.name, Product.sku, Product.cost_price).all()
+        item_rows = q.all()
+
+        order_item_ids = [r[0] for r in item_rows]
+        alloc_map: dict[int, tuple[Decimal, Decimal]] = {}
+        if order_item_ids:
+            alloc_rows = (
+                self.db.query(
+                    OrderItemBatchAllocation.order_item_id,
+                    OrderItemBatchAllocation.quantity,
+                    OrderItemBatchAllocation.returned_quantity,
+                    OrderItemBatchAllocation.unit_cost,
+                )
+                .filter(OrderItemBatchAllocation.order_item_id.in_(order_item_ids))
+                .all()
+            )
+            for oi_id, alloc_qty, ret_qty, alloc_cost in alloc_rows:
+                net_qty = max(Decimal("0"), Decimal(str(alloc_qty or 0)) - Decimal(str(ret_qty or 0)))
+                prev_qty, prev_cost = alloc_map.get(oi_id, (Decimal("0"), Decimal("0.00")))
+                alloc_map[oi_id] = (
+                    prev_qty + net_qty,
+                    prev_cost + (net_qty * Decimal(str(alloc_cost or 0))),
+                )
+
+        zero_cost_pids = {
+            r[1]
+            for r in item_rows
+            if Decimal(str(r[4] or "0.00")) <= Decimal("0.00")
+            and Decimal(str(r[5] or "0.00")) <= Decimal("0.00")
+        }
+        fallback_cost_map = self._resolve_fallback_product_cost_map(tenant_id, zero_cost_pids)
+
+        agg: dict[int, dict] = {}
+        for oi_id, p_id, p_name, p_sku, prod_cost, var_cost, qty_sold, rev in item_rows:
+            qty = Decimal(str(qty_sold or 0))
+            revenue = Decimal(str(rev or "0.00"))
+
+            if var_cost is not None and Decimal(str(var_cost)) > Decimal("0.00"):
+                fallback_unit_cost = Decimal(str(var_cost))
+            elif prod_cost is not None and Decimal(str(prod_cost)) > Decimal("0.00"):
+                fallback_unit_cost = Decimal(str(prod_cost))
+            else:
+                fallback_unit_cost = fallback_cost_map.get(p_id, Decimal("0.00"))
+
+            alloc_qty, alloc_cost_sum = alloc_map.get(oi_id, (Decimal("0"), Decimal("0.00")))
+            if alloc_qty > Decimal("0"):
+                unallocated_qty = max(Decimal("0"), Decimal(qty) - alloc_qty)
+                item_cost = alloc_cost_sum + (unallocated_qty * fallback_unit_cost)
+            else:
+                item_cost = fallback_unit_cost * Decimal(qty)
+
+            entry = agg.setdefault(
+                p_id,
+                {
+                    "product_id": p_id,
+                    "product_name": p_name,
+                    "sku": p_sku,
+                    "quantity_sold": 0,
+                    "revenue": Decimal("0.00"),
+                    "estimated_cost": Decimal("0.00"),
+                },
+            )
+            entry["quantity_sold"] += qty
+            entry["revenue"] += revenue
+            entry["estimated_cost"] += item_cost
 
         total_revenue = Decimal("0.00")
         total_estimated_cost = Decimal("0.00")
         total_estimated_profit = Decimal("0.00")
         products = []
 
-        for p_id, p_name, p_sku, cost_price, qty_sold, rev in rows:
-            qty = int(qty_sold or 0)
-            revenue = Decimal(str(rev or "0.00"))
-            unit_cost = Decimal(str(cost_price or "0.00"))
-            est_cost = (unit_cost * qty).quantize(Decimal("0.01"))
-            est_profit = revenue - est_cost
+        for entry in agg.values():
+            revenue = entry["revenue"].quantize(Decimal("0.01"))
+            est_cost = entry["estimated_cost"].quantize(Decimal("0.01"))
+            est_profit = (revenue - est_cost).quantize(Decimal("0.01"))
             margin_pct = (
                 round(float(est_profit / revenue * 100), 2)
                 if revenue > Decimal("0.00")
@@ -1037,10 +1232,10 @@ class ReportService:
             total_estimated_profit += est_profit
 
             products.append({
-                "product_id": p_id,
-                "product_name": p_name,
-                "sku": p_sku,
-                "quantity_sold": qty,
+                "product_id": entry["product_id"],
+                "product_name": entry["product_name"],
+                "sku": entry["sku"],
+                "quantity_sold": entry["quantity_sold"],
                 "revenue": revenue,
                 "estimated_cost": est_cost,
                 "estimated_gross_profit": est_profit,
@@ -1053,42 +1248,78 @@ class ReportService:
             "total_estimated_profit": total_estimated_profit,
             "products": products,
             "store_id": resolved_store_id,
-            "data_limitation_note": "Estimated cost is computed using current Product.cost_price * quantity sold.",
+            "data_limitation_note": (
+                "Estimated cost uses FIFO/FEFO batch allocations when recorded, "
+                "else variant/product cost_price or latest purchase cost."
+            ),
         }
 
     # =========================================================================
     # E. CUSTOMER ANALYTICS
     # =========================================================================
 
-    def customers_overview(self, user_or_tenant: Union[User, int]) -> dict:
-        tenant_id, _ = self._resolve_tenant_and_store(user_or_tenant)
+    def customers_overview(
+        self,
+        user_or_tenant: Union[User, int],
+        store_id: Optional[int] = None,
+    ) -> dict:
+        tenant_id, resolved_store_id = self._resolve_tenant_and_store(
+            user_or_tenant, store_id
+        )
+
+        cust_filters = [Customer.tenant_id == tenant_id]
+        if resolved_store_id is not None:
+            scoped_subq = self._scoped_customer_ids_subquery(tenant_id, resolved_store_id)
+            cust_filters.append(Customer.id.in_(self.db.query(scoped_subq.c.customer_id)))
 
         total_customers = (
             self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id)
+            .filter(*cust_filters)
             .scalar()
             or 0
         )
         active_customers = (
             self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id, Customer.status == "active")
+            .filter(*cust_filters, Customer.status == "active")
             .scalar()
             or 0
         )
         inactive_customers = total_customers - active_customers
 
-        res = (
-            self.db.query(
-                func.coalesce(func.sum(Customer.loyalty_points), 0),
-                func.coalesce(func.sum(Customer.total_spend), 0),
-            )
-            .filter(Customer.tenant_id == tenant_id)
-            .first()
+        total_points = int(
+            self.db.query(func.coalesce(func.sum(Customer.loyalty_points), 0))
+            .filter(*cust_filters)
+            .scalar()
+            or 0
         )
-        total_points = int(res[0] or 0)
-        total_spend = Decimal(str(res[1] or "0.00"))
+        if resolved_store_id is not None:
+            valid_statuses = [
+                OrderStatus.CONFIRMED.value,
+                OrderStatus.PROCESSING.value,
+                OrderStatus.SHIPPED.value,
+                OrderStatus.DELIVERED.value,
+            ]
+            spend_val = (
+                self.db.query(func.coalesce(func.sum(Order.total_amount), Decimal("0.00")))
+                .filter(
+                    Order.tenant_id == tenant_id,
+                    Order.store_id == resolved_store_id,
+                    Order.customer_id.isnot(None),
+                    Order.status.in_(valid_statuses),
+                )
+                .scalar()
+            )
+            total_spend = Decimal(str(spend_val or "0.00"))
+        else:
+            spend_val = (
+                self.db.query(func.coalesce(func.sum(Customer.total_spend), 0))
+                .filter(Customer.tenant_id == tenant_id)
+                .scalar()
+            )
+            total_spend = Decimal(str(spend_val or "0.00"))
 
         return {
+            "store_id": resolved_store_id,
             "total_customers": total_customers,
             "active_customers": active_customers,
             "inactive_customers": inactive_customers,
@@ -1096,33 +1327,90 @@ class ReportService:
             "total_spend_all_customers": total_spend,
         }
 
-    def customers_retention(self, user_or_tenant: Union[User, int]) -> dict:
+    def customers_retention(
+        self,
+        user_or_tenant: Union[User, int],
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        store_id: Optional[int] = None,
+    ) -> dict:
         """
         Uses authoritative Customer.status == 'active'.
         Does not invent an unapproved rolling time window.
+        When store_id and/or start_date/end_date are provided, scopes retention
+        metrics to customers who have confirmed/delivered orders in that store
+        and/or reporting period.
         """
-        tenant_id, _ = self._resolve_tenant_and_store(user_or_tenant)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=False)
 
-        total_customers = (
-            self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id)
-            .scalar()
-            or 0
+        if store_id is not None and store_id <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="store_id must be a positive integer",
+            )
+
+        tenant_id, resolved_store_id = self._resolve_tenant_and_store(
+            user_or_tenant,
+            requested_store_id=store_id,
         )
-        active_customers = (
-            self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id, Customer.status == "active")
-            .scalar()
-            or 0
-        )
+
+        valid_statuses = [OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]
+        order_filters = [
+            Order.tenant_id == tenant_id,
+            Order.customer_id.isnot(None),
+            Order.status.in_(valid_statuses),
+        ]
+        if resolved_store_id is not None:
+            order_filters.append(Order.store_id == resolved_store_id)
+        if start_date is not None:
+            order_filters.append(Order.created_at >= datetime.combine(start_date, datetime.min.time()))
+        if end_date is not None:
+            order_filters.append(Order.created_at <= datetime.combine(end_date, datetime.max.time()))
+
+        is_scoped = resolved_store_id is not None or start_date is not None or end_date is not None
+        if is_scoped:
+            scoped_customers_subq = (
+                self.db.query(Order.customer_id)
+                .filter(*order_filters)
+                .distinct()
+                .subquery()
+            )
+            total_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(
+                    Customer.tenant_id == tenant_id,
+                    Customer.id.in_(self.db.query(scoped_customers_subq.c.customer_id)),
+                )
+                .scalar()
+                or 0
+            )
+            active_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(
+                    Customer.tenant_id == tenant_id,
+                    Customer.status == "active",
+                    Customer.id.in_(self.db.query(scoped_customers_subq.c.customer_id)),
+                )
+                .scalar()
+                or 0
+            )
+        else:
+            total_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(Customer.tenant_id == tenant_id)
+                .scalar()
+                or 0
+            )
+            active_customers = (
+                self.db.query(func.count(Customer.id))
+                .filter(Customer.tenant_id == tenant_id, Customer.status == "active")
+                .scalar()
+                or 0
+            )
 
         repeat_subq = (
             self.db.query(Order.customer_id)
-            .filter(
-                Order.tenant_id == tenant_id,
-                Order.customer_id.isnot(None),
-                Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
-            )
+            .filter(*order_filters)
             .group_by(Order.customer_id)
             .having(func.count(Order.id) > 1)
             .subquery()
@@ -1143,57 +1431,101 @@ class ReportService:
         )
 
         return {
+            "store_id": store_id,
             "total_customers": total_customers,
             "active_customers": active_customers,
             "repeat_customers": repeat_customers,
             "repeat_purchase_rate": repeat_rate,
             "retention_rate": retention_rate,
+            "store_id": resolved_store_id,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
         }
 
     def customers_lifetime_value(
-        self, user_or_tenant: Union[User, int], limit: int = 10
+        self,
+        user_or_tenant: Union[User, int],
+        limit: int = 10,
+        store_id: Optional[int] = None,
     ) -> dict:
-        tenant_id, _ = self._resolve_tenant_and_store(user_or_tenant)
-
-        avg_spend = (
-            self.db.query(
-                func.coalesce(func.avg(Customer.total_spend), Decimal("0.00"))
-            )
-            .filter(Customer.tenant_id == tenant_id)
-            .scalar()
-            or Decimal("0.00")
+        tenant_id, resolved_store_id = self._resolve_tenant_and_store(
+            user_or_tenant, store_id
         )
-        avg_ltv = Decimal(str(avg_spend)).quantize(Decimal("0.01"))
 
-        # Top customers with their order count
-        order_counts_subq = (
+        valid_statuses = [
+            OrderStatus.CONFIRMED.value,
+            OrderStatus.PROCESSING.value,
+            OrderStatus.SHIPPED.value,
+            OrderStatus.DELIVERED.value,
+        ]
+
+        order_filters = [
+            Order.tenant_id == tenant_id,
+            Order.customer_id.isnot(None),
+            Order.status.in_(valid_statuses),
+        ]
+        if resolved_store_id is not None:
+            order_filters.append(Order.store_id == resolved_store_id)
+
+        # Authoritative per-customer order spend & count
+        order_stats_subq = (
             self.db.query(
-                Order.customer_id,
+                Order.customer_id.label("customer_id"),
+                func.coalesce(func.sum(Order.total_amount), Decimal("0.00")).label("ord_spend"),
                 func.count(Order.id).label("ord_cnt"),
             )
-            .filter(
-                Order.tenant_id == tenant_id,
-                Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
-            )
+            .filter(*order_filters)
             .group_by(Order.customer_id)
             .subquery()
         )
 
-        rows = (
+        # Use store-specific order spend when store-scoped to avoid leaking global Customer.total_spend.
+        stored_spend_expr = func.coalesce(Customer.total_spend, 0)
+        order_spend_expr = func.coalesce(order_stats_subq.c.ord_spend, Decimal("0.00"))
+        effective_spend_expr = (
+            order_spend_expr
+            if resolved_store_id is not None
+            else case(
+                (stored_spend_expr > 0, stored_spend_expr),
+                else_=order_spend_expr,
+            )
+        )
+
+        cust_filters = [Customer.tenant_id == tenant_id]
+        if resolved_store_id is not None:
+            scoped_subq = self._scoped_customer_ids_subquery(tenant_id, resolved_store_id)
+            cust_filters.append(Customer.id.in_(self.db.query(scoped_subq.c.customer_id)))
+
+        all_rows = (
             self.db.query(
                 Customer.id,
                 Customer.name,
                 Customer.email,
                 Customer.phone,
-                Customer.total_spend,
-                func.coalesce(order_counts_subq.c.ord_cnt, 0),
+                Customer.status,
+                effective_spend_expr.label("effective_spend"),
+                func.coalesce(order_stats_subq.c.ord_cnt, 0).label("ord_cnt"),
             )
-            .outerjoin(order_counts_subq, Customer.id == order_counts_subq.c.customer_id)
-            .filter(Customer.tenant_id == tenant_id)
-            .order_by(Customer.total_spend.desc())
-            .limit(limit)
+            .outerjoin(order_stats_subq, Customer.id == order_stats_subq.c.customer_id)
+            .filter(*cust_filters)
+            .order_by(effective_spend_expr.desc(), Customer.id.asc())
             .all()
         )
+
+        # Compute Average CLV over paying/active customers (exclude inactive/zero-spend rows)
+        paying_spends = [
+            Decimal(str(r[5] or "0.00"))
+            for r in all_rows
+            if Decimal(str(r[5] or "0.00")) > Decimal("0.00")
+        ]
+        if paying_spends:
+            total_spend_sum = sum(paying_spends, Decimal("0.00"))
+            counted_customers = len(paying_spends)
+            avg_ltv = (total_spend_sum / Decimal(counted_customers)).quantize(Decimal("0.01"))
+        else:
+            total_spend_sum = Decimal("0.00")
+            counted_customers = 0
+            avg_ltv = Decimal("0.00")
 
         top_customers = [
             {
@@ -1201,27 +1533,41 @@ class ReportService:
                 "name": r[1],
                 "email": r[2],
                 "phone": r[3],
-                "total_spend": Decimal(str(r[4] or "0.00")),
-                "orders_count": int(r[5]),
+                "total_spend": Decimal(str(r[5] or "0.00")).quantize(Decimal("0.01")),
+                "orders_count": int(r[6] or 0),
             }
-            for r in rows
+            for r in all_rows[:limit]
         ]
 
         return {
+            "store_id": resolved_store_id,
             "average_lifetime_value": avg_ltv,
+            "total_customers_counted": counted_customers,
+            "total_spend": total_spend_sum.quantize(Decimal("0.01")),
             "top_customers": top_customers,
         }
 
-    def customers_segments(self, user_or_tenant: Union[User, int]) -> dict:
+    def customers_segments(
+        self,
+        user_or_tenant: Union[User, int],
+        store_id: Optional[int] = None,
+    ) -> dict:
         """
         Uses existing customers.segment values.
         Does not infer VIP or other segments from arbitrary spend thresholds.
         """
-        tenant_id, _ = self._resolve_tenant_and_store(user_or_tenant)
+        tenant_id, resolved_store_id = self._resolve_tenant_and_store(
+            user_or_tenant, store_id
+        )
+
+        cust_filters = [Customer.tenant_id == tenant_id]
+        if resolved_store_id is not None:
+            scoped_subq = self._scoped_customer_ids_subquery(tenant_id, resolved_store_id)
+            cust_filters.append(Customer.id.in_(self.db.query(scoped_subq.c.customer_id)))
 
         rows = (
             self.db.query(Customer.segment, func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id)
+            .filter(*cust_filters)
             .group_by(Customer.segment)
             .all()
         )
@@ -1230,6 +1576,7 @@ class ReportService:
         total_categorized = sum(segment_counts.values())
 
         return {
+            "store_id": resolved_store_id,
             "segment_counts": segment_counts,
             "total_categorized": total_categorized,
         }
@@ -1255,7 +1602,7 @@ class ReportService:
         - gross_profit
         - net_profit
         """
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -1372,13 +1719,14 @@ class ReportService:
         user: User,
         data: ReportExportRequest,
     ) -> StreamingResponse:
-        rtype = data.report_type
-        fmt = data.format.lower()
+        rtype = data.report_type.value if hasattr(data.report_type, "value") else str(data.report_type)
+        fmt = (data.format.value if hasattr(data.format, "value") else str(data.format)).lower()
 
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
 
         branding = None
+        resolved_store_id = data.store_id
         try:
             tenant_id, resolved_store_id = self._resolve_tenant_and_store(user, data.store_id)
             branding = DocumentSettingsService(self.db).resolve_branding(
@@ -1391,7 +1739,7 @@ class ReportService:
             try:
                 branding = DocumentSettingsService(self.db).resolve_branding(
                     tenant_id=getattr(user, "tenant_id", None) or 1,
-                    store_id=data.store_id,
+                    store_id=resolved_store_id,
                 )
             except Exception:
                 branding = None
@@ -1404,9 +1752,9 @@ class ReportService:
 
         if rtype == "sales_daily":
             tdate = data.target_date or (data.start_date or date.today())
-            res = self.daily_sales(user, target_date=tdate, store_id=data.store_id)
+            res = self.daily_sales(user, target_date=tdate, store_id=resolved_store_id)
             title = "Daily Sales Report"
-            metadata = {"Date": str(res["date"]), "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Date": str(res["date"]), "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Order Count", "value": res["order_count"]},
                 {"label": "Gross Sales", "value": res["gross_sales"]},
@@ -1429,9 +1777,9 @@ class ReportService:
         elif rtype == "sales_monthly":
             year = data.year or date.today().year
             month = data.month or date.today().month
-            res = self.monthly_sales(user, year=year, month=month, store_id=data.store_id)
+            res = self.monthly_sales(user, year=year, month=month, store_id=resolved_store_id)
             title = f"Monthly Sales Report ({res['year']}-{res['month']:02d})"
-            metadata = {"Year": res["year"], "Month": res["month"], "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Year": res["year"], "Month": res["month"], "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Order Count", "value": res["order_count"]},
                 {"label": "Gross Sales", "value": res["gross_sales"]},
@@ -1454,9 +1802,9 @@ class ReportService:
 
         elif rtype == "sales_yearly":
             year = data.year or date.today().year
-            res = self.yearly_sales(user, year=year, store_id=data.store_id)
+            res = self.yearly_sales(user, year=year, store_id=resolved_store_id)
             title = f"Yearly Sales Report ({res['year']})"
-            metadata = {"Year": res["year"], "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Year": res["year"], "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Total Orders", "value": res.get("total_orders", 0)},
                 {"label": "Gross Sales", "value": res.get("gross_sales", res.get("total_gross_sales", Decimal("0.00")))},
@@ -1476,9 +1824,9 @@ class ReportService:
         elif rtype == "gst_sales":
             sdate = data.start_date or date.today().replace(day=1)
             edate = data.end_date or date.today()
-            res = self.gst_sales(user, start_date=sdate, end_date=edate, store_id=data.store_id)
+            res = self.gst_sales(user, start_date=sdate, end_date=edate, store_id=resolved_store_id)
             title = "GST Sales Report"
-            metadata = {"Period": f"{res['start_date']} to {res['end_date']}", "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Period": f"{res['start_date']} to {res['end_date']}", "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Invoice Count", "value": res["invoice_count"]},
                 {"label": "Taxable Amount", "value": res["taxable_amount"]},
@@ -1500,9 +1848,9 @@ class ReportService:
         elif rtype == "gst_summary":
             sdate = data.start_date or date.today().replace(day=1)
             edate = data.end_date or date.today()
-            res = self.gst_summary(user, start_date=sdate, end_date=edate, store_id=data.store_id)
+            res = self.gst_summary(user, start_date=sdate, end_date=edate, store_id=resolved_store_id)
             title = "GST Summary Report"
-            metadata = {"Period": f"{res['start_date']} to {res['end_date']}", "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Period": f"{res['start_date']} to {res['end_date']}", "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Invoice Count", "value": res["invoice_count"]},
                 {"label": "Output Tax", "value": res["total_output_tax"]},
@@ -1522,9 +1870,9 @@ class ReportService:
             ]
 
         elif rtype == "inventory_stock":
-            res = self.current_stock(user, store_id=data.store_id)
+            res = self.current_stock(user, store_id=resolved_store_id)
             title = "Current Stock Inventory Report"
-            metadata = {"Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Store ID": str(resolved_store_id or "All Stores")}
             kpis = [{"label": "Total Items", "value": len(res.get("items", []))}]
             headers = ["Product", "SKU", "Store ID", "Quantity", "Min Stock", "Status"]
             for it in res["items"]:
@@ -1538,9 +1886,9 @@ class ReportService:
                 ])
 
         elif rtype == "inventory_low":
-            res = self.low_stock(user, store_id=data.store_id)
+            res = self.low_stock(user, store_id=resolved_store_id)
             title = "Low Stock Alert Report"
-            metadata = {"Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Store ID": str(resolved_store_id or "All Stores")}
             kpis = [{"label": "Deficit Items", "value": len(res.get("items", []))}]
             headers = ["Product", "SKU", "Store ID", "Quantity", "Min Stock", "Deficit"]
             for it in res["items"]:
@@ -1554,9 +1902,9 @@ class ReportService:
                 ])
 
         elif rtype == "inventory_valuation":
-            res = self.inventory_valuation(user, store_id=data.store_id)
+            res = self.inventory_valuation(user, store_id=resolved_store_id)
             title = "Inventory Valuation Report"
-            metadata = {"Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Total Products", "value": res["total_products"]},
                 {"label": "Total Units", "value": res["total_units"]},
@@ -1592,10 +1940,10 @@ class ReportService:
                 start_date=data.start_date,
                 end_date=data.end_date,
                 limit=data.limit or 10,
-                store_id=data.store_id,
+                store_id=resolved_store_id,
             )
             title = "Top Selling Products Report"
-            metadata = {"Limit": data.limit or 10, "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Limit": data.limit or 10, "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [{"label": "Products Listed", "value": len(res.get("products", []))}]
             headers = ["Product", "SKU", "Qty Sold", "Revenue", "Orders"]
             for p in res["products"]:
@@ -1613,10 +1961,11 @@ class ReportService:
                 threshold=data.threshold if data.threshold is not None else 5,
                 start_date=data.start_date,
                 end_date=data.end_date,
-                store_id=data.store_id,
+                store_id=resolved_store_id,
+                include_zero_sales=getattr(data, "include_zero_sales", False),
             )
             title = "Slow Moving Products Report"
-            metadata = {"Threshold": res["threshold"], "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Threshold": res["threshold"], "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Threshold", "value": res["threshold"]},
                 {"label": "Slow Products", "value": len(res.get("products", []))},
@@ -1636,10 +1985,10 @@ class ReportService:
                 user,
                 start_date=data.start_date,
                 end_date=data.end_date,
-                store_id=data.store_id,
+                store_id=resolved_store_id,
             )
             title = "Product Profitability Report"
-            metadata = {"Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Total Revenue", "value": res["total_revenue"]},
                 {"label": "Estimated Cost", "value": res["total_estimated_cost"]},
@@ -1660,9 +2009,9 @@ class ReportService:
         elif rtype == "profit_loss":
             sdate = data.start_date or date.today().replace(day=1)
             edate = data.end_date or date.today()
-            res = self.profit_loss(user, start_date=sdate, end_date=edate, store_id=data.store_id)
+            res = self.profit_loss(user, start_date=sdate, end_date=edate, store_id=resolved_store_id)
             title = "Profit and Loss Statement"
-            metadata = {"Period": f"{res['start_date']} to {res['end_date']}", "Store ID": str(data.store_id or "All Stores")}
+            metadata = {"Period": f"{res['start_date']} to {res['end_date']}", "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Gross Sales", "value": res["gross_sales"]},
                 {"label": "Gross Profit", "value": res["gross_profit"]},
@@ -1683,9 +2032,9 @@ class ReportService:
             ]
 
         elif rtype == "customers_overview":
-            res = self.customers_overview(user)
+            res = self.customers_overview(user, store_id=resolved_store_id)
             title = "Customer Overview Report"
-            metadata = {"Generated": date.today().isoformat()}
+            metadata = {"Generated": date.today().isoformat(), "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Total Customers", "value": res["total_customers"]},
                 {"label": "Active Customers", "value": res["active_customers"]},
@@ -1701,9 +2050,21 @@ class ReportService:
             ]
 
         elif rtype == "customers_retention":
-            res = self.customers_retention(user)
+            res = self.customers_retention(
+                user,
+                start_date=data.start_date,
+                end_date=data.end_date,
+                store_id=resolved_store_id,
+            )
             title = "Customer Retention Report"
-            metadata = {"Generated": date.today().isoformat()}
+            metadata = {
+                "Generated": date.today().isoformat(),
+                "Store ID": res["store_id"] if res.get("store_id") is not None else "All Stores",
+            }
+            if res.get("start_date"):
+                metadata["Start Date"] = res["start_date"]
+            if res.get("end_date"):
+                metadata["End Date"] = res["end_date"]
             kpis = [
                 {"label": "Total Customers", "value": res["total_customers"]},
                 {"label": "Active Customers", "value": res["active_customers"]},
@@ -1720,9 +2081,9 @@ class ReportService:
             ]
 
         elif rtype == "customers_lifetime_value":
-            res = self.customers_lifetime_value(user, limit=data.limit or 20)
+            res = self.customers_lifetime_value(user, limit=data.limit or 20, store_id=resolved_store_id)
             title = "Customer Lifetime Value Report"
-            metadata = {"Average LTV": str(res.get("average_lifetime_value", 0))}
+            metadata = {"Average LTV": str(res.get("average_lifetime_value", 0)), "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Average LTV", "value": res.get("average_lifetime_value", 0)},
                 {"label": "Top Customers", "value": len(res.get("top_customers", []))},
@@ -1739,9 +2100,9 @@ class ReportService:
                 ])
 
         elif rtype == "customers_segments":
-            res = self.customers_segments(user)
+            res = self.customers_segments(user, store_id=resolved_store_id)
             title = "Customer Segments Report"
-            metadata = {"Total Categorized": res["total_categorized"]}
+            metadata = {"Total Categorized": res["total_categorized"], "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [{"label": "Total Categorized", "value": res["total_categorized"]}]
             headers = ["Segment", "Count"]
             for seg, cnt in res["segment_counts"].items():
@@ -1749,9 +2110,9 @@ class ReportService:
 
         elif rtype in ("daily_billing", "daily_billing_closure"):
             tdate = data.target_date or (data.start_date or date.today())
-            res = self.daily_billing_closure(user.tenant_id, tdate)
+            res = self.daily_billing_closure(user, tdate, store_id=resolved_store_id)
             title = f"Daily Billing Closure ({res['date']})"
-            metadata = {"Date": res["date"]}
+            metadata = {"Date": res["date"], "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Invoices", "value": res["invoice_count"]},
                 {"label": "Total Sales", "value": res["total_sales"]},
@@ -1774,9 +2135,9 @@ class ReportService:
         elif rtype == "payment_summary":
             sdate = data.start_date or date.today().replace(day=1)
             edate = data.end_date or date.today()
-            res = self.payment_summary(user.tenant_id, sdate, edate)
+            res = self.payment_summary(user, sdate, edate, store_id=resolved_store_id)
             title = "Payment Summary Report"
-            metadata = {"Period": f"{res['start_date']} to {res['end_date']}"}
+            metadata = {"Period": f"{res['start_date']} to {res['end_date']}", "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [
                 {"label": "Grand Total", "value": res["grand_total"]},
                 {"label": "Payment Methods", "value": len(res["payment_breakdown"])},
@@ -1787,7 +2148,7 @@ class ReportService:
 
         elif rtype == "multi_store_revenue":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [data.store_id] if data.store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).revenue_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -1805,7 +2166,7 @@ class ReportService:
 
         elif rtype == "multi_store_profit":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [data.store_id] if data.store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).profit_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -1833,7 +2194,7 @@ class ReportService:
 
         elif rtype == "multi_store_inventory":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [data.store_id] if data.store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).inventory_comparison(
                 user=user, store_ids=store_ids_list
             )
@@ -1861,7 +2222,7 @@ class ReportService:
 
         elif rtype == "multi_store_customer":
             from app.services.multi_store_analytics_service import MultiStoreAnalyticsService
-            store_ids_list = [data.store_id] if data.store_id else None
+            store_ids_list = getattr(data, "store_ids", None) or ([resolved_store_id] if resolved_store_id else None)
             ms_res = MultiStoreAnalyticsService(self.db).customer_comparison(
                 user=user, start_date=data.start_date, end_date=data.end_date, store_ids=store_ids_list
             )
@@ -1909,34 +2270,42 @@ class ReportService:
             raw_rows=rows,
         )
 
+        if isinstance(metadata, dict) and "Store" not in metadata:
+            metadata["Store"] = presentation.store_info
+        if isinstance(metadata, dict) and "Store ID" not in metadata:
+            metadata["Store ID"] = str(resolved_store_id) if resolved_store_id else "All Stores"
+
         # -------------------------------------------------------------
         # CSV FORMAT
         # -------------------------------------------------------------
         if fmt == "csv":
-            stream = io.StringIO()
-            writer = csv.writer(stream)
-            # Add branding metadata header rows
-            if branding:
-                if branding.business_name:
-                    writer.writerow([f"# Business: {branding.business_name}"])
-                _csv_meta = []
-                if branding.address:
-                    _csv_meta.append(f"Address: {branding.address}")
-                if branding.phone:
-                    _csv_meta.append(f"Phone: {branding.phone}")
-                if branding.gstin and branding.show_gstin:
-                    _csv_meta.append(f"GSTIN: {branding.gstin}")
-                if _csv_meta:
-                    writer.writerow([f"# {' | '.join(_csv_meta)}"])
-                writer.writerow([])  # Blank separator
-            writer.writerow(headers)
-            for r in rows:
-                writer.writerow(r)
-            stream.seek(0)
-            return StreamingResponse(
-                iter([stream.getvalue()]),
-                media_type="text/csv",
-                headers={"Content-Disposition": f"attachment; filename={filename}.csv"},
+            from app.core.export_utils import build_csv_bytes
+
+            csv_headers = list(headers)
+            csv_rows = [list(r) for r in rows]
+            if presentation.summary_table and presentation.summary_table.get("rows") and csv_headers == ["Metric", "Value"]:
+                csv_rows.append(["---", "---"])
+                s_title = presentation.summary_table.get("title") or "Breakdown"
+                csv_rows.append([s_title, ""])
+                for sr in presentation.summary_table["rows"]:
+                    lbl = " | ".join(str(x) for x in sr[:-1] if str(x) != "")
+                    val = sr[-1] if sr else ""
+                    csv_rows.append([lbl, val])
+
+            csv_bytes = build_csv_bytes(
+                headers=csv_headers,
+                rows=csv_rows,
+                branding=branding,
+                title=title,
+                metadata=metadata,
+            )
+            return Response(
+                content=csv_bytes,
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}.csv",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
 
         # -------------------------------------------------------------
@@ -2036,7 +2405,9 @@ class ReportService:
             Invoice.created_at < end,
         )
         if resolved_store_id is not None:
-            inv_query = inv_query.filter(Invoice.store_id == resolved_store_id)
+            inv_query = inv_query.outerjoin(Order, Invoice.order_id == Order.id).filter(
+                or_(Invoice.store_id == resolved_store_id, Order.store_id == resolved_store_id)
+            )
         invoices = inv_query.all()
         total_sales = sum((i.total_amount for i in invoices), Decimal("0"))
         discount_total = sum((i.discount_amount for i in invoices), Decimal("0"))
@@ -2115,7 +2486,7 @@ class ReportService:
         end_date: date,
         store_id: Optional[int] = None,
     ) -> dict:
-        self._validate_date_range(start_date, end_date)
+        self._validate_optional_report_date_range(start_date, end_date, disallow_future=True)
         tenant_id, resolved_store_id = self._resolve_tenant_and_store(
             user_or_tenant, store_id
         )
@@ -2267,10 +2638,10 @@ class ReportService:
 
         items = []
         for r in rows:
-            qty_sold = int(r[5])
+            qty_sold = Decimal(str(r[5] or 0))
             rev = float(round(r[6], 2))
             cp = float(round(r[4] or Decimal("0.00"), 2))
-            cogs = float(round(qty_sold * cp, 2))
+            cogs = float(round(qty_sold * Decimal(str(cp)), 2))
             profit = float(round(rev - cogs, 2))
             margin = float(round((profit / rev * 100), 2)) if rev > 0 else 0.0
 
@@ -2369,6 +2740,7 @@ class ReportService:
         aov = round((tot_rev / tot_orders), 2) if tot_orders > 0 else 0.0
 
         return {
+            "store_id": store_id,
             "total_customers": scoped_total_customers,
             "active_customers": active,
             "repeat_customers": repeat,
@@ -2401,7 +2773,10 @@ class ReportService:
                 Inventory.product_id,
                 func.sum(Inventory.quantity).label("stock_qty"),
             )
-            .filter(Inventory.tenant_id == tenant_id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
         )
         if store_id is not None:
             inv_q = inv_q.filter(Inventory.store_id == store_id)
@@ -2456,15 +2831,15 @@ class ReportService:
 
         for r in rows:
             prod_id, name, sku, cat_name, p_created_at, cp, stock_qty, last_sold, recent_sold = r
-            stock_qty = int(stock_qty or 0)
-            if stock_qty <= 0:
+            stock_qty = Decimal(str(stock_qty or 0))
+            if stock_qty <= Decimal("0"):
                 continue
 
             if recent_sold is not None and recent_sold > 0:
                 continue
 
             cost_price = float(round(cp or Decimal("0.00"), 2))
-            stock_val = float(round(stock_qty * cost_price, 2))
+            stock_val = float(round(stock_qty * Decimal(str(cost_price)), 2))
 
             if last_sold:
                 days_inactive = max(0, (now - last_sold).days)
@@ -2487,6 +2862,7 @@ class ReportService:
         dead_items.sort(key=lambda x: x["stock_value"], reverse=True)
 
         return {
+            "store_id": store_id,
             "threshold_days": days,
             "total_dead_stock_items": len(dead_items),
             "total_tied_capital": round(total_tied_capital, 2),
@@ -2593,6 +2969,7 @@ class ReportService:
         overall_aov = round(tot_rev / tot_orders, 2) if tot_orders > 0 else 0.0
 
         return {
+            "store_id": store_id,
             "interval": interval,
             "total_revenue": round(tot_rev, 2),
             "total_orders": tot_orders,
@@ -2612,11 +2989,11 @@ class ReportService:
 
         excluded_statuses = ["draft", "cancelled", "canceled", "void", "deleted"]
 
-        customers = (
-            self.db.query(Customer)
-            .filter(Customer.tenant_id == tenant_id)
-            .all()
-        )
+        cust_q = self.db.query(Customer).filter(Customer.tenant_id == tenant_id)
+        if store_id is not None:
+            scoped_subq = self._scoped_customer_ids_subquery(tenant_id, store_id)
+            cust_q = cust_q.filter(Customer.id.in_(self.db.query(scoped_subq.c.customer_id)))
+        customers = cust_q.all()
         total_customers = len(customers)
 
         cust_order_q = (
@@ -2700,6 +3077,7 @@ class ReportService:
             })
 
         return {
+            "store_id": store_id,
             "total_customers": total_customers,
             "segments": segments_res,
         }
@@ -2801,6 +3179,7 @@ class ReportService:
             })
 
         return {
+            "store_id": store_id,
             "days_ahead": days_ahead,
             "historical_days_analyzed": num_days,
             "daily_average_revenue": round(daily_avg_rev, 2),
@@ -2832,3 +3211,124 @@ class ReportService:
         self.db.commit()
         self.db.refresh(log)
         return log
+
+    def cashier_performance(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+    ) -> dict:
+        from datetime import time, timedelta
+        from app.models.pos_shift import POSShift
+        from app.models.refund import Refund
+        from app.models.user import User
+
+        if start_date and end_date:
+            self._validate_date_range(start_date, end_date)
+
+        shift_query = self.db.query(POSShift).filter(POSShift.tenant_id == tenant_id)
+        if store_id is not None:
+            shift_query = shift_query.filter(POSShift.store_id == store_id)
+        if start_date is not None:
+            shift_query = shift_query.filter(POSShift.opened_at >= datetime.combine(start_date, time.min))
+        if end_date is not None:
+            shift_query = shift_query.filter(
+                POSShift.opened_at < datetime.combine(end_date + timedelta(days=1), time.min)
+            )
+
+        shifts = shift_query.all()
+        if not shifts:
+            return {
+                "store_id": store_id,
+                "start_date": str(start_date) if start_date else None,
+                "end_date": str(end_date) if end_date else None,
+                "items": [],
+            }
+
+        shift_to_cashier = {s.id: s.cashier_id for s in shifts}
+        shift_ids = list(shift_to_cashier.keys())
+        cashier_ids = sorted({s.cashier_id for s in shifts})
+
+        users = self.db.query(User).filter(User.id.in_(cashier_ids)).all()
+        user_map = {u.id: u for u in users}
+
+        payments = (
+            self.db.query(Payment)
+            .filter(
+                Payment.tenant_id == tenant_id,
+                Payment.shift_id.in_(shift_ids),
+                Payment.status == "completed",
+            )
+            .all()
+        )
+        refunds = (
+            self.db.query(Refund)
+            .filter(
+                Refund.tenant_id == tenant_id,
+                Refund.shift_id.in_(shift_ids),
+                Refund.status.in_(["approved", "completed"]),
+            )
+            .all()
+        )
+
+        metrics: dict[int, dict] = {}
+        for cid in cashier_ids:
+            u = user_map.get(cid)
+            metrics[cid] = {
+                "cashier_id": cid,
+                "cashier_name": u.full_name if u else f"Cashier #{cid}",
+                "cashier_email": u.email if u else None,
+                "shifts_count": 0,
+                "open_shifts_count": 0,
+                "closed_shifts_count": 0,
+                "transactions_count": 0,
+                "total_sales": Decimal("0.00"),
+                "refunds_count": 0,
+                "refunds_amount": Decimal("0.00"),
+                "net_sales": Decimal("0.00"),
+                "total_cash_variance": Decimal("0.00"),
+            }
+
+        for s in shifts:
+            row = metrics[s.cashier_id]
+            row["shifts_count"] += 1
+            if (s.status or "").lower() == "open":
+                row["open_shifts_count"] += 1
+            else:
+                row["closed_shifts_count"] += 1
+            if s.cash_variance is not None:
+                row["total_cash_variance"] += Decimal(str(s.cash_variance))
+
+        for p in payments:
+            cid = shift_to_cashier.get(p.shift_id)
+            if cid is not None and cid in metrics:
+                metrics[cid]["transactions_count"] += 1
+                metrics[cid]["total_sales"] += Decimal(str(p.amount or 0))
+
+        for r in refunds:
+            cid = shift_to_cashier.get(r.shift_id)
+            if cid is not None and cid in metrics:
+                metrics[cid]["refunds_count"] += 1
+                metrics[cid]["refunds_amount"] += Decimal(str(r.refund_amount or 0))
+
+        items = []
+        for row in metrics.values():
+            net = row["total_sales"] - row["refunds_amount"]
+            items.append(
+                {
+                    **row,
+                    "total_sales": float(row["total_sales"]),
+                    "refunds_amount": float(row["refunds_amount"]),
+                    "net_sales": float(net),
+                    "total_cash_variance": float(row["total_cash_variance"]),
+                }
+            )
+        items.sort(key=lambda x: x["total_sales"], reverse=True)
+
+        return {
+            "store_id": store_id,
+            "start_date": str(start_date) if start_date else None,
+            "end_date": str(end_date) if end_date else None,
+            "items": items,
+        }

@@ -1,9 +1,10 @@
 import csv
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO, StringIO
 import secrets
-from typing import Union, Optional
+from typing import Any, Union, Optional
+from xml.sax.saxutils import escape
 
 from fastapi import status
 from reportlab.lib import colors
@@ -16,8 +17,15 @@ from app.core.exceptions import (
     ConflictException,
     NotFoundException,
 )
+from app.core.security import (
+    enforce_single_store_access,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.coupon import Coupon, CouponRedemption
+from app.models.customer import Customer
 from app.models.order import Order
+from app.models.store import Store
 from app.repositories.coupon_repo import CouponRepository
 from app.schemas.coupon import (
     ApplicableCouponItem,
@@ -29,6 +37,7 @@ from app.schemas.coupon import (
     CouponResponse,
     CouponUpdate,
 )
+from app.schemas.customer import validate_phone_number
 from app.services.excel_export_service import ExcelExportService
 
 
@@ -42,6 +51,7 @@ class CouponService:
         self,
         tenant_id: int,
         data: CouponCreate,
+        user=None,
     ) -> Coupon:
         code = data.code.strip().upper()
 
@@ -53,6 +63,18 @@ class CouponService:
         if existing_coupon:
             raise ConflictException(
                 "Coupon code already exists"
+            )
+
+        store_id = data.store_id
+        if user is not None:
+            store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create coupon for another store",
+                not_found_msg="Store not found",
             )
 
         coupon = Coupon(
@@ -68,7 +90,7 @@ class CouponService:
             usage_limit_per_customer=data.usage_limit_per_customer,
             applicable_categories=data.applicable_categories,
             applicable_products=data.applicable_products,
-            store_id=data.store_id,
+            store_id=store_id,
             first_order_only=data.first_order_only or False,
             is_deleted=False,
             start_date=data.start_date,
@@ -85,7 +107,16 @@ class CouponService:
         page_size: Optional[int] = None,
         is_active: Optional[bool] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> list[Coupon]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupons for another store",
+            )
         skip = (page - 1) * page_size if page_size else 0
         coupons = self.repo.list_coupons(
             tenant_id=tenant_id,
@@ -93,6 +124,7 @@ class CouponService:
             limit=page_size,
             is_active=is_active,
             search=search,
+            store_id=store_id,
         )
 
         if not coupons:
@@ -106,6 +138,7 @@ class CouponService:
         self,
         tenant_id: int,
         coupon_id: int,
+        user=None,
     ) -> Coupon:
         coupon = self.repo.get_by_id(
             coupon_id,
@@ -117,6 +150,15 @@ class CouponService:
                 "Coupon not found"
             )
 
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                coupon.store_id,
+                cross_store_msg="Access denied: coupon belongs to another store",
+                not_found_msg="Coupon not found",
+            )
+
         return coupon
 
     def update_coupon(
@@ -124,10 +166,12 @@ class CouponService:
         tenant_id: int,
         coupon_id: int,
         data: CouponUpdate,
+        user=None,
     ) -> Coupon:
         coupon = self.get_coupon(
             tenant_id,
             coupon_id,
+            user=user,
         )
 
         update_data = data.model_dump(
@@ -137,6 +181,17 @@ class CouponService:
         if not update_data:
             raise AppException(
                 "At least one field is required for update"
+            )
+
+        if user is not None and "store_id" in update_data:
+            update_data["store_id"] = resolve_authorized_store_id(
+                self.db,
+                user,
+                update_data["store_id"],
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot move coupon to another store",
+                not_found_msg="Store not found",
             )
 
         final_start_date = update_data.get(
@@ -230,10 +285,12 @@ class CouponService:
         self,
         tenant_id: int,
         coupon_id: int,
+        user=None,
     ):
         coupon = self.get_coupon(
             tenant_id,
             coupon_id,
+            user=user,
         )
 
         used_count = coupon.used_count
@@ -255,10 +312,12 @@ class CouponService:
         tenant_id: int,
         coupon_id: int,
         is_active: bool,
+        user=None,
     ):
         coupon = self.get_coupon(
             tenant_id,
             coupon_id,
+            user=user,
         )
 
         if coupon.is_active == is_active:
@@ -269,6 +328,82 @@ class CouponService:
         coupon.is_active = is_active
         return self.repo.update_status(coupon)
 
+    @staticmethod
+    def _normalize_phone_core(phone: Optional[str]) -> Optional[str]:
+        if phone is None:
+            return None
+        cleaned = phone.strip()
+        if cleaned.startswith("+91") and len(cleaned) == 13:
+            return cleaned[3:]
+        return cleaned
+
+    def _resolve_and_validate_customer_store(
+        self,
+        tenant_id: int,
+        customer_id: Optional[int] = None,
+        customer_phone: Optional[str] = None,
+        store_id: Optional[int] = None,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """Validate tenant store ownership, phone format, and customer_id/phone consistency."""
+        if store_id is not None:
+            if isinstance(store_id, bool) or not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store:
+                raise NotFoundException(f"Store with ID {store_id} not found")
+            if not store.is_active:
+                raise AppException("Store is inactive", status_code=422)
+
+        normalized_phone: Optional[str] = None
+        if customer_phone is not None:
+            try:
+                normalized_phone = validate_phone_number(customer_phone)
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+
+        resolved_customer_id = customer_id
+        if customer_id is not None:
+            if isinstance(customer_id, bool) or not isinstance(customer_id, int) or customer_id <= 0:
+                raise AppException("Customer ID must be a positive integer", status_code=422)
+            customer = (
+                self.db.query(Customer)
+                .filter(Customer.id == customer_id, Customer.tenant_id == tenant_id)
+                .first()
+            )
+            if not customer:
+                raise NotFoundException(f"Customer with ID {customer_id} not found")
+            if (customer.status or "").lower() == "inactive":
+                raise AppException("Customer account is inactive", status_code=422)
+
+            if normalized_phone is not None:
+                if self._normalize_phone_core(normalized_phone) != self._normalize_phone_core(customer.phone):
+                    raise AppException(
+                        "Customer phone number does not match the customer record",
+                        status_code=422,
+                    )
+                normalized_phone = customer.phone
+            else:
+                normalized_phone = customer.phone
+        elif normalized_phone is not None:
+            core = self._normalize_phone_core(normalized_phone)
+            candidates = [core, f"+91{core}"] if core and len(core) == 10 else [normalized_phone]
+            matched_customer = (
+                self.db.query(Customer)
+                .filter(Customer.tenant_id == tenant_id, Customer.phone.in_(candidates))
+                .first()
+            )
+            if matched_customer:
+                if (matched_customer.status or "").lower() == "inactive":
+                    raise AppException("Customer account is inactive", status_code=422)
+                resolved_customer_id = matched_customer.id
+                normalized_phone = matched_customer.phone
+
+        return resolved_customer_id, normalized_phone
+
     def get_valid_coupon(
         self,
         tenant_id: int,
@@ -278,6 +413,13 @@ class CouponService:
         customer_phone: Optional[str] = None,
         store_id: Optional[int] = None,
     ) -> Coupon:
+        customer_id, customer_phone = self._resolve_and_validate_customer_store(
+            tenant_id=tenant_id,
+            customer_id=customer_id,
+            customer_phone=customer_phone,
+            store_id=store_id,
+        )
+
         code = coupon_code.strip().upper()
 
         coupon = self.repo.get_by_code(
@@ -362,7 +504,15 @@ class CouponService:
         customer_id: Optional[int] = None,
         customer_phone: Optional[str] = None,
         store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot validate coupon for another store",
+            )
         self.get_valid_coupon(
             tenant_id=tenant_id,
             coupon_code=coupon_code,
@@ -387,7 +537,15 @@ class CouponService:
         store_id: Optional[int] = None,
         order_id: Optional[int] = None,
         record_redemption: bool = False,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot apply coupon for another store",
+            )
         coupon = self.get_valid_coupon(
             tenant_id=tenant_id,
             coupon_code=coupon_code,
@@ -449,9 +607,19 @@ class CouponService:
     def get_active_coupons(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view active coupons for another store",
+            )
         coupons = self.repo.get_active_coupons(
-            tenant_id
+            tenant_id,
+            store_id=store_id,
         )
 
         if not coupons:
@@ -464,9 +632,19 @@ class CouponService:
     def get_expired_coupons(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expired coupons for another store",
+            )
         coupons = self.repo.get_expired_coupons(
-            tenant_id
+            tenant_id,
+            store_id=store_id,
         )
 
         if not coupons:
@@ -479,10 +657,20 @@ class CouponService:
     def get_coupon_stats(
         self,
         tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupon stats for another store",
+            )
         today = date.today()
         coupons = self.repo.list_all_for_stats(
-            tenant_id
+            tenant_id,
+            store_id=store_id,
         )
 
         total = len(coupons)
@@ -532,8 +720,12 @@ class CouponService:
             "total_used": total_used,
         }
 
-    def _build_coupon_counts(self, tenant_id: int) -> dict[str, int]:
-        stats = self.get_coupon_stats(tenant_id)
+    def _build_coupon_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> dict[str, int]:
+        stats = self.get_coupon_stats(tenant_id, store_id=store_id)
         return {
             "total": stats["total_coupons"],
             "active": stats["active_coupons"],
@@ -549,8 +741,17 @@ class CouponService:
         page_size: Optional[int] = None,
         is_active: Optional[bool] = None,
         search: Optional[str] = None,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupons for another store",
+            )
         skip = (page - 1) * page_size if page_size else 0
         coupons = self.repo.list_coupons(
             tenant_id=tenant_id,
@@ -558,6 +759,7 @@ class CouponService:
             limit=page_size,
             is_active=is_active,
             search=search,
+            store_id=store_id,
         )
         all_filtered = self.repo.list_coupons(
             tenant_id=tenant_id,
@@ -565,6 +767,7 @@ class CouponService:
             limit=None,
             is_active=is_active,
             search=search,
+            store_id=store_id,
         )
         total = len(all_filtered)
         eff_size = page_size if page_size else total
@@ -577,11 +780,23 @@ class CouponService:
             "page": page,
             "page_size": eff_size,
             "total_pages": total_pages,
-            "counts": self._build_coupon_counts(tenant_id),
+            "counts": self._build_coupon_counts(tenant_id, store_id=store_id),
         }
 
-    def get_active_coupons_with_counts(self, tenant_id: int) -> dict:
-        coupons = self.repo.get_active_coupons(tenant_id)
+    def get_active_coupons_with_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
+    ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view active coupons for another store",
+            )
+        coupons = self.repo.get_active_coupons(tenant_id, store_id=store_id)
         total = len(coupons)
         return {
             "success": True,
@@ -591,11 +806,23 @@ class CouponService:
             "page": 1,
             "page_size": total,
             "total_pages": 1 if total > 0 else 0,
-            "counts": self._build_coupon_counts(tenant_id),
+            "counts": self._build_coupon_counts(tenant_id, store_id=store_id),
         }
 
-    def get_expired_coupons_with_counts(self, tenant_id: int) -> dict:
-        coupons = self.repo.get_expired_coupons(tenant_id)
+    def get_expired_coupons_with_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        user=None,
+    ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expired coupons for another store",
+            )
+        coupons = self.repo.get_expired_coupons(tenant_id, store_id=store_id)
         total = len(coupons)
         return {
             "success": True,
@@ -605,7 +832,7 @@ class CouponService:
             "page": 1,
             "page_size": total,
             "total_pages": 1 if total > 0 else 0,
-            "counts": self._build_coupon_counts(tenant_id),
+            "counts": self._build_coupon_counts(tenant_id, store_id=store_id),
         }
 
     # -------------------------------------------------------------
@@ -617,15 +844,25 @@ class CouponService:
         coupon_id: int,
         page: int = 1,
         page_size: int = 20,
+        store_id: Optional[int] = None,
+        user=None,
     ) -> Union[list[CouponRedemption], CouponRedemptionEmptyResponse]:
-        # Ensure coupon exists
-        self.get_coupon(tenant_id, coupon_id)
+        # Ensure coupon exists & belongs to accessible store
+        self.get_coupon(tenant_id, coupon_id, user=user)
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view coupon redemptions for another store",
+            )
         skip = (page - 1) * page_size
         redemptions = self.repo.list_redemptions(
             tenant_id=tenant_id,
             coupon_id=coupon_id,
             skip=skip,
             limit=page_size,
+            store_id=store_id,
         )
         if not redemptions:
             return CouponRedemptionEmptyResponse(
@@ -639,7 +876,19 @@ class CouponService:
         self,
         tenant_id: int,
         data: BulkGenerateCouponsRequest,
+        user=None,
     ) -> BulkGenerateCouponsResponse:
+        effective_store_id = getattr(data, "store_id", None)
+        if user is not None:
+            effective_store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                effective_store_id,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot bulk generate coupons for another store",
+                not_found_msg="Store not found",
+            )
         prefix = data.prefix.strip().upper()
         coupons_to_create = []
 
@@ -664,6 +913,7 @@ class CouponService:
                 usage_limit=data.usage_limit,
                 used_count=0,
                 usage_limit_per_customer=data.usage_limit_per_customer,
+                store_id=effective_store_id,
                 start_date=data.start_date,
                 end_date=data.end_date,
                 is_active=True,
@@ -679,58 +929,163 @@ class CouponService:
             coupons=[CouponResponse.model_validate(c) for c in created_coupons],
         )
 
+    _EXPORT_ALLOWED_FORMATS = {"excel", "csv", "pdf"}
+    _EXPORT_ALLOWED_STATUSES = {"all", "active", "expired", "inactive", "scheduled"}
+    _EXPORT_HEADERS = [
+        "Coupon Code",
+        "Description",
+        "Discount Type",
+        "Discount Value",
+        "Min Order (Rs)",
+        "Max Discount (Rs)",
+        "Usage Limit",
+        "Used Count",
+        "Per Customer Limit",
+        "Start Date",
+        "End Date",
+        "Status",
+    ]
+    _IST = timezone(timedelta(hours=5, minutes=30))
+
+    @classmethod
+    def _ist_now(cls) -> datetime:
+        return datetime.now(cls._IST)
+
+    @staticmethod
+    def _resolve_coupon_status_label(coupon: Coupon, today: date) -> str:
+        """Compute display status consistent with export status filters."""
+        if coupon.end_date < today:
+            return "Expired"
+        if not coupon.is_active:
+            return "Inactive"
+        if coupon.start_date > today:
+            return "Scheduled"
+        return "Active"
+
+    @staticmethod
+    def _sanitize_csv_cell(value: Any) -> Any:
+        """Neutralize CSV formula injection and strip null bytes."""
+        from app.core.export_utils import sanitize_csv_cell
+        if isinstance(value, str):
+            value = value.replace("\x00", "")
+        return sanitize_csv_cell(value)
+
+    @classmethod
+    def _validate_export_params(
+        cls,
+        format: Any,
+        status_filter: Any,
+    ) -> tuple[str, Optional[str]]:
+        if not isinstance(format, str):
+            raise AppException("Export format must be a string", status_code=422)
+        f_clean = format.strip().lower()
+        if not f_clean:
+            raise AppException("Export format cannot be empty or whitespace", status_code=422)
+        if f_clean not in cls._EXPORT_ALLOWED_FORMATS:
+            raise AppException(
+                f"Unsupported format: '{format}'. Supported formats are: excel, csv, pdf",
+                status_code=422,
+            )
+
+        normalized_status: Optional[str] = None
+        if status_filter is not None:
+            if not isinstance(status_filter, str):
+                raise AppException("Status filter must be a string", status_code=422)
+            s_clean = status_filter.strip().lower()
+            if not s_clean:
+                raise AppException("Status filter cannot be empty or whitespace", status_code=422)
+            if s_clean not in cls._EXPORT_ALLOWED_STATUSES:
+                raise AppException(
+                    f"Invalid status: '{status_filter}'. Allowed statuses are: active, expired, inactive, scheduled, all",
+                    status_code=422,
+                )
+            normalized_status = None if s_clean == "all" else s_clean
+
+        return f_clean, normalized_status
+
+    def _build_export_rows(
+        self,
+        coupons: list[Coupon],
+        today: date,
+    ) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        for c in coupons:
+            if c.discount_type == "fixed":
+                max_discount_val: Any = "N/A"
+            elif c.maximum_discount is not None:
+                max_discount_val = float(c.maximum_discount)
+            else:
+                max_discount_val = "No Limit"
+
+            per_customer_val: Any = (
+                c.usage_limit_per_customer if c.usage_limit_per_customer is not None else "Unlimited"
+            )
+            rows.append([
+                c.code,
+                c.description or "-",
+                c.discount_type.title(),
+                float(c.discount_value),
+                float(c.minimum_order_amount),
+                max_discount_val,
+                c.usage_limit,
+                c.used_count,
+                per_customer_val,
+                c.start_date.isoformat(),
+                c.end_date.isoformat(),
+                self._resolve_coupon_status_label(c, today),
+            ])
+        return rows
+
     def export_coupons(
         self,
         tenant_id: int,
         status: Optional[str] = None,
         format: str = "excel",
+        store_id: Optional[int] = None,
+        user=None,
     ) -> tuple[BytesIO, str, str]:
-        coupons = self.repo.get_for_export(tenant_id, status=status)
-        today = date.today()
-        f_clean = format.strip().lower()
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export coupons for another store",
+            )
+        f_clean, normalized_status = self._validate_export_params(format, status)
+        now_ist = self._ist_now()
+        today = now_ist.date()
+
+        from app.services.document_settings_service import DocumentSettingsService
+        from app.services.document_renderer_service import DocumentRenderer
+
+        coupons = self.repo.get_for_export(tenant_id, status=normalized_status, store_id=store_id)
+        rows = self._build_export_rows(coupons, today)
+        branding = DocumentSettingsService(self.db).resolve_branding(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            st_obj = self.db.query(Store.name).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
+        export_meta = {
+            "Status Filter": normalized_status.upper() if normalized_status else "ALL",
+            "Store": store_name,
+            "Store ID": str(store_id) if store_id else "All Stores",
+            "Total Coupons": len(coupons),
+            "Exported At": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+        }
 
         if f_clean == "excel":
-            headers = [
-                "ID",
-                "Coupon Code",
-                "Description",
-                "Discount Type",
-                "Discount Value",
-                "Min Order (Rs)",
-                "Max Discount (Rs)",
-                "Usage Limit",
-                "Used Count",
-                "Per Customer Limit",
-                "Start Date",
-                "End Date",
-                "Status",
-            ]
-            rows = []
-            for c in coupons:
-                cpn_status = (
-                    "Active"
-                    if (c.is_active and c.start_date <= today <= c.end_date)
-                    else ("Expired" if c.end_date < today else "Inactive")
-                )
-                rows.append([
-                    c.id,
-                    c.code,
-                    c.description or "",
-                    c.discount_type.title(),
-                    float(c.discount_value),
-                    float(c.minimum_order_amount),
-                    float(c.maximum_discount) if c.maximum_discount else "",
-                    c.usage_limit,
-                    c.used_count,
-                    c.usage_limit_per_customer or 1,
-                    c.start_date.isoformat(),
-                    c.end_date.isoformat(),
-                    cpn_status,
-                ])
             output = ExcelExportService().export_to_stream(
                 sheet_title="Coupons",
-                headers=headers,
+                headers=self._EXPORT_HEADERS,
                 rows=rows,
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -738,131 +1093,78 @@ class CouponService:
                 "coupons.xlsx",
             )
 
-        elif f_clean == "csv":
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow([
-                "ID",
-                "Coupon Code",
-                "Description",
-                "Discount Type",
-                "Discount Value",
-                "Min Order (Rs)",
-                "Max Discount (Rs)",
-                "Usage Limit",
-                "Used Count",
-                "Per Customer Limit",
-                "Start Date",
-                "End Date",
-                "Status",
-            ])
-            for c in coupons:
-                cpn_status = (
-                    "Active"
-                    if (c.is_active and c.start_date <= today <= c.end_date)
-                    else ("Expired" if c.end_date < today else "Inactive")
-                )
-                writer.writerow([
-                    c.id,
-                    c.code,
-                    c.description or "",
-                    c.discount_type.title(),
-                    float(c.discount_value),
-                    float(c.minimum_order_amount),
-                    float(c.maximum_discount) if c.maximum_discount else "",
-                    c.usage_limit,
-                    c.used_count,
-                    c.usage_limit_per_customer or 1,
-                    c.start_date.isoformat(),
-                    c.end_date.isoformat(),
-                    cpn_status,
-                ])
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+        if f_clean == "csv":
+            from app.core.export_utils import build_csv_bytes
+
+            csv_bytes = build_csv_bytes(
+                headers=self._EXPORT_HEADERS,
+                rows=rows,
+                branding=branding,
+                title="Coupons & Promotional Vouchers Report",
+                metadata=export_meta,
+            )
+            bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
             return (
                 bytes_output,
-                "text/csv",
+                "text/csv; charset=utf-8",
                 "coupons.csv",
             )
 
-        elif f_clean == "pdf":
-            buffer = BytesIO()
-            doc = SimpleDocTemplate(
-                buffer,
-                pagesize=letter,
-                rightMargin=30,
-                leftMargin=30,
-                topMargin=30,
-                bottomMargin=30,
-            )
-            elements = []
-            styles = getSampleStyleSheet()
-
-            title_style = ParagraphStyle(
-                name="CouponTitle",
-                parent=styles["Heading1"],
-                fontSize=18,
-                leading=22,
-                textColor=colors.HexColor("#1F497D"),
-                alignment=1,
-            )
-            elements.append(Paragraph("Coupons & Promotional Vouchers Report", title_style))
-            elements.append(Spacer(1, 15))
-
-            table_data = [[
-                "Code",
-                "Type",
-                "Value",
-                "Min Order",
-                "Limit",
-                "Used",
-                "Start Date",
-                "End Date",
-                "Status",
-            ]]
-            for c in coupons:
-                cpn_status = (
-                    "Active"
-                    if (c.is_active and c.start_date <= today <= c.end_date)
-                    else ("Expired" if c.end_date < today else "Inactive")
-                )
-                val_str = f"{c.discount_value}%" if c.discount_type == "percentage" else f"Rs. {c.discount_value}"
-                table_data.append([
-                    c.code,
-                    c.discount_type[:4].title(),
-                    val_str,
-                    f"Rs. {c.minimum_order_amount}",
-                    str(c.usage_limit),
-                    str(c.used_count),
-                    c.start_date.isoformat(),
-                    c.end_date.isoformat(),
-                    cpn_status,
-                ])
-
-            t = Table(table_data, colWidths=[80, 50, 60, 65, 45, 45, 65, 65, 55])
-            t.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F497D")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
-                ("TOPPADDING", (0, 0), (-1, 0), 6),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9FAFB")]),
-            ]))
-            elements.append(t)
-            doc.build(elements)
-            buffer.seek(0)
-            return (
-                buffer,
-                "application/pdf",
-                "coupons.pdf",
-            )
-
-        raise AppException(
-            f"Unsupported format: '{format}'. Supported formats are: excel, csv, pdf",
-            status_code=422,
+        # Unified A4 Branded PDF export via DocumentRenderer
+        status_labels = [self._resolve_coupon_status_label(c, today) for c in coupons]
+        act_cnt = status_labels.count("Active")
+        sch_cnt = status_labels.count("Scheduled")
+        exp_cnt = status_labels.count("Expired")
+        inact_cnt = status_labels.count("Inactive")
+        kpis = [
+            {"label": "Total Coupons", "value": len(coupons), "icon": "box", "tint": "blue"},
+            {"label": "Active", "value": act_cnt, "icon": "layers", "tint": "green"},
+            {"label": "Scheduled", "value": sch_cnt, "icon": "alert", "tint": "orange"},
+            {"label": "Expired / Inactive", "value": exp_cnt + inact_cnt, "icon": "chart", "tint": "purple"},
+        ]
+        chart_data = {
+            "title": "Coupon Status Distribution",
+            "type": "donut",
+            "center_label": "Coupons",
+            "labels": ["Active", "Scheduled", "Expired", "Inactive"],
+            "values": [act_cnt, sch_cnt, exp_cnt, inact_cnt],
+        }
+        top_used = sorted(coupons, key=lambda c: int(getattr(c, "used_count", 0) or 0), reverse=True)[:5]
+        secondary_chart_data = (
+            {
+                "title": "Top Redemptions by Code",
+                "type": "col",
+                "labels": [str(c.code)[:12] for c in top_used],
+                "values": [int(getattr(c, "used_count", 0) or 0) for c in top_used],
+            }
+            if top_used
+            else None
+        )
+        key_takeaways = [
+            f"{act_cnt} active and {sch_cnt} scheduled promotional coupons out of {len(coupons)} total.",
+            f"{exp_cnt + inact_cnt} coupons are currently expired or inactive.",
+        ]
+        pdf_bytes = DocumentRenderer().render_report_pdf(
+            report_title="Coupons & Promotional Vouchers Report",
+            subtitle="Discount Campaigns, Validity Windows & Redemption Tracking",
+            metadata=export_meta,
+            kpis=kpis,
+            headers=self._EXPORT_HEADERS,
+            rows=rows,
+            branding=branding,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
+            notes=["Includes store-specific and tenant-wide promo codes."] if rows else ["No coupon records found matching the selected filters."],
+            key_takeaways=key_takeaways,
+            report_type="coupons_export",
+        )
+        buffer = BytesIO(pdf_bytes)
+        buffer.seek(0)
+        return (
+            buffer,
+            "application/pdf",
+            "coupons.pdf",
         )
 
     def get_applicable_coupons(
@@ -872,7 +1174,21 @@ class CouponService:
         customer_id: Optional[int] = None,
         customer_phone: Optional[str] = None,
         store_id: Optional[int] = None,
+        user=None,
     ) -> ApplicableCouponsResponse:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view applicable coupons for another store",
+            )
+        customer_id, customer_phone = self._resolve_and_validate_customer_store(
+            tenant_id=tenant_id,
+            customer_id=customer_id,
+            customer_phone=customer_phone,
+            store_id=store_id,
+        )
         active_coupons = self.repo.get_active_coupons(tenant_id)
         applicable_list: list[ApplicableCouponItem] = []
         locked_list: list[ApplicableCouponItem] = []

@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import re
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import (
     AliasChoices,
@@ -11,6 +11,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from app.schemas._decimal import QuantityDecimal
+from app.utils.validators import validate_decimal_quantity_input, validate_product_uom
 
 
 DISALLOWED_PO_PLACEHOLDERS = {
@@ -103,10 +106,10 @@ class PurchaseOrderItemCreate(BaseModel):
         description="Product ID must be positive",
     )
 
-    quantity: int = Field(
+    quantity: Decimal = Field(
         gt=0,
         le=100000,
-        description="Quantity must be between 1 and 100000",
+        description="Quantity must be greater than 0 and at most 100000",
     )
 
     unit_cost: Optional[Decimal] = Field(
@@ -138,9 +141,27 @@ class PurchaseOrderItemCreate(BaseModel):
 
     unit_of_measure: Optional[str] = Field(
         default="pcs",
-        max_length=30,
+        max_length=20,
         description="Unit of measure (e.g. pcs, kg, box, litre)",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
+    @field_validator("unit_of_measure", mode="before")
+    @classmethod
+    def validate_unit_of_measure(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_product_uom(value, allow_unknown=False, field_name="unit_of_measure")
 
     @model_validator(mode="before")
     @classmethod
@@ -446,11 +467,88 @@ class PurchaseOrderUpdate(BaseModel):
 
 
 
+def validate_po_receive_batch_number(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+
+    if not isinstance(value, str):
+        raise ValueError("Batch number must be a string")
+
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+
+    lower = cleaned.lower()
+    forbidden = DISALLOWED_PO_PLACEHOLDERS | {"abc", "temp", "batch", "default"}
+    norm = re.sub(r"[-_\s/.]", "", lower)
+    if lower in forbidden or norm in forbidden:
+        raise ValueError(f"Batch number contains an invalid placeholder value: '{cleaned}'")
+
+    if len(cleaned) < 2 or len(cleaned) > 100:
+        raise ValueError("Batch number must be between 2 and 100 characters")
+
+    if cleaned.isdigit():
+        raise ValueError(
+            "Batch number cannot contain only numbers (use an alphanumeric code like LOT-2026-01 or BATCH-001)"
+        )
+
+    if not re.search(r"[A-Za-z]", cleaned):
+        raise ValueError("Batch number must contain at least one alphabetic character")
+
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9\-_/.]*$", cleaned):
+        raise ValueError("Batch number contains invalid special characters")
+
+    alnum_only = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
+    if alnum_only and len(set(alnum_only.lower())) == 1 and len(alnum_only) > 1:
+        raise ValueError("Batch number cannot consist of repeating characters")
+
+    if alnum_only in {"123", "1234", "12345", "123456", "1234567", "12345678", "987654321", "012345"}:
+        raise ValueError("Batch number cannot be a sequential dummy value")
+
+    return cleaned
+
+
+def validate_po_receive_expiry_date(value: Optional[date]) -> Optional[date]:
+    if value is None:
+        return None
+    if value <= date.today():
+        raise ValueError("Expiry date cannot be in the past or today (must be a future date)")
+    return value
+
+
 class PurchaseOrderReceiveItem(BaseModel):
     product_id: int = Field(gt=0, description="Product ID being received")
-    quantity: int = Field(gt=0, description="Quantity being received")
-    batch_number: Optional[str] = Field(default=None, max_length=100)
-    expiry_date: Optional[date] = None
+    quantity: Decimal = Field(gt=0, le=100000, description="Quantity being received")
+    batch_number: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional batch number for this received item",
+    )
+    expiry_date: Optional[date] = Field(
+        default=None,
+        description="Optional expiry date (YYYY-MM-DD) for this received item",
+    )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
+    @field_validator("batch_number")
+    @classmethod
+    def validate_batch_number(cls, value: Optional[str]) -> Optional[str]:
+        return validate_po_receive_batch_number(value)
+
+    @field_validator("expiry_date")
+    @classmethod
+    def validate_expiry_date(cls, value: Optional[date]) -> Optional[date]:
+        return validate_po_receive_expiry_date(value)
 
 
 class PurchaseOrderReceive(BaseModel):
@@ -462,18 +560,9 @@ class PurchaseOrderReceive(BaseModel):
         default=None,
         max_length=500,
     )
-    batch_number: Optional[str] = Field(
-        default=None,
-        max_length=100,
-        description="Optional batch number for received items",
-    )
-    expiry_date: Optional[date] = Field(
-        default=None,
-        description="Optional expiry date for received items",
-    )
     items: Optional[list[PurchaseOrderReceiveItem]] = Field(
         default=None,
-        description="Optional item-level receive details for partial deliveries",
+        description="Optional item-level receive details (with batch_number and expiry_date per item)",
     )
 
     @field_validator("invoice_number")
@@ -486,29 +575,62 @@ class PurchaseOrderReceive(BaseModel):
     def validate_notes(cls, value: Optional[str]) -> Optional[str]:
         return validate_po_notes(value, "Notes")
 
+    @model_validator(mode="after")
+    def validate_items_integrity(self):
+        if self.items is not None:
+            if len(self.items) == 0:
+                raise ValueError(
+                    "Items list cannot be empty; omit items to receive all remaining quantities"
+                )
+            seen_ids: set[int] = set()
+            for item in self.items:
+                if item.product_id in seen_ids:
+                    raise ValueError(
+                        f"Duplicate product_id {item.product_id} in receive items"
+                    )
+                seen_ids.add(item.product_id)
+        return self
+
 
 class PurchaseOrderStatusUpdate(BaseModel):
-    status: str = Field(
-        description="Purchase order status",
+    status: Literal["draft"] = Field(
+        default="draft",
+        description=(
+            "Target status ('draft' only, to reopen an unreceived approved PO for editing). "
+            "Use POST /approve, POST /receive, or POST /cancel for workflow transitions."
+        ),
     )
 
-    @field_validator("status")
+    @field_validator("status", mode="before")
     @classmethod
-    def validate_status(cls, value: str):
-        allowed = {
-            "draft",
-            "approved",
-            "partially_received",
-            "received",
-            "cancelled",
-        }
+    def validate_status(cls, value: Any) -> str:
+        if value is None or not isinstance(value, str):
+            raise ValueError("Status must be 'draft'")
 
-        if value not in allowed:
+        cleaned = value.strip().lower()
+        if not cleaned or cleaned in DISALLOWED_PO_PLACEHOLDERS:
             raise ValueError(
-                "Status must be draft, approved, partially_received, received or cancelled"
+                "Status cannot be empty or a placeholder value; only 'draft' is allowed here"
             )
 
-        return value
+        if cleaned == "approved":
+            raise ValueError(
+                "Duplicate status transition blocked: use POST /purchase-orders/{id}/approve to approve a purchase order"
+            )
+        if cleaned in ("partially_received", "received"):
+            raise ValueError(
+                "Duplicate status transition blocked: use POST /purchase-orders/{id}/receive to receive inventory and update status"
+            )
+        if cleaned == "cancelled":
+            raise ValueError(
+                "Duplicate status transition blocked: use POST /purchase-orders/{id}/cancel to cancel a purchase order with a reason"
+            )
+        if cleaned != "draft":
+            raise ValueError(
+                "Status must be 'draft'. Use /approve, /receive, or /cancel for other transitions"
+            )
+
+        return cleaned
 
 
 class PurchaseOrderApproveRequest(BaseModel):
@@ -527,6 +649,12 @@ class PurchaseOrderCancelRequest(BaseModel):
     )
 
 
+class PurchaseOrderItemBatchResponse(BaseModel):
+    batch_number: str
+    expiry_date: Optional[date] = None
+    quantity: QuantityDecimal
+
+
 class PurchaseOrderItemResponse(BaseModel):
     id: int
     purchase_order_id: Optional[int] = Field(
@@ -537,7 +665,7 @@ class PurchaseOrderItemResponse(BaseModel):
     product_id: int
     product_name: Optional[str] = None
     product_sku: Optional[str] = None
-    quantity: int
+    quantity: QuantityDecimal
     unit_cost: Decimal = Field(
         default=Decimal("0.00"),
         validation_alias=AliasChoices("unit_cost", "unit_price"),
@@ -552,13 +680,18 @@ class PurchaseOrderItemResponse(BaseModel):
     tax_amount: Decimal = Decimal("0.00")
     hsn_code: Optional[str] = None
     unit_of_measure: Optional[str] = "pcs"
-    received_quantity: int = 0
-    remaining_quantity: int = 0
+    received_quantity: QuantityDecimal = Decimal("0")
+    remaining_quantity: QuantityDecimal = Decimal("0")
+    batch_number: Optional[str] = None
+    expiry_date: Optional[date] = None
+    received_batches: list[PurchaseOrderItemBatchResponse] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def sync_aliases(self):
         if self.quantity is not None and self.received_quantity is not None:
-            self.remaining_quantity = max(0, self.quantity - self.received_quantity)
+            qty_dec = Decimal(str(self.quantity))
+            rec_dec = Decimal(str(self.received_quantity))
+            self.remaining_quantity = max(Decimal("0"), qty_dec - rec_dec)
         return self
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -594,9 +727,9 @@ class PurchaseOrderResponse(BaseModel):
     approved_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
-    total_quantity: int = 0
-    total_received_quantity: int = 0
-    remaining_quantity: int = 0
+    total_quantity: QuantityDecimal = Decimal("0")
+    total_received_quantity: QuantityDecimal = Decimal("0")
+    remaining_quantity: QuantityDecimal = Decimal("0")
     created_at: datetime
     updated_at: Optional[datetime] = None
 
@@ -609,9 +742,9 @@ class PurchaseOrderResponse(BaseModel):
         if self.invoice_number and self.invoice_number.strip().lower() in DISALLOWED_PO_PLACEHOLDERS:
             self.invoice_number = None
         if self.items:
-            self.total_quantity = sum(it.quantity for it in self.items)
-            self.total_received_quantity = sum(it.received_quantity or 0 for it in self.items)
-            self.remaining_quantity = max(0, self.total_quantity - self.total_received_quantity)
+            self.total_quantity = sum((Decimal(str(it.quantity or 0)) for it in self.items), Decimal("0"))
+            self.total_received_quantity = sum((Decimal(str(it.received_quantity or 0)) for it in self.items), Decimal("0"))
+            self.remaining_quantity = max(Decimal("0"), self.total_quantity - self.total_received_quantity)
         return self
 
     model_config = ConfigDict(from_attributes=True)

@@ -50,6 +50,7 @@ class AIService:
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.quantity <= Inventory.min_stock_level,
             )
         )
@@ -63,10 +64,11 @@ class AIService:
         thirty_days_ago = datetime.utcnow() - timedelta(days=30)
         product_ids = [i[0] for i in items]
 
-        # Calculate sales velocity over last 30 days
+        # Calculate sales velocity over last 30 days scoped per (product_id, store_id)
         velocity_q = (
             self.db.query(
                 OrderItem.product_id,
+                Order.store_id,
                 func.coalesce(func.sum(OrderItem.quantity), 0).label("qty_sold"),
             )
             .join(Order, Order.id == OrderItem.order_id)
@@ -80,12 +82,16 @@ class AIService:
         if store_id is not None:
             velocity_q = velocity_q.filter(Order.store_id == store_id)
 
-        velocity_map = {r[0]: float(r[1]) for r in velocity_q.group_by(OrderItem.product_id).all()}
+        velocity_map = {
+            (r[0], r[1]): float(r[2])
+            for r in velocity_q.group_by(OrderItem.product_id, Order.store_id).all()
+        }
 
-        # Check in-transit / pending purchase orders
+        # Check in-transit / pending purchase orders scoped per (product_id, store_id)
         po_q = (
             self.db.query(
                 PurchaseOrderItem.product_id,
+                PurchaseOrder.store_id,
                 func.coalesce(func.sum(PurchaseOrderItem.quantity), 0).label("pending_qty"),
             )
             .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.po_id)
@@ -98,29 +104,32 @@ class AIService:
         if store_id is not None:
             po_q = po_q.filter(PurchaseOrder.store_id == store_id)
 
-        pending_po_map = {r[0]: int(r[1]) for r in po_q.group_by(PurchaseOrderItem.product_id).all()}
+        pending_po_map = {
+            (r[0], r[1]): Decimal(str(r[2] or 0))
+            for r in po_q.group_by(PurchaseOrderItem.product_id, PurchaseOrder.store_id).all()
+        }
 
         results = []
         for i in items:
             p_id = i[0]
             st_id = i[1]
-            curr_stock = int(i[2])
+            curr_stock = Decimal(str(i[2] or 0))
             min_level = int(i[3])
             max_level = int(i[4])
             reorder_pt = int(i[5])
             p_name = i[6]
             sku = i[7]
 
-            sold_30 = velocity_map.get(p_id, 0.0)
+            sold_30 = velocity_map.get((p_id, st_id), 0.0)
             daily_run_rate = round(sold_30 / 30.0, 2)
             estimated_runout = (
                 round(float(curr_stock) / daily_run_rate, 1) if daily_run_rate > 0 and curr_stock > 0 else (0.0 if curr_stock <= 0 else None)
             )
 
-            pending_qty = pending_po_map.get(p_id, 0)
-            target_stock = max_level if max_level > min_level else (min_level * 2 if min_level > 0 else 20)
-            net_needed = max(target_stock - curr_stock - pending_qty, 0)
-            recommended_order = max(net_needed, 10 if curr_stock <= 0 else 5) if net_needed > 0 else 0
+            pending_qty = pending_po_map.get((p_id, st_id), Decimal("0"))
+            target_stock = Decimal(str(max_level if max_level > min_level else (min_level * 2 if min_level > 0 else 20)))
+            net_needed = max(target_stock - curr_stock - pending_qty, Decimal("0"))
+            recommended_order = max(net_needed, Decimal("10") if curr_stock <= 0 else Decimal("5")) if net_needed > 0 else Decimal("0")
 
             # Determine urgency based on stockout risk, runout days, and safety stock
             if curr_stock <= 0:
@@ -220,7 +229,7 @@ class AIService:
             "product_name": product.name,
             "sku": product.sku,
             "period_days": effective_days,
-            "total_sold": int(total_sold),
+            "total_sold": Decimal(str(total_sold)),
             "daily_average": daily_avg,
             "forecast_next_7_days": round(daily_avg * 7, 0),
             "forecast_next_30_days": round(daily_avg * 30, 0),
@@ -283,25 +292,34 @@ class AIService:
                     Inventory.product_id,
                     func.coalesce(func.sum(Inventory.quantity), 0),
                 )
-                .filter(Inventory.tenant_id == tenant_id, Inventory.product_id.in_(p_ids))
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.batch_id.is_(None),
+                    Inventory.product_id.in_(p_ids),
+                )
             )
             if store_id is not None:
                 inv_stock_q = inv_stock_q.filter(Inventory.store_id == store_id)
-            stock_map = {r[0]: int(r[1]) for r in inv_stock_q.group_by(Inventory.product_id).all()}
+            stock_map = {r[0]: Decimal(str(r[1] or 0)) for r in inv_stock_q.group_by(Inventory.product_id).all()}
 
         return [
             {
                 "product_id": r[0],
                 "product_name": r[1],
                 "sku": r[2],
-                "quantity_sold": int(r[3]),
+                "quantity_sold": Decimal(str(r[3] or 0)),
                 "total_revenue": round(float(r[4] or 0), 2),
-                "current_stock": stock_map.get(r[0], 0),
+                "current_stock": stock_map.get(r[0], Decimal("0")),
             }
             for r in rows
         ]
 
-    def customer_purchase_patterns(self, tenant_id: int, customer_id: int) -> dict:
+    def customer_purchase_patterns(
+        self,
+        tenant_id: int,
+        customer_id: int,
+        store_id: Optional[int] = None,
+    ) -> dict:
         """
         Analyzes customer purchasing behavior, RFM recency, preferred day,
         and preferred product category (excluding cancelled orders).
@@ -314,13 +332,36 @@ class AIService:
         if not customer:
             raise NotFoundException(f"Customer {customer_id} not found")
 
+        if store_id is not None:
+            if customer.store_id != store_id:
+                has_any_order = (
+                    self.db.query(Order.id)
+                    .filter(Order.tenant_id == tenant_id, Order.customer_id == customer_id)
+                    .first()
+                )
+                has_store_order = (
+                    self.db.query(Order.id)
+                    .filter(
+                        Order.tenant_id == tenant_id,
+                        Order.customer_id == customer_id,
+                        Order.store_id == store_id,
+                    )
+                    .first()
+                )
+                if (has_any_order and not has_store_order) or (customer.store_id is not None and not has_store_order):
+                    raise NotFoundException(f"Customer {customer_id} not found")
+
+        order_filters = [
+            Order.tenant_id == tenant_id,
+            Order.customer_id == customer_id,
+            Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
+        ]
+        if store_id is not None:
+            order_filters.append(Order.store_id == store_id)
+
         orders = (
             self.db.query(Order)
-            .filter(
-                Order.tenant_id == tenant_id,
-                Order.customer_id == customer_id,
-                Order.status.in_([OrderStatus.CONFIRMED.value, OrderStatus.DELIVERED.value]),
-            )
+            .filter(*order_filters)
             .order_by(Order.created_at.desc())
             .all()
         )
@@ -350,12 +391,15 @@ class AIService:
         )
 
         # Preferred category
+        cat_filters = [Order.customer_id == customer_id, Order.tenant_id == tenant_id]
+        if store_id is not None:
+            cat_filters.append(Order.store_id == store_id)
         cat_q = (
             self.db.query(Category.name, func.count(OrderItem.id))
             .join(Product, Product.category_id == Category.id)
             .join(OrderItem, OrderItem.product_id == Product.id)
             .join(Order, Order.id == OrderItem.order_id)
-            .filter(Order.customer_id == customer_id, Order.tenant_id == tenant_id)
+            .filter(*cat_filters)
             .group_by(Category.name)
             .order_by(func.count(OrderItem.id).desc())
             .first()
@@ -375,12 +419,17 @@ class AIService:
             "days_since_last_purchase": days_since,
         }
 
-    def smart_offer_recommendations(self, tenant_id: int, customer_id: int) -> list[dict]:
+    def smart_offer_recommendations(
+        self,
+        tenant_id: int,
+        customer_id: int,
+        store_id: Optional[int] = None,
+    ) -> list[dict]:
         """
         Generates actionable, personalized coupon and discount recommendations
         based on RFM analytics and purchase patterns.
         """
-        patterns = self.customer_purchase_patterns(tenant_id, customer_id)
+        patterns = self.customer_purchase_patterns(tenant_id, customer_id, store_id=store_id)
         offers = []
 
         days_inactive = patterns.get("days_since_last_purchase")
@@ -607,6 +656,7 @@ class AIService:
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
                 Inventory.quantity > 0,
             )
         )
@@ -620,6 +670,7 @@ class AIService:
         sales_q = (
             self.db.query(
                 OrderItem.product_id,
+                Order.store_id,
                 func.coalesce(func.sum(OrderItem.quantity), 0).label("qty_sold"),
                 func.max(Order.created_at).label("last_sold_at"),
             )
@@ -633,21 +684,24 @@ class AIService:
         if store_id is not None:
             sales_q = sales_q.filter(Order.store_id == store_id)
 
-        sales_map = {r[0]: (int(r[1]), r[2]) for r in sales_q.group_by(OrderItem.product_id).all()}
+        sales_map = {
+            (r[0], r[1]): (Decimal(str(r[2] or 0)), r[3])
+            for r in sales_q.group_by(OrderItem.product_id, Order.store_id).all()
+        }
 
         slow_items = []
         now = datetime.utcnow()
         for i in inv_items:
             p_id = i[0]
             st_id = i[1]
-            stock = int(i[2])
+            stock = Decimal(str(i[2] or 0))
             p_name = i[3]
             sku = i[4]
             cost = float(i[5] or 0)
             selling = float(i[6] or 0)
             unit_val = cost if cost > 0 else (selling * 0.7 if selling > 0 else 0)
 
-            sold_info = sales_map.get(p_id, (0, None))
+            sold_info = sales_map.get((p_id, st_id), (Decimal("0"), None))
             qty_sold = sold_info[0]
             last_sold = sold_info[1]
 
@@ -751,17 +805,70 @@ class AIService:
 
         top_products = self.best_selling_products(tenant_id, limit=5, store_id=store_id)
 
+        low_stock_filters = [
+            Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
+            Inventory.quantity <= Inventory.min_stock_level,
+        ]
+        out_of_stock_filters = [
+            Inventory.tenant_id == tenant_id,
+            Inventory.batch_id.is_(None),
+            Inventory.quantity <= 0,
+        ]
+        if store_id is not None:
+            low_stock_filters.append(Inventory.store_id == store_id)
+            out_of_stock_filters.append(Inventory.store_id == store_id)
+
         low_stock_count = (
             self.db.query(func.count(Inventory.id))
-            .filter(Inventory.tenant_id == tenant_id, Inventory.quantity <= Inventory.min_stock_level)
+            .filter(*low_stock_filters)
             .scalar() or 0
         )
         out_of_stock_count = (
             self.db.query(func.count(Inventory.id))
-            .filter(Inventory.tenant_id == tenant_id, Inventory.quantity <= 0)
+            .filter(*out_of_stock_filters)
             .scalar() or 0
         )
         reorders = self.reorder_prediction(tenant_id, store_id)[:5]
+
+        store_cust_filters = None
+        if store_id is not None:
+            in_store_subq = (
+                self.db.query(Order.customer_id)
+                .filter(
+                    Order.tenant_id == tenant_id,
+                    Order.store_id == store_id,
+                    Order.customer_id.isnot(None),
+                )
+                .distinct()
+                .subquery()
+            )
+            other_store_subq = (
+                self.db.query(Order.customer_id)
+                .filter(
+                    Order.tenant_id == tenant_id,
+                    Order.store_id != store_id,
+                    Order.customer_id.isnot(None),
+                    ~Order.customer_id.in_(self.db.query(in_store_subq.c.customer_id)),
+                )
+                .distinct()
+                .subquery()
+            )
+            store_cust_filters = (
+                ~Customer.id.in_(self.db.query(other_store_subq.c.customer_id))
+                & (
+                    Customer.store_id.is_(None)
+                    | (Customer.store_id == store_id)
+                    | Customer.id.in_(self.db.query(in_store_subq.c.customer_id))
+                )
+            )
+
+        credit_filters = [
+            Customer.tenant_id == tenant_id,
+            Customer.outstanding_balance > 0,
+        ]
+        if store_cust_filters is not None:
+            credit_filters.append(store_cust_filters)
 
         credit_cust_q = (
             self.db.query(
@@ -771,10 +878,7 @@ class AIService:
                 Customer.outstanding_balance,
                 Customer.credit_limit,
             )
-            .filter(
-                Customer.tenant_id == tenant_id,
-                Customer.outstanding_balance > 0,
-            )
+            .filter(*credit_filters)
             .order_by(Customer.outstanding_balance.desc())
         )
         credit_customers = [
@@ -789,18 +893,24 @@ class AIService:
         ]
         credit_over_1000 = [c for c in credit_customers if c["outstanding_balance"] >= 1000.0]
 
+        cust_count_filters = [Customer.tenant_id == tenant_id]
+        if store_cust_filters is not None:
+            cust_count_filters.append(store_cust_filters)
         total_customers = (
             self.db.query(func.count(Customer.id))
-            .filter(Customer.tenant_id == tenant_id)
+            .filter(*cust_count_filters)
             .scalar() or 0
         )
 
         tenant_obj = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
 
         # Multi-Store & Branch Hierarchy (dynamically queried from database)
+        stores_filters = [Store.tenant_id == tenant_id, Store.is_active.is_(True)]
+        if store_id is not None:
+            stores_filters.append(Store.id == store_id)
         stores_q = (
             self.db.query(Store)
-            .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
+            .filter(*stores_filters)
             .order_by(Store.is_main.desc(), Store.id.asc())
             .all()
         )
@@ -868,31 +978,58 @@ class AIService:
             }
 
         # Products & Catalog Dynamic Aggregation
+        product_filters = [Product.tenant_id == tenant_id, Product.is_active.is_(True)]
+        if store_id is not None:
+            stocked_prods_subq = (
+                self.db.query(Inventory.product_id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.store_id == store_id,
+                    Inventory.batch_id.is_(None),
+                )
+                .distinct()
+                .subquery()
+            )
+            product_filters.append(Product.id.in_(self.db.query(stocked_prods_subq.c.product_id)))
+
         total_products = (
             self.db.query(func.count(Product.id))
-            .filter(Product.tenant_id == tenant_id, Product.is_active.is_(True))
+            .filter(*product_filters)
             .scalar() or 0
         )
         most_exp = (
             self.db.query(Product.name, Product.selling_price, Product.mrp)
-            .filter(Product.tenant_id == tenant_id, Product.is_active.is_(True))
+            .filter(*product_filters)
             .order_by(Product.selling_price.desc())
             .first()
         )
         cheapest = (
             self.db.query(Product.name, Product.selling_price, Product.mrp)
-            .filter(Product.tenant_id == tenant_id, Product.is_active.is_(True), Product.selling_price > 0)
+            .filter(*product_filters, Product.selling_price > 0)
             .order_by(Product.selling_price.asc())
             .first()
         )
+        cat_prod_join = (Product.category_id == Category.id) & (Product.tenant_id == tenant_id)
+        if store_id is not None:
+            cat_prod_join = cat_prod_join & Product.id.in_(
+                self.db.query(stocked_prods_subq.c.product_id)
+            )
         categories_q = (
             self.db.query(Category.id, Category.name, func.count(Product.id))
-            .outerjoin(Product, (Product.category_id == Category.id) & (Product.tenant_id == tenant_id))
+            .outerjoin(Product, cat_prod_join)
             .filter(Category.tenant_id == tenant_id)
             .group_by(Category.id, Category.name)
             .all()
         )
         categories_list = [{"id": c[0], "name": c[1], "product_count": c[2]} for c in categories_q]
+
+        inv_join = (
+            (Inventory.product_id == Product.id)
+            & (Inventory.tenant_id == tenant_id)
+            & Inventory.batch_id.is_(None)
+        )
+        if store_id is not None:
+            inv_join = inv_join & (Inventory.store_id == store_id)
 
         prods_sample_q = (
             self.db.query(
@@ -903,8 +1040,8 @@ class AIService:
                 Product.mrp,
                 func.coalesce(func.sum(Inventory.quantity), 0).label("stock"),
             )
-            .outerjoin(Inventory, (Inventory.product_id == Product.id) & (Inventory.tenant_id == tenant_id))
-            .filter(Product.tenant_id == tenant_id, Product.is_active.is_(True))
+            .outerjoin(Inventory, inv_join)
+            .filter(*product_filters)
             .group_by(Product.id, Product.name, Product.sku, Product.selling_price, Product.mrp)
             .order_by(Product.selling_price.desc())
             .limit(50)
@@ -923,9 +1060,41 @@ class AIService:
         ]
 
         # Suppliers Dynamic Aggregation
+        supp_filters = [Supplier.tenant_id == tenant_id]
+        if store_id is not None:
+            in_store_supp_subq = (
+                self.db.query(PurchaseOrder.supplier_id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrder.store_id == store_id,
+                    PurchaseOrder.supplier_id.isnot(None),
+                )
+                .distinct()
+                .subquery()
+            )
+            other_store_supp_subq = (
+                self.db.query(PurchaseOrder.supplier_id)
+                .filter(
+                    PurchaseOrder.tenant_id == tenant_id,
+                    PurchaseOrder.store_id != store_id,
+                    PurchaseOrder.supplier_id.isnot(None),
+                    ~PurchaseOrder.supplier_id.in_(self.db.query(in_store_supp_subq.c.supplier_id)),
+                )
+                .distinct()
+                .subquery()
+            )
+            supp_filters.append(
+                ~Supplier.id.in_(self.db.query(other_store_supp_subq.c.supplier_id))
+                & (
+                    Supplier.store_id.is_(None)
+                    | (Supplier.store_id == store_id)
+                    | Supplier.id.in_(self.db.query(in_store_supp_subq.c.supplier_id))
+                )
+            )
+
         suppliers_q = (
             self.db.query(Supplier.id, Supplier.name, Supplier.contact_person, Supplier.phone, Supplier.email)
-            .filter(Supplier.tenant_id == tenant_id)
+            .filter(*supp_filters)
             .all()
         )
         suppliers_list = [
@@ -934,9 +1103,12 @@ class AIService:
         ]
 
         # Staff & Users Dynamic Aggregation
+        user_filters = [User.tenant_id == tenant_id, User.is_active.is_(True), User.is_deleted.is_(False)]
+        if store_id is not None:
+            user_filters.append(User.store_id == store_id)
         users_q = (
             self.db.query(User.id, User.full_name, User.email, User.phone, User.role_id, User.store_id)
-            .filter(User.tenant_id == tenant_id, User.is_active.is_(True), User.is_deleted.is_(False))
+            .filter(*user_filters)
             .all()
         )
         roles_dict = {r.id: r.name for r in self.db.query(Role).filter(Role.tenant_id == tenant_id).all()}
@@ -954,14 +1126,17 @@ class AIService:
         ]
 
         # Purchase Orders Dynamic Aggregation
+        po_filters = [PurchaseOrder.tenant_id == tenant_id]
+        if store_id is not None:
+            po_filters.append(PurchaseOrder.store_id == store_id)
         pos_count = (
             self.db.query(func.count(PurchaseOrder.id))
-            .filter(PurchaseOrder.tenant_id == tenant_id)
+            .filter(*po_filters)
             .scalar() or 0
         )
         pending_pos_count = (
             self.db.query(func.count(PurchaseOrder.id))
-            .filter(PurchaseOrder.tenant_id == tenant_id, PurchaseOrder.status.in_(["PENDING", "ORDERED"]))
+            .filter(*po_filters, PurchaseOrder.status.in_(["PENDING", "ORDERED"]))
             .scalar() or 0
         )
 
@@ -1398,7 +1573,7 @@ class AIService:
         if any(w in q_clean for w in ["कर्मचारी", "स्टाफ", "staff", "employee", "कामगार", "सेल्समन", "कॅशियर"]):
             staff_info = ctx.get("staff_details", {})
             members = staff_info.get("staff_members", [])
-            lines = [f"{idx}. **{m['name']}** ({m.get('role') or 'Staff'}) — शाखा: {m.get('assigned_store_name') or 'सर्व'}" for idx, m in enumerate(members[:10], 1)]
+            lines = [f"{idx}. **{m['name']}** ({m.get('role') or 'Staff'}) — शाखा: {m.get('assigned_store') or m.get('assigned_store_name') or 'सर्व'}" for idx, m in enumerate(members[:10], 1)]
             m_text = "\n".join(lines) if lines else "कोणताही कर्मचारी नोंदणीकृत नाही."
             tot_st = staff_info.get("total_staff_count", len(members))
             answer = f"👥 **कर्मचारी / स्टाफ यादी (Total Staff: {tot_st})**\n\n{m_text}"

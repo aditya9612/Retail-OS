@@ -24,6 +24,11 @@ def _calculate_denominations_total(denominations: Dict[str, int]) -> Decimal:
 class POSShiftOpenRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Store ID to open shift in (falls back to X-Store-Id header or assigned/main store if omitted)",
+    )
     opening_cash_float: Decimal = Field(
         default=Decimal("0.00"),
         ge=0,
@@ -133,6 +138,11 @@ class POSCashMovementResponse(BaseModel):
 
 
 class POSShiftCloseRequest(BaseModel):
+    shift_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Shift ID to close (required if cashier has multiple open shifts)",
+    )
     closing_cash_counted: Decimal = Field(
         ...,
         ge=0,
@@ -337,4 +347,36 @@ class POSShiftThermalResponse(BaseModel):
     cashier_name: str
     text_payload: str
     html: str
+
+
+class POSShiftEditRequest(BaseModel):
+    register_id: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        description="Physical cash register or POS terminal ID",
+    )
+    notes: Optional[str] = Field(default=None, max_length=500, description="Shift notes")
+
+
+class POSShiftEditResponse(BaseModel):
+    id: int
+    tenant_id: int
+    store_id: int
+    cashier_id: int
+    register_id: Optional[str] = None
+    opened_at: datetime
+    closed_at: Optional[datetime] = None
+    closed_by: Optional[int] = None
+    status: str
+    opening_cash_float: Decimal
+    opening_denominations: Optional[Dict[str, int]] = None
+    closing_cash_counted: Optional[Decimal] = None
+    closing_denominations: Optional[Dict[str, int]] = None
+    expected_cash: Optional[Decimal] = None
+    cash_variance: Optional[Decimal] = None
+    notes: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 

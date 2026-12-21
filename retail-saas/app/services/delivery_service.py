@@ -1,26 +1,34 @@
-from typing import Optional
+from typing import Any, Optional
 import csv
+import logging
 from datetime import datetime
 from decimal import Decimal
+import html as html_lib
 from io import BytesIO, StringIO
 
 from openpyxl import load_workbook
+from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.export_utils import sanitize_csv_cell
+from app.services.document_settings_service import DocumentSettingsService
 from app.services.excel_export_service import ExcelExportService
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.delivery import Delivery
 from app.models.delivery_method import DeliveryMethod
 from app.models.delivery_zone import DeliveryZone
 from app.models.delivery_partner import DeliveryPartner
 from app.models.order import Order, OrderTracking
+from app.models.store import Store
 from app.repositories.delivery_repo import DeliveryRepository
 from app.schemas.delivery import (
     DeliveryLabelData,
     DeliveryMethodCreate,
     DeliveryMethodUpdate,
-    DeliveryPartnerConnect,
+    DeliveryPartnerCreate,
     DeliveryPartnerUpdate,
     DeliveryStatsData,
     DeliveryStatsResponse,
@@ -31,6 +39,9 @@ from app.schemas.delivery import (
     ServiceabilityUploadData,
 )
 from app.utils.barcode_generator import generate_barcode
+from app.utils.constants import OrderStatus
+
+logger = logging.getLogger(__name__)
 
 
 DELIVERY_STATUS_TRANSITIONS: dict[str, set[str]] = {
@@ -48,6 +59,32 @@ class DeliveryService:
         self.db = db
         self.repo = DeliveryRepository(db)
 
+    def _notify_delivery_sms(
+        self,
+        tenant_id: int,
+        delivery: Delivery,
+        status_label: str,
+        failure_reason: Optional[str] = None,
+    ) -> None:
+        order = getattr(delivery, "order", None)
+        if not order:
+            return
+        try:
+            from app.services.sms_service import SMSService
+
+            SMSService(self.db).send_delivery_status_sms(
+                tenant_id=tenant_id,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                order_id=order.id,
+                order_number=order.order_number,
+                delivery_status=status_label,
+                failure_reason=failure_reason,
+                tracking_number=delivery.tracking_number,
+            )
+        except Exception as exc:
+            logger.warning("Could not queue delivery SMS for order %s: %s", order.id, exc)
+
     def list_deliveries(
         self,
         tenant_id: int,
@@ -62,7 +99,15 @@ class DeliveryService:
         date_to: datetime | None = None,
         search: str | None = None,
         store_id: int | None = None,
+        user=None,
     ) -> tuple[list[Delivery], int]:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view deliveries for another store",
+            )
         return self.repo.list_deliveries(
             tenant_id=tenant_id,
             page=page,
@@ -78,7 +123,7 @@ class DeliveryService:
             store_id=store_id,
         )
 
-    def get_delivery(self, tenant_id: int, delivery_id: int):
+    def get_delivery(self, tenant_id: int, delivery_id: int, user=None):
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
                 "Delivery ID must be a positive integer",
@@ -90,6 +135,23 @@ class DeliveryService:
         if not delivery:
             raise NotFoundException("Delivery not found")
 
+        if user is not None:
+            order_store_id = delivery.order.store_id if getattr(delivery, "order", None) else None
+            if order_store_id is None and delivery.order_id:
+                order_obj = (
+                    self.db.query(Order.store_id)
+                    .filter(Order.id == delivery.order_id, Order.tenant_id == tenant_id)
+                    .first()
+                )
+                order_store_id = order_obj[0] if order_obj else None
+            enforce_single_store_access(
+                self.db,
+                user,
+                order_store_id,
+                cross_store_msg="Access denied: delivery belongs to another store",
+                not_found_msg="Delivery not found",
+            )
+
         return delivery
 
     def update_status(
@@ -97,6 +159,8 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         status: str,
+        user=None,
+        commit: bool = True,
     ):
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -107,42 +171,157 @@ class DeliveryService:
         delivery = self.get_delivery(
             tenant_id,
             delivery_id,
+            user=user,
         )
 
         target_status = status.strip().lower()
-        current_status = (
-            delivery.status.strip().lower() if delivery.status else "pending"
-        )
+        order_id = delivery.order_id
+        from app.models.customer import Customer, LoyaltyPoint
+        from app.services.inventory_service import InventoryService
 
-        if target_status == current_status:
-            raise ConflictException(f"Delivery is already {current_status}")
+        try:
+            with self.db.begin_nested():
+                # 1. Strict global lock order: Order -> Delivery -> Customer
+                order = None
+                if order_id is not None:
+                    order = (
+                        self.db.query(Order)
+                        .filter(
+                            Order.id == order_id,
+                            Order.tenant_id == tenant_id,
+                        )
+                        .with_for_update()
+                        .first()
+                    )
+                    if order is not None and (order.status or "").strip().lower() in ("cancelled", "canceled"):
+                        raise ConflictException(
+                            f"Cannot update delivery status for cancelled order #{order.order_number}"
+                        )
 
-        allowed_next = DELIVERY_STATUS_TRANSITIONS.get(current_status, set())
-        if target_status not in allowed_next:
-            raise ConflictException(
-                f"Cannot change delivery status from '{current_status}' to '{target_status}'"
-            )
+                locked_delivery = (
+                    self.db.query(Delivery)
+                    .filter(
+                        Delivery.id == delivery_id,
+                        Delivery.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if not locked_delivery:
+                    raise NotFoundException("Delivery not found")
 
-        delivery.status = target_status
+                current_status = (
+                    locked_delivery.status.strip().lower() if locked_delivery.status else "pending"
+                )
 
-        if target_status == "delivered":
-            if not delivery.delivered_at:
-                delivery.delivered_at = datetime.utcnow()
-            if delivery.is_cod and not delivery.cod_collected:
-                delivery.cod_collected = True
-                delivery.cod_collected_at = datetime.utcnow()
+                if target_status == current_status:
+                    raise ConflictException(f"Delivery is already {current_status}")
 
-        if delivery.order:
-            delivery.order.delivery_status = target_status
+                allowed_next = DELIVERY_STATUS_TRANSITIONS.get(current_status, set())
+                if target_status not in allowed_next:
+                    raise ConflictException(
+                        f"Cannot change delivery status from '{current_status}' to '{target_status}'"
+                    )
 
-        tracking = OrderTracking(
-            order_id=delivery.order_id,
-            status=target_status,
-            remarks=f"Order {target_status.replace('_', ' ')}",
-        )
-        self.db.add(tracking)
+                claimed = (
+                    self.db.query(Delivery)
+                    .filter(
+                        Delivery.id == delivery_id,
+                        Delivery.tenant_id == tenant_id,
+                        func.lower(func.coalesce(Delivery.status, "pending")) == current_status,
+                    )
+                    .update({Delivery.status: target_status}, synchronize_session=False)
+                )
+                if claimed == 0:
+                    raise ConflictException(
+                        "Delivery status update conflict: delivery status was already modified"
+                    )
 
-        return self.repo.update(delivery)
+                locked_delivery.status = target_status
+
+                if target_status == "delivered":
+                    if not locked_delivery.delivered_at:
+                        locked_delivery.delivered_at = datetime.utcnow()
+                    if locked_delivery.is_cod and not locked_delivery.cod_collected:
+                        locked_delivery.cod_collected = True
+                        locked_delivery.cod_collected_at = datetime.utcnow()
+
+                if order is not None:
+                    previous_order_status = (order.status or "").strip().lower()
+                    if previous_order_status in ("cancelled", "canceled"):
+                        raise ConflictException(
+                            f"Cannot update delivery status for cancelled order #{order.order_number}"
+                        )
+
+                    order.delivery_status = target_status
+                    if target_status == "delivered" and previous_order_status in {
+                        OrderStatus.CONFIRMED.value,
+                        OrderStatus.PROCESSING.value,
+                        OrderStatus.SHIPPED.value,
+                    }:
+                        order.status = OrderStatus.DELIVERED.value
+                    elif target_status == "out_for_delivery" and previous_order_status in {
+                        OrderStatus.CONFIRMED.value,
+                        OrderStatus.PROCESSING.value,
+                    }:
+                        order.status = OrderStatus.SHIPPED.value
+                    elif target_status == "assigned" and previous_order_status == OrderStatus.CONFIRMED.value:
+                        order.status = OrderStatus.PROCESSING.value
+
+                    # Award loyalty points consistently if transitioning order into DELIVERED
+                    if (
+                        target_status == "delivered"
+                        and order.status == OrderStatus.DELIVERED.value
+                        and previous_order_status != OrderStatus.DELIVERED.value
+                        and order.customer_id is not None
+                    ):
+                        customer = (
+                            self.db.query(Customer)
+                            .filter(
+                                Customer.id == order.customer_id,
+                                Customer.tenant_id == tenant_id,
+                            )
+                            .with_for_update()
+                            .first()
+                        )
+                        if customer:
+                            pts = int(Decimal(str(order.total_amount or 0)) // Decimal("100"))
+                            if pts > 0:
+                                customer.loyalty_points = (customer.loyalty_points or 0) + pts
+                                self.db.add(
+                                    LoyaltyPoint(
+                                        customer_id=customer.id,
+                                        points_earned=pts,
+                                        points_redeemed=0,
+                                        balance_points=customer.loyalty_points,
+                                    )
+                                )
+
+                tracking = OrderTracking(
+                    order_id=locked_delivery.order_id,
+                    status=target_status,
+                    remarks=f"Order {target_status.replace('_', ' ')}",
+                )
+                self.db.add(tracking)
+                self.repo.update(locked_delivery, commit=False)
+
+            if commit:
+                self.db.commit()
+                self.db.refresh(locked_delivery)
+                if target_status in {"assigned", "out_for_delivery", "delivered", "cancelled"}:
+                    self._notify_delivery_sms(tenant_id, locked_delivery, target_status)
+            else:
+                self.db.flush()
+            return locked_delivery
+        except OperationalError as exc:
+            if commit:
+                self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            if commit:
+                self.db.rollback()
+            raise
 
     def create_delivery(
         self,
@@ -158,6 +337,7 @@ class DeliveryService:
         delivery_slot: str | None = None,
         estimated_delivery_time: datetime | None = None,
         dispatched_at: datetime | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(order_id, int) or order_id <= 0:
             raise AppException(
@@ -172,6 +352,15 @@ class DeliveryService:
         )
         if not order:
             raise NotFoundException("Order not found")
+
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                order.store_id,
+                cross_store_msg="Access denied: cannot create delivery for another store",
+                not_found_msg="Order not found",
+            )
 
         if order.delivery is not None:
             raise ConflictException(f"Delivery already exists for order {order_id}")
@@ -251,6 +440,7 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         reason: str | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -258,7 +448,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status == "cancelled":
@@ -285,7 +475,9 @@ class DeliveryService:
         )
         self.db.add(tracking)
 
-        return self.repo.update(delivery)
+        updated = self.repo.update(delivery)
+        self._notify_delivery_sms(tenant_id, updated, "cancelled", failure_reason=reason)
+        return updated
 
     def assign_partner(
         self,
@@ -294,6 +486,7 @@ class DeliveryService:
         delivery_person: str | None = None,
         tracking_number: str | None = None,
         partner_id: int | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -301,7 +494,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status in {"delivered", "cancelled"}:
@@ -348,6 +541,7 @@ class DeliveryService:
         reason: str,
         remarks: str | None = None,
         reschedule_date: datetime | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -355,7 +549,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status in {"delivered", "cancelled"}:
@@ -381,15 +575,33 @@ class DeliveryService:
         )
         self.db.add(tracking)
 
-        return self.repo.update(delivery)
+        updated = self.repo.update(delivery)
+        self._notify_delivery_sms(tenant_id, updated, "failed", failure_reason=reason)
+        return updated
+
+    def _resolve_store_sender_branding(self, tenant_id: int, order: Optional[Order]) -> tuple[Optional[str], Optional[str], Optional[str], str]:
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=getattr(order, "store_id", None) if order else None,
+            )
+        except Exception:
+            branding = None
+        sender_name = (getattr(branding, "business_name", None) or "").strip() or None
+        sender_addr = (getattr(branding, "address", None) or "").strip() or None
+        sender_phone = (getattr(branding, "phone", None) or "").strip() or None
+        currency_symbol = (getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
+        return sender_name, sender_addr, sender_phone, currency_symbol
 
     def get_thermal_label_html(
         self,
         tenant_id: int,
         delivery_id: int,
         auto_print: bool = True,
+        user=None,
     ) -> str:
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order:
             order = (
@@ -407,14 +619,29 @@ class DeliveryService:
         awb_no = delivery.tracking_number or f"TRK-{order.order_number}"
         carrier_name = delivery.partner_name or delivery.delivery_person or "Standard Fleet"
         date_str = delivery.created_at.strftime("%d-%b-%Y")
-        cod_badge = f'<div class="badge cod">COD: ₹{delivery.cod_amount:.2f}</div>' if delivery.is_cod else '<div class="badge prepaid">PREPAID</div>'
+        sender_name, sender_addr, sender_phone, curr = self._resolve_store_sender_branding(tenant_id, order)
+        cod_badge = f'<div class="badge cod">COD: {html_lib.escape(curr)}{delivery.cod_amount:.2f}</div>' if delivery.is_cod else '<div class="badge prepaid">PREPAID</div>'
+
+        sender_html = ""
+        if sender_name or sender_addr or sender_phone:
+            sender_parts = [html_lib.escape(sender_name)] if sender_name else []
+            if sender_addr:
+                sender_parts.append(html_lib.escape(sender_addr))
+            if sender_phone:
+                sender_parts.append(f"Tel: {html_lib.escape(sender_phone)}")
+            sender_html = (
+                '<div class="address-section" style="padding: 4px 0;">'
+                '<div class="sec-title">SHIP FROM:</div>'
+                f'<div style="font-size: 10px; line-height: 1.25;">{" | ".join(sender_parts)}</div>'
+                '</div>'
+            )
 
         body_tag = '<body onload="window.print()">' if auto_print else '<body>'
         html = f"""<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Shipping Label - {order.order_number}</title>
+<title>Shipping Label - {html_lib.escape(str(order.order_number))}</title>
 <style>
   @page {{ size: 4in 6in; margin: 0; }}
   body {{
@@ -514,30 +741,32 @@ class DeliveryService:
 {body_tag}
   <div class="label-container">
     <div class="header">
-      <div class="carrier-title">{carrier_name}</div>
+      <div class="carrier-title">{html_lib.escape(str(carrier_name))}</div>
       {cod_badge}
     </div>
 
     <div class="barcode-section">
       <img class="barcode-img" src="data:image/png;base64,{barcode}" alt="AWB Barcode" />
-      <div class="awb-text">{awb_no}</div>
+      <div class="awb-text">{html_lib.escape(str(awb_no))}</div>
     </div>
+
+    {sender_html}
 
     <div class="address-section">
       <div class="sec-title">SHIP TO / DELIVER TO:</div>
-      <div class="recipient-name">{recipient_name}</div>
-      <div class="address-text">{delivery_address}</div>
-      <div class="phone-text">Contact: {recipient_phone}</div>
+      <div class="recipient-name">{html_lib.escape(str(recipient_name))}</div>
+      <div class="address-text">{html_lib.escape(str(delivery_address))}</div>
+      <div class="phone-text">Contact: {html_lib.escape(str(recipient_phone))}</div>
     </div>
 
     <div class="footer-grid">
       <div class="footer-cell">
         <span class="sec-title">ORDER #</span>
-        <strong>{order.order_number}</strong>
+        <strong>{html_lib.escape(str(order.order_number))}</strong>
       </div>
       <div class="footer-cell">
         <span class="sec-title">DISPATCH DATE</span>
-        <span>{date_str}</span>
+        <span>{html_lib.escape(str(date_str))}</span>
       </div>
       <div class="footer-cell">
         <span class="sec-title">DELIVERY ID</span>
@@ -545,7 +774,7 @@ class DeliveryService:
       </div>
       <div class="footer-cell">
         <span class="sec-title">STATUS</span>
-        <span>{delivery.status.upper()}</span>
+        <span>{html_lib.escape(str(delivery.status).upper())}</span>
       </div>
     </div>
   </div>
@@ -557,10 +786,11 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> bytes:
         from app.utils.barcode_generator import generate_thermal_shipping_label_image
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order:
             order = (
@@ -584,6 +814,7 @@ class DeliveryService:
         )
         cod_amount = float(delivery.cod_amount or 0.0)
 
+        sender_name, sender_addr, sender_phone, curr = self._resolve_store_sender_branding(tenant_id, order)
         return generate_thermal_shipping_label_image(
             carrier_name=carrier_name,
             is_cod=bool(delivery.is_cod),
@@ -597,14 +828,19 @@ class DeliveryService:
             dispatch_date=date_str,
             delivery_id=delivery.id,
             status=delivery.status or "PENDING",
+            sender_name=sender_name,
+            sender_address=sender_addr,
+            sender_phone=sender_phone,
+            currency_symbol=curr,
         )
 
     def get_thermal_label_pdf(
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> bytes:
-        img_bytes = self.get_thermal_label_image(tenant_id, delivery_id)
+        img_bytes = self.get_thermal_label_image(tenant_id, delivery_id, user=user)
         from reportlab.pdfgen import canvas
         from reportlab.lib.units import inch
         from reportlab.lib.utils import ImageReader
@@ -621,8 +857,9 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> str:
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order and delivery.order_id:
             from app.models.order import Order
@@ -642,7 +879,8 @@ class DeliveryService:
         recipient_name = delivery.recipient_name or "Retail Customer"
         recipient_phone = delivery.recipient_phone or "N/A"
         delivery_address = delivery.delivery_address or "No address provided"
-        cod_str = f"COD: Rs. {delivery.cod_amount:.2f}" if delivery.is_cod else "PREPAID"
+        sender_name, sender_addr, sender_phone, curr = self._resolve_store_sender_branding(tenant_id, order)
+        cod_str = f"COD: {curr}{delivery.cod_amount:.2f}" if delivery.is_cod else "PREPAID"
         dt_str = (
             delivery.dispatched_at.strftime("%Y-%m-%d %H:%M")
             if delivery.dispatched_at
@@ -663,6 +901,17 @@ class DeliveryService:
             f"AWB NO  : {awb_no}",
             f"ORDER NO: {order_number}",
             f"TYPE    : {cod_str}",
+        ]
+        if sender_name or sender_addr or sender_phone:
+            lines.append(dashes)
+            lines.append("SHIP FROM:")
+            if sender_name:
+                lines.append(f"  {sender_name}")
+            if sender_addr:
+                lines.append(f"  {sender_addr[:60]}")
+            if sender_phone:
+                lines.append(f"  Tel: {sender_phone}")
+        lines.extend([
             dashes,
             "SHIP TO:",
             f"  {recipient_name}",
@@ -673,7 +922,7 @@ class DeliveryService:
             sep,
             f"BARCODE : *{awb_no}*",
             sep,
-        ]
+        ])
         return "\n".join(lines)
 
     def collect_cod(
@@ -681,6 +930,7 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         amount_collected: Decimal | None = None,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -688,7 +938,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         if not delivery.is_cod:
             raise ConflictException("Delivery is not marked as Cash On Delivery (COD)")
 
@@ -717,7 +967,15 @@ class DeliveryService:
         date_from: datetime | None = None,
         date_to: datetime | None = None,
         store_id: Optional[int] = None,
+        user=None,
     ) -> dict:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view COD reconciliation for another store",
+            )
         return self.repo.get_cod_reconciliation(
             tenant_id=tenant_id,
             delivery_person=delivery_person,
@@ -733,6 +991,7 @@ class DeliveryService:
         tenant_id: int,
         delivery_id: int,
         delivery_address: str,
+        user=None,
     ) -> Delivery:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -740,7 +999,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         current_status = (delivery.status or "pending").strip().lower()
 
         if current_status in {"delivered", "cancelled"}:
@@ -773,6 +1032,7 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> DeliveryLabelData:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -780,7 +1040,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         order = delivery.order
         if not order:
             order = (
@@ -818,6 +1078,7 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> DeliveryTrackingData:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -825,7 +1086,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         latest_tracking = self.repo.get_latest_tracking(delivery.order_id)
 
         if latest_tracking:
@@ -855,6 +1116,7 @@ class DeliveryService:
         self,
         tenant_id: int,
         delivery_id: int,
+        user=None,
     ) -> list[OrderTracking]:
         if not isinstance(delivery_id, int) or delivery_id <= 0:
             raise AppException(
@@ -862,7 +1124,7 @@ class DeliveryService:
                 status_code=422,
             )
 
-        delivery = self.get_delivery(tenant_id, delivery_id)
+        delivery = self.get_delivery(tenant_id, delivery_id, user=user)
         raw_history = self.repo.get_tracking_history(delivery.order_id)
         valid_delivery_statuses = set(DELIVERY_STATUS_TRANSITIONS.keys())
         delivery_history = [
@@ -886,7 +1148,14 @@ class DeliveryService:
 
         return delivery_history
 
-    def get_stats(self, tenant_id: int, store_id: Optional[int] = None) -> DeliveryStatsResponse:
+    def get_stats(self, tenant_id: int, store_id: Optional[int] = None, user=None) -> DeliveryStatsResponse:
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery stats for another store",
+            )
         stats_dict = self.repo.get_stats(tenant_id, store_id=store_id)
         data = DeliveryStatsData(**stats_dict)
         return DeliveryStatsResponse(
@@ -895,42 +1164,110 @@ class DeliveryService:
             data=data,
         )
 
+    @staticmethod
+    def _sanitize_csv_cell(value: Any) -> Any:
+        """Neutralizes CSV formula injection and strips null bytes for safe spreadsheet viewing."""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            cleaned = value.replace("\x00", "")
+            if cleaned and cleaned[0] in ("=", "+", "-", "@", "\t", "\r") and cleaned != "-":
+                return f"'{cleaned}"
+            return cleaned
+        return value
+
+    @staticmethod
+    def _build_export_table(
+        deliveries: list[Delivery],
+        empty_placeholder: str = "",
+    ) -> tuple[list[str], list[list[Any]]]:
+        """Builds unified headers and tabular rows for Excel, CSV, and PDF delivery exports."""
+        headers = [
+            "ID",
+            "Order Number",
+            "Status",
+            "Delivery Person",
+            "Tracking Number",
+            "Delivery Address",
+            "Delivered At",
+            "Created At",
+        ]
+        rows: list[list[Any]] = []
+        for d in deliveries:
+            rows.append([
+                d.id,
+                (d.order.order_number if d.order and d.order.order_number else None) or empty_placeholder,
+                d.status or empty_placeholder,
+                d.delivery_person or empty_placeholder,
+                d.tracking_number or empty_placeholder,
+                (d.order.delivery_address if d.order and d.order.delivery_address else None) or empty_placeholder,
+                d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else empty_placeholder,
+                d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else empty_placeholder,
+            ])
+        return headers, rows
+
     def export_deliveries(
         self,
         tenant_id: int,
         status: str | None = None,
         format: str = "excel",
         store_id: Optional[int] = None,
+        user=None,
     ) -> tuple[BytesIO, str, str]:
+        if store_id is not None:
+            if not isinstance(store_id, int) or store_id <= 0:
+                raise AppException("Store ID must be a positive integer", status_code=422)
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot export deliveries for another store",
+                not_found_msg=f"Store with ID {store_id} not found for this tenant" if store_id is not None else None,
+            )
+        elif store_id is not None:
+            store_exists = (
+                self.db.query(Store.id)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store_exists:
+                raise NotFoundException(f"Store with ID {store_id} not found for this tenant")
+
         deliveries = self.repo.get_for_export(tenant_id, status=status, store_id=store_id)
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=tenant_id,
+                store_id=store_id,
+            )
+        except Exception:
+            branding = None
+
+        store_name = "All Stores"
+        if store_id is not None:
+            from app.models.store import Store
+            st_obj = self.db.query(Store.name).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
+            if st_obj and st_obj[0]:
+                store_name = st_obj[0]
+
+        export_meta = {
+            "Status Filter": status.capitalize() if status else "All",
+            "Store": store_name,
+            "Store ID": str(store_id) if store_id is not None else "All Stores",
+            "Total Records": str(len(deliveries)),
+            "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        }
 
         if format == "excel":
-            headers = [
-                "ID",
-                "Order Number",
-                "Status",
-                "Delivery Person",
-                "Tracking Number",
-                "Delivery Address",
-                "Delivered At",
-                "Created At",
-            ]
-            rows = []
-            for d in deliveries:
-                rows.append([
-                    d.id,
-                    d.order.order_number if d.order else "",
-                    d.status,
-                    d.delivery_person or "",
-                    d.tracking_number or "",
-                    (d.order.delivery_address or "") if d.order else "",
-                    d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else "",
-                    d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else "",
-                ])
+            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
             output = ExcelExportService().export_to_stream(
                 sheet_title="Deliveries",
                 headers=headers,
                 rows=rows,
+                report_type="deliveries_export",
+                branding=branding,
+                metadata=export_meta,
             )
             return (
                 output,
@@ -939,88 +1276,87 @@ class DeliveryService:
             )
 
         elif format == "csv":
-            str_output = StringIO()
-            writer = csv.writer(str_output)
-            writer.writerow([
-                "ID",
-                "Order Number",
-                "Status",
-                "Delivery Person",
-                "Tracking Number",
-                "Delivery Address",
-                "Delivered At",
-                "Created At",
-            ])
-            for d in deliveries:
-                writer.writerow([
-                    d.id,
-                    d.order.order_number if d.order else "",
-                    d.status,
-                    d.delivery_person or "",
-                    d.tracking_number or "",
-                    (d.order.delivery_address or "") if d.order else "",
-                    d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else "",
-                    d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else "",
-                ])
-            bytes_output = BytesIO(str_output.getvalue().encode("utf-8"))
+            from app.core.export_utils import build_csv_bytes
+
+            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
+            csv_bytes = build_csv_bytes(
+                headers=headers,
+                rows=rows,
+                branding=branding,
+                title="Deliveries Export",
+                metadata=export_meta,
+            )
+            bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
             return (
                 bytes_output,
-                "text/csv",
+                "text/csv; charset=utf-8",
                 "deliveries.csv",
             )
 
         elif format == "pdf":
-            from app.services.document_settings_service import DocumentSettingsService
             from app.services.document_renderer_service import DocumentRenderer
 
-            branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=tenant_id,
-                )
-            except Exception:
-                branding = None
-
-            headers = [
-                "ID",
-                "Order Number",
-                "Status",
-                "Delivery Person",
-                "Tracking Number",
-                "Delivery Address",
-                "Delivered At",
-                "Created At",
-            ]
-            rows = []
-            for d in deliveries:
-                rows.append([
-                    d.id,
-                    d.order.order_number if d.order else "",
-                    d.status,
-                    d.delivery_person or "",
-                    d.tracking_number or "",
-                    (d.order.delivery_address or "") if d.order else "",
-                    d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else "",
-                    d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else "",
-                ])
+            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
 
             metadata = {
                 "Tenant ID": str(tenant_id),
                 "Status Filter": (status.capitalize() if status else "All"),
+                "Store": store_name,
+                "Store ID": (str(store_id) if store_id is not None else "All Stores"),
                 "Total Records": str(len(deliveries)),
                 "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
             }
 
-            notes = "No delivery records found." if not rows else None
+            st_counts = {
+                k: sum(1 for d in deliveries if (d.status or "").lower() == k)
+                for k in ("pending", "assigned", "out_for_delivery", "delivered", "cancelled")
+            }
+            in_prog_cnt = st_counts["assigned"] + st_counts["out_for_delivery"]
+            kpis = [
+                {"label": "Total Deliveries", "value": len(deliveries), "icon": "box", "tint": "blue"},
+                {"label": "Delivered", "value": st_counts["delivered"], "icon": "layers", "tint": "green"},
+                {"label": "Pending / Assigned", "value": st_counts["pending"] + in_prog_cnt, "icon": "alert", "tint": "orange"},
+                {"label": "Cancelled", "value": st_counts["cancelled"], "icon": "chart", "tint": "purple"},
+            ]
+            chart_data = {
+                "title": "Delivery Fulfillment Status",
+                "type": "donut",
+                "center_label": "Deliveries",
+                "labels": ["Delivered", "In Transit", "Pending", "Cancelled"],
+                "values": [st_counts["delivered"], in_prog_cnt, st_counts["pending"], st_counts["cancelled"]],
+            }
+            secondary_chart_data = {
+                "title": "Shipments by Stage",
+                "type": "col",
+                "labels": ["Pending", "Assigned", "Out/Transit", "Delivered", "Cancelled"],
+                "values": [
+                    st_counts["pending"],
+                    st_counts["assigned"],
+                    st_counts["out_for_delivery"],
+                    st_counts["delivered"],
+                    st_counts["cancelled"],
+                ],
+            }
+            key_takeaways = [
+                f"{st_counts['delivered']} of {len(deliveries)} deliveries completed successfully.",
+                f"{st_counts['pending'] + in_prog_cnt} shipments are pending or actively in transit.",
+            ]
+
+            notes = ["Delivery dispatch records synchronized with store orders."] if rows else ["No delivery records found."]
 
             pdf_bytes = DocumentRenderer().render_report_pdf(
                 report_title="Deliveries Export",
+                subtitle="Dispatch Fulfillment Pipeline, Tracking & Courier Status",
                 metadata=metadata,
+                kpis=kpis,
                 headers=headers,
                 rows=rows,
                 branding=branding,
+                chart_data=chart_data,
+                secondary_chart_data=secondary_chart_data,
                 notes=notes,
+                key_takeaways=key_takeaways,
                 report_type="deliveries_export",
             )
             bytes_output = BytesIO(pdf_bytes)
@@ -1033,17 +1369,84 @@ class DeliveryService:
 
         raise AppException(f"Unsupported format: '{format}'", status_code=422)
 
+    def _enforce_config_store_scope(
+        self,
+        record_store_id: Optional[int],
+        *,
+        user: Optional[Any],
+        store_id: Optional[int],
+        not_found_msg: str,
+        cross_store_msg: str,
+    ) -> None:
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg=cross_store_msg,
+            )
+            if user is not None
+            else store_id
+        )
+        if effective_store_id is not None and record_store_id is not None and record_store_id != effective_store_id:
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    record_store_id,
+                    active_store_id=store_id,
+                    cross_store_msg=cross_store_msg,
+                    not_found_msg=not_found_msg,
+                )
+            else:
+                raise NotFoundException(not_found_msg)
+
+    def _resolve_config_write_store_id(
+        self,
+        user: Optional[Any],
+        requested_store_id: Optional[int],
+        *,
+        cross_store_msg: str,
+    ) -> Optional[int]:
+        if user is not None:
+            return resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg=cross_store_msg,
+            )
+        return requested_store_id
+
     def list_methods(
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> list[DeliveryMethod]:
-        return self.repo.list_methods(tenant_id, is_active=is_active)
+        if is_active is not None and not isinstance(is_active, bool):
+            raise AppException("is_active filter must be a boolean or None", status_code=422)
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery methods for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        return self.repo.list_methods(tenant_id, is_active=is_active, store_id=effective_store_id)
 
     def get_method(
         self,
         tenant_id: int,
         method_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryMethod:
         if not isinstance(method_id, int) or method_id <= 0:
             raise AppException(
@@ -1055,13 +1458,28 @@ class DeliveryService:
         if not method:
             raise NotFoundException("Delivery method not found")
 
+        self._enforce_config_store_scope(
+            method.store_id,
+            user=user,
+            store_id=store_id,
+            not_found_msg="Delivery method not found",
+            cross_store_msg="Access denied: delivery method belongs to another store",
+        )
         return method
 
     def create_method(
         self,
         tenant_id: int,
         data: DeliveryMethodCreate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryMethod:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = self._resolve_config_write_store_id(
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied: cannot create delivery method for another store",
+        )
         existing = self.repo.get_method_by_code(data.code, tenant_id)
         if existing:
             raise ConflictException(
@@ -1070,6 +1488,7 @@ class DeliveryService:
 
         method = DeliveryMethod(
             tenant_id=tenant_id,
+            store_id=effective_store_id,
             name=data.name,
             code=data.code,
             description=data.description,
@@ -1084,8 +1503,17 @@ class DeliveryService:
         tenant_id: int,
         method_id: int,
         data: DeliveryMethodUpdate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryMethod:
-        method = self.get_method(tenant_id, method_id)
+        method = self.get_method(tenant_id, method_id, store_id=store_id, user=user)
+
+        if "store_id" in getattr(data, "model_fields_set", set()):
+            method.store_id = self._resolve_config_write_store_id(
+                user,
+                data.store_id,
+                cross_store_msg="Access denied: cannot assign delivery method to another store",
+            ) if data.store_id is not None else None
 
         if data.code is not None and data.code != method.code:
             existing = self.repo.get_method_by_code(data.code, tenant_id)
@@ -1112,34 +1540,43 @@ class DeliveryService:
 
         return self.repo.update_method(method)
 
-    def toggle_method(
-        self,
-        tenant_id: int,
-        method_id: int,
-    ) -> DeliveryMethod:
-        method = self.get_method(tenant_id, method_id)
-        method.is_active = not method.is_active
-        return self.repo.update_method(method)
-
     def delete_method(
         self,
         tenant_id: int,
         method_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> None:
-        method = self.get_method(tenant_id, method_id)
+        method = self.get_method(tenant_id, method_id, store_id=store_id, user=user)
         self.repo.delete_method(method)
 
     def list_zones(
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> list[DeliveryZone]:
-        return self.repo.list_zones(tenant_id, is_active=is_active)
+        if is_active is not None and not isinstance(is_active, bool):
+            raise AppException("is_active filter must be a boolean or None", status_code=422)
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery zones for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        return self.repo.list_zones(tenant_id, is_active=is_active, store_id=effective_store_id)
 
     def get_zone(
         self,
         tenant_id: int,
         zone_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryZone:
         if not isinstance(zone_id, int) or zone_id <= 0:
             raise AppException(
@@ -1151,13 +1588,28 @@ class DeliveryService:
         if not zone:
             raise NotFoundException("Delivery zone not found")
 
+        self._enforce_config_store_scope(
+            zone.store_id,
+            user=user,
+            store_id=store_id,
+            not_found_msg="Delivery zone not found",
+            cross_store_msg="Access denied: delivery zone belongs to another store",
+        )
         return zone
 
     def create_zone(
         self,
         tenant_id: int,
         data: DeliveryZoneCreate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryZone:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = self._resolve_config_write_store_id(
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied: cannot create delivery zone for another store",
+        )
         existing = self.repo.get_zone_by_code(data.code, tenant_id)
         if existing:
             raise ConflictException(
@@ -1166,6 +1618,7 @@ class DeliveryService:
 
         zone = DeliveryZone(
             tenant_id=tenant_id,
+            store_id=effective_store_id,
             name=data.name,
             code=data.code,
             description=data.description,
@@ -1181,8 +1634,17 @@ class DeliveryService:
         tenant_id: int,
         zone_id: int,
         data: DeliveryZoneUpdate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryZone:
-        zone = self.get_zone(tenant_id, zone_id)
+        zone = self.get_zone(tenant_id, zone_id, store_id=store_id, user=user)
+
+        if "store_id" in getattr(data, "model_fields_set", set()):
+            zone.store_id = self._resolve_config_write_store_id(
+                user,
+                data.store_id,
+                cross_store_msg="Access denied: cannot assign delivery zone to another store",
+            ) if data.store_id is not None else None
 
         if data.code is not None and data.code != zone.code:
             existing = self.repo.get_zone_by_code(data.code, tenant_id)
@@ -1237,21 +1699,37 @@ class DeliveryService:
         self,
         tenant_id: int,
         zone_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> None:
-        zone = self.get_zone(tenant_id, zone_id)
+        zone = self.get_zone(tenant_id, zone_id, store_id=store_id, user=user)
         self.repo.delete_zone(zone)
 
     def list_partners(
         self,
         tenant_id: int,
         is_active: bool | None = None,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> list[DeliveryPartner]:
-        return self.repo.list_partners(tenant_id, is_active=is_active)
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view delivery partners for another store",
+            )
+            if user is not None
+            else store_id
+        )
+        return self.repo.list_partners(tenant_id, is_active=is_active, store_id=effective_store_id)
 
     def get_partner(
         self,
         tenant_id: int,
         partner_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryPartner:
         if not isinstance(partner_id, int) or partner_id <= 0:
             raise AppException(
@@ -1263,13 +1741,28 @@ class DeliveryService:
         if not partner:
             raise NotFoundException("Delivery partner not found")
 
+        self._enforce_config_store_scope(
+            partner.store_id,
+            user=user,
+            store_id=store_id,
+            not_found_msg="Delivery partner not found",
+            cross_store_msg="Access denied: delivery partner belongs to another store",
+        )
         return partner
 
     def create_partner(
         self,
         tenant_id: int,
-        data: DeliveryPartnerConnect,
+        data: DeliveryPartnerCreate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryPartner:
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = self._resolve_config_write_store_id(
+            user,
+            requested_store_id,
+            cross_store_msg="Access denied: cannot create delivery partner for another store",
+        )
         existing = self.repo.get_partner_by_code(data.code, tenant_id)
         if existing:
             raise ConflictException(
@@ -1278,6 +1771,7 @@ class DeliveryService:
 
         partner = DeliveryPartner(
             tenant_id=tenant_id,
+            store_id=effective_store_id,
             name=data.name,
             code=data.code,
             description=data.description,
@@ -1295,8 +1789,17 @@ class DeliveryService:
         tenant_id: int,
         partner_id: int,
         data: DeliveryPartnerUpdate,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> DeliveryPartner:
-        partner = self.get_partner(tenant_id, partner_id)
+        partner = self.get_partner(tenant_id, partner_id, store_id=store_id, user=user)
+
+        if "store_id" in getattr(data, "model_fields_set", set()):
+            partner.store_id = self._resolve_config_write_store_id(
+                user,
+                data.store_id,
+                cross_store_msg="Access denied: cannot assign delivery partner to another store",
+            ) if data.store_id is not None else None
 
         if data.code is not None and data.code != partner.code:
             existing = self.repo.get_partner_by_code(data.code, tenant_id)
@@ -1336,8 +1839,10 @@ class DeliveryService:
         self,
         tenant_id: int,
         partner_id: int,
+        store_id: int | None = None,
+        user: Optional[Any] = None,
     ) -> None:
-        partner = self.get_partner(tenant_id, partner_id)
+        partner = self.get_partner(tenant_id, partner_id, store_id=store_id, user=user)
         self.repo.delete_partner(partner)
 
     def check_serviceability(

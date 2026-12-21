@@ -7,11 +7,16 @@ from app.tasks.celery_worker import celery_app
 
 
 @celery_app.task(name="generate_monthly_report")
-def generate_monthly_report_task(tenant_id: int, year: int, month: int) -> dict:
+def generate_monthly_report_task(
+    tenant_id: int,
+    year: int,
+    month: int,
+    store_id: Optional[int] = None,
+) -> dict:
     db = SessionLocal()
     try:
         service = ReportService(db)
-        return service.monthly_sales(tenant_id, year, month)
+        return service.monthly_sales(tenant_id, year, month, store_id=store_id)
     finally:
         db.close()
 

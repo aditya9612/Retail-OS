@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, JSON, Numeric, String, Text, func, case
+from sqlalchemy import Boolean, DateTime, ForeignKey, JSON, Numeric, String, Text, UniqueConstraint, func, case
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -15,6 +15,10 @@ if TYPE_CHECKING:
 
 class Payment(Base, TimestampMixin):
     __tablename__ = "payments"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "transaction_id", name="uq_payments_tenant_transaction_id"),
+        UniqueConstraint("tenant_id", "gateway_transaction_id", name="uq_payments_tenant_gateway_transaction_id"),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True,
@@ -127,6 +131,12 @@ class PaymentGateway(Base, TimestampMixin):
     tenant_id: Mapped[int] = mapped_column(
         ForeignKey("tenants.id"),
         nullable=False,
+        index=True,
+    )
+
+    store_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stores.id"),
+        nullable=True,
         index=True,
     )
 
@@ -341,6 +351,12 @@ class Settlement(Base, TimestampMixin):
         index=True,
     )
 
+    store_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stores.id"),
+        nullable=True,
+        index=True,
+    )
+
     gateway_id: Mapped[int] = mapped_column(
         ForeignKey("payment_gateways.id"),
         nullable=False,
@@ -391,6 +407,9 @@ class Settlement(Base, TimestampMixin):
 
 class PaymentWebhookLog(Base, TimestampMixin):
     __tablename__ = "payment_webhook_logs"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "event_type", "transaction_id", name="uq_payment_webhook_logs_tenant_event_tx"),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True,

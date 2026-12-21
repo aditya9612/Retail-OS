@@ -1,4 +1,5 @@
 import hashlib
+import html
 import io
 import random
 import time
@@ -30,11 +31,206 @@ def generate_barcode(sku: str) -> str:
 
 
 def generate_ean13_barcode(tenant_id: int = 1) -> str:
-    t_part = f"{tenant_id % 1000:03d}"
-    r_part = f"{random.randint(100000, 999999)}"
+    t_part = f"{tenant_id % 100:02d}"
+    r_part = f"{random.randint(0, 9999999):07d}"
     base = f"890{t_part}{r_part}"[:12]
     check = calculate_ean13_check_digit(base)
     return f"{base}{check}"
+
+
+def generate_unique_ean13(
+    tenant_id: int,
+    is_taken,
+    seed_key: str | None = None,
+    exclude_barcode: str | None = None,
+) -> str | None:
+    """
+    Generate a unique 13-digit Indian EAN-13 ('890...') barcode.
+    Prefers a deterministic SKU-derived barcode when `seed_key` is given so the
+    first-time generated barcode is stable; falls back to random EAN-13 candidates.
+    """
+    if seed_key:
+        candidate = generate_barcode(seed_key)
+        if (
+            len(set(candidate)) > 1
+            and candidate != exclude_barcode
+            and not is_taken(candidate)
+        ):
+            return candidate
+
+    for _ in range(50):
+        candidate = generate_ean13_barcode(tenant_id)
+        if (
+            len(set(candidate)) > 1
+            and candidate != exclude_barcode
+            and not is_taken(candidate)
+        ):
+            return candidate
+    return None
+
+
+def render_barcode_sticker_html(label) -> str:
+    """Render a printable 50x25mm thermal barcode sticker HTML page."""
+    store_title = html.escape(str(label.store_name or "RETAIL STORE"))
+    product_title = html.escape(str(label.product_name or "Product"))
+    barcode_alt = html.escape(str(label.barcode or ""))
+    curr = html.escape(str(label.currency_symbol or "₹"))
+    mrp_val = float(label.mrp) if label.mrp is not None else 0.0
+    price_val = float(label.selling_price) if label.selling_price is not None else 0.0
+    mrp_line = f'<span class="mrp">MRP: {curr}{mrp_val:.2f}</span>' if mrp_val > 0 else '<span></span>'
+    price_line = f'<span class="price">OUR PRICE: {curr}{price_val:.2f}</span>'
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Barcode Sticker - {product_title}</title>
+    <style>
+        @page {{
+            size: 50mm 25mm;
+            margin: 0;
+        }}
+        body {{
+            margin: 0;
+            padding: 24px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            background: #f8fafc;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 80vh;
+        }}
+        .controls {{
+            margin-bottom: 24px;
+            display: flex;
+            gap: 12px;
+        }}
+        .btn {{
+            background: #2563eb;
+            color: #ffffff;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 15px;
+            box-shadow: 0 2px 4px rgba(37, 99, 235, 0.2);
+            transition: all 0.2s;
+        }}
+        .btn:hover {{
+            background: #1d4ed8;
+            transform: translateY(-1px);
+        }}
+        .preview-wrapper {{
+            padding: 16px;
+            background: #ffffff;
+            border-radius: 12px;
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
+        }}
+        .sticker {{
+            width: 50mm;
+            height: 25mm;
+            box-sizing: border-box;
+            background: #ffffff;
+            border: 1px dashed #94a3b8;
+            padding: 1.5mm 2mm;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            align-items: center;
+            text-align: center;
+        }}
+        .store-name {{
+            font-size: 7.5pt;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            line-height: 1;
+            margin: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 46mm;
+            color: #0f172a;
+        }}
+        .prod-name {{
+            font-size: 7pt;
+            font-weight: 600;
+            line-height: 1.1;
+            margin: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 46mm;
+            color: #1e293b;
+        }}
+        .barcode-img {{
+            height: 11mm;
+            max-width: 46mm;
+            object-fit: contain;
+            margin: 0;
+        }}
+        .pricing {{
+            width: 100%;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 6.5pt;
+            line-height: 1;
+            margin: 0;
+            padding: 0 0.5mm;
+            box-sizing: border-box;
+        }}
+        .mrp {{
+            color: #64748b;
+            text-decoration: line-through;
+            font-weight: 500;
+        }}
+        .price {{
+            font-weight: 800;
+            font-size: 7.5pt;
+            color: #000000;
+        }}
+        @media print {{
+            body {{
+                background: none;
+                padding: 0;
+                display: block;
+            }}
+            .controls, .preview-wrapper {{
+                background: none;
+                padding: 0;
+                box-shadow: none;
+                border-radius: 0;
+            }}
+            .controls {{
+                display: none !important;
+            }}
+            .sticker {{
+                border: none;
+                margin: 0;
+                page-break-after: always;
+            }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="controls">
+        <button class="btn" onclick="window.print()">Print Barcode Sticker (50x25mm)</button>
+    </div>
+    <div class="preview-wrapper">
+        <div class="sticker">
+            <div class="store-name">{store_title}</div>
+            <div class="prod-name">{product_title}</div>
+            <img class="barcode-img" src="{html.escape(str(label.barcode_image_base64 or ''))}" alt="Barcode {barcode_alt}" />
+            <div class="pricing">
+                {mrp_line}
+                {price_line}
+            </div>
+        </div>
+    </div>
+</body>
+</html>"""
 
 
 def generate_barcode_image(barcode_value: str, product_name: str = "") -> bytes:
@@ -62,6 +258,7 @@ def generate_thermal_sticker_image(
     mrp: float = None,
     store_name: str = None,
     sku: str = None,
+    currency_symbol: str = "Rs.",
 ) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
@@ -73,13 +270,20 @@ def generate_thermal_sticker_image(
     draw.rectangle([(2, 2), (width - 3, height - 3)], outline=(60, 60, 60), width=2)
 
     # Fonts
-    try:
-        font_store = ImageFont.truetype("arialbd.ttf", 20)
-        font_prod = ImageFont.truetype("arial.ttf", 17)
-        font_price = ImageFont.truetype("arialbd.ttf", 20)
-        font_mrp = ImageFont.truetype("arial.ttf", 16)
-    except Exception:
-        font_store = font_prod = font_price = font_mrp = ImageFont.load_default()
+    from app.utils.thermal_printer import load_thermal_pil_fonts
+    _fonts, has_ttf = load_thermal_pil_fonts(
+        {
+            "store": (20, True),
+            "prod": (17, False),
+            "price": (20, True),
+            "mrp": (16, False),
+        },
+        require_char="₹",
+    )
+    font_store = _fonts["store"]
+    font_prod = _fonts["prod"]
+    font_price = _fonts["price"]
+    font_mrp = _fonts["mrp"]
 
     # 2. Store Name (Centered)
     st_title = (store_name or "RETAIL STORE").strip().upper()
@@ -132,19 +336,23 @@ def generate_thermal_sticker_image(
     except Exception:
         mrp_float = 0.0
 
-    price_str = f"OUR: Rs. {sp_float:.2f}"
+    curr = (currency_symbol or "Rs.").strip()
+    if not has_ttf and curr == "₹":
+        curr = "Rs."
+
+    price_str = f"OUR: {curr} {sp_float:.2f}"
     pr_bbox = draw.textbbox((0, 0), price_str, font=font_price)
     pr_w = pr_bbox[2] - pr_bbox[0]
     draw.text((width - pr_w - 24, 210), price_str, font=font_price, fill=(0, 0, 0))
 
     if mrp_float > 0 and mrp_float > sp_float:
-        mrp_str = f"MRP: Rs. {mrp_float:.2f}"
+        mrp_str = f"MRP: {curr} {mrp_float:.2f}"
         draw.text((24, 212), mrp_str, font=font_mrp, fill=(110, 110, 110))
         m_bbox = draw.textbbox((24, 212), mrp_str, font=font_mrp)
         mid_y = (m_bbox[1] + m_bbox[3]) / 2
         draw.line([(24, mid_y), (m_bbox[2], mid_y)], fill=(120, 120, 120), width=1)
     elif mrp_float > 0:
-        mrp_str = f"MRP: Rs. {mrp_float:.2f}"
+        mrp_str = f"MRP: {curr} {mrp_float:.2f}"
         draw.text((24, 212), mrp_str, font=font_mrp, fill=(110, 110, 110))
 
     out = io.BytesIO()
@@ -165,6 +373,10 @@ def generate_thermal_shipping_label_image(
     dispatch_date: str = "",
     delivery_id: int = 0,
     status: str = "PENDING",
+    sender_name: str | None = None,
+    sender_address: str | None = None,
+    sender_phone: str | None = None,
+    currency_symbol: str = "Rs.",
 ) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
@@ -175,13 +387,20 @@ def generate_thermal_shipping_label_image(
     # 1. Outer label border
     draw.rectangle([(8, 8), (width - 9, height - 9)], outline=(0, 0, 0), width=3)
 
-    try:
-        font_lg = ImageFont.truetype("arialbd.ttf", 18)
-        font_md = ImageFont.truetype("arialbd.ttf", 14)
-        font_sm = ImageFont.truetype("arial.ttf", 12)
-        font_xs = ImageFont.truetype("arial.ttf", 10)
-    except Exception:
-        font_lg = font_md = font_sm = font_xs = ImageFont.load_default()
+    from app.utils.thermal_printer import load_thermal_pil_fonts
+    _fonts, has_ttf = load_thermal_pil_fonts(
+        {
+            "lg": (18, True),
+            "md": (14, True),
+            "sm": (12, False),
+            "xs": (10, False),
+        },
+        require_char="₹",
+    )
+    font_lg = _fonts["lg"]
+    font_md = _fonts["md"]
+    font_sm = _fonts["sm"]
+    font_xs = _fonts["xs"]
 
     # 2. Header: Carrier title & Badge
     c_title = (carrier_name or "STANDARD FLEET").strip().upper()
@@ -189,7 +408,10 @@ def generate_thermal_shipping_label_image(
         c_title = c_title[:20] + "..."
     draw.text((18, 18), c_title, font=font_lg, fill=(0, 0, 0))
 
-    badge_text = f"COD: Rs.{cod_amount:.2f}" if is_cod else "PREPAID"
+    curr = (currency_symbol or "Rs.").strip()
+    if not has_ttf and curr == "₹":
+        curr = "Rs."
+    badge_text = f"COD: {curr}{cod_amount:.2f}" if is_cod else "PREPAID"
     bbox = draw.textbbox((0, 0), badge_text, font=font_md)
     bw = bbox[2] - bbox[0] + 16
     bh = 26
@@ -235,12 +457,23 @@ def generate_thermal_shipping_label_image(
     for x in range(12, width - 12, 10):
         draw.line([(x, 134), (x + 5, 134)], fill=(120, 120, 120), width=1)
 
-    # 4. Address section
-    draw.text((18, 142), "SHIP TO / DELIVER TO:", font=font_xs, fill=(80, 80, 80))
+    # 4. Sender & Recipient Address sections
+    y_cursor = 140
+    if sender_name or sender_address or sender_phone:
+        draw.text((18, y_cursor), "SHIP FROM:", font=font_xs, fill=(80, 80, 80))
+        y_cursor += 12
+        from_parts = [p.strip() for p in (sender_name or "", sender_address or "", f"Tel: {sender_phone}" if sender_phone else "") if p and p.strip()]
+        from_line = " | ".join(from_parts)
+        draw.text((18, y_cursor), from_line[:52], font=font_xs, fill=(20, 20, 20))
+        y_cursor += 16
+        draw.line([(18, y_cursor), (width - 18, y_cursor)], fill=(200, 200, 200), width=1)
+        y_cursor += 6
+
+    draw.text((18, y_cursor), "SHIP TO / DELIVER TO:", font=font_xs, fill=(80, 80, 80))
     recip = (recipient_name or "Retail Customer").strip()
     if len(recip) > 34:
         recip = recip[:31] + "..."
-    draw.text((18, 160), recip, font=font_lg, fill=(0, 0, 0))
+    draw.text((18, y_cursor + 16), recip, font=font_lg, fill=(0, 0, 0))
 
     # Multiline address wrap
     addr_lines = []
@@ -256,7 +489,7 @@ def generate_thermal_shipping_label_image(
     if cur:
         addr_lines.append(cur)
 
-    y_addr = 188
+    y_addr = y_cursor + 42
     for line in addr_lines[:4]:
         draw.text((18, y_addr), line, font=font_sm, fill=(20, 20, 20))
         y_addr += 18
@@ -306,6 +539,10 @@ def generate_order_return_slip_image(
     total_amount: float = 0.0,
     refund_amount: float = 0.0,
     reason: str = "Return Request",
+    store_address: str | None = None,
+    store_phone: str | None = None,
+    gstin: str | None = None,
+    footer_text: str | None = None,
 ) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
@@ -316,17 +553,25 @@ def generate_order_return_slip_image(
     # 1. Outer border
     draw.rectangle([(8, 8), (width - 9, height - 9)], outline=(0, 0, 0), width=3)
 
-    try:
-        font_xl = ImageFont.truetype("arialbd.ttf", 20)
-        font_lg = ImageFont.truetype("arialbd.ttf", 15)
-        font_md = ImageFont.truetype("arialbd.ttf", 13)
-        font_sm = ImageFont.truetype("arial.ttf", 11)
-        font_xs = ImageFont.truetype("arial.ttf", 9)
-    except Exception:
-        font_xl = font_lg = font_md = font_sm = font_xs = ImageFont.load_default()
+    from app.utils.thermal_printer import load_thermal_pil_fonts
+    _fonts, _ = load_thermal_pil_fonts(
+        {
+            "xl": (20, True),
+            "lg": (15, True),
+            "md": (13, True),
+            "sm": (11, False),
+            "xs": (9, False),
+        }
+    )
+    font_xl = _fonts["xl"]
+    font_lg = _fonts["lg"]
+    font_md = _fonts["md"]
+    font_sm = _fonts["sm"]
+    font_xs = _fonts["xs"]
 
     # 2. Header
-    draw.text((18, 16), "RETAIL-OS RMA RETURN SLIP", font=font_xl, fill=(0, 0, 0))
+    header_title = f"{(store_name or 'RETAIL-OS').strip().upper()[:20]} RMA SLIP"
+    draw.text((18, 16), header_title, font=font_xl, fill=(0, 0, 0))
 
     # Badge for Status
     st_text = (status or "REQUESTED").upper()
@@ -437,6 +682,9 @@ def generate_order_return_slip_image(
     draw.text((300, 645), "Store Manager Sign & Seal", font=font_xs, fill=(100, 100, 100))
     draw.line([(20, 642), (140, 642)], fill=(120, 120, 120), width=1)
     draw.line([(290, 642), (440, 642)], fill=(120, 120, 120), width=1)
+    brand_sub = " | ".join(p for p in [store_address, f"Tel: {store_phone}" if store_phone else None, f"GSTIN: {gstin}" if gstin else None, footer_text] if p)
+    if brand_sub:
+        draw.text((18, 658), brand_sub[:76], font=font_xs, fill=(90, 90, 90))
 
     out = io.BytesIO()
     img.save(out, format="PNG")

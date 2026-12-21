@@ -1,7 +1,7 @@
 import base64
 import json
 import re
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from sqlalchemy.orm import Session
@@ -173,7 +173,7 @@ class VoicePOSService:
 
             if match_a:
                 qty_str, word1, rest = match_a.groups()
-                qty = float(qty_str)
+                qty_dec = Decimal(qty_str)
                 word1 = (word1 or "").strip()
                 rest = (rest or "").strip()
 
@@ -197,16 +197,16 @@ class VoicePOSService:
                     flags=re.IGNORECASE,
                 ).strip()
 
-                if item_name:
+                if item_name and qty_dec > Decimal("0"):
                     items.append({
                         "item_name": item_name,
-                        "quantity": max(1, int(round(qty))),
+                        "quantity": qty_dec,
                         "unit": matched_unit,
                     })
 
             elif match_b:
                 name_cand, qty_str, unit_cand = match_b.groups()
-                qty = float(qty_str)
+                qty_dec = Decimal(qty_str)
                 name = name_cand.strip()
                 unit = (unit_cand or "pcs").strip()
                 matched_unit = "pcs"
@@ -222,10 +222,10 @@ class VoicePOSService:
                     flags=re.IGNORECASE,
                 ).strip()
 
-                if name:
+                if name and qty_dec > Decimal("0"):
                     items.append({
                         "item_name": name,
-                        "quantity": max(1, int(round(qty))),
+                        "quantity": qty_dec,
                         "unit": matched_unit,
                     })
 
@@ -332,7 +332,7 @@ class VoicePOSService:
 
         for item in parsed_items:
             raw_name = item["item_name"]
-            qty = Decimal(str(item["quantity"]))
+            qty = item["quantity"] if isinstance(item["quantity"], Decimal) else Decimal(str(item["quantity"]))
             product = self.match_product(tenant_id, raw_name)
 
             if product:
@@ -346,8 +346,8 @@ class VoicePOSService:
                 )
                 unit_price = Decimal(str(product.selling_price))
                 tax_rate = Decimal(str(product.tax_rate or Decimal("0.00")))
-                item_tot = (unit_price * qty).quantize(Decimal("0.01"))
-                tax_amt = ((item_tot * tax_rate) / Decimal("100.00")).quantize(Decimal("0.01"))
+                item_tot = (unit_price * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                tax_amt = ((item_tot * tax_rate) / Decimal("100.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
                 items_added.append({
                     "product_id": product.id,
@@ -363,14 +363,14 @@ class VoicePOSService:
                 unmatched_items.append(raw_name)
 
         # Retrieve updated cart summary
-        updated_cart = cart_svc.get_cart(tenant_id, user_id)
+        updated_cart = cart_svc.get_cart(tenant_id, user_id, store_id=effective_store_id)
         grand_total = Decimal(str(updated_cart.get("grand_total", "0.00")))
 
         # Tender Calculation
         tender_resp = None
         if tender_info:
             tendered_amt = tender_info["tendered_amount"]
-            change_due = max(Decimal("0.00"), (tendered_amt - grand_total).quantize(Decimal("0.01")))
+            change_due = max(Decimal("0.00"), (tendered_amt - grand_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
             tender_resp = {
                 "payment_mode": tender_info["payment_mode"],
                 "tendered_amount": tendered_amt,

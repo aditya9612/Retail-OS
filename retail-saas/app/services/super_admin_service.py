@@ -1,6 +1,7 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Union, Tuple, List, Dict, Any
 import math
+import os
 import re
 import secrets
 import time
@@ -10,6 +11,8 @@ from sqlalchemy import case, func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.core.config import get_settings
+from app.core.database import SessionLocal
 from app.core.exceptions import (
     AppException,
     ConflictException,
@@ -17,6 +20,7 @@ from app.core.exceptions import (
     NotFoundException,
     UnauthorizedException,
 )
+from app.core.logger import logger
 from app.core.security import (
     create_access_token,
     create_super_admin_access_token,
@@ -66,7 +70,6 @@ from app.schemas.super_admin import (
     SuperAdminPINSetup,
     SuperAdminPINSetupResponse,
     SuperAdminPlanSummary,
-    SuperAdminProfileUpdate,
     SuperAdminStoreOwnerCreate,
     SuperAdminStoreOwnerUpdate,
     SuperAdminSubscriptionDetailInfo,
@@ -76,31 +79,224 @@ from app.schemas.super_admin import (
     SystemHealthComponent,
     SystemHealthResponse,
     TenantImpersonationResponse,
+    _validate_pin_value,
+    _validate_super_admin_full_name,
 )
+from app.schemas.category import CategoryTemplateType
 from app.services.audit_service import AuditService
+from app.services.category_service import CategoryService
 from app.services.saas_entitlement_service import SaaSEntitlementService
 from app.services.saas_subscription_service import SaaSSubscriptionService
 from app.utils.constants import DEFAULT_ROLE_PERMISSIONS, DEFAULT_ROLE_DESCRIPTIONS, UserRole
 from app.repositories.user_repo import UserRepository
+from app.utils.phone import normalize_phone_number
+from app.utils.validators import validate_email_address
 
 _IN_MEMORY_OTP_STORE: Dict[str, Tuple[str, datetime]] = {}
+_IN_MEMORY_RATE_STORE: Dict[str, Tuple[int, float]] = {}
 _GLOBAL_ANNOUNCEMENT_STORE: Dict[str, Any] = {}
-from app.utils.phone import normalize_phone_number
+
+
+def seed_initial_super_admin(db: Optional[Session] = None) -> Optional[SuperAdmin]:
+    """
+    Auto-seeds the primary Root Super Admin from environment settings on startup
+    only when the super_admins table is empty.
+    """
+    settings = get_settings()
+    email = (
+        getattr(settings, "SUPER_ADMIN_EMAIL", "")
+        or os.getenv("SUPER_ADMIN_EMAIL", "")
+        or os.getenv("SUPER_ADMIN_BOOTSTRAP_EMAIL", "")
+    ).strip()
+    full_name = (
+        getattr(settings, "SUPER_ADMIN_NAME", "")
+        or os.getenv("SUPER_ADMIN_NAME", "")
+        or os.getenv("SUPER_ADMIN_BOOTSTRAP_NAME", "")
+        or "Platform Admin"
+    ).strip()
+    phone_raw = (
+        getattr(settings, "SUPER_ADMIN_PHONE", "")
+        or os.getenv("SUPER_ADMIN_PHONE", "")
+        or os.getenv("SUPER_ADMIN_BOOTSTRAP_PHONE", "")
+    ).strip()
+    pin_raw = (
+        getattr(settings, "SUPER_ADMIN_PIN", "")
+        or os.getenv("SUPER_ADMIN_PIN", "")
+        or os.getenv("SUPER_ADMIN_BOOTSTRAP_PIN", "")
+    ).strip()
+    password_raw = (
+        getattr(settings, "SUPER_ADMIN_PASSWORD", "")
+        or os.getenv("SUPER_ADMIN_PASSWORD", "")
+        or os.getenv("SUPER_ADMIN_BOOTSTRAP_PASSWORD", "")
+    ).strip()
+
+    if not email or (not pin_raw and not password_raw):
+        return None
+
+    own_session = db is None
+    session = db or SessionLocal()
+    try:
+        if session.query(SuperAdmin.id).first() is not None:
+            return None
+
+        clean_email = validate_email_address(
+            email,
+            field_name="Super admin email",
+            required=True,
+        )
+        clean_name = _validate_super_admin_full_name(full_name)
+        clean_phone = normalize_phone_number(phone_raw) if phone_raw else None
+        clean_pin = _validate_pin_value(pin_raw) if pin_raw else None
+
+        if password_raw:
+            if len(password_raw) < 8 or any(ch.isspace() for ch in password_raw):
+                raise ValueError(
+                    "SUPER_ADMIN_PASSWORD must be at least 8 characters with no whitespace"
+                )
+            hashed_password = get_password_hash(password_raw)
+        else:
+            hashed_password = get_password_hash(secrets.token_urlsafe(24))
+
+        super_admin = SuperAdmin(
+            email=clean_email,
+            full_name=clean_name,
+            hashed_password=hashed_password,
+            phone=clean_phone,
+            pin_hash=get_password_hash(clean_pin) if clean_pin else None,
+            pin_set_at=datetime.utcnow() if clean_pin else None,
+            is_active=True,
+            is_primary=True,
+        )
+        session.add(super_admin)
+        session.commit()
+        session.refresh(super_admin)
+        logger.info("Initial primary Super Admin seeded: %s", super_admin.email)
+        return super_admin
+    except IntegrityError:
+        session.rollback()
+        logger.info("Initial primary Super Admin already exists (concurrent startup)")
+        return None
+    except Exception as exc:
+        session.rollback()
+        logger.warning("Failed to seed initial Super Admin from env: %s", exc)
+        return None
+    finally:
+        if own_session:
+            session.close()
 
 
 class SuperAdminService:
 
+    LOGIN_MAX_ATTEMPTS = 5
+    LOGIN_WINDOW_SECONDS = 900
+    PIN_MAX_ATTEMPTS = 5
+    PIN_WINDOW_SECONDS = 900
+    OTP_MAX_ATTEMPTS = 5
+    OTP_WINDOW_SECONDS = 300
+
     def __init__(self, db: Session):
         self.db = db
+
+    @staticmethod
+    def _clean_identifier(identifier: str) -> tuple[str, str]:
+        clean_id = str(identifier).strip().lower()
+        phone_clean = clean_id.replace(" ", "").replace("-", "")
+        if phone_clean.startswith("+91"):
+            phone_clean = phone_clean[3:]
+        return clean_id, phone_clean
+
+    def _find_by_identifier(self, identifier: str) -> Optional[SuperAdmin]:
+        clean_id, phone_clean = self._clean_identifier(identifier)
+        return (
+            self.db.query(SuperAdmin)
+            .filter(
+                or_(
+                    func.lower(SuperAdmin.email) == clean_id,
+                    SuperAdmin.phone == clean_id,
+                    SuperAdmin.phone == phone_clean,
+                )
+            )
+            .first()
+        )
+
+    def _rate_key(self, scope: str, identifier: str) -> str:
+        clean_id, _ = self._clean_identifier(identifier)
+        return f"sa:rate:{scope}:{clean_id}"
+
+    def _get_attempt_count(self, key: str) -> int:
+        try:
+            from app.core.redis_client import get_redis
+            r = get_redis()
+            val = r.get(key)
+            if val is not None:
+                return int(val)
+        except Exception:
+            pass
+        entry = _IN_MEMORY_RATE_STORE.get(key)
+        if not entry:
+            return 0
+        count, expires_at = entry
+        if time.time() > expires_at:
+            _IN_MEMORY_RATE_STORE.pop(key, None)
+            return 0
+        return count
+
+    def _record_failed_attempt(
+        self,
+        scope: str,
+        identifier: str,
+        window_seconds: int,
+    ) -> int:
+        key = self._rate_key(scope, identifier)
+        try:
+            from app.core.redis_client import get_redis
+            r = get_redis()
+            count = int(r.incr(key))
+            if count == 1:
+                r.expire(key, window_seconds)
+            return count
+        except Exception:
+            pass
+
+        now = time.time()
+        entry = _IN_MEMORY_RATE_STORE.get(key)
+        if not entry or now > entry[1]:
+            count = 1
+            expires_at = now + window_seconds
+        else:
+            count = entry[0] + 1
+            expires_at = entry[1]
+        _IN_MEMORY_RATE_STORE[key] = (count, expires_at)
+        return count
+
+    def _clear_failed_attempts(self, scope: str, identifier: str) -> None:
+        key = self._rate_key(scope, identifier)
+        try:
+            from app.core.redis_client import get_redis
+            get_redis().delete(key)
+        except Exception:
+            pass
+        _IN_MEMORY_RATE_STORE.pop(key, None)
+
+    def _check_lockout(
+        self,
+        scope: str,
+        identifier: str,
+        max_attempts: int,
+        message: str,
+    ) -> None:
+        key = self._rate_key(scope, identifier)
+        if self._get_attempt_count(key) >= max_attempts:
+            raise UnauthorizedException(message)
 
     def create_super_admin(
         self,
         data: SuperAdminCreate,
+        current_super_admin: Optional[SuperAdmin] = None,
     ) -> SuperAdmin:
-        count = self.db.query(SuperAdmin).count()
-        if count >= 1:
-            raise ConflictException(
-                "Only ONE Super Admin is permitted in the system"
+        if current_super_admin is not None and not getattr(current_super_admin, "is_primary", False):
+            raise ForbiddenException(
+                "Only the primary Super Admin can create additional Super Admins"
             )
 
         existing = (
@@ -117,14 +313,32 @@ class SuperAdminService:
                 "SuperAdmin with this email already exists"
             )
 
+        if data.phone:
+            existing_phone = (
+                self.db.query(SuperAdmin)
+                .filter(SuperAdmin.phone == data.phone)
+                .first()
+            )
+            if existing_phone:
+                raise ConflictException(
+                    "SuperAdmin with this phone number already exists"
+                )
+
+        is_first = self.db.query(SuperAdmin.id).first() is None
+        is_primary = bool(current_super_admin is None and is_first)
+        raw_password = data.password or secrets.token_urlsafe(24)
+        clean_pin = data.pin.strip() if data.pin else None
+
         super_admin = SuperAdmin(
             email=data.email,
             full_name=data.full_name,
-            hashed_password=get_password_hash(
-                data.password
-            ),
+            hashed_password=get_password_hash(raw_password),
             phone=data.phone,
+            pin_hash=get_password_hash(clean_pin) if clean_pin else None,
+            pin_set_at=datetime.utcnow() if clean_pin else None,
             is_active=True,
+            is_primary=is_primary,
+            created_by_id=current_super_admin.id if current_super_admin else None,
         )
 
         self.db.add(super_admin)
@@ -141,24 +355,17 @@ class SuperAdminService:
         if not ident:
             raise UnauthorizedException("Invalid email/phone or password")
 
-        clean_id = str(ident).strip().lower()
-        phone_clean = clean_id.replace(" ", "").replace("-", "")
-        if phone_clean.startswith("+91"):
-            phone_clean = phone_clean[3:]
-
-        super_admin = (
-            self.db.query(SuperAdmin)
-            .filter(
-                or_(
-                    func.lower(SuperAdmin.email) == clean_id,
-                    SuperAdmin.phone == clean_id,
-                    SuperAdmin.phone == phone_clean,
-                )
-            )
-            .first()
+        self._check_lockout(
+            "login",
+            ident,
+            self.LOGIN_MAX_ATTEMPTS,
+            "Too many failed login attempts. Please try again later.",
         )
 
+        super_admin = self._find_by_identifier(ident)
+
         if not super_admin:
+            self._record_failed_attempt("login", ident, self.LOGIN_WINDOW_SECONDS)
             raise UnauthorizedException(
                 "Invalid email or password"
             )
@@ -167,6 +374,7 @@ class SuperAdminService:
             data.password,
             super_admin.hashed_password,
         ):
+            self._record_failed_attempt("login", ident, self.LOGIN_WINDOW_SECONDS)
             raise UnauthorizedException(
                 "Invalid email or password"
             )
@@ -175,6 +383,8 @@ class SuperAdminService:
             raise UnauthorizedException(
                 "Super Admin account is disabled"
             )
+
+        self._clear_failed_attempts("login", ident)
 
         token_data = {
             "sub": str(super_admin.id),
@@ -195,24 +405,17 @@ class SuperAdminService:
         self,
         data: SuperAdminPINLogin,
     ) -> dict:
-        clean_id = data.identifier.strip().lower()
-        phone_clean = clean_id.replace(" ", "").replace("-", "")
-        if phone_clean.startswith("+91"):
-            phone_clean = phone_clean[3:]
-
-        super_admin = (
-            self.db.query(SuperAdmin)
-            .filter(
-                or_(
-                    func.lower(SuperAdmin.email) == clean_id,
-                    SuperAdmin.phone == clean_id,
-                    SuperAdmin.phone == phone_clean,
-                )
-            )
-            .first()
+        self._check_lockout(
+            "pin",
+            data.identifier,
+            self.PIN_MAX_ATTEMPTS,
+            "Too many failed PIN attempts. Please try again later.",
         )
 
+        super_admin = self._find_by_identifier(data.identifier)
+
         if not super_admin:
+            self._record_failed_attempt("pin", data.identifier, self.PIN_WINDOW_SECONDS)
             raise UnauthorizedException("Invalid credentials")
 
         if not super_admin.is_active:
@@ -222,7 +425,10 @@ class SuperAdminService:
             raise AppException("Security PIN is not set for this account. Please set up a PIN first.")
 
         if not verify_password(data.pin.strip(), super_admin.pin_hash):
+            self._record_failed_attempt("pin", data.identifier, self.PIN_WINDOW_SECONDS)
             raise UnauthorizedException("Invalid security PIN")
+
+        self._clear_failed_attempts("pin", data.identifier)
 
         token_data = {
             "sub": str(super_admin.id),
@@ -239,22 +445,8 @@ class SuperAdminService:
         self,
         data: SuperAdminOTPSend,
     ) -> dict:
-        clean_id = data.identifier.strip().lower()
-        phone_clean = clean_id.replace(" ", "").replace("-", "")
-        if phone_clean.startswith("+91"):
-            phone_clean = phone_clean[3:]
-
-        super_admin = (
-            self.db.query(SuperAdmin)
-            .filter(
-                or_(
-                    func.lower(SuperAdmin.email) == clean_id,
-                    SuperAdmin.phone == clean_id,
-                    SuperAdmin.phone == phone_clean,
-                )
-            )
-            .first()
-        )
+        clean_id, _ = self._clean_identifier(data.identifier)
+        super_admin = self._find_by_identifier(data.identifier)
 
         if not super_admin:
             raise NotFoundException("Super Admin account not found with this email or phone number")
@@ -262,47 +454,48 @@ class SuperAdminService:
         if not super_admin.is_active:
             raise UnauthorizedException("Super Admin account is disabled")
 
-        otp = "123456"
+        settings = get_settings()
+        is_dev_or_test = getattr(settings, "APP_ENV", "production").lower() in {
+            "development",
+            "dev",
+            "testing",
+            "test",
+        }
+        if getattr(settings, "AUTH_FIXED_OTP_ENABLED", False) or is_dev_or_test:
+            otp = getattr(settings, "AUTH_FIXED_OTP", "123456")
+        else:
+            otp = f"{secrets.randbelow(1_000_000):06d}"
+
+        self._clear_failed_attempts("otp", clean_id)
 
         stored = False
         try:
             from app.core.redis_client import get_redis
             r = get_redis()
             r.setex(f"sa:otp:{clean_id}", 300, otp)
+            r.setex(f"sa:otp:id:{super_admin.id}", 300, otp)
             stored = True
         except Exception:
             pass
 
         if not stored:
-            from datetime import timedelta
-            _IN_MEMORY_OTP_STORE[clean_id] = (otp, datetime.utcnow() + timedelta(seconds=300))
+            expires_at = datetime.utcnow() + timedelta(seconds=300)
+            _IN_MEMORY_OTP_STORE[clean_id] = (otp, expires_at)
+            _IN_MEMORY_OTP_STORE[f"id:{super_admin.id}"] = (otp, expires_at)
 
+        expose_dev_otp = is_dev_or_test and getattr(settings, "AUTH_EXPOSE_OTP_IN_DEVELOPMENT", True)
         return {
             "message": f"OTP sent successfully to {data.identifier}",
             "expires_in": 300,
-            "dev_otp": otp,
+            "dev_otp": otp if expose_dev_otp else None,
         }
 
     def verify_otp_and_login(
         self,
         data: SuperAdminOTPVerify,
     ) -> dict:
-        clean_id = data.identifier.strip().lower()
-        phone_clean = clean_id.replace(" ", "").replace("-", "")
-        if phone_clean.startswith("+91"):
-            phone_clean = phone_clean[3:]
-
-        super_admin = (
-            self.db.query(SuperAdmin)
-            .filter(
-                or_(
-                    func.lower(SuperAdmin.email) == clean_id,
-                    SuperAdmin.phone == clean_id,
-                    SuperAdmin.phone == phone_clean,
-                )
-            )
-            .first()
-        )
+        clean_id, _ = self._clean_identifier(data.identifier)
+        super_admin = self._find_by_identifier(data.identifier)
 
         if not super_admin:
             raise UnauthorizedException("Invalid credentials")
@@ -310,7 +503,7 @@ class SuperAdminService:
         if not super_admin.is_active:
             raise UnauthorizedException("Super Admin account is disabled")
 
-        if not self._verify_otp(clean_id, data.otp):
+        if not self._verify_otp(clean_id, data.otp, super_admin_id=super_admin.id):
             raise UnauthorizedException("Invalid or expired OTP")
 
         token_data = {
@@ -324,28 +517,65 @@ class SuperAdminService:
             "token_type": "bearer",
         }
 
-    def _verify_otp(self, clean_id: str, otp: str) -> bool:
+    def _invalidate_otp(self, clean_id: str, super_admin_id: Optional[int] = None) -> None:
+        candidate_keys = [clean_id]
+        if super_admin_id is not None:
+            candidate_keys.append(f"id:{super_admin_id}")
+        try:
+            from app.core.redis_client import get_redis
+            r = get_redis()
+            for key_suffix in candidate_keys:
+                r.delete(f"sa:otp:{key_suffix}")
+        except Exception:
+            pass
+        for key_suffix in candidate_keys:
+            _IN_MEMORY_OTP_STORE.pop(key_suffix, None)
+
+    def _verify_otp(
+        self,
+        clean_id: str,
+        otp: str,
+        super_admin_id: Optional[int] = None,
+    ) -> bool:
+        self._check_lockout(
+            "otp",
+            clean_id,
+            self.OTP_MAX_ATTEMPTS,
+            "Too many invalid OTP attempts. Please request a new OTP.",
+        )
+
         clean_otp = str(otp).strip()
         otp_valid = False
+        candidate_keys = [clean_id]
+        if super_admin_id is not None:
+            candidate_keys.append(f"id:{super_admin_id}")
 
         try:
             from app.core.redis_client import get_redis
             r = get_redis()
-            val = r.get(f"sa:otp:{clean_id}")
-            if val and str(val).strip() == clean_otp:
-                otp_valid = True
-                r.delete(f"sa:otp:{clean_id}")
+            for key_suffix in candidate_keys:
+                val = r.get(f"sa:otp:{key_suffix}")
+                if val and str(val).strip() == clean_otp:
+                    otp_valid = True
+                    break
+            if otp_valid:
+                for key_suffix in candidate_keys:
+                    r.delete(f"sa:otp:{key_suffix}")
         except Exception:
             pass
 
-        if not otp_valid and clean_id in _IN_MEMORY_OTP_STORE:
-            stored_otp, expires = _IN_MEMORY_OTP_STORE[clean_id]
-            if datetime.utcnow() <= expires and str(stored_otp).strip() == clean_otp:
-                otp_valid = True
-                _IN_MEMORY_OTP_STORE.pop(clean_id, None)
+        if not otp_valid:
+            for key_suffix in candidate_keys:
+                if key_suffix in _IN_MEMORY_OTP_STORE:
+                    stored_otp, expires = _IN_MEMORY_OTP_STORE[key_suffix]
+                    if datetime.utcnow() <= expires and str(stored_otp).strip() == clean_otp:
+                        otp_valid = True
+                        break
+            if otp_valid:
+                for key_suffix in candidate_keys:
+                    _IN_MEMORY_OTP_STORE.pop(key_suffix, None)
 
         if not otp_valid:
-            from app.core.config import get_settings
             settings = get_settings()
             is_fixed_allowed = (
                 getattr(settings, "AUTH_FIXED_OTP_ENABLED", False)
@@ -353,6 +583,16 @@ class SuperAdminService:
             )
             if is_fixed_allowed and clean_otp == getattr(settings, "AUTH_FIXED_OTP", "123456"):
                 otp_valid = True
+
+        if otp_valid:
+            self._clear_failed_attempts("otp", clean_id)
+        else:
+            attempts = self._record_failed_attempt("otp", clean_id, self.OTP_WINDOW_SECONDS)
+            if attempts >= self.OTP_MAX_ATTEMPTS:
+                self._invalidate_otp(clean_id, super_admin_id=super_admin_id)
+                raise UnauthorizedException(
+                    "Too many invalid OTP attempts. Please request a new OTP."
+                )
 
         return otp_valid
 
@@ -368,21 +608,7 @@ class SuperAdminService:
         elif super_admin_id is not None:
             super_admin = self.get_by_id(super_admin_id)
         elif data and data.identifier:
-            clean_id = data.identifier.strip().lower()
-            phone_clean = clean_id.replace(" ", "").replace("-", "")
-            if phone_clean.startswith("+91"):
-                phone_clean = phone_clean[3:]
-            super_admin = (
-                self.db.query(SuperAdmin)
-                .filter(
-                    or_(
-                        func.lower(SuperAdmin.email) == clean_id,
-                        SuperAdmin.phone == clean_id,
-                        SuperAdmin.phone == phone_clean,
-                    )
-                )
-                .first()
-            )
+            super_admin = self._find_by_identifier(data.identifier)
             if not super_admin:
                 raise NotFoundException("Super Admin not found with this email or mobile number")
 
@@ -405,12 +631,17 @@ class SuperAdminService:
         super_admin.pin_set_at = datetime.utcnow()
         self.db.commit()
         self.db.refresh(super_admin)
+        self._clear_failed_attempts("pin", super_admin.email)
+        if super_admin.phone:
+            self._clear_failed_attempts("pin", super_admin.phone)
         return {
             "id": super_admin.id,
             "email": super_admin.email,
             "full_name": super_admin.full_name,
             "phone": super_admin.phone,
             "is_active": super_admin.is_active,
+            "is_primary": bool(getattr(super_admin, "is_primary", False)),
+            "created_by_id": getattr(super_admin, "created_by_id", None),
             "has_pin": True,
             "created_at": super_admin.created_at,
             "updated_at": super_admin.updated_at,
@@ -422,29 +653,15 @@ class SuperAdminService:
         self,
         data: SuperAdminPINReset,
     ) -> dict:
-        clean_id = data.identifier.strip().lower()
-        phone_clean = clean_id.replace(" ", "").replace("-", "")
-        if phone_clean.startswith("+91"):
-            phone_clean = phone_clean[3:]
-
-        super_admin = (
-            self.db.query(SuperAdmin)
-            .filter(
-                or_(
-                    func.lower(SuperAdmin.email) == clean_id,
-                    SuperAdmin.phone == clean_id,
-                    SuperAdmin.phone == phone_clean,
-                )
-            )
-            .first()
-        )
+        clean_id, _ = self._clean_identifier(data.identifier)
+        super_admin = self._find_by_identifier(data.identifier)
         if not super_admin:
             raise NotFoundException("Super Admin not found with this email or mobile number")
 
         if not super_admin.is_active:
             raise UnauthorizedException("Super Admin account is disabled")
 
-        if not self._verify_otp(clean_id, data.otp):
+        if not self._verify_otp(clean_id, data.otp, super_admin_id=super_admin.id):
             raise UnauthorizedException("Invalid or expired OTP")
 
         clean_pin = data.new_pin.strip()
@@ -452,6 +669,9 @@ class SuperAdminService:
         super_admin.pin_set_at = datetime.utcnow()
         self.db.commit()
         self.db.refresh(super_admin)
+        self._clear_failed_attempts("pin", super_admin.email)
+        if super_admin.phone:
+            self._clear_failed_attempts("pin", super_admin.phone)
 
         return {
             "id": super_admin.id,
@@ -459,6 +679,8 @@ class SuperAdminService:
             "full_name": super_admin.full_name,
             "phone": super_admin.phone,
             "is_active": super_admin.is_active,
+            "is_primary": bool(getattr(super_admin, "is_primary", False)),
+            "created_by_id": getattr(super_admin, "created_by_id", None),
             "has_pin": True,
             "created_at": super_admin.created_at,
             "updated_at": super_admin.updated_at,
@@ -524,7 +746,10 @@ class SuperAdminService:
         skip = (page - 1) * page_size
         items = (
             query
-            .order_by(SuperAdmin.created_at.desc(), SuperAdmin.id.desc())
+            .order_by(
+                SuperAdmin.created_at.desc(),
+                SuperAdmin.id.desc(),
+            )
             .offset(skip)
             .limit(page_size)
             .all()
@@ -542,7 +767,17 @@ class SuperAdminService:
         self,
         super_admin_id: int,
         data: SuperAdminUpdate,
+        current_super_admin: Optional[SuperAdmin] = None,
     ) -> SuperAdmin:
+        if (
+            current_super_admin is not None
+            and super_admin_id != current_super_admin.id
+            and not getattr(current_super_admin, "is_primary", False)
+        ):
+            raise ForbiddenException(
+                "Only the primary Super Admin can update other Super Admins"
+            )
+
         super_admin = self.get_by_id(
             super_admin_id
         )
@@ -569,66 +804,59 @@ class SuperAdminService:
             super_admin.full_name = data.full_name
 
         if data.phone is not None:
-            super_admin.phone = data.phone
-
-        self.db.commit()
-        self.db.refresh(super_admin)
-
-        return super_admin
-
-    def update_profile(
-        self,
-        super_admin_id: int,
-        data: SuperAdminProfileUpdate,
-    ) -> SuperAdmin:
-        super_admin = self.get_by_id(super_admin_id)
-
-        if data.email is not None and data.email.strip():
-            clean_email = data.email.strip().lower()
-            existing = (
+            existing_phone = (
                 self.db.query(SuperAdmin)
                 .filter(
-                    func.lower(SuperAdmin.email) == clean_email,
+                    SuperAdmin.phone == data.phone,
                     SuperAdmin.id != super_admin_id,
                 )
                 .first()
             )
-            if existing:
-                raise ConflictException("Email already belongs to another Super Admin")
-            super_admin.email = clean_email
+            if existing_phone:
+                raise ConflictException(
+                    "Phone number already belongs to another Super Admin"
+                )
+            super_admin.phone = data.phone
 
-        if data.full_name is not None and data.full_name.strip():
-            super_admin.full_name = data.full_name.strip()
+        if getattr(data, "password", None):
+            super_admin.hashed_password = get_password_hash(data.password)
 
-        if data.phone is not None and data.phone.strip():
-            super_admin.phone = data.phone.strip()
-
-        # Update password if provided
-        if data.password is not None and data.password.strip():
-            super_admin.hashed_password = get_password_hash(data.password.strip())
-
-        # Update security PIN if provided
-        if data.pin is not None and data.pin.strip():
+        if getattr(data, "pin", None):
             clean_pin = data.pin.strip()
-            if not clean_pin.isdigit() or len(clean_pin) not in {4, 6}:
-                raise AppException("PIN must be 4 or 6 numeric digits")
             super_admin.pin_hash = get_password_hash(clean_pin)
             super_admin.pin_set_at = datetime.utcnow()
 
         self.db.commit()
         self.db.refresh(super_admin)
+
         return super_admin
 
     def update_status(
         self,
         super_admin_id: int,
         is_active: bool,
+        current_super_admin: Optional[SuperAdmin] = None,
     ) -> SuperAdmin:
+        if current_super_admin is not None:
+            if super_admin_id == current_super_admin.id and not is_active:
+                raise UnauthorizedException(
+                    "You cannot deactivate your own account"
+                )
+            if not getattr(current_super_admin, "is_primary", False):
+                raise ForbiddenException(
+                    "Only the primary Super Admin can activate or deactivate Super Admins"
+                )
+
         super_admin = self.get_by_id(
             super_admin_id
         )
 
         if not is_active:
+            if getattr(super_admin, "is_primary", False):
+                raise ForbiddenException(
+                    "Cannot deactivate the primary Super Admin"
+                )
+
             active_count = (
                 self.db.query(SuperAdmin)
                 .filter(SuperAdmin.is_active.is_(True))
@@ -650,6 +878,7 @@ class SuperAdminService:
         self,
         super_admin_id: int,
         current_super_admin_id: int,
+        current_super_admin: Optional[SuperAdmin] = None,
     ):
         super_admin = self.get_by_id(
             super_admin_id
@@ -658,6 +887,16 @@ class SuperAdminService:
         if super_admin.id == current_super_admin_id:
             raise ConflictException(
                 "You cannot delete your own Super Admin account"
+            )
+
+        if current_super_admin is not None and not getattr(current_super_admin, "is_primary", False):
+            raise ForbiddenException(
+                "Only the primary Super Admin can delete Super Admins"
+            )
+
+        if getattr(super_admin, "is_primary", False):
+            raise ForbiddenException(
+                "Cannot delete the primary Super Admin"
             )
 
         active_count = (
@@ -676,6 +915,54 @@ class SuperAdminService:
         return {
             "success": True,
             "message": "Super Admin deleted successfully",
+        }
+
+    def transfer_primary(
+        self,
+        target_super_admin_id: int,
+        current_super_admin: SuperAdmin,
+    ) -> dict:
+        if not getattr(current_super_admin, "is_primary", False):
+            raise ForbiddenException(
+                "Only the primary Super Admin can transfer primary ownership"
+            )
+
+        target = self.get_by_id(target_super_admin_id)
+
+        if target.id == current_super_admin.id:
+            raise ConflictException(
+                "You are already the primary Super Admin"
+            )
+
+        if not target.is_active:
+            raise ForbiddenException(
+                "Cannot transfer primary role to an inactive Super Admin"
+            )
+
+        previous_primary_id = current_super_admin.id
+        try:
+            self.db.query(SuperAdmin).filter(
+                SuperAdmin.is_primary.is_(True)
+            ).update({"is_primary": False}, synchronize_session=False)
+            target.is_primary = True
+            self.db.commit()
+            self.db.refresh(target)
+        except Exception:
+            self.db.rollback()
+            raise
+
+        logger.info(
+            "Primary Super Admin transferred from id=%s to id=%s (%s)",
+            previous_primary_id,
+            target.id,
+            target.email,
+        )
+
+        return {
+            "success": True,
+            "message": f"Primary Super Admin role transferred to {target.email}",
+            "previous_primary_id": previous_primary_id,
+            "new_primary": target,
         }
 
     def change_password(
@@ -1052,6 +1339,20 @@ class SuperAdminService:
                 plan_code=data.plan_code,
             )
 
+            if getattr(data, "seed_default_categories", True):
+                raw_templates = getattr(data, "category_templates", None) or [CategoryTemplateType.ALL]
+                templates = [
+                    tpl if isinstance(tpl, CategoryTemplateType) else CategoryTemplateType(tpl)
+                    for tpl in raw_templates
+                ]
+                CategoryService(self.db).seed_default_categories(
+                    tenant_id=tenant.id,
+                    templates=templates,
+                    include_subcategories=True,
+                    is_active=True,
+                    commit=False,
+                )
+
             self.db.commit()
             return self.get_tenant(tenant.id)
         except ConflictException:
@@ -1090,7 +1391,7 @@ class SuperAdminService:
             if main_store:
                 main_store.name = data.store_name.strip()
 
-        if data.is_active is not None:
+        if getattr(data, "is_active", None) is not None:
             tenant.is_active = data.is_active
 
         settings = dict(tenant.settings or {})
@@ -1209,165 +1510,6 @@ class SuperAdminService:
         self.db.refresh(tenant)
 
         return tenant
-
-    def list_tenant_users(
-        self,
-        tenant_id: int,
-        page: int = 1,
-        page_size: int = 20,
-        search: str | None = None,
-        role: str | None = None,
-        is_active: bool | None = None,
-    ) -> dict:
-        tenant = (
-            self.db.query(Tenant)
-            .filter(Tenant.id == tenant_id)
-            .first()
-        )
-
-        if not tenant:
-            raise NotFoundException("Tenant not found")
-
-        query = (
-            self.db.query(User)
-            .filter(
-                User.tenant_id == tenant_id,
-                User.is_deleted.is_(False),
-            )
-        )
-
-        if is_active is not None:
-            query = query.filter(User.is_active.is_(is_active))
-
-        if role:
-            clean_role = role.strip()
-            if clean_role:
-                query = query.join(Role, Role.id == User.role_id).filter(
-                    func.lower(Role.name) == clean_role.lower()
-                )
-
-        if search:
-            clean_search = search.strip()
-            if clean_search:
-                term = f"%{clean_search}%"
-                query = query.filter(
-                    or_(
-                        User.full_name.ilike(term),
-                        User.email.ilike(term),
-                        User.phone.ilike(term),
-                    )
-                )
-
-        total = query.count()
-        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
-
-        if total == 0:
-            return {
-                "items": [],
-                "page": page,
-                "page_size": page_size,
-                "total": 0,
-                "total_pages": 0,
-            }
-
-        skip = (page - 1) * page_size
-        items = (
-            query
-            .options(joinedload(User.role))
-            .order_by(User.created_at.desc(), User.id.desc())
-            .offset(skip)
-            .limit(page_size)
-            .all()
-        )
-
-        return {
-            "items": items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": total_pages,
-        }
-
-    def list_tenant_stores(
-        self,
-        tenant_id: int,
-        page: int = 1,
-        page_size: int = 20,
-        search: str | None = None,
-        is_active: bool | None = None,
-        is_main: bool | None = None,
-        city: str | None = None,
-        state: str | None = None,
-    ) -> dict:
-        tenant = (
-            self.db.query(Tenant)
-            .filter(Tenant.id == tenant_id)
-            .first()
-        )
-
-        if not tenant:
-            raise NotFoundException("Tenant not found")
-
-        query = self.db.query(Store).filter(Store.tenant_id == tenant_id)
-
-        if is_active is not None:
-            query = query.filter(Store.is_active.is_(is_active))
-
-        if is_main is not None:
-            query = query.filter(Store.is_main.is_(is_main))
-
-        if city:
-            clean_city = city.strip()
-            if clean_city:
-                query = query.filter(func.lower(Store.city) == clean_city.lower())
-
-        if state:
-            clean_state = state.strip()
-            if clean_state:
-                query = query.filter(func.lower(Store.state) == clean_state.lower())
-
-        if search:
-            clean_search = search.strip()
-            if clean_search:
-                term = f"%{clean_search}%"
-                query = query.filter(
-                    or_(
-                        Store.name.ilike(term),
-                        Store.code.ilike(term),
-                        Store.city.ilike(term),
-                        Store.phone.ilike(term),
-                        Store.email.ilike(term),
-                    )
-                )
-
-        total = query.count()
-        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
-
-        if total == 0:
-            return {
-                "items": [],
-                "page": page,
-                "page_size": page_size,
-                "total": 0,
-                "total_pages": 0,
-            }
-
-        skip = (page - 1) * page_size
-        items = (
-            query
-            .order_by(Store.created_at.desc(), Store.id.desc())
-            .offset(skip)
-            .limit(page_size)
-            .all()
-        )
-
-        return {
-            "items": items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": total_pages,
-        }
 
     def dashboard(self):
         total_super_admins = (
@@ -1581,6 +1723,7 @@ class SuperAdminService:
 
         items = (
             query
+            .options(selectinload(SaaSPlan.entitlements))
             .order_by(
                 SaaSPlan.created_at.desc(),
                 SaaSPlan.id.desc(),
@@ -1604,6 +1747,7 @@ class SuperAdminService:
     ) -> SaaSPlan:
         plan = (
             self.db.query(SaaSPlan)
+            .options(selectinload(SaaSPlan.entitlements))
             .filter(SaaSPlan.id == plan_id)
             .first()
         )
@@ -1665,6 +1809,13 @@ class SuperAdminService:
         self.db.commit()
         self.db.refresh(plan)
         return plan
+
+    def update_plan_status(
+        self,
+        plan_id: int,
+        is_active: bool,
+    ) -> SaaSPlan:
+        return self.activate_plan(plan_id) if is_active else self.deactivate_plan(plan_id)
 
     # =========================
     # SAAS PLAN ENTITLEMENTS
@@ -2238,6 +2389,9 @@ class SuperAdminService:
             "subscription_cycle",
             "plan_upgrade",
             "manual_renewal",
+            "offline_payment",
+            "promotional",
+            "enterprise_deal",
         }
         if billing_reason:
             norm_reason = billing_reason.strip().lower()
@@ -2428,7 +2582,10 @@ class SuperAdminService:
             "store_id": user.store_id,
             "impersonated_by": current_super_admin.id,
         }
-        token = create_access_token(token_data)
+        token = create_access_token(
+            token_data,
+            expires_delta=timedelta(seconds=3600),
+        )
 
         try:
             AuditService(self.db).log(
@@ -2578,8 +2735,12 @@ class SuperAdminService:
 
         new_end = base_dt + timedelta(days=data.extension_days)
         sub.trial_end_date = new_end
+        sub.current_period_end = new_end
         sub.status = "trialing"
+        sub.cancel_at_period_end = False
+        sub.cancelled_at = None
 
+        tenant.current_subscription_id = sub.id
         tenant.subscription_status = "trial"
         tenant.subscription_end_date = new_end
 
@@ -2644,10 +2805,13 @@ class SuperAdminService:
             sub.current_period_start = now
             sub.current_period_end = end_date
             sub.unit_price = plan.price
+            sub.currency = plan.currency
             sub.billing_interval = plan.billing_interval
             sub.pending_plan_id = None
             sub.scheduled_plan_id = None
             sub.cancel_at_period_end = False
+            sub.cancelled_at = None
+            tenant.current_subscription_id = sub.id
 
         tenant.plan = plan.code
         tenant.subscription_status = "active"
@@ -2725,10 +2889,12 @@ class SuperAdminService:
         elif redis_component["status"] != "healthy" or db_component["status"] != "healthy":
             overall_status = "degraded"
 
+        from app.core.config import get_settings
+
         return {
             "status": overall_status,
             "timestamp": now,
-            "environment": "production",
+            "environment": get_settings().APP_ENV,
             "version": "1.0.0",
             "database": db_component,
             "redis": redis_component,
@@ -2789,13 +2955,29 @@ class SuperAdminService:
                 "expires_at": None,
                 "created_by_super_admin_id": None,
             }
+
+        expires_at = (
+            datetime.fromisoformat(raw["expires_at"])
+            if raw.get("expires_at") and isinstance(raw["expires_at"], str)
+            else raw.get("expires_at")
+        )
+        is_active = bool(raw.get("is_active", True))
+        if is_active and expires_at is not None:
+            expires_cmp = (
+                expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+                if expires_at.tzinfo is not None
+                else expires_at
+            )
+            if expires_cmp <= datetime.utcnow():
+                is_active = False
+
         return {
             "title": raw["title"],
             "message": raw["message"],
             "level": raw.get("level", "info"),
-            "is_active": raw.get("is_active", True),
+            "is_active": is_active,
             "created_at": datetime.fromisoformat(raw["created_at"]) if isinstance(raw["created_at"], str) else raw["created_at"],
-            "expires_at": datetime.fromisoformat(raw["expires_at"]) if raw.get("expires_at") and isinstance(raw["expires_at"], str) else raw.get("expires_at"),
+            "expires_at": expires_at,
             "created_by_super_admin_id": raw.get("created_by_super_admin_id"),
         }
 

@@ -64,6 +64,7 @@ python scripts/seed_data.py
 | Payments | `/api/v1/payments` |
 | Customers | `/api/v1/customers` |
 | WhatsApp | `/api/v1/whatsapp` |
+| SMS | `/api/v1/sms` |
 | Reports | `/api/v1/reports` |
 | Analytics | `/api/v1/analytics` |
 | AI | `/api/v1/ai` |
@@ -109,6 +110,52 @@ Legacy routes removed from billing: `POST /billing/invoices/{order_id}`, `GET /b
 ```bash
 alembic revision --autogenerate -m "description"
 alembic upgrade head
+```
+
+## WhatsApp Setup
+
+Configure these values in `.env` or through the `/api/v1/whatsapp/settings` API:
+
+- `WHATSAPP_API_TOKEN`: Meta system-user access token
+- `WHATSAPP_PHONE_NUMBER_ID`: Meta WhatsApp phone number ID
+- `WHATSAPP_BUSINESS_ACCOUNT_ID`: optional WABA ID
+- `WHATSAPP_WEBHOOK_VERIFY_TOKEN`: token used during Meta webhook verification
+- `WHATSAPP_APP_SECRET`: Meta app secret used to validate webhook signatures
+- `APP_BASE_URL`: public HTTPS API URL used for signed invoice and ledger links
+- `GEMINI_API_KEY`: required for Gemini text/vision AI features
+- `SAAS_UPI_VPA` and `SAAS_UPI_PAYEE_NAME`: fallback payment details
+
+In Meta Business Manager:
+
+1. Configure the webhook callback URL as `https://<public-api-host>/api/v1/whatsapp/webhook`.
+2. Subscribe to `messages` and `message_status`.
+3. Create and approve the invoice and order-confirmation templates configured in WhatsApp settings.
+4. Use a permanent/system-user access token and keep it server-side.
+
+## SMS Notifications (Twilio, Exotel/DLT, Mock)
+
+SMS notifications support per-tenant and per-store configuration (`mock`, `twilio`, or `exotel` with Indian DLT Entity/Template IDs) via `GET /api/v1/sms/settings` and `PUT /api/v1/sms/settings`, falling back to `.env` defaults when no database setting is saved.
+
+For a no-cost local test, leave `INVOICE_SMS_PROVIDER=mock` and `SMS_PROVIDER=mock`. Mock messages are recorded locally and run inline without requiring Redis or a Celery worker. To send live SMS:
+- **Twilio**: Set `INVOICE_SMS_PROVIDER=twilio` (or update via `/api/v1/sms/settings`) with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER` or `TWILIO_MESSAGING_SERVICE_SID`. Delivery callbacks arrive at `POST /api/v1/sms/twilio/status` (authenticated with `SMS_STATUS_CALLBACK_TOKEN` and `X-Twilio-Signature`).
+- **Exotel (India DLT)**: Set `INVOICE_SMS_PROVIDER=exotel` with `SMS_API_KEY`, `SMS_API_SECRET`, `SMS_ACCOUNT_SID`, `SMS_SENDER_ID`, `SMS_DLT_ENTITY_ID`, and `SMS_DLT_TEMPLATE_ID` / `SMS_OTP_DLT_TEMPLATE_ID` / `SMS_GENERAL_DLT_TEMPLATE_ID`. Delivery callbacks arrive at `POST /api/v1/sms/exotel/status`.
+
+Available SMS endpoints under `/api/v1/sms`:
+- `GET /api/v1/sms/settings` and `PUT /api/v1/sms/settings` — Manage provider credentials, DLT IDs, and automatic send toggles (`auto_send_invoice`, `auto_send_order_confirm`, `auto_send_payment_confirm`, `auto_send_khata_reminder`, `auto_send_delivery`, `auto_send_return`).
+- `POST /api/v1/sms/test-connection` — Send a test SMS using active provider configuration.
+- `POST /api/v1/sms/invoices/{invoice_id}` — Queue/send invoice SMS (with 60s duplicate cooldown unless `force=true`).
+- `POST /api/v1/sms/send` — Send custom or promotional SMS to a customer or phone number.
+- `POST /api/v1/sms/khata-reminders/{customer_id}` and `POST /api/v1/sms/khata-reminders/broadcast` — Send Khata due balance reminders.
+- `GET /api/v1/sms/history`, `GET /api/v1/sms/messages/{message_id}`, and `POST /api/v1/sms/messages/{message_id}/retry` — Inspect logs and retry failed messages.
+
+Customer communication endpoints (`POST /api/v1/customers/notifications/sms`, `POST /api/v1/customers/campaigns/send`, and `POST /api/v1/customers/{customer_id}/send-ledger-pdf?channel=SMS`) also dispatch through `SMSService`. SMS is skipped automatically for customers with `sms_opt_in=false`.
+
+5. Start Redis, the Celery worker, and Celery beat when using Docker Compose.
+
+Run this readiness check before production testing:
+
+```bash
+python scripts/check_whatsapp_setup.py
 ```
 
 ## Tests

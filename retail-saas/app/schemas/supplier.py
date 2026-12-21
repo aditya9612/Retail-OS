@@ -11,6 +11,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas._decimal import QuantityDecimal
 from app.schemas.purchase_order import PurchaseOrderResponse
 from app.utils.validators import validate_email_address, validate_gstin_number
 
@@ -305,10 +306,20 @@ class SupplierBase(BaseModel):
 
 
 class SupplierCreate(SupplierBase):
-    pass
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to assign this supplier to a branch",
+    )
 
 
 class SupplierUpdate(BaseModel):
+
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store ID to assign/reassign supplier to a branch",
+    )
 
     name: Optional[str] = Field(
         default=None,
@@ -379,6 +390,7 @@ class SupplierResponse(BaseModel):
 
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     contact_person: Optional[str] = None
     email: Optional[EmailStr] = None
@@ -456,7 +468,7 @@ class SupplierProductItem(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    total_quantity_purchased: int
+    total_quantity_purchased: QuantityDecimal
     last_purchase_price: Decimal
     last_purchased_at: Optional[datetime] = None
 

@@ -5,8 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.exceptions import ForbiddenException
-from app.core.security import require_permission
+from app.core.security import require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.schemas.dashboard import (
     DashboardOverviewResponse,
@@ -22,18 +21,16 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
 
 def _resolve_effective_store_id(
+    db: Session,
     user: User,
     store_id: Optional[int],
 ) -> Optional[int]:
-    if user.store_id is not None:
-        if store_id is not None and store_id != user.store_id:
-            raise ForbiddenException(
-                "Store staff are not authorized to access other stores' dashboard data"
-            )
-
-        return user.store_id
-
-    return store_id
+    return resolve_effective_store_id(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Store staff are not authorized to access other stores' dashboard data",
+    )
 
 
 @router.get(
@@ -47,15 +44,27 @@ def dashboard(
         description="KPI period: this_month, last_month, or this_year",
         pattern="^(this_month|last_month|this_year)$",
     ),
+    overview_period: str = Query(
+        default="this_year",
+        description="Sales overview chart period: this_month, last_month, or this_year",
+        pattern="^(this_month|last_month|this_year)$",
+    ),
+    top_products_limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Number of top products to return",
+    ),
     store_id: Optional[int] = Query(
         default=None,
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -64,6 +73,8 @@ def dashboard(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
         period=period,
+        overview_period=overview_period,
+        top_products_limit=top_products_limit,
     )
 
 
@@ -71,6 +82,7 @@ def dashboard(
     "/overview",
     response_model=DashboardOverviewResponse,
     summary="Get dashboard sales overview",
+    include_in_schema=False,
 )
 def dashboard_overview(
     period: str = Query(
@@ -83,10 +95,11 @@ def dashboard_overview(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -102,6 +115,7 @@ def dashboard_overview(
     "/revenue-vs-cost",
     response_model=RevenueVsCostResponse,
     summary="Get revenue, cost, gross profit, and gross margin",
+    include_in_schema=False,
 )
 def revenue_vs_cost(
     period: str = Query(
@@ -114,10 +128,11 @@ def revenue_vs_cost(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -133,6 +148,7 @@ def revenue_vs_cost(
     "/top-products",
     response_model=TopProductsResponse,
     summary="Get top selling products",
+    include_in_schema=False,
 )
 def top_products(
     limit: int = Query(
@@ -151,10 +167,11 @@ def top_products(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )
@@ -171,6 +188,7 @@ def top_products(
     "/recent-transactions",
     response_model=RecentTransactionsResponse,
     summary="Get latest orders and payment statuses",
+    include_in_schema=False,
 )
 def recent_transactions(
     limit: int = Query(
@@ -184,10 +202,11 @@ def recent_transactions(
         gt=0,
         description="Optional store ID filter",
     ),
-    user: User = Depends(require_permission("dashboard:read")),
+    user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
     effective_store_id = _resolve_effective_store_id(
+        db,
         user,
         store_id,
     )

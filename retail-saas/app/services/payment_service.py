@@ -1,6 +1,8 @@
 from datetime import date, datetime
 from decimal import Decimal
 import base64
+import hashlib
+import hmac
 import io
 import json
 import re
@@ -9,11 +11,14 @@ from urllib.parse import urlencode
 import qrcode
 
 from fastapi import HTTPException, status
-from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.exceptions import ConflictException
+from app.core.logger import logger
+from app.core.security import enforce_single_store_access, resolve_authorized_store_id, resolve_effective_store_id
 from app.models.order import Order
 from app.models.store import Store
 from app.models.payment import (
@@ -54,8 +59,38 @@ class PaymentService:
         self.db = db
         self.tenant_id = tenant_id
 
-    def record_payment(self, data: PaymentCreate):
-        order = (
+    def _enforce_order_store(self, user, order: Order | None, not_found_msg: str = "Payment not found"):
+        if user is None:
+            return
+        enforce_single_store_access(
+            self.db,
+            user,
+            order.store_id if order else None,
+            cross_store_msg="Access denied: payment belongs to another store",
+            not_found_msg=not_found_msg,
+        )
+
+    def _enforce_payment_store(self, user, payment: Payment | None, not_found_msg: str = "Payment not found"):
+        if user is None or payment is None:
+            return
+        order = None
+        if getattr(payment, "order_id", None) is not None:
+            order = (
+                self.db.query(Order)
+                .filter(Order.id == payment.order_id, Order.tenant_id == self.tenant_id)
+                .first()
+            )
+        self._enforce_order_store(user, order, not_found_msg=not_found_msg)
+
+    @staticmethod
+    def _normalize_optional_tx_id(value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned if cleaned else None
+
+    def record_payment(self, data: PaymentCreate, user=None):
+        order_read = (
             self.db.query(Order)
             .filter(
                 Order.id == data.order_id,
@@ -64,11 +99,12 @@ class PaymentService:
             .first()
         )
 
-        if order is None:
+        if order_read is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Order not found",
             )
+        self._enforce_order_store(user, order_read, not_found_msg="Order not found")
 
         if data.amount < Decimal("1.00"):
             raise HTTPException(
@@ -76,88 +112,109 @@ class PaymentService:
                 detail="Payment amount must be at least 1.00",
             )
 
-        if data.payment_method == "cash" and data.transaction_id:
+        tx_clean = self._normalize_optional_tx_id(data.transaction_id)
+
+        if data.payment_method == "cash" and tx_clean:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cash payment must not contain a transaction ID",
             )
 
-        if data.payment_method != "cash" and not data.transaction_id:
+        if data.payment_method != "cash" and not tx_clean:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Transaction ID is required for non-cash payments",
             )
 
-        if data.payment_method == "upi" and data.transaction_id:
-            tx_clean = data.transaction_id.strip()
+        if data.payment_method == "upi" and tx_clean:
             if tx_clean.upper().startswith("CASH"):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="UPI payment transaction ID cannot start with 'CASH'",
                 )
 
-        if data.transaction_id:
-            existing = get_payment_by_transaction_id(
-                self.db,
-                self.tenant_id,
-                data.transaction_id,
-            )
-
-            if existing is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Transaction ID already exists",
-                )
-
-        order_total = Decimal(str(order.total_amount))
-
-        # Check existing completed payments on this order
-        from sqlalchemy import func
-        completed_amount = (
-            self.db.query(func.coalesce(func.sum(Payment.amount), Decimal("0.00")))
-            .filter(
-                Payment.tenant_id == self.tenant_id,
-                Payment.order_id == data.order_id,
-                Payment.status.in_(["completed", "success"]),
-            )
-            .scalar()
-        )
-        completed_amount = Decimal(str(completed_amount or "0.00"))
-        remaining_balance = order_total - completed_amount
-
-        if remaining_balance <= Decimal("0.00"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Order has already been fully paid",
-            )
-
-        if data.amount > remaining_balance:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Payment amount ({data.amount}) cannot exceed remaining order balance ({remaining_balance})",
-            )
+        from app.services.inventory_service import InventoryService
 
         payment_timestamp = datetime.now()
-
-        payment = Payment(
-            tenant_id=self.tenant_id,
-            order_id=data.order_id,
-            payment_method=data.payment_method,
-            status="completed",
-            amount=data.amount,
-            transaction_id=data.transaction_id,
-            paid_at=payment_timestamp,
-            created_at=payment_timestamp,
-        )
-
-        if completed_amount + data.amount >= order_total:
-            order.payment_status = "paid"
-        else:
-            order.payment_status = "partial"
-
-        self.db.add(payment)
-
         try:
+            with self.db.begin_nested():
+                order = (
+                    self.db.query(Order)
+                    .populate_existing()
+                    .filter(
+                        Order.id == data.order_id,
+                        Order.tenant_id == self.tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if order is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Order not found",
+                    )
+                if (order.status or "").strip().lower() in ("cancelled", "canceled"):
+                    raise ConflictException(
+                        f"Cannot record payment for cancelled order #{order.order_number}"
+                    )
+
+                if tx_clean:
+                    existing = get_payment_by_transaction_id(
+                        self.db,
+                        self.tenant_id,
+                        tx_clean,
+                        for_update=True,
+                    )
+                    if existing is not None:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Transaction ID already exists",
+                        )
+
+                order_total = Decimal(str(order.total_amount))
+                completed_amount = (
+                    self.db.query(func.coalesce(func.sum(Payment.amount), Decimal("0.00")))
+                    .filter(
+                        Payment.tenant_id == self.tenant_id,
+                        Payment.order_id == data.order_id,
+                        Payment.status.in_(["completed", "success"]),
+                    )
+                    .scalar()
+                )
+                completed_amount = Decimal(str(completed_amount or "0.00"))
+                remaining_balance = order_total - completed_amount
+
+                if remaining_balance <= Decimal("0.00"):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Order has already been fully paid",
+                    )
+
+                if data.amount > remaining_balance:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Payment amount ({data.amount}) cannot exceed remaining order balance ({remaining_balance})",
+                    )
+
+                payment = Payment(
+                    tenant_id=self.tenant_id,
+                    order_id=data.order_id,
+                    payment_method=data.payment_method,
+                    status="completed",
+                    amount=data.amount,
+                    transaction_id=tx_clean,
+                    paid_at=payment_timestamp,
+                    created_at=payment_timestamp,
+                )
+
+                if completed_amount + data.amount >= order_total:
+                    order.payment_status = "paid"
+                else:
+                    order.payment_status = "partial"
+
+                self.db.add(payment)
+                self.db.flush()
+
             self.db.commit()
             self.db.refresh(payment)
         except IntegrityError:
@@ -166,6 +223,13 @@ class PaymentService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Payment could not be created because the transaction already exists",
             )
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 
         if data.payment_method in ("qr", "upi"):
             effective_upi = getattr(settings, "SAAS_UPI_VPA", "merchant@upi") or "merchant@upi"
@@ -189,8 +253,8 @@ class PaymentService:
 
         return payment
 
-    def get_payment(self, payment_id: int):
-        return (
+    def get_payment(self, payment_id: int, user=None):
+        payment = (
             self.db.query(Payment)
             .filter(
                 Payment.id == payment_id,
@@ -198,13 +262,54 @@ class PaymentService:
             )
             .first()
         )
+        self._enforce_payment_store(user, payment, not_found_msg="Payment not found")
+        return payment
 
-    def list_payments(self, order_id=None, status=None, method=None, store_id=None):
+    def _build_payment_list_query(
+        self,
+        order_id=None,
+        invoice_id=None,
+        customer_id=None,
+        status=None,
+        method=None,
+        store_id=None,
+        date_from=None,
+        date_to=None,
+        search=None,
+        user=None,
+    ):
+        from app.models.invoice import Invoice
+        from app.utils.pagination import escape_like, normalize_date_bounds
+
+        if date_from is not None and date_to is not None:
+            df_cmp = date_from.replace(tzinfo=None) if getattr(date_from, "tzinfo", None) is not None else date_from
+            dt_cmp = date_to.replace(tzinfo=None) if getattr(date_to, "tzinfo", None) is not None else date_to
+            if df_cmp > dt_cmp:
+                raise HTTPException(
+                    status_code=422,
+                    detail="date_from must be earlier than or equal to date_to",
+                )
+
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payments for another store",
+            )
+            if user is not None
+            else store_id
+        )
         query = self.db.query(Payment).filter(
             Payment.tenant_id == self.tenant_id
         )
-        if store_id is not None:
-            query = query.join(Order, Payment.order_id == Order.id).filter(Order.store_id == store_id)
+        search_clean = search.strip() if isinstance(search, str) and search.strip() else None
+
+        if effective_store_id is not None or search_clean is not None:
+            query = query.outerjoin(Order, Payment.order_id == Order.id)
+
+        if effective_store_id is not None:
+            query = query.filter(Order.store_id == effective_store_id)
 
         if order_id is not None:
             order = (
@@ -221,8 +326,15 @@ class PaymentService:
                     status_code=404,
                     detail="Order not found",
                 )
+            self._enforce_order_store(user, order, not_found_msg="Order not found")
 
             query = query.filter(Payment.order_id == order_id)
+
+        if invoice_id is not None:
+            query = query.filter(Payment.invoice_id == invoice_id)
+
+        if customer_id is not None:
+            query = query.filter(Payment.customer_id == customer_id)
 
         if status is not None:
             normalized_status = str(status).strip().lower()
@@ -234,52 +346,116 @@ class PaymentService:
             normalized_method = str(method).strip().lower()
             query = query.filter(Payment.payment_method == normalized_method)
 
-        payments = query.order_by(Payment.id.desc()).all()
-        if not payments:
-            raise HTTPException(
-                status_code=404,
-                detail="No Data Found",
+        start_dt, end_dt = normalize_date_bounds(date_from, date_to)
+        if start_dt is not None:
+            query = query.filter(Payment.created_at >= start_dt)
+
+        if end_dt is not None:
+            query = query.filter(Payment.created_at <= end_dt)
+
+        if search_clean is not None:
+            pattern = f"%{escape_like(search_clean)}%"
+            query = query.outerjoin(Invoice, Payment.invoice_id == Invoice.id).filter(
+                or_(
+                    Payment.transaction_id.ilike(pattern, escape="\\"),
+                    Payment.gateway_transaction_id.ilike(pattern, escape="\\"),
+                    Order.order_number.ilike(pattern, escape="\\"),
+                    Invoice.invoice_number.ilike(pattern, escape="\\"),
+                )
             )
 
-        return payments
+        return query.order_by(Payment.id.desc()), effective_store_id
+
+    def list_payments(
+        self,
+        order_id=None,
+        invoice_id=None,
+        customer_id=None,
+        status=None,
+        method=None,
+        store_id=None,
+        date_from=None,
+        date_to=None,
+        search=None,
+        page=None,
+        page_size=None,
+        user=None,
+    ):
+        from app.utils.pagination import paginate_query
+
+        query, _ = self._build_payment_list_query(
+            order_id=order_id,
+            invoice_id=invoice_id,
+            customer_id=customer_id,
+            status=status,
+            method=method,
+            store_id=store_id,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+            user=user,
+        )
+        if page is not None or page_size is not None:
+            items, _, _, _, _ = paginate_query(query, page=page, page_size=page_size)
+            return items
+        return query.all()
 
     def list_payments_with_counts(
         self,
         order_id=None,
+        invoice_id=None,
+        customer_id=None,
         status=None,
         method=None,
         store_id=None,
+        date_from=None,
+        date_to=None,
+        search=None,
+        page=None,
+        page_size=None,
+        user=None,
     ) -> dict:
-        from app.utils.pagination import count_by_status
-        payments = self.list_payments(
+        from app.utils.pagination import count_by_status, paginate_query
+
+        query, effective_store_id = self._build_payment_list_query(
             order_id=order_id,
+            invoice_id=invoice_id,
+            customer_id=customer_id,
             status=status,
             method=method,
             store_id=store_id,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+            user=user,
         )
-        total = len(payments)
+        payments, total, eff_page, eff_size, total_pages = paginate_query(
+            query,
+            page=page,
+            page_size=page_size,
+        )
         counts = count_by_status(
             self.db,
             Payment,
             self.tenant_id,
             Payment.status,
             statuses=("completed", "pending", "failed", "refunded"),
-            extra_filters=[Order.store_id == store_id] if store_id is not None else None,
-            joins=[(Order, Payment.order_id == Order.id)] if store_id is not None else None,
+            extra_filters=[Order.store_id == effective_store_id] if effective_store_id is not None else None,
+            joins=[(Order, Payment.order_id == Order.id)] if effective_store_id is not None else None,
         )
         return {
             "success": True,
             "message": "Payments retrieved successfully" if payments else "No payments found",
             "items": payments,
             "total": total,
-            "page": 1,
-            "page_size": total,
-            "total_pages": 1 if total > 0 else 0,
+            "page": eff_page,
+            "page_size": eff_size,
+            "total_pages": total_pages,
             "counts": counts,
         }
 
-    def refund_payment(self, payment_id: int):
-        payment = self.get_payment(payment_id)
+    def refund_payment(self, payment_id: int, user=None):
+        payment = self.get_payment(payment_id, user=user)
 
         if payment is None:
             raise HTTPException(
@@ -306,18 +482,129 @@ class PaymentService:
 
         return payment
 
-    def payment_history(self, status=None, method=None, store_id=None):
+    def payment_history(self, status=None, method=None, store_id=None, user=None):
         return self.list_payments(
             status=status,
             method=method,
             store_id=store_id,
+            user=user,
         )
+
+    def resolve_store_upi_config(
+        self,
+        store_id: int | None,
+        explicit_upi_id: str | None = None,
+    ) -> tuple[str, str, Store | None]:
+        """Resolve store-level UPI VPA and payee name with WhatsAppSetting and SaaS fallback."""
+        store = None
+        if store_id:
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == self.tenant_id)
+                .first()
+            )
+
+        payee_name = "Retail Store"
+        effective_upi = (explicit_upi_id or "").strip()
+
+        if store:
+            if getattr(store, "upi_payee_name", None) and store.upi_payee_name.strip():
+                payee_name = store.upi_payee_name.strip()
+            elif store.name:
+                payee_name = store.name
+
+            if not effective_upi and getattr(store, "upi_id", None):
+                effective_upi = store.upi_id.strip()
+
+        if not effective_upi and store_id:
+            from app.models.whatsapp import WhatsAppSetting
+            wa_cfg = (
+                self.db.query(WhatsAppSetting)
+                .filter(
+                    WhatsAppSetting.tenant_id == self.tenant_id,
+                    WhatsAppSetting.store_id == store_id,
+                )
+                .first()
+            )
+            if wa_cfg:
+                if getattr(wa_cfg, "upi_vpa", None) and wa_cfg.upi_vpa.strip():
+                    effective_upi = wa_cfg.upi_vpa.strip()
+                if (
+                    payee_name == (store.name if store else "Retail Store")
+                    and getattr(wa_cfg, "upi_payee_name", None)
+                    and wa_cfg.upi_payee_name.strip()
+                ):
+                    payee_name = wa_cfg.upi_payee_name.strip()
+
+        if not effective_upi:
+            effective_upi = getattr(settings, "SAAS_UPI_VPA", "merchant@upi") or "merchant@upi"
+
+        if not re.fullmatch(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{1,100}@[A-Za-z0-9][A-Za-z0-9.-]{1,100}$",
+            effective_upi,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid UPI ID",
+            )
+
+        return effective_upi, payee_name, store
+
+    def generate_store_qr_preview(
+        self,
+        store_id: int,
+        amount: Decimal,
+        upi_id: str | None = None,
+        note: str | None = None,
+    ) -> dict:
+        """Generate dynamic store-wise UPI QR preview from Store UPI config and payable amount."""
+        store = (
+            self.db.query(Store)
+            .filter(Store.id == store_id, Store.tenant_id == self.tenant_id, Store.is_active.is_(True))
+            .first()
+        )
+        if not store:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Store not found or inactive",
+            )
+
+        qr_amount = Decimal(str(amount)).quantize(Decimal("0.01"))
+        if qr_amount < Decimal("1.00"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="QR payment amount must be at least 1.00",
+            )
+
+        effective_upi, payee_name, _ = self.resolve_store_upi_config(store_id, upi_id)
+        txn_note = (note or "").strip() or f"POS Bill {store.code or store.name}"
+
+        params = {
+            "pa": effective_upi,
+            "pn": payee_name,
+            "am": f"{qr_amount:.2f}",
+            "cu": "INR",
+            "tn": txn_note,
+        }
+        upi_payload = "upi://pay?" + urlencode(params)
+        qr_bytes = self.generate_qr_image_bytes(upi_payload)
+
+        return {
+            "store_id": store.id,
+            "store_name": store.name,
+            "upi_id": effective_upi,
+            "payee_name": payee_name,
+            "amount": float(qr_amount),
+            "qr_payload": upi_payload,
+            "qr_code_base64": base64.b64encode(qr_bytes).decode("utf-8"),
+        }
 
     def generate_qr_payload(
         self,
         order_id,
         upi_id=None,
         amount=None,
+        user=None,
     ):
         order = (
             self.db.query(Order)
@@ -333,20 +620,13 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Order not found",
             )
+        self._enforce_order_store(user, order, not_found_msg="Order not found")
 
-        # 1. Determine effective UPI ID
-        effective_upi = (upi_id or "").strip()
-        if not effective_upi:
-            effective_upi = getattr(settings, "SAAS_UPI_VPA", "merchant@upi") or "merchant@upi"
-
-        if not re.fullmatch(
-            r"^[A-Za-z0-9][A-Za-z0-9._-]{1,100}@[A-Za-z0-9][A-Za-z0-9.-]{1,100}$",
-            effective_upi,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid UPI ID",
-            )
+        # 1. Determine effective UPI ID (explicit -> Store.upi_id -> store WhatsAppSetting -> SAAS_UPI_VPA)
+        effective_upi, store_name, _ = self.resolve_store_upi_config(
+            getattr(order, "store_id", None),
+            upi_id,
+        )
 
         # 2. Auto-detect payment from Create Payment (POST /payments) if amount not explicitly specified
         matched_payment = None
@@ -392,17 +672,7 @@ class PaymentService:
         if matched_payment and matched_payment.transaction_id:
             txn_note = f"{matched_payment.transaction_id}"
 
-        # 4. Store name for payee
-        store_name = "Retail Store"
-        if getattr(order, "store_id", None):
-            store = (
-                self.db.query(Store)
-                .filter(Store.id == order.store_id)
-                .first()
-            )
-            if store and store.name:
-                store_name = store.name
-
+        # 4. Build UPI params with resolved store payee name (Store.upi_payee_name / Store.name)
         params = {
             "pa": effective_upi,
             "pn": store_name,
@@ -416,6 +686,8 @@ class PaymentService:
 
         res = {
             "order_id": order_id,
+            "store_id": getattr(order, "store_id", None),
+            "payee_name": store_name,
             "upi_id": effective_upi,
             "amount": qr_amount,
             "qr_payload": upi_payload,
@@ -447,8 +719,9 @@ class PaymentService:
         self,
         payment_id,
         data: PaymentVerify,
+        user=None,
     ):
-        payment = self.get_payment(payment_id)
+        payment = self.get_payment(payment_id, user=user)
 
         if payment is None:
             raise HTTPException(
@@ -484,40 +757,154 @@ class PaymentService:
                 detail="Transaction ID already belongs to another payment",
             )
 
-        result = verify_payment(
-            self.db,
-            self.tenant_id,
-            payment_id,
-            data,
-        )
+        order_id = payment.order_id
+        from app.services.inventory_service import InventoryService
 
-        if result is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Payment not found",
-            )
-
-        if result.status == "completed":
-            result.paid_at = result.paid_at or datetime.utcnow()
-            if result.order_id:
-                order = (
-                    self.db.query(Order)
-                    .filter(
-                        Order.id == result.order_id,
-                        Order.tenant_id == self.tenant_id,
+        try:
+            with self.db.begin_nested():
+                # Strict global lock order: Order -> Payment
+                order = None
+                if order_id is not None:
+                    order = (
+                        self.db.query(Order)
+                        .filter(
+                            Order.id == order_id,
+                            Order.tenant_id == self.tenant_id,
+                        )
+                        .with_for_update()
+                        .first()
                     )
+
+                locked_payment = (
+                    self.db.query(Payment)
+                    .filter(
+                        Payment.id == payment_id,
+                        Payment.tenant_id == self.tenant_id,
+                    )
+                    .with_for_update()
                     .first()
                 )
-                if order and order.status in ("pending", "pending_payment"):
-                    order.status = "confirmed"
+                if locked_payment is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Payment not found",
+                    )
+
+                cur_pay_status = (locked_payment.status or "pending").strip().lower()
+                if cur_pay_status in ("completed", "cancelled", "canceled", "refunded"):
+                    raise ConflictException(
+                        f"Payment is already '{cur_pay_status}' and cannot be re-verified"
+                    )
+
+                if order is not None and (order.status or "").strip().lower() in ("cancelled", "canceled"):
+                    raise ConflictException(
+                        f"Cannot verify payment for cancelled order #{order.order_number}"
+                    )
+
+                dup_in_tx = get_payment_by_transaction_id(
+                    self.db,
+                    self.tenant_id,
+                    transaction_id,
+                    exclude_payment_id=payment_id,
+                    for_update=True,
+                )
+                if dup_in_tx is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Transaction ID already belongs to another payment",
+                    )
+
+                claimed_payment = (
+                    self.db.query(Payment)
+                    .filter(
+                        Payment.id == payment_id,
+                        Payment.tenant_id == self.tenant_id,
+                        func.lower(func.coalesce(Payment.status, "pending")).notin_(
+                            ["completed", "cancelled", "canceled", "refunded"]
+                        ),
+                    )
+                    .update({Payment.status: "verifying"}, synchronize_session=False)
+                )
+                if claimed_payment == 0:
+                    raise ConflictException(
+                        "Payment verification conflict: payment status was already modified"
+                    )
+
+                result = verify_payment(
+                    self.db,
+                    self.tenant_id,
+                    payment_id,
+                    data,
+                    commit=False,
+                )
+                if result is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Payment not found",
+                    )
+
+                result_status = (
+                    result.status.value if hasattr(result.status, "value") else str(result.status)
+                ).strip().lower()
+                if result_status == "completed":
+                    result.paid_at = result.paid_at or datetime.utcnow()
+                    if order is not None:
+                        cur_order_status = (order.status or "").strip().lower()
+                        if cur_order_status in ("cancelled", "canceled"):
+                            raise ConflictException(
+                                f"Cannot confirm cancelled order #{order.order_number}"
+                            )
+                        if cur_order_status in ("pending", "pending_payment"):
+                            claimed_order = (
+                                self.db.query(Order)
+                                .filter(
+                                    Order.id == order.id,
+                                    Order.tenant_id == self.tenant_id,
+                                    func.lower(func.coalesce(Order.status, "")).in_(
+                                        ["pending", "pending_payment"]
+                                    ),
+                                )
+                                .update(
+                                    {
+                                        Order.status: "confirmed",
+                                        Order.payment_status: "paid",
+                                    },
+                                    synchronize_session=False,
+                                )
+                            )
+                            if claimed_order == 0:
+                                raise ConflictException(
+                                    f"Order #{order.order_number} status changed concurrently during payment verification"
+                                )
+                            order.status = "confirmed"
+                            order.payment_status = "paid"
+                        elif (order.payment_status or "").strip().lower() != "paid":
+                            order.payment_status = "paid"
+                elif result_status in ("failed", "cancelled") and order is not None:
+                    if (order.payment_status or "").strip().lower() != "paid":
+                        order.payment_status = result_status
+
+                self.db.flush()
             self.db.commit()
             self.db.refresh(result)
-
-        return result
+            return result
+        except IntegrityError:
+            self.db.rollback()
+            raise ConflictException(
+                "Transaction ID already belongs to another payment"
+            )
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 
     def create_payment_split(
         self,
         data: PaymentSplitCreate,
+        user=None,
     ):
         payment = (
             self.db.query(Payment)
@@ -533,6 +920,7 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment not found",
             )
+        self._enforce_payment_store(user, payment, not_found_msg="Payment not found")
 
         existing_method = (
             self.db.query(PaymentSplit)
@@ -598,7 +986,7 @@ class PaymentService:
 
         return result
 
-    def list_payment_splits(self, transaction_id=None):
+    def list_payment_splits(self, transaction_id=None, store_id=None, user=None):
         if transaction_id is not None:
             payment = (
                 self.db.query(Payment)
@@ -614,6 +1002,7 @@ class PaymentService:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Payment not found",
                 )
+            self._enforce_payment_store(user, payment, not_found_msg="Payment not found")
 
             return (
                 self.db.query(PaymentSplit)
@@ -624,12 +1013,36 @@ class PaymentService:
                 .all()
             )
 
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payment splits for another store",
+                not_found_msg="Store not found",
+            )
+            if user is not None
+            else store_id
+        )
+        if effective_store_id is not None:
+            return (
+                self.db.query(PaymentSplit)
+                .join(Payment, Payment.id == PaymentSplit.payment_id)
+                .join(Order, Payment.order_id == Order.id)
+                .filter(
+                    Payment.tenant_id == self.tenant_id,
+                    Order.store_id == effective_store_id,
+                )
+                .order_by(PaymentSplit.id.desc())
+                .all()
+            )
+
         return list_payment_splits(
             self.db,
             self.tenant_id,
         )
 
-    def get_payment_split(self, split_id):
+    def get_payment_split(self, split_id, user=None):
         result = get_payment_split(
             self.db,
             self.tenant_id,
@@ -641,13 +1054,39 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment split not found",
             )
+        if user is not None:
+            payment_id = getattr(result, "payment_id", None) or getattr(result, "transaction_id", None)
+            if payment_id is not None:
+                payment = (
+                    self.db.query(Payment)
+                    .filter(Payment.id == payment_id, Payment.tenant_id == self.tenant_id)
+                    .first()
+                )
+                self._enforce_payment_store(user, payment, not_found_msg="Payment split not found")
 
         return result
 
     def create_settlement(
         self,
         data: SettlementCreate,
+        user=None,
+        store_id: int | None = None,
     ):
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = (
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create settlement for another store",
+            )
+            if user is not None
+            else requested_store_id
+        )
+
         gateway = get_gateway(
             self.db,
             self.tenant_id,
@@ -659,6 +1098,13 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment gateway not found",
             )
+        if effective_store_id is not None and gateway.store_id is not None and gateway.store_id != effective_store_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Payment gateway not found",
+            )
+        if effective_store_id is None and gateway.store_id is not None:
+            effective_store_id = gateway.store_id
 
         existing = (
             self.db.query(Settlement)
@@ -683,6 +1129,7 @@ class PaymentService:
 
         settlement = Settlement(
             tenant_id=self.tenant_id,
+            store_id=effective_store_id,
             gateway_id=data.gateway_id,
             settlement_date=data.settlement_date,
             total_amount=data.total_amount,
@@ -718,13 +1165,27 @@ class PaymentService:
         date_to: date | None = None,
         page: int = 1,
         page_size: int = 50,
+        store_id: int | None = None,
+        user=None,
     ):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view settlements for another store",
+            )
+            if user is not None
+            else store_id
+        )
         query = (
             self.db.query(Settlement)
             .filter(
                 Settlement.tenant_id == self.tenant_id,
             )
         )
+        if effective_store_id is not None:
+            query = query.filter(Settlement.store_id == effective_store_id)
         if gateway_id is not None:
             query = query.filter(Settlement.gateway_id == gateway_id)
         if status is not None:
@@ -746,7 +1207,17 @@ class PaymentService:
             .all()
         )
 
-    def get_settlement(self, settlement_id):
+    def get_settlement(self, settlement_id, store_id: int | None = None, user=None):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view settlement for another store",
+            )
+            if user is not None
+            else store_id
+        )
         result = (
             self.db.query(Settlement)
             .filter(
@@ -762,11 +1233,28 @@ class PaymentService:
                 detail="Settlement not found",
             )
 
+        if effective_store_id is not None and result.store_id is not None and result.store_id != effective_store_id:
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    result.store_id,
+                    active_store_id=store_id,
+                    cross_store_msg="Access denied: settlement belongs to another store",
+                    not_found_msg="Settlement not found",
+                )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Settlement not found",
+                )
+
         return result
 
     def create_webhook_log(
         self,
         data: PaymentWebhookLogCreate,
+        user=None,
     ):
         payment = get_payment_by_transaction_id(
             self.db,
@@ -779,6 +1267,7 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment transaction not found",
             )
+        self._enforce_payment_store(user, payment, not_found_msg="Payment transaction not found")
 
         existing = (
             self.db.query(PaymentWebhookLog)
@@ -834,18 +1323,45 @@ class PaymentService:
 
     def list_webhook_logs(
         self,
+        store_id: int | None = None,
         status: str | None = None,
         event_type: str | None = None,
         transaction_id: str | None = None,
         page: int = 1,
         page_size: int = 50,
+        user=None,
     ):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view webhooks of another store",
+                not_found_msg="Store not found",
+            )
+            if user is not None
+            else store_id
+        )
         query = (
             self.db.query(PaymentWebhookLog)
             .filter(
                 PaymentWebhookLog.tenant_id == self.tenant_id,
             )
         )
+        if effective_store_id is not None:
+            query = (
+                query.join(
+                    Payment,
+                    (Payment.tenant_id == self.tenant_id)
+                    & (Payment.transaction_id == PaymentWebhookLog.transaction_id),
+                )
+                .join(
+                    Order,
+                    (Order.id == Payment.order_id)
+                    & (Order.tenant_id == self.tenant_id),
+                )
+                .filter(Order.store_id == effective_store_id)
+            )
         if status is not None:
             query = query.filter(PaymentWebhookLog.status == status)
         if event_type is not None:
@@ -865,7 +1381,7 @@ class PaymentService:
             .all()
         )
 
-    def get_webhook_log(self, log_id):
+    def get_webhook_log(self, log_id, user=None):
         result = (
             self.db.query(PaymentWebhookLog)
             .filter(
@@ -880,85 +1396,347 @@ class PaymentService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Webhook log not found",
             )
+        if user is not None:
+            payment = get_payment_by_transaction_id(
+                self.db,
+                self.tenant_id,
+                result.transaction_id,
+            )
+            self._enforce_payment_store(user, payment, not_found_msg="Webhook log not found")
 
         return result
+
+    def _verify_webhook_signature(
+        self,
+        payment: Payment,
+        *,
+        data: PaymentWebhookRequest,
+        signature: str | None,
+        raw_body: bytes | None,
+    ) -> None:
+        gateway = None
+        if getattr(payment, "gateway_id", None) is not None:
+            gateway = (
+                self.db.query(PaymentGateway)
+                .filter(
+                    PaymentGateway.id == payment.gateway_id,
+                    PaymentGateway.tenant_id == self.tenant_id,
+                    PaymentGateway.is_active.is_(True),
+                )
+                .first()
+            )
+        else:
+            active_with_secret = (
+                self.db.query(PaymentGateway)
+                .filter(
+                    PaymentGateway.tenant_id == self.tenant_id,
+                    PaymentGateway.is_active.is_(True),
+                    PaymentGateway.webhook_secret.isnot(None),
+                )
+                .order_by(PaymentGateway.id.asc())
+                .all()
+            )
+            non_empty = [g for g in active_with_secret if (g.webhook_secret or "").strip()]
+            if len(non_empty) == 1:
+                gateway = non_empty[0]
+
+        secret = (gateway.webhook_secret or "").strip() if gateway else ""
+        if not secret:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Payment gateway webhook signing secret is not configured",
+            )
+
+        provided = (signature or "").strip()
+        if provided.lower().startswith("sha256="):
+            provided = provided[7:].strip()
+        if not provided:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing webhook signature",
+            )
+
+        body_bytes = (
+            raw_body
+            if raw_body is not None
+            else json.dumps(data.model_dump(), separators=(",", ":"), sort_keys=True).encode("utf-8")
+        )
+        expected = hmac.new(
+            secret.encode("utf-8"),
+            body_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+
+        if not hmac.compare_digest(expected.lower(), provided.lower()):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid webhook signature",
+            )
 
     def webhook_handler(
         self,
         data: PaymentWebhookRequest,
+        *,
+        raw_body: bytes | None = None,
+        signature: str | None = None,
+        user=None,
     ):
-        payment = get_payment_by_transaction_id(
+        transaction_id = self._normalize_optional_tx_id(data.transaction_id)
+        if not transaction_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Transaction ID is required",
+            )
+
+        payment_read = get_payment_by_transaction_id(
             self.db,
             self.tenant_id,
-            data.transaction_id,
+            transaction_id,
         )
 
-        if payment is None:
+        if payment_read is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Payment transaction not found",
             )
 
-        existing = (
-            self.db.query(PaymentWebhookLog)
-            .filter(
-                PaymentWebhookLog.tenant_id == self.tenant_id,
-                PaymentWebhookLog.event_type == data.event_type,
-                PaymentWebhookLog.transaction_id == data.transaction_id,
-            )
-            .first()
+        self._enforce_payment_store(
+            user,
+            payment_read,
+            not_found_msg="Payment transaction not found",
+        )
+        self._verify_webhook_signature(
+            payment_read,
+            data=data,
+            signature=signature,
+            raw_body=raw_body,
         )
 
-        if existing is not None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Webhook event already processed",
-            )
+        from app.services.inventory_service import InventoryService
 
-        webhook = PaymentWebhookLog(
-            tenant_id=self.tenant_id,
-            event_type=data.event_type,
-            transaction_id=data.transaction_id,
-            payload=json.dumps(data.payload),
-            status=data.status,
-        )
-
-        normalized_status = (
-            "completed"
-            if data.status == "success"
-            else data.status
-        )
-
-        payment.status = normalized_status
-
-        if normalized_status == "completed":
-            payment.paid_at = payment.paid_at or datetime.utcnow()
-
-        self.db.add(webhook)
+        order_id = payment_read.order_id
+        if data.status == "failed" or data.event_type == "payment.failed":
+            normalized_status = "failed"
+        elif data.event_type == "payment.refunded":
+            normalized_status = "refunded"
+        elif data.event_type == "payment.completed":
+            normalized_status = "completed"
+        else:
+            normalized_status = "completed" if data.status in ("processed", "success") else data.status
 
         try:
+            # Strict global lock order: Order -> Payment
+            order = None
+            if order_id is not None:
+                order = (
+                    self.db.query(Order)
+                    .populate_existing()
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == self.tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+
+            locked_payment = (
+                self.db.query(Payment)
+                .populate_existing()
+                .filter(
+                    Payment.id == payment_read.id,
+                    Payment.tenant_id == self.tenant_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if locked_payment is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment transaction not found",
+                )
+
+            existing_log = (
+                self.db.query(PaymentWebhookLog)
+                .filter(
+                    PaymentWebhookLog.tenant_id == self.tenant_id,
+                    PaymentWebhookLog.event_type == data.event_type,
+                    PaymentWebhookLog.transaction_id == transaction_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if existing_log is not None:
+                return {
+                    "message": "Webhook event already processed",
+                    "webhook_id": existing_log.id,
+                    "payment_id": locked_payment.id,
+                    "transaction_id": locked_payment.transaction_id,
+                    "status": locked_payment.status,
+                    "idempotent": True,
+                }
+
+            if order is not None and (order.status or "").strip().lower() in ("cancelled", "canceled"):
+                raise ConflictException(
+                    f"Cannot process payment webhook for cancelled order #{order.order_number}"
+                )
+
+            cur_pay_status = (locked_payment.status or "pending").strip().lower()
+            if cur_pay_status in ("cancelled", "canceled"):
+                raise ConflictException("Cannot process webhook for cancelled payment")
+            if cur_pay_status == "refunded" and normalized_status != "refunded":
+                raise ConflictException("Cannot change status of refunded payment via webhook")
+            if cur_pay_status == "completed" and normalized_status == "failed":
+                raise ConflictException("Cannot mark completed payment as failed via webhook")
+
+            locked_payment.status = normalized_status
+            if normalized_status == "completed":
+                locked_payment.paid_at = locked_payment.paid_at or datetime.utcnow()
+                if order is not None:
+                    cur_order_status = (order.status or "").strip().lower()
+                    if cur_order_status in ("pending", "pending_payment"):
+                        claimed_order = (
+                            self.db.query(Order)
+                            .filter(
+                                Order.id == order.id,
+                                Order.tenant_id == self.tenant_id,
+                                func.lower(func.coalesce(Order.status, "")).in_(
+                                    ["pending", "pending_payment"]
+                                ),
+                            )
+                            .update(
+                                {
+                                    Order.status: "confirmed",
+                                    Order.payment_status: "paid",
+                                },
+                                synchronize_session=False,
+                            )
+                        )
+                        if claimed_order == 0:
+                            raise ConflictException(
+                                f"Order #{order.order_number} status changed concurrently during webhook"
+                            )
+                        order.status = "confirmed"
+                        order.payment_status = "paid"
+                    else:
+                        order.payment_status = "paid"
+            elif normalized_status == "failed" and order is not None:
+                if (order.payment_status or "").strip().lower() != "paid":
+                    order.payment_status = "failed"
+            elif normalized_status == "refunded" and order is not None:
+                order.payment_status = "refunded"
+
+            webhook = PaymentWebhookLog(
+                tenant_id=self.tenant_id,
+                event_type=data.event_type,
+                transaction_id=transaction_id,
+                payload=json.dumps(data.payload),
+                status=data.status,
+            )
+            self.db.add(webhook)
+            self.db.flush()
+
             self.db.commit()
             self.db.refresh(webhook)
-            self.db.refresh(payment)
+            self.db.refresh(locked_payment)
+
+            if normalized_status == "completed":
+                try:
+                    notify_order = order or getattr(locked_payment, "order", None)
+                    customer = getattr(notify_order, "customer", None) if notify_order else None
+                    if customer and customer.phone and getattr(customer, "whatsapp_opt_in", True):
+                        from app.tasks.whatsapp_tasks import send_whatsapp_message_task
+                        send_whatsapp_message_task.delay(
+                            phone=customer.phone,
+                            message=(
+                                f"Payment received for order #{notify_order.order_number}. "
+                                f"Amount: Rs. {locked_payment.amount:,.2f}. Thank you."
+                            ),
+                            tenant_id=self.tenant_id,
+                            store_id=notify_order.store_id,
+                        )
+                    if customer and customer.phone:
+                        from app.services.sms_service import SMSService
+
+                        sms_service = SMSService(self.db)
+                        if sms_service.is_automation_enabled(
+                            self.tenant_id,
+                            "auto_send_payment_confirm",
+                            store_id=notify_order.store_id,
+                        ):
+                            sms_service.send_payment_confirmation_sms(
+                                tenant_id=self.tenant_id,
+                                store_id=notify_order.store_id,
+                                customer_id=customer.id,
+                                order_id=notify_order.id,
+                                order_number=notify_order.order_number,
+                                amount=locked_payment.amount,
+                                phone=customer.phone,
+                            )
+                except Exception as exc:
+                    logger.warning(
+                        "Could not queue payment confirmation for payment %s: %s",
+                        locked_payment.id,
+                        exc,
+                    )
+
+            return {
+                "message": "Webhook processed successfully",
+                "webhook_id": webhook.id,
+                "payment_id": locked_payment.id,
+                "transaction_id": locked_payment.transaction_id,
+                "status": locked_payment.status,
+            }
         except IntegrityError:
             self.db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Webhook could not be processed",
+            existing_after = (
+                self.db.query(PaymentWebhookLog)
+                .filter(
+                    PaymentWebhookLog.tenant_id == self.tenant_id,
+                    PaymentWebhookLog.event_type == data.event_type,
+                    PaymentWebhookLog.transaction_id == transaction_id,
+                )
+                .first()
             )
-
-        return {
-            "message": "Webhook processed successfully",
-            "webhook_id": webhook.id,
-            "payment_id": payment.id,
-            "transaction_id": payment.transaction_id,
-            "status": payment.status,
-        }
+            if existing_after is not None:
+                p_after = get_payment_by_transaction_id(self.db, self.tenant_id, transaction_id)
+                return {
+                    "message": "Webhook event already processed",
+                    "webhook_id": existing_after.id,
+                    "payment_id": p_after.id if p_after else payment_read.id,
+                    "transaction_id": p_after.transaction_id if p_after else payment_read.transaction_id,
+                    "status": p_after.status if p_after else payment_read.status,
+                    "idempotent": True,
+                }
+            raise ConflictException("Webhook conflict while processing payment event")
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
 
     def create_gateway(
         self,
         data: PaymentGatewayCreate,
+        user=None,
+        store_id: int | None = None,
     ):
+        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        effective_store_id = (
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                requested_store_id,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=True,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create payment gateway for another store",
+            )
+            if user is not None
+            else requested_store_id
+        )
+
         existing_name = (
             self.db.query(PaymentGateway)
             .filter(
@@ -994,6 +1772,7 @@ class PaymentService:
                 self.db,
                 self.tenant_id,
                 data,
+                store_id=effective_store_id,
             )
         except IntegrityError:
             self.db.rollback()
@@ -1002,13 +1781,34 @@ class PaymentService:
                 detail="Payment gateway could not be created",
             )
 
-    def list_gateways(self):
+    def list_gateways(self, store_id: int | None = None, user=None):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payment gateways for another store",
+            )
+            if user is not None
+            else store_id
+        )
         return list_gateways(
             self.db,
             self.tenant_id,
+            store_id=effective_store_id,
         )
 
-    def get_gateway(self, gateway_id):
+    def get_gateway(self, gateway_id, store_id: int | None = None, user=None):
+        effective_store_id = (
+            resolve_effective_store_id(
+                self.db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view payment gateway for another store",
+            )
+            if user is not None
+            else store_id
+        )
         result = get_gateway(
             self.db,
             self.tenant_id,
@@ -1021,23 +1821,41 @@ class PaymentService:
                 detail="Payment gateway not found",
             )
 
+        if effective_store_id is not None and result.store_id is not None and result.store_id != effective_store_id:
+            if user is not None:
+                enforce_single_store_access(
+                    self.db,
+                    user,
+                    result.store_id,
+                    active_store_id=store_id,
+                    cross_store_msg="Access denied: payment gateway belongs to another store",
+                    not_found_msg="Payment gateway not found",
+                )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment gateway not found",
+                )
+
         return result
 
     def update_gateway(
         self,
         gateway_id,
         data: PaymentGatewayUpdate,
+        user=None,
+        store_id: int | None = None,
     ):
-        gateway = get_gateway(
-            self.db,
-            self.tenant_id,
-            gateway_id,
-        )
+        gateway = self.get_gateway(gateway_id, store_id=store_id, user=user)
 
-        if gateway is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Payment gateway not found",
+        if getattr(data, "store_id", None) is not None and user is not None:
+            data.store_id = resolve_authorized_store_id(
+                self.db,
+                user,
+                data.store_id,
+                allow_tenant_default=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot move payment gateway to another store",
             )
 
         if data.gateway_name is not None:
@@ -1096,13 +1914,8 @@ class PaymentService:
 
         return result
 
-    def delete_gateway(self, gateway_id):
-        gateway = get_gateway(
-            self.db,
-            self.tenant_id,
-            gateway_id,
-        )
-
+    def delete_gateway(self, gateway_id, user=None, store_id: int | None = None):
+        gateway = self.get_gateway(gateway_id, store_id=store_id, user=user)
         if gateway is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

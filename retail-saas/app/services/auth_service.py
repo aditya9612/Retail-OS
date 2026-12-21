@@ -5,13 +5,14 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
-
+from app.services.audit_service import AuditService
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
     AppException,
     ConflictException,
+    ForbiddenException,
     NotFoundException,
     UnauthorizedException,
 )
@@ -22,9 +23,15 @@ from app.core.security import (
     create_refresh_token,
     decode_token,
     get_password_hash,
+    has_permission,
     is_token_blacklisted,
     verify_password,
 )
+from app.services.audit_service import AuditService
+from app.schemas.auth import (
+    SupervisorPINVerifyRequest,
+)
+
 from app.models.password_reset_token import PasswordResetToken
 from app.models.role import Role
 from app.models.store import Store
@@ -32,6 +39,9 @@ from app.models.tenant import Tenant
 from app.models.customer import Customer
 from app.models.user import User
 from app.repositories.user_repo import UserRepository
+from app.schemas.category import CategoryTemplateType
+from app.services.category_service import CategoryService
+from app.services.audit_service import AuditService
 from app.services.saas_subscription_service import SaaSSubscriptionService
 from app.schemas.auth import (
     ChangePasswordRequest,
@@ -46,10 +56,12 @@ from app.schemas.auth import (
     PINSetupRequest,
     ResetPasswordRequest,
     ResetPINRequest,
+    SupervisorPINVerifyRequest,
     TokenResponse,
     VerifyOTPRequest,
     normalize_email,
     validate_password_value,
+    
 )
 from app.utils.constants import (
     DEFAULT_ROLE_PERMISSIONS,
@@ -105,6 +117,14 @@ def canonicalize_otp_identifier(identifier: str) -> str:
 
 def _validate_password(password: str) -> str:
     return validate_password_value(password)
+
+
+_SUPERVISOR_OVERRIDE_TTL_SECONDS = 300
+_LOCAL_SUPERVISOR_OVERRIDES: dict[str, tuple[datetime, dict]] = {}
+
+
+def _supervisor_override_key(token: str) -> str:
+    return f"auth:supervisor_override:{token}"
 
 
 class AuthService:
@@ -453,6 +473,8 @@ class AuthService:
     ) -> User:
         plan_id = None
         plan_code = None
+        seed_default_categories = True
+        category_templates = None
         if hasattr(data_or_name, "tenant_name"):
             tenant_name = data_or_name.tenant_name
             domain_val = getattr(data_or_name, "domain", None) or getattr(data_or_name, "slug", None)
@@ -462,6 +484,8 @@ class AuthService:
             phone = data_or_name.phone
             plan_id = getattr(data_or_name, "plan_id", None)
             plan_code = getattr(data_or_name, "plan_code", None)
+            seed_default_categories = getattr(data_or_name, "seed_default_categories", True)
+            category_templates = getattr(data_or_name, "category_templates", None)
         elif isinstance(data_or_name, dict):
             tenant_name = data_or_name.get("tenant_name", "")
             domain_val = data_or_name.get("domain") or data_or_name.get("slug", "")
@@ -471,6 +495,8 @@ class AuthService:
             phone = data_or_name.get("phone")
             plan_id = data_or_name.get("plan_id")
             plan_code = data_or_name.get("plan_code")
+            seed_default_categories = data_or_name.get("seed_default_categories", True)
+            category_templates = data_or_name.get("category_templates")
         else:
             tenant_name = data_or_name
             domain_val = domain
@@ -614,6 +640,19 @@ class AuthService:
                 plan_code=plan_code,
             )
 
+            if seed_default_categories:
+                templates = [
+                    tpl if isinstance(tpl, CategoryTemplateType) else CategoryTemplateType(tpl)
+                    for tpl in (category_templates or [CategoryTemplateType.ALL])
+                ]
+                CategoryService(self.db).seed_default_categories(
+                    tenant_id=tenant.id,
+                    templates=templates,
+                    include_subcategories=True,
+                    is_active=True,
+                    commit=False,
+                )
+
             self.db.commit()
             self.db.refresh(user)
 
@@ -726,9 +765,10 @@ class AuthService:
         except Exception as exc:
             raise AppException("OTP service is temporarily unavailable") from exc
 
-        # 4. Send OTP via configured SMS provider
-        from app.services.sms_provider import get_sms_provider
-        sms_provider = get_sms_provider()
+        # 4. Send OTP via configured SMS provider (respecting tenant SMS settings when configured)
+        from app.services.sms_service import SMSService
+
+        sms_provider = SMSService(self.db).get_otp_provider(tenant_id)
         try:
             # phone number must be canonicalized identifier (already normalized)
             sms_provider.send_otp(canon_id, otp, purpose.value if isinstance(purpose, OTPPurpose) else str(purpose))
@@ -934,13 +974,15 @@ class AuthService:
     def reset_password(
         self,
         data: ResetPasswordRequest,
+        *,
+        reset_token: str,
     ) -> str:
 
         _validate_password(
             data.new_password
         )
 
-        token = data.token.strip()
+        token = reset_token.strip()
 
         token_hash = hashlib.sha256(
             token.encode("utf-8")
@@ -1644,7 +1686,7 @@ class AuthService:
             otp_code=data.otp,
         )
 
-        # 6. Issue secure reset token
+        
         raw_token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
@@ -1680,18 +1722,166 @@ class AuthService:
                 pass
 
         return raw_token
+    def verify_supervisor_pin(
+        self,
+        requester: User,
+        data: SupervisorPINVerifyRequest,
+        ip_address: str | None = None,
+    ) -> dict:
+        if not requester.tenant_id:
+            raise ForbiddenException("Requester does not belong to a tenant")
 
+        required_perms_map = {
+            "price_override": ("billing:price_override",),
+            "discount": ("billing:price_override", "billing:update"),
+            "sale_void": ("sales:delete", "sales:void"),
+        }
+        required_perms = required_perms_map[data.action]
+
+        query = (
+            self.db.query(User)
+            .filter(
+                User.tenant_id == requester.tenant_id,
+                User.is_active.is_(True),
+                User.is_deleted.is_(False),
+                User.pin_hash.isnot(None),
+            )
+        )
+        candidates = query.all()
+
+        matched_supervisor: User | None = None
+        for candidate in candidates:
+            role_name = (candidate.role.name.lower() if candidate.role and candidate.role.name else "")
+            perms = (candidate.role.permissions if candidate.role and candidate.role.permissions else []) or []
+
+            # Tenant-wide admin/owner (store_id=None) or supervisor locked to the SAME store
+            is_tenant_admin = role_name in {"admin", "owner", "superadmin"} and candidate.store_id is None
+            if not is_tenant_admin:
+                if requester.store_id is None or candidate.store_id != requester.store_id:
+                    continue
+
+            has_required_perm = (
+                "*" in perms
+                or role_name in {"admin", "owner", "superadmin"}
+                or any(has_permission(perms, perm) for perm in required_perms)
+            )
+            if not has_required_perm:
+                continue
+
+            if verify_password(data.supervisor_pin, candidate.pin_hash):
+                matched_supervisor = candidate
+                break
+
+        if matched_supervisor is None:
+            raise ForbiddenException(
+                "Invalid supervisor PIN or supervisor is not authorized for this store/action"
+            )
+
+        override_token = secrets.token_urlsafe(32)
+        payload = {
+            "tenant_id": requester.tenant_id,
+            "store_id": requester.store_id,
+            "requester_id": requester.id,
+            "supervisor_id": matched_supervisor.id,
+            "action": data.action,
+            "resource_id": data.resource_id,
+        }
+
+        stored_in_redis = False
+        try:
+            self.redis.setex(
+                _supervisor_override_key(override_token),
+                _SUPERVISOR_OVERRIDE_TTL_SECONDS,
+                json.dumps(payload),
+            )
+            stored_in_redis = True
+        except Exception:
+            stored_in_redis = False
+
+        if not stored_in_redis:
+            expires_at = datetime.now(timezone.utc) + timedelta(seconds=_SUPERVISOR_OVERRIDE_TTL_SECONDS)
+            _LOCAL_SUPERVISOR_OVERRIDES[override_token] = (expires_at, payload)
+
+        AuditService(self.db).log(
+            tenant_id=requester.tenant_id,
+            user_id=matched_supervisor.id,
+            store_id=requester.store_id,
+            action="supervisor_pin_override",
+            resource=data.action,
+            resource_id=data.resource_id,
+            details={
+                "requester_id": requester.id,
+                "supervisor_id": matched_supervisor.id,
+                "action": data.action,
+                "resource_id": data.resource_id,
+                "store_id": requester.store_id,
+            },
+            ip_address=ip_address,
+            commit=True,
+        )
+
+        return {
+            "success": True,
+            "message": "Supervisor PIN verified",
+            "override_token": override_token,
+            "expires_in": _SUPERVISOR_OVERRIDE_TTL_SECONDS,
+        }
+
+    def consume_supervisor_override_token(
+        self,
+        requester: User,
+        token: str,
+        *,
+        expected_actions: set[str],
+        resource_id: int | None = None,
+    ) -> dict:
+        if not token or not token.strip():
+            raise ForbiddenException("Supervisor override token is required")
+
+        cleaned = token.strip()
+        payload: dict | None = None
+        key = _supervisor_override_key(cleaned)
+
+        try:
+            raw = self.redis.get(key)
+            if raw:
+                payload = json.loads(raw)
+                self.redis.delete(key)
+        except Exception:
+            payload = None
+
+        if payload is None:
+            local_entry = _LOCAL_SUPERVISOR_OVERRIDES.pop(cleaned, None)
+            if local_entry is not None:
+                expires_at, local_payload = local_entry
+                if datetime.now(timezone.utc) <= expires_at:
+                    payload = local_payload
+
+        if not payload:
+            raise ForbiddenException("Invalid or expired supervisor override token")
+
+        if payload.get("tenant_id") != requester.tenant_id:
+            raise ForbiddenException("Supervisor override token belongs to a different tenant")
+
+        if payload.get("store_id") != requester.store_id:
+            raise ForbiddenException("Supervisor override token belongs to a different store")
+
+        if payload.get("action") not in expected_actions:
+            raise ForbiddenException("Supervisor override token is not valid for this action")
+
+        if resource_id is not None and payload.get("resource_id") != resource_id:
+            raise ForbiddenException("Supervisor override token does not match the target resource")
+
+        return payload
+
+
+       
     def pin_setup(
         self,
         actor: Any,
         data: PINSetupRequest,
     ) -> str:
-        """
-        POST /api/v1/auth/pin/setup
-
-        Sets the user or customer 4-digit PIN for the first time.
-        Requires authenticated user or customer.
-        """
+      
         from app.models.customer import Customer
         if isinstance(actor, Customer):
             if actor.status != "active":
@@ -1956,3 +2146,5 @@ class AuthService:
 
         self.db.commit()
         return "PIN reset successfully"
+
+

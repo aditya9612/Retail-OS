@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
-from app.models.sale import Sale
+from app.models.sale import Sale, SaleItem
 
 
 class SaleRepository:
@@ -30,7 +30,7 @@ class SaleRepository:
     ):
         return (
             db.query(Sale)
-            .options(joinedload(Sale.items))
+            .options(joinedload(Sale.items).joinedload(SaleItem.batch_allocations))
             .filter(Sale.id == sale_id, Sale.tenant_id == tenant_id)
             .first()
         )
@@ -50,7 +50,7 @@ class SaleRepository:
     ):
         query = (
             db.query(Sale)
-            .options(joinedload(Sale.items))
+            .options(joinedload(Sale.items).joinedload(SaleItem.batch_allocations))
             .filter(Sale.tenant_id == tenant_id)
         )
 

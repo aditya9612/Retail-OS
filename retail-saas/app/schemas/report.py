@@ -2,7 +2,9 @@ from datetime import date
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.schemas._decimal import QuantityDecimal
 
 
 # ============================================================================
@@ -26,7 +28,7 @@ class DailySalesResponse(BaseModel):
 class MonthlySalesTopProduct(BaseModel):
     product_id: int
     product_name: str
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: Decimal
 
 
@@ -121,7 +123,7 @@ class CurrentStockItem(BaseModel):
     product_name: str
     sku: str
     store_id: int
-    quantity: int
+    quantity: QuantityDecimal
     min_stock_level: int
     reorder_point: int
     stock_status: str
@@ -129,7 +131,7 @@ class CurrentStockItem(BaseModel):
 
 class CurrentStockResponse(BaseModel):
     total_items: int
-    total_quantity: int
+    total_quantity: QuantityDecimal
     items: List[CurrentStockItem] = Field(default_factory=list)
     store_id: Optional[int] = None
 
@@ -139,10 +141,10 @@ class LowStockItem(BaseModel):
     product_name: str
     sku: str
     store_id: int
-    quantity: int
+    quantity: QuantityDecimal
     min_stock_level: int
     reorder_point: int
-    deficit: int
+    deficit: QuantityDecimal
 
 
 class LowStockResponse(BaseModel):
@@ -153,7 +155,7 @@ class LowStockResponse(BaseModel):
 
 class InventoryValuationResponse(BaseModel):
     total_products: int
-    total_units: int
+    total_units: QuantityDecimal
     cost_valuation: Decimal
     retail_valuation: Decimal
     store_id: Optional[int] = None
@@ -170,19 +172,23 @@ class ProductVelocityItem(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: Decimal
     orders_count: int
 
 
 class TopSellingProductsResponse(BaseModel):
     limit: int
+    data_found: bool = True
+    message: str = "Top selling products retrieved successfully"
     products: List[ProductVelocityItem] = Field(default_factory=list)
     store_id: Optional[int] = None
 
 
 class SlowMovingProductsResponse(BaseModel):
     threshold: int
+    data_found: bool = True
+    message: str = "Slow moving products retrieved successfully"
     products: List[ProductVelocityItem] = Field(default_factory=list)
     store_id: Optional[int] = None
 
@@ -191,7 +197,7 @@ class ProductProfitabilityItem(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    quantity_sold: int
+    quantity_sold: QuantityDecimal
     revenue: Decimal
     estimated_cost: Decimal
     estimated_gross_profit: Decimal
@@ -214,6 +220,7 @@ class ProductProfitabilityResponse(BaseModel):
 # ============================================================================
 
 class CustomerOverviewResponse(BaseModel):
+    store_id: Optional[int] = None
     total_customers: int
     active_customers: int
     inactive_customers: int
@@ -227,6 +234,9 @@ class CustomerRetentionResponse(BaseModel):
     repeat_customers: int
     repeat_purchase_rate: float
     retention_rate: float
+    store_id: Optional[int] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
 
 
 class CustomerLifetimeValueItem(BaseModel):
@@ -239,11 +249,15 @@ class CustomerLifetimeValueItem(BaseModel):
 
 
 class CustomerLifetimeValueResponse(BaseModel):
+    store_id: Optional[int] = None
     average_lifetime_value: Decimal
+    total_customers_counted: int = 0
+    total_spend: Decimal = Decimal("0.00")
     top_customers: List[CustomerLifetimeValueItem] = Field(default_factory=list)
 
 
 class CustomerSegmentsResponse(BaseModel):
+    store_id: Optional[int] = None
     segment_counts: Dict[str, int] = Field(default_factory=dict)
     total_categorized: int
 
@@ -276,6 +290,7 @@ class ProfitLossResponse(BaseModel):
 # ============================================================================
 
 class DailyBillingResponse(BaseModel):
+    store_id: Optional[int] = None
     date: str
     invoice_count: int
     total_sales: float
@@ -294,6 +309,7 @@ class PaymentMethodDetail(BaseModel):
 
 
 class PaymentSummaryResponse(BaseModel):
+    store_id: Optional[int] = None
     start_date: str
     end_date: str
     payment_breakdown: Dict[str, PaymentMethodDetail] = Field(default_factory=dict)
@@ -302,6 +318,7 @@ class PaymentSummaryResponse(BaseModel):
 
 class ReportTaskAsyncResponse(BaseModel):
     task_id: str
+    store_id: Optional[int] = None
     status: str = Field(default="queued", description="Initial status of the asynchronous task (e.g. queued, pending)")
     task_status: str = Field(default="queued", description="Explicit task status representation")
     message: Optional[str] = Field(default=None, description="Informative status message")
@@ -352,12 +369,13 @@ class ExportFormat(str, Enum):
 class ReportExportRequest(BaseModel):
     report_type: ReportType = Field(
         ...,
-        description="Supported report type identifier: 'sales_daily', 'sales_monthly', 'sales_yearly', "
-                    "'gst_sales', 'gst_summary', 'inventory_stock', 'inventory_low', 'inventory_valuation', "
-                    "'products_top_selling', 'products_slow_moving', 'products_profitability', 'profit_loss', "
-                    "'customers_overview', 'customers_retention', 'customers_lifetime_value', 'customers_segments', "
-                    "'daily_billing', 'daily_billing_closure', 'payment_summary', 'multi_store_revenue', "
-                    "'multi_store_profit', 'multi_store_inventory', 'multi_store_customer'."
+        description="Supported report type identifier (22 distinct reports + daily_billing_closure alias): "
+                    "'sales_daily', 'sales_monthly', 'sales_yearly', 'gst_sales', 'gst_summary', "
+                    "'inventory_stock', 'inventory_low', 'inventory_valuation', 'products_top_selling', "
+                    "'products_slow_moving', 'products_profitability', 'profit_loss', 'customers_overview', "
+                    "'customers_retention', 'customers_lifetime_value', 'customers_segments', 'daily_billing', "
+                    "'daily_billing_closure', 'payment_summary', 'multi_store_revenue', 'multi_store_profit', "
+                    "'multi_store_inventory', 'multi_store_customer'."
     )
     format: ExportFormat = Field(
         default=ExportFormat.CSV,
@@ -369,6 +387,15 @@ class ReportExportRequest(BaseModel):
     year: Optional[int] = Field(None, ge=2000, le=2100, description="Calendar year for monthly or yearly reports.")
     month: Optional[int] = Field(None, ge=1, le=12, description="Month number (1-12) for monthly reports.")
     store_id: Optional[int] = Field(None, gt=0, description="Optional store filter ID.")
-    threshold: Optional[int] = Field(None, ge=0, description="Stock threshold for slow-moving products.")
+    store_ids: Optional[List[int]] = Field(None, description="Optional positive store IDs for multi_store_* comparisons.")
+    threshold: Optional[int] = Field(None, ge=0, le=100000, description="Stock threshold for slow-moving products (0-100000).")
+    include_zero_sales: bool = Field(default=False, description="For products_slow_moving: include products with zero sales.")
     limit: Optional[int] = Field(None, gt=0, le=500, description="Maximum number of items/ranking rows to return.")
     mode: Optional[Literal["download", "preview"]] = Field(default="download", description="Delivery mode: 'download' or 'preview'")
+
+    @field_validator("store_ids")
+    @classmethod
+    def validate_store_ids(cls, v: Optional[List[int]]) -> Optional[List[int]]:
+        if v is not None and any(sid <= 0 for sid in v):
+            raise ValueError("store_ids must contain positive integers")
+        return v

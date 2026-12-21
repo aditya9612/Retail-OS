@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base, TimestampMixin
@@ -49,4 +49,16 @@ class SuperAdmin(Base, TimestampMixin):
         Boolean,
         nullable=False,
         default=True,
+    )
+
+    is_primary: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+    )
+
+    created_by_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("super_admins.id", ondelete="SET NULL"),
+        nullable=True,
     )

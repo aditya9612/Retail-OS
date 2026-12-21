@@ -61,88 +61,136 @@ class ExcelExportService:
         min_col_width: int = 12,
         max_col_width: int = 50,
         report_type: str | None = None,
+        branding: Any = None,
+        metadata: dict[str, Any] | None = None,
     ) -> openpyxl.Workbook:
         """
         Creates and styles an openpyxl Workbook with the given headers and data rows.
+        When `branding` is provided, prepends a standardized Store / Business branding header block.
         """
         wb = openpyxl.Workbook()
         ws = wb.active
-        # Excel sheet titles cannot exceed 31 chars
         ws.title = (sheet_title or "Export")[:31].replace(":", "").replace("/", "_").replace("\\", "_")
 
         theme = get_theme_for_report(report_type or sheet_title)
-        header_fill = (
-            PatternFill(start_color=theme.excel_header_hex, end_color=theme.excel_header_hex, fill_type="solid")
-            if theme else self.header_fill
-        )
+        header_hex = theme.excel_header_hex if theme else self.HEADER_FILL_COLOR
+        header_fill = PatternFill(start_color=header_hex, end_color=header_hex, fill_type="solid")
 
-        # Freeze the top header row so it stays visible during scrolling
+        header_row_idx = 1
         ws.freeze_panes = "A2"
 
-        # 1. Header row
-        ws.append(headers)
-        ws.row_dimensions[1].height = 26
+        if branding is not None:
+            biz_name = getattr(branding, "business_name", None) or "Retail Store"
+            ws.oddHeader.center.text = f"&B{biz_name} - {sheet_title}&B"
+            if getattr(branding, "footer_text", None):
+                ws.oddFooter.left.text = str(branding.footer_text)
+            ws.oddFooter.right.text = "Page &P of &N"
 
-        for col_idx in range(1, len(headers) + 1):
-            cell = ws.cell(row=1, column=col_idx)
+        for col_idx, h_val in enumerate(headers, start=1):
+            cell = ws.cell(row=header_row_idx, column=col_idx, value=h_val)
             cell.font = self.header_font
             cell.fill = header_fill
             cell.alignment = self.header_alignment
             cell.border = self.cell_border
+        ws.row_dimensions[header_row_idx].height = 26
 
-        # 2. Data rows
-        for row_idx, r in enumerate(rows, start=2):
-            ws.append(self._sanitize_row(r))
+        data_start_row = header_row_idx + 1
+        for offset, r in enumerate(rows):
+            row_idx = data_start_row + offset
+            sanitized_vals = self._sanitize_row(r)
             ws.row_dimensions[row_idx].height = 20
 
-            is_even = (row_idx % 2 == 0)
-            fill_to_use = self.zebra_fill if (enable_zebra and not is_even) else None
+            is_even = (offset % 2 == 1)
+            fill_to_use = self.zebra_fill if (enable_zebra and is_even) else None
 
             for col_idx in range(1, len(headers) + 1):
-                cell = ws.cell(row=row_idx, column=col_idx)
+                val_raw = sanitized_vals[col_idx - 1] if col_idx - 1 < len(sanitized_vals) else ""
+                cell = ws.cell(row=row_idx, column=col_idx, value=val_raw)
                 cell.font = self.data_font
                 cell.border = self.cell_border
                 if fill_to_use:
                     cell.fill = fill_to_use
 
-                # Format specific data types
                 val = cell.value
                 if isinstance(val, (int, float, Decimal)):
                     cell.alignment = Alignment(horizontal="right", vertical="center")
-                    if isinstance(val, (float, Decimal)):
-                        cell.number_format = "#,##0.00"
-                    else:
-                        cell.number_format = "#,##0"
+                    cell.number_format = "#,##0.00" if isinstance(val, (float, Decimal)) else "#,##0"
                 elif isinstance(val, (datetime, date)):
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                     cell.number_format = "YYYY-MM-DD"
                 else:
                     cell.alignment = Alignment(horizontal="left", vertical="center")
 
-        # 3. Auto-adjust column widths
-        for col in ws.columns:
-            max_len = 0
-            for cell in col:
-                val_str = str(cell.value or "")
+        if headers and rows:
+            last_col_letter = get_column_letter(len(headers))
+            last_row_idx = data_start_row + len(rows) - 1
+            ws.auto_filter.ref = f"A{header_row_idx}:{last_col_letter}{last_row_idx}"
+
+        for col_idx in range(1, len(headers) + 1):
+            max_len = len(str(headers[col_idx - 1] or ""))
+            for r_i in range(data_start_row, data_start_row + len(rows)):
+                val_str = str(ws.cell(row=r_i, column=col_idx).value or "")
                 max_len = max(max_len, len(val_str))
-            col_letter = get_column_letter(col[0].column)
+            col_letter = get_column_letter(col_idx)
             calc_width = max(max_len + 4, min_col_width)
             ws.column_dimensions[col_letter].width = min(calc_width, max_col_width)
+
+        if branding is not None or metadata:
+            info_ws = wb.create_sheet(title="Store & Export Info")
+            info_row = 1
+            info_ws.cell(row=info_row, column=1, value="Field").font = self.header_font
+            info_ws.cell(row=info_row, column=1).fill = header_fill
+            info_ws.cell(row=info_row, column=2, value="Value").font = self.header_font
+            info_ws.cell(row=info_row, column=2).fill = header_fill
+            info_row += 1
+
+            info_entries: list[tuple[str, Any]] = [("Export Sheet", sheet_title)]
+            if branding is not None:
+                if getattr(branding, "business_name", None):
+                    info_entries.append(("Business Name", branding.business_name))
+                if getattr(branding, "address", None):
+                    info_entries.append(("Address", branding.address))
+                if getattr(branding, "phone", None):
+                    info_entries.append(("Phone", branding.phone))
+                if getattr(branding, "email", None):
+                    info_entries.append(("Email", branding.email))
+                if getattr(branding, "website", None):
+                    info_entries.append(("Website", branding.website))
+                if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
+                    info_entries.append(("GSTIN", branding.gstin))
+            if metadata:
+                for mk, mv in metadata.items():
+                    info_entries.append((str(mk), mv if mv is not None else "N/A"))
+
+            for k_lbl, v_val in info_entries:
+                c1 = info_ws.cell(row=info_row, column=1, value=k_lbl)
+                c1.font = Font(name="Calibri", size=10, bold=True, color="111827")
+                c1.border = self.cell_border
+                c2 = info_ws.cell(row=info_row, column=2, value=str(v_val))
+                c2.font = self.data_font
+                c2.border = self.cell_border
+                info_row += 1
+            info_ws.column_dimensions["A"].width = 24
+            info_ws.column_dimensions["B"].width = 56
 
         return wb
 
     def _sanitize_row(self, row: list[Any]) -> list[Any]:
-        """Convert objects or unsupported types to Excel-friendly representations."""
+        """Convert objects or unsupported types to Excel-friendly representations with formula protection."""
+        from app.core.export_utils import sanitize_csv_cell
+
         sanitized: list[Any] = []
         for val in row:
             if val is None:
                 sanitized.append("")
             elif isinstance(val, (Decimal,)):
                 sanitized.append(float(val))
-            elif isinstance(val, (int, float, str, bool, datetime, date)):
+            elif isinstance(val, (int, float, bool, datetime, date)):
                 sanitized.append(val)
+            elif isinstance(val, str):
+                sanitized.append(sanitize_csv_cell(val))
             else:
-                sanitized.append(str(val))
+                sanitized.append(sanitize_csv_cell(str(val)))
         return sanitized
 
     def export_to_stream(
@@ -152,6 +200,8 @@ class ExcelExportService:
         rows: list[list[Any]],
         enable_zebra: bool = True,
         report_type: str | None = None,
+        branding: Any = None,
+        metadata: dict[str, Any] | None = None,
     ) -> io.BytesIO:
         """Generates an in-memory BytesIO stream containing the complete .xlsx file."""
         wb = self.create_workbook(
@@ -160,6 +210,8 @@ class ExcelExportService:
             rows=rows,
             enable_zebra=enable_zebra,
             report_type=report_type,
+            branding=branding,
+            metadata=metadata,
         )
         stream = io.BytesIO()
         wb.save(stream)
@@ -173,9 +225,19 @@ class ExcelExportService:
         rows: list[list[Any]],
         enable_zebra: bool = True,
         report_type: str | None = None,
+        branding: Any = None,
+        metadata: dict[str, Any] | None = None,
     ) -> bytes:
         """Generates raw .xlsx bytes."""
-        stream = self.export_to_stream(sheet_title, headers, rows, enable_zebra, report_type=report_type)
+        stream = self.export_to_stream(
+            sheet_title,
+            headers,
+            rows,
+            enable_zebra,
+            report_type=report_type,
+            branding=branding,
+            metadata=metadata,
+        )
         return stream.getvalue()
 
     def create_streaming_response(
@@ -186,14 +248,27 @@ class ExcelExportService:
         filename: str,
         enable_zebra: bool = True,
         report_type: str | None = None,
+        branding: Any = None,
+        metadata: dict[str, Any] | None = None,
     ) -> StreamingResponse:
         """Creates a FastAPI StreamingResponse with proper Excel MIME type and Content-Disposition."""
         clean_name = filename if filename.endswith(".xlsx") else f"{filename}.xlsx"
-        stream = self.export_to_stream(sheet_title, headers, rows, enable_zebra, report_type=report_type)
+        stream = self.export_to_stream(
+            sheet_title,
+            headers,
+            rows,
+            enable_zebra,
+            report_type=report_type,
+            branding=branding,
+            metadata=metadata,
+        )
         return StreamingResponse(
             stream,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f"attachment; filename={clean_name}"},
+            headers={
+                "Content-Disposition": f"attachment; filename={clean_name}",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     def create_report_workbook(
@@ -239,33 +314,33 @@ class ExcelExportService:
         val_font = Font(name="Calibri", size=10, bold=False, color="111827")
 
         current_row = 1
-        # Title
+        # Title (row 1)
         display_title = (sheet_title or "Business Report").strip()
         ws_summary.cell(row=current_row, column=1, value=display_title).font = title_font
         current_row += 1
 
-        # Company branding
+        # Company branding on row 2 (preserves REPORT PARAMETERS header at row 4)
+        brand_parts: list[str] = []
         biz_name = getattr(branding, "business_name", None) if branding else None
         if biz_name:
-            ws_summary.cell(row=current_row, column=1, value=str(biz_name)).font = subtitle_font
-            current_row += 1
+            brand_parts.append(str(biz_name))
         biz_addr = getattr(branding, "address", None) if branding else None
         if biz_addr:
-            ws_summary.cell(row=current_row, column=1, value=str(biz_addr)).font = Font(name="Calibri", size=9, italic=True, color="555555")
-            current_row += 1
-        _biz_contact_parts = []
+            brand_parts.append(str(biz_addr))
         if branding:
             if getattr(branding, "phone", None):
-                _biz_contact_parts.append(f"Tel: {branding.phone}")
+                brand_parts.append(f"Tel: {branding.phone}")
             if getattr(branding, "email", None):
-                _biz_contact_parts.append(f"Email: {branding.email}")
+                brand_parts.append(f"Email: {branding.email}")
+            if getattr(branding, "website", None):
+                brand_parts.append(f"Web: {branding.website}")
             if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
-                _biz_contact_parts.append(f"GSTIN: {branding.gstin}")
-        if _biz_contact_parts:
-            ws_summary.cell(row=current_row, column=1, value=" | ".join(_biz_contact_parts)).font = Font(name="Calibri", size=9, color="666666")
+                brand_parts.append(f"GSTIN: {branding.gstin}")
+        if brand_parts:
+            ws_summary.cell(row=current_row, column=1, value=" | ".join(brand_parts)).font = subtitle_font
             current_row += 1
 
-        current_row += 1  # blank line
+        current_row += 1  # blank line (row 3 when branding present)
 
         # Metadata Section
         if metadata:
@@ -378,9 +453,6 @@ class ExcelExportService:
         wb.active = ws_data
         return wb
 
-        wb.active = ws_data
-        return wb
-
     def create_reference_matched_report_workbook(self, p: Any) -> openpyxl.Workbook:
         """
         Creates a multi-sheet, reference-matched Excel workbook:
@@ -433,6 +505,23 @@ class ExcelExportService:
         c_title = ws_overview.cell(row=2, column=1, value=p.title)
         c_title.font = font_banner_title
         c_title.alignment = Alignment(horizontal="center", vertical="center")
+
+        # Row 3: Brand contact / GSTIN summary inside banner
+        _contact_bits = []
+        if getattr(p.branding, "address", None):
+            _contact_bits.append(str(p.branding.address))
+        if getattr(p.branding, "phone", None):
+            _contact_bits.append(f"Tel: {p.branding.phone}")
+        if getattr(p.branding, "email", None):
+            _contact_bits.append(f"Email: {p.branding.email}")
+        if getattr(p.branding, "show_gstin", True) and getattr(p.branding, "gstin", None):
+            _contact_bits.append(f"GSTIN: {p.branding.gstin}")
+        if _contact_bits:
+            ws_overview.row_dimensions[3].height = 16
+            ws_overview.merge_cells("A3:H3")
+            c_sub = ws_overview.cell(row=3, column=1, value="  |  ".join(_contact_bits))
+            c_sub.font = font_banner_sub
+            c_sub.alignment = Alignment(horizontal="center", vertical="center")
 
         for r_idx in range(1, 4):
             for c_idx in range(1, 9):
@@ -539,58 +628,74 @@ class ExcelExportService:
             cat_data_end_row = current_row - 1
 
             if s_tab.get("total_row"):
+                tot_vals = s_tab["total_row"]
                 ws_overview.row_dimensions[current_row].height = 22
                 for c_idx in range(1, len(s_tab["headers"]) + 1):
                     cell = ws_overview.cell(row=current_row, column=c_idx)
                     cell.font = font_total
                     cell.fill = fill_total_row
                     cell.border = cell_border
+                    hdr_l = str(s_tab["headers"][c_idx - 1]).lower()
+                    raw_tot = tot_vals[c_idx - 1] if c_idx - 1 < len(tot_vals) else ""
                     if c_idx == 1:
-                        cell.value = "Total"
-                    elif c_idx == 2:
-                        cell.value = ""
-                    elif c_idx in (3, 4):
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{cat_data_start_row}:{col_letter}{cat_data_end_row})"
+                        cell.value = raw_tot or "Total"
+                    elif "%" in hdr_l or "share" in hdr_l:
+                        cell.value = raw_tot or "100.00%"
                         cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "#,##0"
-                    elif c_idx in (5, 6):
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{cat_data_start_row}:{col_letter}{cat_data_end_row})"
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "₹#,##0.00"
-                    elif c_idx == 7:
-                        cell.value = "100.00%"
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
+                    else:
+                        num_t, fmt_t = self._parse_numeric(raw_tot)
+                        if num_t is not None and "#" not in hdr_l and "id" != hdr_l.strip():
+                            col_letter = get_column_letter(c_idx)
+                            cell.value = f"=SUM({col_letter}{cat_data_start_row}:{col_letter}{cat_data_end_row})"
+                            cell.alignment = Alignment(horizontal="right", vertical="center")
+                            is_curr = any(k in hdr_l for k in ("₹", "value", "amount", "sales", "revenue", "tax", "cost", "profit", "price", "spend"))
+                            cell.number_format = "₹#,##0.00" if is_curr else fmt_t
+                        else:
+                            cell.value = raw_tot
                 current_row += 1
 
             current_row += 2
 
         # 4. CHARTS ON OVERVIEW SHEET (Rows 10 to 19)
-        if cat_data_start_row > 0 and cat_data_end_row >= cat_data_start_row:
+        if cat_data_start_row > 0 and cat_data_end_row >= cat_data_start_row and p.summary_table:
             try:
                 from openpyxl.chart import DoughnutChart, BarChart, Reference
 
-                doughnut = DoughnutChart()
-                doughnut.title = "Retail Value by Category"
-                doughnut.width = 11.5
-                doughnut.height = 6.8
+                s_headers = p.summary_table.get("headers", [])
+                # Find the rightmost numeric/value column (skip '%' share column if present)
+                chart_val_col = None
+                for ci in range(len(s_headers), 1, -1):
+                    hl = str(s_headers[ci - 1]).lower()
+                    if "%" in hl or "share" in hl:
+                        continue
+                    sample_v, _ = self._parse_numeric(p.summary_table["rows"][0][ci - 1] if ci - 1 < len(p.summary_table["rows"][0]) else None)
+                    if sample_v is not None:
+                        chart_val_col = ci
+                        break
+                chart_cat_col = 2 if len(s_headers) >= 2 else 1
 
-                data_ref = Reference(ws_overview, min_col=6, min_row=cat_data_start_row - 1, max_row=cat_data_end_row)
-                cats_ref = Reference(ws_overview, min_col=2, min_row=cat_data_start_row, max_row=cat_data_end_row)
-                doughnut.add_data(data_ref, titles_from_data=True)
-                doughnut.set_categories(cats_ref)
-                ws_overview.add_chart(doughnut, "A10")
+                if chart_val_col is not None and chart_val_col != chart_cat_col:
+                    c_title = (p.chart_data or {}).get("title") or p.summary_table.get("title") or "Breakdown"
+                    doughnut = DoughnutChart()
+                    doughnut.title = c_title
+                    doughnut.width = 11.5
+                    doughnut.height = 6.8
 
-                col_chart = BarChart()
-                col_chart.type = "col"
-                col_chart.title = "Top Retail Values"
-                col_chart.width = 11.5
-                col_chart.height = 6.8
-                col_chart.legend = None
-                col_chart.add_data(data_ref, titles_from_data=True)
-                col_chart.set_categories(cats_ref)
-                ws_overview.add_chart(col_chart, "E10")
+                    data_ref = Reference(ws_overview, min_col=chart_val_col, min_row=cat_data_start_row - 1, max_row=cat_data_end_row)
+                    cats_ref = Reference(ws_overview, min_col=chart_cat_col, min_row=cat_data_start_row, max_row=cat_data_end_row)
+                    doughnut.add_data(data_ref, titles_from_data=True)
+                    doughnut.set_categories(cats_ref)
+                    ws_overview.add_chart(doughnut, "A10")
+
+                    col_chart = BarChart()
+                    col_chart.type = "col"
+                    col_chart.title = f"Top {c_title}"[:35]
+                    col_chart.width = 11.5
+                    col_chart.height = 6.8
+                    col_chart.legend = None
+                    col_chart.add_data(data_ref, titles_from_data=True)
+                    col_chart.set_categories(cats_ref)
+                    ws_overview.add_chart(col_chart, "E10")
             except Exception as e:
                 logger.warning(f"Failed to attach openpyxl charts on Overview sheet: {e}")
 
@@ -634,24 +739,30 @@ class ExcelExportService:
             det_end_row = current_row - 1
 
             if d_tab.get("total_row"):
+                d_tot_vals = d_tab["total_row"]
                 ws_overview.row_dimensions[current_row].height = 22
                 for c_idx in range(1, len(d_tab["headers"]) + 1):
                     cell = ws_overview.cell(row=current_row, column=c_idx)
                     cell.font = font_total
                     cell.fill = fill_total_row
                     cell.border = cell_border
+                    hdr_l = str(d_tab["headers"][c_idx - 1]).lower()
+                    raw_tot = d_tot_vals[c_idx - 1] if c_idx - 1 < len(d_tot_vals) else ""
                     if c_idx == 1:
-                        cell.value = "Total"
-                    elif c_idx == 6:
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{det_start_row}:{col_letter}{det_end_row})"
+                        cell.value = raw_tot or "Total"
+                    elif "%" in hdr_l or "share" in hdr_l:
+                        cell.value = raw_tot
                         cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "#,##0"
-                    elif c_idx == 9:
-                        col_letter = get_column_letter(c_idx)
-                        cell.value = f"=SUM({col_letter}{det_start_row}:{col_letter}{det_end_row})"
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = "₹#,##0.00"
+                    else:
+                        num_t, fmt_t = self._parse_numeric(raw_tot)
+                        if num_t is not None and "#" not in hdr_l and hdr_l.strip() not in {"id", "store id"}:
+                            col_letter = get_column_letter(c_idx)
+                            cell.value = f"=SUM({col_letter}{det_start_row}:{col_letter}{det_end_row})"
+                            cell.alignment = Alignment(horizontal="right", vertical="center")
+                            is_curr = any(k in hdr_l for k in ("₹", "value", "amount", "sales", "revenue", "tax", "cost", "profit", "price", "spend"))
+                            cell.number_format = "₹#,##0.00" if is_curr else fmt_t
+                        else:
+                            cell.value = raw_tot
                 current_row += 1
 
             current_row += 2
@@ -865,6 +976,9 @@ class ExcelExportService:
         return StreamingResponse(
             stream,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f"attachment; filename={clean_name}"},
+            headers={
+                "Content-Disposition": f"attachment; filename={clean_name}",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 

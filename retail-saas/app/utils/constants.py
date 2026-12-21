@@ -1,3 +1,4 @@
+
 from enum import Enum
 
 
@@ -26,7 +27,6 @@ class UserRole(str, Enum):
     SALES_EXECUTIVE = "sales_executive"
     CRM_SUPPORT = "crm_support"
     CUSTOMER = "customer"
-    # Legacy roles for backward compatibility
     ACCOUNTANT = "accountant"
     STAFF = "staff"
 
@@ -42,6 +42,7 @@ class OrderStatus(str, Enum):
     SHIPPED = "shipped"
     DELIVERED = "delivered"
     CANCELLED = "cancelled"
+    PARTIALLY_RETURNED = "partially_returned"
     RETURNED = "returned"
     REFUNDED = "refunded"
 
@@ -106,67 +107,155 @@ class POSCashMovementType(str, Enum):
 
 
 DEFAULT_ROLE_PERMISSIONS = {
-    UserRole.SUPERADMIN: [
-        "*",
-    ],
-    UserRole.ADMIN: [
-        "*",
-    ],
-    UserRole.OWNER: [
-        "*",
-    ],
+    UserRole.SUPERADMIN: ["*"],
+    UserRole.ADMIN: ["*"],
+    UserRole.OWNER: ["*"],
+
     UserRole.MANAGER: [
-        "billing:create", "billing:read", "billing:update", "billing:delete", "billing:refund",
-        "invoices:read", "credit_notes:create", "credit_notes:read", "payments:create", "payments:read",
-        "orders:create", "orders:read", "orders:update", "sales:create", "sales:read",
-        "inventory:create", "inventory:read", "inventory:update", "batches:read",
-        "products:create", "products:read", "products:update", "categories:read",
-        "customers:create", "customers:read", "customers:update", "reports:read", "pos:shift_manage"
+        "billing:create", "billing:read", "billing:update",
+        "billing:delete", "billing:refund", "billing:price_override",
+
+        "invoices:create", "invoices:read", "invoices:update", "invoices:delete",
+        "credit_notes:create", "credit_notes:read", "credit_notes:update",
+
+        "gst_rates:read", "gst_rates:create", "gst_rates:update",
+
+        "payments:create", "payments:read", "payments:update",
+
+        "orders:create", "orders:read", "orders:update",
+
+        "sales:create", "sales:read", "sales:update", "sales:delete",
+
+        "delivery:create", "delivery:read", "delivery:update",
+
+        "inventory:create", "inventory:read", "inventory:update",
+
+        "batches:create", "batches:read", "batches:update",
+        "warehouses:read",
+
+        "purchase_orders:create", "purchase_orders:read", "purchase_orders:update",
+
+        "grn:create", "grn:read",
+        "suppliers:read",
+
+        "products:create", "products:read", "products:update",
+        "categories:create", "categories:read", "categories:update",
+
+        "coupons:create", "coupons:read", "coupons:update",
+
+        "customers:create", "customers:read", "customers:update",
+
+        "reviews:read", "reviews:update",
+
+        "whatsapp:read", "whatsapp:send", "whatsapp:create",
+
+        "stores:read",
+
+        "users:create", "users:read", "users:update", "users:delete",
+
+        "store_targets:create", "store_targets:read",
+        "store_targets:update", "store_targets:delete",
+
+        "store_expenses:create", "store_expenses:read",
+        "store_expenses:update",
+
+        "dashboard:read", "dashboard:view",
+        "reports:read", "analytics:read", "ai:read",
+        "settings:read", "ecommerce:read",
+
+        "pos:shift_manage",
+
+        "notifications:read", "notifications:create",
+        "notifications:update", "notifications:delete",
+        "notifications:logs",
     ],
+
     UserRole.ACCOUNTANT: [
-        "billing:read", "invoices:read", "credit_notes:create", "credit_notes:read", "credit_notes:update",
-        "payments:read", "reports:read", "gst_rates:read"
+        "billing:read", "invoices:read",
+        "credit_notes:create", "credit_notes:read", "credit_notes:update",
+        "payments:read", "orders:read", "sales:read",
+        "purchase_orders:read", "grn:read", "suppliers:read",
+        "customers:read",
+        "gst_rates:read", "gst_rates:create", "gst_rates:update",
+        "store_expenses:create", "store_expenses:read",
+        "store_expenses:update",
+        "dashboard:read", "dashboard:view",
+        "reports:read", "analytics:read",
     ],
+
     UserRole.CASHIER: [
-        "billing:create", "billing:read", "billing:update", "payments:create", "payments:read",
-        "orders:create", "orders:read", "sales:create", "sales:read", "products:read",
-        "customers:read", "customers:create", "pos:shift_manage"
+        "billing:create", "billing:read", "billing:update", "billing:delete",
+        "invoices:create", "invoices:read", "invoices:delete",
+        "credit_notes:read", "credit_notes:update",
+        "gst_rates:read", "payments:create", "payments:read",
+        "orders:create", "orders:read",
+        "sales:create", "sales:read",
+        "inventory:read", "products:read", "categories:read",
+        "coupons:read",
+        "customers:read", "customers:create", "customers:update",
+        "whatsapp:send", "pos:shift_manage",
     ],
+
     UserRole.INVENTORY_MANAGER: [
         "inventory:create", "inventory:read", "inventory:update", "inventory:delete",
-        "batches:create", "batches:read", "batches:update", "warehouses:create", "warehouses:read",
-        "products:create", "products:read", "products:update", "purchase_orders:create", "purchase_orders:read"
+        "batches:create", "batches:read", "batches:update",
+        "warehouses:create", "warehouses:read",
+        "products:create", "products:read", "products:update",
+        "categories:create", "categories:read", "categories:update",
+        "purchase_orders:create", "purchase_orders:read",
     ],
+
     UserRole.WAREHOUSE_STAFF: [
-        "inventory:read", "inventory:update", "batches:read", "warehouses:read", "products:read"
+        "inventory:read", "inventory:update",
+        "batches:read", "warehouses:read",
+        "products:read", "categories:read",
     ],
+
     UserRole.PURCHASE_MANAGER: [
-        "purchase_orders:create", "purchase_orders:read", "purchase_orders:update", "suppliers:create", "suppliers:read"
+        "purchase_orders:create", "purchase_orders:read",
+        "purchase_orders:update",
+        "suppliers:create", "suppliers:read",
+        "categories:read", "gst_rates:read",
     ],
+
     UserRole.SALES_EXECUTIVE: [
-        "orders:create", "orders:read", "sales:create", "sales:read", "products:read", "customers:read"
+        "orders:create", "orders:read",
+        "sales:create", "sales:read",
+        "invoices:create", "invoices:read",
+        "products:read", "categories:read",
+        "coupons:read", "gst_rates:read", "customers:read",
     ],
+
     UserRole.CRM_SUPPORT: [
-        "customers:read", "customers:update", "reviews:read", "reviews:update"
+        "customers:read", "customers:update",
+        "reviews:read", "reviews:update",
+        "coupons:read", "whatsapp:read", "whatsapp:send",
     ],
+
     UserRole.STAFF: [
-        "billing:read", "orders:read", "products:read", "sales:read"
+        "billing:read", "invoices:read",
+        "orders:read", "sales:read",
+        "inventory:read", "products:read", "categories:read",
+        "customers:read", "stores:read", "gst_rates:read",
     ],
+
     UserRole.CUSTOMER: [
-        "orders:read"
+        "orders:read",
     ],
 }
 
-# Ensure DEFAULT_ROLE_PERMISSIONS is also indexable by string role name
+
+
 for _r, _p in list(DEFAULT_ROLE_PERMISSIONS.items()):
     if isinstance(_r, UserRole):
         DEFAULT_ROLE_PERMISSIONS[_r.value] = _p
+
 
 DEFAULT_ROLE_DESCRIPTIONS = {
     UserRole.SUPERADMIN: "Platform super administrator with unrestricted global system access.",
     UserRole.ADMIN: "Tenant administrator with full control over store settings, users, and organization.",
     UserRole.OWNER: "Store business owner with full management access across all retail operations.",
-    UserRole.MANAGER: "Store branch manager overseeing daily store operations, billing, and staff.",
+    UserRole.MANAGER: "Store branch manager overseeing daily store operations, billing, targets, purchases, and staff.",
     UserRole.CASHIER: "POS cashier responsible for fast checkout, scanning barcodes, and collecting payments.",
     UserRole.ACCOUNTANT: "Financial accountant managing invoices, tax GST filings, credit notes, and ledgers.",
     UserRole.INVENTORY_MANAGER: "Inventory controller managing stock levels, audits, batches, and purchase orders.",
@@ -178,8 +267,7 @@ DEFAULT_ROLE_DESCRIPTIONS = {
     UserRole.CUSTOMER: "Retail store customer account with access to personal orders, loyalty, and profile.",
 }
 
-# Ensure DEFAULT_ROLE_DESCRIPTIONS is also indexable by string role name
+
 for _r, _d in list(DEFAULT_ROLE_DESCRIPTIONS.items()):
     if isinstance(_r, UserRole):
         DEFAULT_ROLE_DESCRIPTIONS[_r.value] = _d
-

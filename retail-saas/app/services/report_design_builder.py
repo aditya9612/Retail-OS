@@ -58,6 +58,9 @@ class ReportPresentationData:
     valuation_summary: Optional[List[Dict[str, Any]]] = None  # metric, amount
     notes: List[str] = field(default_factory=list)
     worksheets: List[Dict[str, Any]] = field(default_factory=list)  # multi-sheet config for Excel
+    subtitle: str = ""
+    secondary_chart_data: Optional[Dict[str, Any]] = None
+    key_takeaways: List[str] = field(default_factory=list)
 
 
 class ReportDesignBuilder:
@@ -80,8 +83,10 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]] = None,
         raw_rows: Optional[List[List[Any]]] = None,
     ) -> ReportPresentationData:
+        from app.core.tenant import get_request_store_id_ctx
+
         tenant_id = getattr(user, "tenant_id", None) or 1
-        resolved_store_id = data.store_id or getattr(user, "store_id", None)
+        resolved_store_id = data.store_id or get_request_store_id_ctx() or getattr(user, "store_id", None)
 
         # 1. Resolve Store Name
         store_info = "All Stores"
@@ -360,7 +365,7 @@ class ReportDesignBuilder:
                 "",
                 "",
                 tot_qty,
-                "0.00",
+                "",
                 "",
                 f"{float(tot_val):,.2f}",
             ],
@@ -462,8 +467,22 @@ class ReportDesignBuilder:
             },
         ]
 
+        potential_profit = max(Decimal("0.00"), retail_val - cost_val)
+        secondary_chart_data = {
+            "title": "Stock Value Summary",
+            "type": "col",
+            "labels": ["Retail Value", "Cost Value", "Est. Margin"],
+            "values": [float(retail_val), float(cost_val), float(potential_profit)],
+        }
+        key_takeaways = [
+            f"{_format_number(total_products)} SKUs audited totaling {_format_number(total_units)} stock units.",
+            f"Total retail stock valuation is {_format_currency(retail_val)} against cost valuation of {_format_currency(cost_val)}.",
+            f"{_format_number(len(low_items))} items are currently flagged below minimum stock threshold." if low_items else "All audited SKUs are above minimum reorder thresholds.",
+        ]
+
         return ReportPresentationData(
             title="INVENTORY VALUATION REPORT",
+            subtitle="Store Stock Valuation, Category Distribution & Low-Stock Exceptions",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -474,10 +493,12 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             summary_table=summary_table,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
             detail_table=detail_table,
             exception_section=exception_section,
             valuation_summary=valuation_summary,
             notes=notes,
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -607,8 +628,20 @@ class ReportDesignBuilder:
             {"title": "Payment Breakdown", "headers": ["#", "Payment Method", "Amount (₹)"], "rows": pm_rows, "has_total": True, "total_cols": [3]},
         ]
 
+        secondary_chart_data = {
+            "title": "Revenue & Ticket Summary",
+            "type": "col",
+            "labels": ["Gross Sales", "Net Sales", "Avg Order"],
+            "values": [float(gross_sales), float(net_sales), float(aov)],
+        }
+        key_takeaways = [
+            f"{_format_number(order_count)} orders processed with net sales of {_format_currency(net_sales)}.",
+            f"Average order value for the period is {_format_currency(aov)}.",
+        ]
+
         return ReportPresentationData(
             title="DAILY SALES REPORT",
+            subtitle="Daily Revenue, Tax & Payment Channel Summary",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -619,8 +652,10 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             summary_table=summary_table,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
             detail_table=detail_table,
             notes=notes,
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -693,8 +728,20 @@ class ReportDesignBuilder:
             {"title": "Top Products", "headers": ["#", "Product Name", "Quantity Sold", "Revenue (₹)"], "rows": prod_rows, "has_total": False},
         ]
 
+        secondary_chart_data = {
+            "title": "Monthly Revenue Comparison",
+            "type": "col",
+            "labels": ["Gross Sales", "Net Sales"],
+            "values": [float(gross_sales), float(net_sales)],
+        }
+        key_takeaways = [
+            f"{_format_number(order_count)} completed orders generated {_format_currency(net_sales)} net sales.",
+            f"Month-over-month revenue growth rate: {growth_str}.",
+        ]
+
         return ReportPresentationData(
             title=f"MONTHLY SALES REPORT ({res.get('year', 2026)}-{res.get('month', 10):02d})",
+            subtitle="Monthly Revenue Performance & Top Selling Products",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -705,8 +752,10 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             summary_table=summary_table,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
             detail_table=detail_table,
             notes=["Compares against the immediately preceding calendar month.", "Values are in INR (₹)."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -779,8 +828,20 @@ class ReportDesignBuilder:
             {"title": "Monthly Breakdown", "headers": ["Month", "Orders", "Gross Sales (₹)", "Total Sales (₹)", "Net Sales (₹)"], "rows": m_rows, "has_total": True, "total_cols": [2, 3, 4, 5]},
         ]
 
+        secondary_chart_data = {
+            "title": "Sales Distribution Summary",
+            "type": "donut",
+            "labels": [lbl for lbl, v in zip(labels, vals) if v > 0][:6],
+            "values": [v for v in vals if v > 0][:6],
+        }
+        key_takeaways = [
+            f"Annual net sales reached {_format_currency(net)} across {_format_number(tot_orders)} total orders.",
+            f"Gross sales totaled {_format_currency(gross)} for {res.get('year', 2026)}.",
+        ]
+
         return ReportPresentationData(
             title=f"YEARLY SALES REPORT ({res.get('year', 2026)})",
+            subtitle="12-Month Revenue Trajectory & Order Volume",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -791,8 +852,10 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             summary_table=None,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data if secondary_chart_data["values"] else None,
             detail_table=summary_table,
             notes=["Full 12-month calendar aggregation including delivered orders and approved refunds.", "Values in INR (₹)."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -814,16 +877,30 @@ class ReportDesignBuilder:
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
         inv_cnt = res.get("invoice_count", 0)
-        taxable = Decimal(str(res.get("taxable_amount", res.get("total_output_tax", "0.00"))))
-        tot_tax = Decimal(str(res.get("total_tax", res.get("total_output_tax", "0.00"))))
-        tot_amt = Decimal(str(res.get("total_amount", res.get("net_tax_liability", "0.00"))))
+        if rtype == "gst_summary":
+            out_tax = Decimal(str(res.get("total_output_tax", "0.00")))
+            itc_val = Decimal(str(res.get("total_input_tax_credit", "0.00")))
+            net_tax = Decimal(str(res.get("net_tax_liability", "0.00")))
+            kpi_cards = [
+                {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
+                {"label": "OUTPUT TAX", "value": _format_currency(out_tax), "raw_value": float(out_tax), "icon": "currency", "tint": "orange"},
+                {"label": "INPUT TAX CREDIT", "value": _format_currency(itc_val), "raw_value": float(itc_val), "icon": "layers", "tint": "green"},
+                {"label": "NET TAX LIABILITY", "value": _format_currency(net_tax), "raw_value": float(net_tax), "icon": "chart", "tint": "purple"},
+            ]
+            taxable = Decimal(str(res.get("taxable_amount", "0.00")))
+            tot_tax = out_tax
+            tot_amt = net_tax
+        else:
+            taxable = Decimal(str(res.get("taxable_amount", "0.00")))
+            tot_tax = Decimal(str(res.get("total_tax", res.get("total_output_tax", "0.00"))))
+            tot_amt = Decimal(str(res.get("total_amount", res.get("net_tax_liability", "0.00"))))
 
-        kpi_cards = [
-            {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
-            {"label": "TAXABLE VALUE", "value": _format_currency(taxable), "raw_value": float(taxable), "icon": "currency", "tint": "green"},
-            {"label": "TOTAL TAX", "value": _format_currency(tot_tax), "raw_value": float(tot_tax), "icon": "layers", "tint": "orange"},
-            {"label": "TOTAL INVOICED", "value": _format_currency(tot_amt), "raw_value": float(tot_amt), "icon": "chart", "tint": "purple"},
-        ]
+            kpi_cards = [
+                {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
+                {"label": "TAXABLE VALUE", "value": _format_currency(taxable), "raw_value": float(taxable), "icon": "currency", "tint": "green"},
+                {"label": "TOTAL TAX", "value": _format_currency(tot_tax), "raw_value": float(tot_tax), "icon": "layers", "tint": "orange"},
+                {"label": "TOTAL INVOICED", "value": _format_currency(tot_amt), "raw_value": float(tot_amt), "icon": "chart", "tint": "purple"},
+            ]
 
         rb = res.get("rate_breakdown", {})
         rb_rows = []
@@ -837,12 +914,16 @@ class ReportDesignBuilder:
                 labels.append(rate_k)
                 vals.append(float(t_tax))
 
-        summary_table = {
-            "title": "GST Rate Breakdown",
-            "headers": ["#", "GST Slab", "Taxable Value (₹)", "Tax Collected (₹)"],
-            "rows": rb_rows,
-            "total_row": ["", "Total", f"{float(taxable):,.2f}", f"{float(tot_tax):,.2f}"],
-        }
+        summary_table = (
+            {
+                "title": "GST Rate Breakdown",
+                "headers": ["#", "GST Slab", "Taxable Value (₹)", "Tax Collected (₹)"],
+                "rows": rb_rows,
+                "total_row": ["", "Total", f"{float(taxable):,.2f}", f"{float(tot_tax):,.2f}"],
+            }
+            if rb_rows
+            else None
+        )
 
         chart_data = {
             "title": "Tax Collected by GST Slab",
@@ -864,8 +945,32 @@ class ReportDesignBuilder:
             {"title": "GST Register", "headers": raw_headers or ["Component", "Value"], "rows": raw_rows or [], "has_total": False},
         ]
 
+        if rtype == "gst_summary":
+            secondary_chart_data = {
+                "title": "GST Output vs Input Credit vs Net Liability",
+                "type": "col",
+                "labels": ["Output Tax", "Input Credit", "Net Liability"],
+                "values": [float(out_tax), float(itc_val), float(net_tax)],
+            }
+            key_takeaways = [
+                f"{_format_number(inv_cnt)} tax invoices recorded with total Output GST {_format_currency(out_tax)}.",
+                f"Input Tax Credit claimed: {_format_currency(itc_val)} | Net GST Liability: {_format_currency(net_tax)}.",
+            ]
+        else:
+            secondary_chart_data = {
+                "title": "Taxable Value vs Tax Collected",
+                "type": "col",
+                "labels": ["Taxable Value", "Total Tax", "Total Invoiced"],
+                "values": [float(taxable), float(tot_tax), float(tot_amt)],
+            }
+            key_takeaways = [
+                f"{_format_number(inv_cnt)} tax invoices included with taxable value {_format_currency(taxable)}.",
+                f"Total GST collected/computed: {_format_currency(tot_tax)} (Gross invoiced: {_format_currency(tot_amt)}).",
+            ]
+
         return ReportPresentationData(
             title="GST COMPLIANCE & SALES REGISTER",
+            subtitle="Output GST Slab Distribution & Taxable Turnover",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -876,8 +981,10 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             summary_table=summary_table,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
             detail_table=detail_table,
             notes=["GST figures reconciled from completed sales tax invoices.", "HSN summary details available on request."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -902,18 +1009,52 @@ class ReportDesignBuilder:
         tot_items = len(items)
         tot_qty = sum(it.get("quantity", 0) for it in items)
         tot_deficit = sum(it.get("deficit", 0) for it in items)
+        out_of_stock_cnt = len([i for i in items if (i.get("quantity") or 0) <= 0])
+        low_stock_cnt = len([i for i in items if 0 < (i.get("quantity") or 0) <= (i.get("min_stock_level") or i.get("min_stock") or 0)])
+        in_stock_cnt = max(0, tot_items - out_of_stock_cnt - low_stock_cnt)
+        reorder_cnt = out_of_stock_cnt + low_stock_cnt
 
         kpi_cards = [
-            {"label": "ITEMS AUDITED", "value": _format_number(tot_items), "raw_value": tot_items, "icon": "box", "tint": "blue"},
+            {"label": "TOTAL SKUs AUDITED", "value": _format_number(tot_items), "raw_value": tot_items, "icon": "box", "tint": "blue"},
             {"label": "CURRENT STOCK UNITS", "value": _format_number(tot_qty), "raw_value": tot_qty, "icon": "layers", "tint": "green"},
-            {"label": "DEFICIT SHORTAGE", "value": _format_number(tot_deficit), "raw_value": tot_deficit, "icon": "currency", "tint": "orange"},
-            {"label": "REORDER REQUIRED", "value": _format_number(len([i for i in items if i.get("quantity", 0) <= i.get("min_stock_level", 0)])), "raw_value": tot_items, "icon": "chart", "tint": "purple"},
+            {"label": "DEFICIT / SHORTAGE SKUs", "value": _format_number(tot_deficit if tot_deficit > 0 else reorder_cnt), "raw_value": tot_deficit if tot_deficit > 0 else reorder_cnt, "icon": "alert", "tint": "orange"},
+            {"label": "REORDER REQUIRED", "value": _format_number(reorder_cnt), "raw_value": reorder_cnt, "icon": "cart", "tint": "purple"},
         ]
 
+        chart_data = {
+            "title": "Stock Status (by SKU Count)",
+            "type": "donut",
+            "center_label": "Total SKUs",
+            "labels": ["In Stock", "Low Stock", "Out of Stock"],
+            "values": [in_stock_cnt, low_stock_cnt, out_of_stock_cnt],
+        }
+        secondary_chart_data = {
+            "title": "Stock Health Summary",
+            "type": "col",
+            "labels": ["Total SKUs", "In Stock", "Low Stock", "Out of Stock"],
+            "values": [tot_items, in_stock_cnt, low_stock_cnt, out_of_stock_cnt],
+        }
+
+        detail_headers = list(raw_headers or ["Product", "SKU", "Store", "Quantity", "Min Stock", "Deficit"])
+        detail_rows = [list(r) for r in (raw_rows or [])]
+        if detail_headers and not any("status" in str(h).lower() for h in detail_headers):
+            detail_headers.append("Status")
+            for idx_r, r_vals in enumerate(detail_rows):
+                it = items[idx_r] if idx_r < len(items) else {}
+                q_val = it.get("quantity", 0) or 0
+                m_val = it.get("min_stock_level") or it.get("min_stock") or 0
+                if q_val <= 0:
+                    st_lbl = "Out of Stock"
+                elif q_val <= m_val:
+                    st_lbl = "Low Stock"
+                else:
+                    st_lbl = "In Stock"
+                r_vals.append(st_lbl)
+
         detail_table = {
-            "title": "Inventory Stock Status",
-            "headers": raw_headers or ["Product", "SKU", "Store", "Quantity", "Min Stock", "Deficit"],
-            "rows": raw_rows or [],
+            "title": "Inventory Stock Details – Highlighted Exceptions" if rtype == "inventory_low" else "Inventory Stock Details",
+            "headers": detail_headers,
+            "rows": detail_rows,
             "total_row": None,
         }
 
@@ -922,8 +1063,15 @@ class ReportDesignBuilder:
             {"title": "Stock Items", "headers": raw_headers or ["Product", "SKU", "Store", "Quantity", "Min Stock", "Status"], "rows": raw_rows or [], "has_total": False},
         ]
 
+        key_takeaways = [
+            f"{_format_number(low_stock_cnt)} SKUs are below minimum stock threshold.",
+            f"{_format_number(out_of_stock_cnt)} SKUs are currently out of stock.",
+            f"{_format_number(reorder_cnt)} SKUs require immediate reorder (Total Deficit: {_format_number(tot_deficit)} units).",
+        ]
+
         return ReportPresentationData(
             title="INVENTORY STOCK MONITORING REPORT",
+            subtitle="Real-time Stock Position & Reorder Analysis",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -932,8 +1080,15 @@ class ReportDesignBuilder:
             currency=currency,
             branding=branding,
             kpi_cards=kpi_cards,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
             detail_table=detail_table,
-            notes=["Real-time inventory levels synchronized from store warehouses.", "Automatic replenishment triggers available."],
+            notes=[
+                "Base-date inventory levels synchronized from store warehouse.",
+                "Includes good, low, and out-of-stock items.",
+                "Reorder quantity is calculated based on minimum stock levels and deficit.",
+            ],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -989,8 +1144,20 @@ class ReportDesignBuilder:
             {"title": "Product Rankings", "headers": raw_headers or ["Product", "SKU", "Qty Sold", "Revenue", "Orders"], "rows": raw_rows or [], "has_total": False},
         ]
 
+        secondary_chart_data = {
+            "title": "Revenue Share (Top SKUs)",
+            "type": "donut",
+            "labels": labels[:5],
+            "values": vals[:5],
+        }
+        key_takeaways = [
+            f"{_format_number(prod_count)} products analyzed totaling {_format_number(tot_qty)} units sold.",
+            f"Combined product revenue is {_format_currency(tot_rev)} (Average per SKU: {_format_currency(avg_rev)}).",
+        ]
+
         return ReportPresentationData(
             title="PRODUCT PERFORMANCE & SALES REPORT",
+            subtitle="SKU Velocity, Revenue Contribution & Ranking",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1000,8 +1167,10 @@ class ReportDesignBuilder:
             branding=branding,
             kpi_cards=kpi_cards,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data if vals else None,
             detail_table=detail_table,
             notes=["Based on confirmed invoice item lines.", "Values in INR (₹)."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -1053,8 +1222,23 @@ class ReportDesignBuilder:
             {"title": "Statement", "headers": raw_headers or ["Financial Component", "Amount (₹)"], "rows": raw_rows or [], "has_total": False},
         ]
 
+        cogs_f = max(0.0, float(res.get("cogs", 0) or 0))
+        exp_f = max(0.0, float(expenses or 0))
+        net_f = max(0.0, float(net_profit or 0))
+        secondary_chart_data = {
+            "title": "Revenue Allocation Mix",
+            "type": "donut",
+            "labels": ["COGS", "Operating Expenses", "Net Profit"],
+            "values": [cogs_f, exp_f, net_f],
+        }
+        key_takeaways = [
+            f"Gross sales of {_format_currency(gross_sales)} yielded gross profit of {_format_currency(gross_profit)}.",
+            f"Operating expenses stood at {_format_currency(expenses)}, resulting in net profit of {_format_currency(net_profit)}.",
+        ]
+
         return ReportPresentationData(
             title="PROFIT AND LOSS STATEMENT",
+            subtitle="Gross Margin, COGS & Operating Expense Analysis",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1064,8 +1248,10 @@ class ReportDesignBuilder:
             branding=branding,
             kpi_cards=kpi_cards,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data if (cogs_f + exp_f + net_f) > 0 else None,
             detail_table=detail_table,
             notes=["Accrual basis financial reporting.", "Operating expenses include registered store overheads.", "Values in INR (₹)."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -1086,16 +1272,17 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
-        tot_cust = res.get("total_customers", res.get("total_categorized", 0))
+        tot_cust = res.get("total_customers", res.get("total_categorized", res.get("total_customers_counted", 0)))
         act_cust = res.get("active_customers", 0)
         rep_cust = res.get("repeat_customers", 0)
         spend = Decimal(str(res.get("total_spend_all_customers", res.get("average_lifetime_value", "0.00"))))
+        spend_label = "AVG LIFETIME VALUE" if "average_lifetime_value" in res and "total_spend_all_customers" not in res else "CUSTOMER SPEND"
 
         kpi_cards = [
             {"label": "TOTAL CUSTOMERS", "value": _format_number(tot_cust), "raw_value": tot_cust, "icon": "box", "tint": "blue"},
             {"label": "ACTIVE CUSTOMERS", "value": _format_number(act_cust), "raw_value": act_cust, "icon": "layers", "tint": "green"},
             {"label": "REPEAT CUSTOMERS", "value": _format_number(rep_cust), "raw_value": rep_cust, "icon": "layers", "tint": "orange"},
-            {"label": "CUSTOMER SPEND", "value": _format_currency(spend), "raw_value": float(spend), "icon": "chart", "tint": "purple"},
+            {"label": spend_label, "value": _format_currency(spend), "raw_value": float(spend), "icon": "chart", "tint": "purple"},
         ]
 
         detail_table = {
@@ -1110,8 +1297,29 @@ class ReportDesignBuilder:
             {"title": "Customer Data", "headers": raw_headers or ["Metric", "Value"], "rows": raw_rows or [], "has_total": False},
         ]
 
+        inactive_cust = max(0, int(tot_cust or 0) - int(act_cust or 0))
+        one_time_cust = max(0, int(act_cust or 0) - int(rep_cust or 0))
+        chart_data = {
+            "title": "Customer Engagement Mix",
+            "type": "donut",
+            "center_label": "Customers",
+            "labels": ["Repeat", "Single-Order", "Inactive"],
+            "values": [int(rep_cust or 0), one_time_cust, inactive_cust],
+        }
+        secondary_chart_data = {
+            "title": "Customer Base Overview",
+            "type": "col",
+            "labels": ["Total", "Active", "Repeat"],
+            "values": [int(tot_cust or 0), int(act_cust or 0), int(rep_cust or 0)],
+        }
+        key_takeaways = [
+            f"{_format_number(act_cust)} active customers out of {_format_number(tot_cust)} total profiles.",
+            f"{_format_number(rep_cust)} repeat buyers contributing to {_format_currency(spend)} customer spend.",
+        ]
+
         return ReportPresentationData(
             title="CUSTOMER ANALYTICS & RETENTION REPORT",
+            subtitle="Customer Engagement, Retention & Spend Insights",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1120,8 +1328,11 @@ class ReportDesignBuilder:
             currency=currency,
             branding=branding,
             kpi_cards=kpi_cards,
+            chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data,
             detail_table=detail_table,
             notes=["Analyzes all registered customer profiles.", "Repeat customers measured by 2+ purchase orders."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -1180,8 +1391,21 @@ class ReportDesignBuilder:
             {"title": "Payment Channels", "headers": raw_headers or ["Payment Method", "Transactions", "Total Amount"], "rows": raw_rows or [], "has_total": True, "total_cols": [2, 3]},
         ]
 
+        tx_counts = [float(d_vals.get("transaction_count", 0)) for d_vals in pb.values()]
+        secondary_chart_data = {
+            "title": "Transactions by Payment Mode",
+            "type": "col",
+            "labels": labels,
+            "values": tx_counts,
+        }
+        key_takeaways = [
+            f"Total collection of {_format_currency(grand_total)} across {_format_number(tx_count)} transactions.",
+            f"Average ticket size across {methods_count} active payment channels is {_format_currency(avg_tx)}.",
+        ]
+
         return ReportPresentationData(
             title="PAYMENT RECONCILIATION SUMMARY",
+            subtitle="Mode-wise Collection & Transaction Volume",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1191,8 +1415,10 @@ class ReportDesignBuilder:
             branding=branding,
             kpi_cards=kpi_cards,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data if labels else None,
             detail_table=detail_table,
             notes=["Payment gateway reconciliation across Cash, Card, UPI, and Wallet.", "Values in INR (₹)."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -1295,8 +1521,20 @@ class ReportDesignBuilder:
             {"title": "Store Comparison", "headers": raw_headers or ["Store ID", "Store Name", "Metric 1", "Metric 2"], "rows": raw_rows or [], "has_total": False},
         ]
 
+        secondary_chart_data = {
+            "title": "Share by Outlet",
+            "type": "donut",
+            "labels": [l for l, v in zip(labels, vals) if v > 0],
+            "values": [v for v in vals if v > 0],
+        }
+        key_takeaways = [
+            f"Benchmark covers {_format_number(store_cnt)} outlets within the tenant.",
+            f"Leading store in comparison: {labels[0]}." if labels else "No store data recorded in this period.",
+        ]
+
         return ReportPresentationData(
             title=rep_title,
+            subtitle="Cross-Outlet Benchmark & Store Performance Matrix",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1306,8 +1544,10 @@ class ReportDesignBuilder:
             branding=branding,
             kpi_cards=kpi_cards,
             chart_data=chart_data,
+            secondary_chart_data=secondary_chart_data if secondary_chart_data["values"] else None,
             detail_table=detail_table,
             notes=["Multi-store benchmark comparison across tenant enterprise stores.", "Values in INR (₹)."],
+            key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
 
@@ -1349,6 +1589,7 @@ class ReportDesignBuilder:
 
         return ReportPresentationData(
             title=rtype.replace("_", " ").upper(),
+            subtitle="Operational Data Export & Summary",
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1359,5 +1600,9 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             detail_table=detail_table,
             notes=["Generated automatically by Retail-OS Enterprise.", "Values in INR (₹)."],
+            key_takeaways=[
+                f"Total records exported: {_format_number(len(raw_rows or []))}.",
+                f"Scope: {store_info} ({period_str}).",
+            ],
             worksheets=worksheets,
         )

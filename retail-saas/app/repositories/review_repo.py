@@ -42,6 +42,8 @@ class ReviewRepository:
         )
         if product_id is not None:
             query = query.filter(Review.product_id == product_id)
+            if store_id is not None:
+                query = query.filter(Review.store_id == store_id)
         elif store_id is not None:
             query = query.filter(
                 Review.store_id == store_id,
@@ -102,6 +104,8 @@ class ReviewRepository:
 
         if product_id is not None:
             query = query.filter(Review.product_id == product_id)
+            if store_id is not None:
+                query = query.filter(Review.store_id == store_id)
         elif store_id is not None:
             query = query.filter(
                 Review.store_id == store_id,

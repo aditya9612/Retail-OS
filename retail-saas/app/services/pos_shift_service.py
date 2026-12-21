@@ -1,3 +1,4 @@
+import html
 import io
 from collections import defaultdict
 from datetime import datetime
@@ -9,6 +10,12 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    resolve_effective_store_id,
+)
+from app.core.tenant import get_request_store_id_ctx
 from app.models.invoice import Invoice
 from app.models.order import Order
 from app.models.payment import Payment
@@ -24,6 +31,8 @@ from app.schemas.pos_shift import (
     POSForceCloseRequest,
     POSShiftCloseRequest,
     POSShiftCloseResponse,
+    POSShiftEditRequest,
+    POSShiftEditResponse,
     POSShiftOpenRequest,
     POSShiftResponse,
     POSShiftThermalMode,
@@ -41,10 +50,9 @@ class POSShiftService:
         if user.tenant_id is None:
             raise AppException("Tenant context required")
 
-        user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        effective_store_id = getattr(data, "store_id", None) or store_id or user.store_id
+        effective_store_id = getattr(data, "store_id", None) or store_id or get_request_store_id_ctx() or user.store_id
         if effective_store_id is None and is_admin_or_owner:
             first_store = (
                 self.db.query(Store)
@@ -52,7 +60,7 @@ class POSShiftService:
                     Store.tenant_id == user.tenant_id,
                     Store.is_active == True,
                 )
-                .order_by(Store.id.asc())
+                .order_by(Store.is_main.desc(), Store.id.asc())
                 .first()
             )
             if first_store:
@@ -61,11 +69,11 @@ class POSShiftService:
         if effective_store_id is None:
             raise AppException("User must be assigned to a store to open a POS shift")
 
-        if user.store_id is not None and effective_store_id != user.store_id:
-            raise ForbiddenException("Access denied: cannot open shift for another store")
-
-        if user.store_id is None and not is_admin_or_owner:
-            raise AppException("User must be assigned to a store to open a POS shift")
+        if not is_admin_or_owner:
+            if user.store_id is None:
+                raise AppException("User must be assigned to a store to open a POS shift")
+            if effective_store_id != user.store_id:
+                raise ForbiddenException("Access denied: cannot open shift for another store")
 
         # Verify assigned store exists, is active and belongs to tenant
         store = (
@@ -129,23 +137,30 @@ class POSShiftService:
 
     def get_current_shift(self, user: User, store_id: Optional[int] = None) -> POSShiftResponse:
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
         is_manager = user_role_name == "manager"
 
         if user.tenant_id is None:
             raise NotFoundException("No active open shift found for this cashier or store")
 
-        # First check user's own active open shift
-        shift = (
-            self.db.query(POSShift)
-            .filter(
-                POSShift.tenant_id == user.tenant_id,
-                POSShift.cashier_id == user.id,
-                POSShift.status == "open",
-            )
-            .order_by(POSShift.opened_at.desc())
-            .first()
+        from app.core.security import resolve_effective_store_id
+
+        eff_store = resolve_effective_store_id(
+            self.db,
+            user,
+            store_id,
+            cross_store_msg="Access denied: cannot view active shift for another store",
         )
+
+        # First check user's own active open shift (scoped to selected store when set)
+        personal_query = self.db.query(POSShift).filter(
+            POSShift.tenant_id == user.tenant_id,
+            POSShift.cashier_id == user.id,
+            POSShift.status == "open",
+        )
+        if eff_store is not None:
+            personal_query = personal_query.filter(POSShift.store_id == eff_store)
+        shift = personal_query.order_by(POSShift.opened_at.desc()).first()
         if shift:
             return POSShiftResponse.model_validate(shift)
 
@@ -155,7 +170,6 @@ class POSShiftService:
                 POSShift.tenant_id == user.tenant_id,
                 POSShift.status == "open",
             )
-            eff_store = store_id or user.store_id
             if eff_store is not None:
                 query = query.filter(POSShift.store_id == eff_store)
             store_shift = query.order_by(POSShift.opened_at.desc()).first()
@@ -180,15 +194,21 @@ class POSShiftService:
             raise NotFoundException("Shift not found")
 
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view shifts for their assigned store")
-            else:
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view their own shifts")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view shifts for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shifts"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view their own shifts")
 
         return POSShiftResponse.model_validate(shift)
 
@@ -208,15 +228,21 @@ class POSShiftService:
             raise NotFoundException("Shift not found")
 
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view cash movements for their assigned store")
-            else:
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view cash movements for their own shifts")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view cash movements for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shifts"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view cash movements for their own shifts")
 
         movements = (
             self.db.query(POSCashMovement)
@@ -233,16 +259,22 @@ class POSShiftService:
         if user.tenant_id is None:
             raise NotFoundException("No active open shift found for this cashier")
 
-        shift = (
+        shift_q = (
             self.db.query(POSShift)
             .filter(
                 POSShift.tenant_id == user.tenant_id,
                 POSShift.cashier_id == user.id,
                 POSShift.status == "open",
             )
-            .with_for_update()
-            .first()
         )
+        eff_store = resolve_effective_store_id(
+            self.db,
+            user,
+            cross_store_msg="Access denied: cannot record cash movement for another store",
+        )
+        if eff_store is not None:
+            shift_q = shift_q.filter(POSShift.store_id == eff_store)
+        shift = shift_q.with_for_update().first()
         if not shift:
             raise NotFoundException("No active open shift found for this cashier")
 
@@ -284,18 +316,46 @@ class POSShiftService:
         if user.tenant_id is None:
             raise NotFoundException("No active open shift found to close")
 
-        shift = (
+        shift_q = (
             self.db.query(POSShift)
             .filter(
                 POSShift.tenant_id == user.tenant_id,
                 POSShift.cashier_id == user.id,
                 POSShift.status == "open",
             )
-            .with_for_update()
-            .first()
         )
+
+        # If shift_id is provided, use it to identify the exact shift
+        if data.shift_id is not None:
+            shift_q = shift_q.filter(POSShift.id == data.shift_id)
+        else:
+            # Otherwise, resolve effective store and filter by it
+            eff_store = resolve_effective_store_id(
+                self.db,
+                user,
+                cross_store_msg="Access denied: cannot close shift for another store",
+            )
+            if eff_store is not None:
+                shift_q = shift_q.filter(POSShift.store_id == eff_store)
+
+        shift = shift_q.with_for_update().first()
         if not shift:
             raise NotFoundException("No active open shift found to close")
+
+        # Validate that the shift's store matches the user's authorized store
+        from app.core.security import resolve_authorized_store_id
+        try:
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                shift.store_id,
+                allow_tenant_default=False,
+                require_active=True,
+                missing_store_msg="Shift's store not found or is inactive",
+                cross_store_msg="Access denied: cannot close shift for another store",
+            )
+        except Exception:
+            raise ForbiddenException("Access denied: cannot close shift for another store")
 
         now_ts = datetime.utcnow()
         financials = self._calculate_shift_financials(shift, end_time=now_ts)
@@ -373,7 +433,7 @@ class POSShiftService:
             raise AppException("Tenant context required")
 
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
         is_manager = user_role_name == "manager"
 
         if not (is_admin_or_owner or is_manager):
@@ -391,8 +451,13 @@ class POSShiftService:
         if not shift:
             raise NotFoundException("Shift not found")
 
-        if is_manager and shift.store_id != user.store_id:
-            raise ForbiddenException("Managers can only force close shifts for their assigned store")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg="Managers can only force close shifts for their assigned store",
+            not_found_msg="Shift not found",
+        )
 
         if shift.status != "open":
             raise ConflictException(f"Cannot force close shift: shift is already {shift.status}")
@@ -417,6 +482,18 @@ class POSShiftService:
         cash_variance = data.closing_cash_counted - expected_cash
         variance_status = "exact" if cash_variance == Decimal("0.00") else ("over" if cash_variance > Decimal("0.00") else "short")
 
+        # Check for unfinalized held carts
+        held_carts_count = (
+            self.db.query(POSHeldCart)
+            .filter(
+                POSHeldCart.tenant_id == user.tenant_id,
+                POSHeldCart.store_id == shift.store_id,
+                POSHeldCart.user_id == user.id,
+                POSHeldCart.status == "held",
+            )
+            .count()
+        )
+
         shift.closed_at = now_ts
         shift.status = "closed"
         shift.closed_by = user.id
@@ -428,6 +505,9 @@ class POSShiftService:
         reason_note = f"[FORCE CLOSED by Manager {user.full_name} (ID: {user.id}): {data.reason}]"
         if data.notes:
             reason_note += f" - {data.notes}"
+        if held_carts_count > 0:
+            held_note = f"[Notice: {held_carts_count} held cart(s) remained unfinalized at force close]"
+            reason_note = f"{reason_note}\n{held_note}".strip()
         shift.notes = (f"{shift.notes}\n{reason_note}").strip() if shift.notes else reason_note
 
         self.db.commit()
@@ -448,7 +528,7 @@ class POSShiftService:
             register_id=shift.register_id,
             closing_denominations=data.denominations,
             closed_by=user.id,
-            held_carts_warning=None,
+            held_carts_warning=held_carts_count if held_carts_count > 0 else None,
         )
 
     def get_x_report(self, user: User, shift_id: int) -> POSXReportResponse:
@@ -468,15 +548,21 @@ class POSShiftService:
 
         # Authorization checks
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view reports for their assigned store")
-            else:
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view their own shift reports")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view reports for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shift reports"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view their own shift reports")
 
         now_ts = datetime.utcnow()
         financials = self._calculate_shift_financials(shift, end_time=now_ts)
@@ -542,16 +628,21 @@ class POSShiftService:
 
         # Authorization checks
         user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
-        is_admin_or_owner = user_role_name in ["admin", "owner", "superadmin"]
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        if not is_admin_or_owner:
-            if user_role_name == "manager":
-                if shift.store_id != user.store_id:
-                    raise ForbiddenException("Managers can only view Z-reports for their assigned store")
-            else:
-                # Cashier or staff
-                if shift.store_id != user.store_id or shift.cashier_id != user.id:
-                    raise ForbiddenException("Cashiers can only view their own shift Z-reports")
+        enforce_single_store_access(
+            self.db,
+            user,
+            shift.store_id,
+            cross_store_msg=(
+                "Managers can only view Z-reports for their assigned store"
+                if user_role_name == "manager"
+                else "Cashiers can only view their own shift Z-reports"
+            ),
+            not_found_msg="Shift not found",
+        )
+        if not is_admin_or_owner and user_role_name != "manager" and shift.cashier_id != user.id:
+            raise ForbiddenException("Cashiers can only view their own shift Z-reports")
 
         end_time = shift.closed_at or datetime.utcnow()
         financials = self._calculate_shift_financials(shift, end_time=end_time)
@@ -622,9 +713,11 @@ class POSShiftService:
         # Check payments linked directly to this shift, or fallback to Order.user_id matching shift.cashier_id
         shift_payments = (
             self.db.query(Payment)
+            .join(Order, Payment.order_id == Order.id)
             .filter(
                 Payment.tenant_id == shift.tenant_id,
                 Payment.shift_id == shift.id,
+                Order.store_id == shift.store_id,
                 Payment.status.in_(["completed", "success"]),
             )
             .all()
@@ -705,6 +798,7 @@ class POSShiftService:
                 .filter(
                     Refund.tenant_id == shift.tenant_id,
                     Order.store_id == shift.store_id,
+                    Order.user_id == shift.cashier_id,
                     func.lower(Refund.refund_method) == "cash",
                     Refund.status.in_(["approved", "completed"]),
                     Refund.created_at >= shift.opened_at,
@@ -726,10 +820,21 @@ class POSShiftService:
             "cash_refunds": cash_refunds,
         }
 
-    def _generate_thermal_text(self, zrep: POSZReportResponse) -> str:
+    def _generate_thermal_text(self, zrep: POSZReportResponse, branding: Any = None) -> str:
+        store_title = (getattr(branding, "business_name", None) or zrep.store_name).strip()
+        store_addr = getattr(branding, "address", None)
+        store_phone = getattr(branding, "phone", None)
+        gstin = getattr(branding, "gstin", None) if getattr(branding, "show_gstin", True) else None
+        footer_text = getattr(branding, "footer_text", None) or "Retain for accounting & tax audit"
         lines = []
         lines.append("=" * 42)
-        lines.append(f"{zrep.store_name.center(42)}")
+        lines.append(f"{store_title[:42].center(42)}")
+        if store_addr:
+            lines.append(f"{str(store_addr)[:42].center(42)}")
+        if store_phone:
+            lines.append(f"Tel: {store_phone}"[:42].center(42))
+        if gstin:
+            lines.append(f"GSTIN: {gstin}"[:42].center(42))
         lines.append("POS SHIFT Z-REPORT".center(42))
         lines.append("=" * 42)
         lines.append(f"Shift ID    : #{zrep.shift_id}")
@@ -776,33 +881,46 @@ class POSShiftService:
                 lines.append(f"  Rs. {note:>4} x {cnt:>3} = Rs. {subtot:>8.2f}")
         lines.append("=" * 42)
         lines.append("END OF Z-REPORT".center(42))
+        lines.append(footer_text[:42].center(42))
         lines.append("=" * 42)
         lines.append("\n\n\n\x1b\x69")  # ESC/POS cut paper command
         return "\n".join(lines)
 
-    def _generate_thermal_html(self, zrep: POSZReportResponse, auto_print: bool = False) -> str:
+    def _generate_thermal_html(self, zrep: POSZReportResponse, auto_print: bool = False, branding: Any = None) -> str:
         closed_str = zrep.closed_at.strftime("%Y-%m-%d %H:%M:%S") if zrep.closed_at else "In Progress"
         opened_str = zrep.opened_at.strftime("%Y-%m-%d %H:%M:%S")
         counted_str = f"Rs. {zrep.closing_cash_counted:.2f}" if zrep.closing_cash_counted is not None else "PENDING"
         variance_str = f"Rs. {zrep.cash_variance:.2f}" if zrep.cash_variance is not None else "PENDING"
+        store_title = html.escape(str(getattr(branding, "business_name", None) or zrep.store_name))
+        store_addr = getattr(branding, "address", None)
+        store_phone = getattr(branding, "phone", None)
+        gstin = getattr(branding, "gstin", None) if getattr(branding, "show_gstin", True) else None
+        footer_text = html.escape(str(getattr(branding, "footer_text", None) or "Retain for accounting & tax audit"))
+        meta_sub_html = ""
+        if store_addr:
+            meta_sub_html += f'<div style="font-size: 11px; color: #555;">{html.escape(str(store_addr))}</div>'
+        if store_phone:
+            meta_sub_html += f'<div style="font-size: 11px; color: #555;">Tel: {html.escape(str(store_phone))}</div>'
+        if gstin:
+            meta_sub_html += f'<div style="font-size: 11px; color: #555;">GSTIN: {html.escape(str(gstin))}</div>'
 
-        status_color = "#16a34a" if zrep.variance_status == "balanced" else ("#dc2626" if zrep.variance_status == "shortage" else "#2563eb")
+        status_color = "#16a34a" if zrep.variance_status in ("exact", "balanced") else ("#dc2626" if zrep.variance_status in ("short", "shortage") else "#2563eb")
 
         pm_rows = ""
         if zrep.payment_method_breakdown:
             pm_rows = '<div class="divider"></div><div class="section-title">PAYMENT BREAKDOWN</div><div class="divider"></div>'
             for m, a in zrep.payment_method_breakdown.items():
-                pm_rows += f'<div class="line-row"><span class="line-label">{m.upper()}</span><span class="line-val">Rs. {a:.2f}</span></div>'
+                pm_rows += f'<div class="line-row"><span class="line-label">{html.escape(str(m).upper())}</span><span class="line-val">Rs. {a:.2f}</span></div>'
 
         denom_rows = ""
         if zrep.closing_denominations:
             denom_rows = '<div class="divider"></div><div class="section-title">CLOSING DENOMINATIONS</div><div class="divider"></div>'
             for note, cnt in sorted(zrep.closing_denominations.items(), key=lambda x: Decimal(x[0]), reverse=True):
                 subtot = Decimal(note) * Decimal(cnt)
-                denom_rows += f'<div class="line-row"><span class="line-label">Rs. {note} x {cnt}</span><span class="line-val">Rs. {subtot:.2f}</span></div>'
+                denom_rows += f'<div class="line-row"><span class="line-label">Rs. {html.escape(str(note))} x {html.escape(str(cnt))}</span><span class="line-val">Rs. {subtot:.2f}</span></div>'
 
-        register_html = f'<div class="line-row"><span class="line-label">Register</span><span class="line-val">{zrep.register_id}</span></div>' if zrep.register_id else ""
-        closed_by_html = f'<div class="line-row"><span class="line-label">Closed By</span><span class="line-val">{zrep.closed_by_name}</span></div>' if zrep.closed_by_name else ""
+        register_html = f'<div class="line-row"><span class="line-label">Register</span><span class="line-val">{html.escape(str(zrep.register_id))}</span></div>' if zrep.register_id else ""
+        closed_by_html = f'<div class="line-row"><span class="line-label">Closed By</span><span class="line-val">{html.escape(str(zrep.closed_by_name))}</span></div>' if zrep.closed_by_name else ""
         auto_print_script = "<script>window.onload = function() { window.print(); };</script>" if auto_print else ""
 
         return f"""<!DOCTYPE html>
@@ -842,14 +960,15 @@ class POSShiftService:
 </div>
 <div class="receipt-box">
   <div class="header">
-    <div class="store-title">{zrep.store_name}</div>
+    <div class="store-title">{store_title}</div>
+    {meta_sub_html}
     <div class="report-title">POS SHIFT Z-REPORT</div>
     <div style="font-size: 11px; color: #666; margin-top: 2px;">Official Drawer Settlement Slip</div>
   </div>
   <div class="line-row"><span class="line-label">Shift ID</span><span class="line-val">#{zrep.shift_id}</span></div>
   {register_html}
-  <div class="line-row"><span class="line-label">Cashier</span><span class="line-val">{zrep.cashier_name} (#{zrep.cashier_id})</span></div>
-  <div class="line-row"><span class="line-label">Status</span><span class="line-val">{zrep.status.upper()}</span></div>
+  <div class="line-row"><span class="line-label">Cashier</span><span class="line-val">{html.escape(str(zrep.cashier_name))} (#{zrep.cashier_id})</span></div>
+  <div class="line-row"><span class="line-label">Status</span><span class="line-val">{html.escape(str(zrep.status).upper())}</span></div>
   <div class="line-row"><span class="line-label">Opened At</span><span class="line-val">{opened_str}</span></div>
   <div class="line-row"><span class="line-label">Closed At</span><span class="line-val">{closed_str}</span></div>
   {closed_by_html}
@@ -880,20 +999,20 @@ class POSShiftService:
   
   <div class="footer">
     *** END OF Z-REPORT ***<br>
-    Retain for accounting & tax audit
+    {footer_text}
   </div>
 </div>
 </body>
 </html>"""
 
-    def _generate_thermal_image(self, zrep: POSZReportResponse) -> bytes:
+    def _generate_thermal_image(self, zrep: POSZReportResponse, branding: Optional[Any] = None) -> bytes:
         from PIL import Image, ImageDraw, ImageFont
 
         width = 576  # Standard 80mm printable width at 203 DPI
 
         num_pm = len(zrep.payment_method_breakdown) if zrep.payment_method_breakdown else 0
         num_denom = len(zrep.closing_denominations) if zrep.closing_denominations else 0
-        est_height = 700 + (num_pm * 24) + (num_denom * 24)
+        est_height = 920 + (num_pm * 24) + (num_denom * 24)
         if num_pm > 0:
             est_height += 30
         if num_denom > 0:
@@ -902,25 +1021,45 @@ class POSShiftService:
         img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
         draw = ImageDraw.Draw(img)
 
-        try:
-            font_title = ImageFont.truetype("arialbd.ttf", 22)
-            font_head = ImageFont.truetype("arialbd.ttf", 16)
-            font_bold = ImageFont.truetype("arialbd.ttf", 14)
-            font_regular = ImageFont.truetype("arial.ttf", 13)
-            font_small = ImageFont.truetype("arial.ttf", 11)
-        except Exception:
-            font_title = font_head = font_bold = font_regular = font_small = ImageFont.load_default()
-
-        # Draw outer subtle border
-        draw.rectangle([(6, 6), (width - 7, est_height - 7)], outline=(200, 200, 200), width=1)
+        from app.utils.thermal_printer import load_thermal_pil_fonts
+        _fonts, _ = load_thermal_pil_fonts(
+            {
+                "title": (22, True),
+                "head": (16, True),
+                "bold": (14, True),
+                "regular": (13, False),
+                "small": (11, False),
+            }
+        )
+        font_title = _fonts["title"]
+        font_head = _fonts["head"]
+        font_bold = _fonts["bold"]
+        font_regular = _fonts["regular"]
+        font_small = _fonts["small"]
 
         y = 20
 
-        # Store Title centered
-        store_txt = zrep.store_name.upper()
+        # Store Title centered (honoring DocumentSettings branding)
+        store_txt = str(getattr(branding, "business_name", None) or zrep.store_name).upper()
         bbox = draw.textbbox((0, 0), store_txt, font=font_title)
         draw.text(((width - (bbox[2] - bbox[0])) // 2, y), store_txt, font=font_title, fill=(0, 0, 0))
         y += 28
+
+        if branding and getattr(branding, "address", None):
+            addr_txt = str(branding.address)[:65]
+            abbox = draw.textbbox((0, 0), addr_txt, font=font_small)
+            draw.text(((width - (abbox[2] - abbox[0])) // 2, y), addr_txt, font=font_small, fill=(100, 100, 100))
+            y += 18
+        if branding and getattr(branding, "phone", None):
+            ph_txt = f"Tel: {branding.phone}"
+            pbbox = draw.textbbox((0, 0), ph_txt, font=font_small)
+            draw.text(((width - (pbbox[2] - pbbox[0])) // 2, y), ph_txt, font=font_small, fill=(100, 100, 100))
+            y += 18
+        if branding and getattr(branding, "show_gstin", False) and getattr(branding, "gstin", None):
+            g_txt = f"GSTIN: {branding.gstin}"
+            gbbox = draw.textbbox((0, 0), g_txt, font=font_small)
+            draw.text(((width - (gbbox[2] - gbbox[0])) // 2, y), g_txt, font=font_small, fill=(50, 50, 50))
+            y += 18
 
         # Report Header centered
         rep_txt = "POS SHIFT Z-REPORT"
@@ -990,7 +1129,7 @@ class POSShiftService:
         draw_kv("CASH VARIANCE", variance_str, font_l=font_bold)
 
         # Variance status badge
-        v_color = (22, 101, 52) if zrep.variance_status == "balanced" else ((153, 27, 27) if zrep.variance_status == "shortage" else (30, 64, 175))
+        v_color = (22, 101, 52) if zrep.variance_status in ("exact", "balanced") else ((153, 27, 27) if zrep.variance_status in ("short", "shortage") else (30, 64, 175))
         draw_kv("Variance Status", zrep.variance_status.upper(), font_l=font_bold, fill_r=v_color)
 
         y += 6
@@ -1034,21 +1173,23 @@ class POSShiftService:
         draw.text(((width - (e_bbox[2] - e_bbox[0])) // 2, y), end_txt, font=font_bold, fill=(0, 0, 0))
         y += 20
 
-        foot_txt = "Retain for accounting & tax audit"
+        foot_txt = str(getattr(branding, "footer_text", None) or "Retain for accounting & tax audit")[:65]
         f_bbox = draw.textbbox((0, 0), foot_txt, font=font_small)
         draw.text(((width - (f_bbox[2] - f_bbox[0])) // 2, y), foot_txt, font=font_small, fill=(120, 120, 120))
         y += 28
 
-        actual_height = y + 10
+        actual_height = min(est_height, y + 10)
         cropped = img.crop((0, 0, width, actual_height))
+        draw_final = ImageDraw.Draw(cropped)
+        draw_final.rectangle([(6, 6), (width - 7, actual_height - 7)], outline=(200, 200, 200), width=1)
 
         out = io.BytesIO()
         cropped.save(out, format="PNG")
         out.seek(0)
         return out.read()
 
-    def _generate_thermal_pdf(self, zrep: POSZReportResponse) -> bytes:
-        img_bytes = self._generate_thermal_image(zrep)
+    def _generate_thermal_pdf(self, zrep: POSZReportResponse, branding: Optional[Any] = None) -> bytes:
+        img_bytes = self._generate_thermal_image(zrep, branding=branding)
         from PIL import Image
         from reportlab.lib.utils import ImageReader
         from reportlab.pdfgen import canvas
@@ -1074,24 +1215,33 @@ class POSShiftService:
         mode: Any = "preview",
     ) -> Response:
         zrep = self.get_z_report(user, shift_id)
+        from app.services.document_settings_service import DocumentSettingsService
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=user.tenant_id,
+                store_id=zrep.store_id,
+            )
+        except Exception:
+            branding = None
 
         mode_val = str(getattr(mode, "value", mode) or "preview").lower().strip()
 
         # 1. Preview mode (Default) -> Visual 80mm receipt PNG rendered directly in Swagger UI
         if mode_val == POSShiftThermalMode.preview.value:
-            img_bytes = self._generate_thermal_image(zrep)
+            img_bytes = self._generate_thermal_image(zrep, branding=branding)
             return Response(
                 content=img_bytes,
                 media_type="image/png",
                 headers={
                     "Content-Disposition": f"inline; filename=z_report_{shift_id}_thermal.png",
                     "X-POS-Print-Type": "80mm-PNG-Preview",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
         # 2. View mode -> Inline styled HTML page with auto-print dialog
         if mode_val == POSShiftThermalMode.view.value:
-            html_content = self._generate_thermal_html(zrep, auto_print=True)
+            html_content = self._generate_thermal_html(zrep, auto_print=True, branding=branding)
             return HTMLResponse(
                 content=html_content,
                 status_code=200,
@@ -1100,31 +1250,33 @@ class POSShiftService:
 
         # 3. Download mode -> ESC/POS text file attachment download
         if mode_val == POSShiftThermalMode.download.value:
-            text_payload = self._generate_thermal_text(zrep)
+            text_payload = self._generate_thermal_text(zrep, branding=branding)
             return Response(
                 content=text_payload.encode("utf-8"),
                 media_type="text/plain; charset=utf-8",
                 headers={
                     "Content-Disposition": f"attachment; filename=z_report_{shift_id}_thermal.txt",
                     "X-POS-Print-Type": "ESC/POS",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
         # 4. PDF mode -> 80mm Thermal Receipt PDF download
         if mode_val == POSShiftThermalMode.pdf.value:
-            pdf_bytes = self._generate_thermal_pdf(zrep)
+            pdf_bytes = self._generate_thermal_pdf(zrep, branding=branding)
             return Response(
                 content=pdf_bytes,
                 media_type="application/pdf",
                 headers={
                     "Content-Disposition": f"attachment; filename=z_report_{shift_id}_thermal.pdf",
                     "X-POS-Print-Type": "80mm-PDF",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
 
         # 5. HTML mode -> Styled raw HTML layout
         if mode_val == POSShiftThermalMode.html.value:
-            html_content = self._generate_thermal_html(zrep, auto_print=False)
+            html_content = self._generate_thermal_html(zrep, auto_print=False, branding=branding)
             return HTMLResponse(
                 content=html_content,
                 status_code=200,
@@ -1133,13 +1285,13 @@ class POSShiftService:
 
         # 6. JSON mode -> Structured JSON payload
         if mode_val == POSShiftThermalMode.json.value:
-            text_payload = self._generate_thermal_text(zrep)
-            html_content = self._generate_thermal_html(zrep, auto_print=False)
+            text_payload = self._generate_thermal_text(zrep, branding=branding)
+            html_content = self._generate_thermal_html(zrep, auto_print=False, branding=branding)
             response_data = POSShiftThermalResponse(
                 success=True,
                 message="POS Shift Z-Report thermal slip generated successfully",
                 shift_id=zrep.shift_id,
-                store_name=zrep.store_name,
+                store_name=getattr(branding, "business_name", None) or zrep.store_name,
                 cashier_name=zrep.cashier_name,
                 text_payload=text_payload,
                 html=html_content,
@@ -1147,13 +1299,14 @@ class POSShiftService:
             return JSONResponse(content=response_data.model_dump())
 
         # 7. Text mode -> Raw ESC/POS text printer stream
-        text_payload = self._generate_thermal_text(zrep)
+        text_payload = self._generate_thermal_text(zrep, branding=branding)
         return Response(
             content=text_payload.encode("utf-8"),
             media_type="text/plain; charset=utf-8",
             headers={
                 "Content-Disposition": f"inline; filename=z_report_{shift_id}_thermal.txt",
                 "X-POS-Print-Type": "ESC/POS",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -1210,27 +1363,65 @@ class POSShiftService:
             for note, cnt in sorted(zrep.closing_denominations.items(), key=lambda x: Decimal(x[0]), reverse=True):
                 rows.append([f"Closing Note Rs. {note} x {cnt}", str(Decimal(note) * Decimal(cnt))])
 
+        from app.services.document_settings_service import DocumentSettingsService
+        branding = None
+        try:
+            branding = DocumentSettingsService(self.db).resolve_branding(
+                tenant_id=user.tenant_id,
+                store_id=zrep.store_id,
+            )
+        except Exception:
+            branding = None
+
         if fmt == "pdf":
-            from app.services.document_settings_service import DocumentSettingsService
             from app.services.document_renderer_service import DocumentRenderer
 
-            branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=user.tenant_id,
-                    store_id=zrep.store_id,
-                )
-            except Exception:
-                branding = None
+            pm_labels = [str(m).upper() for m, a in (zrep.payment_method_breakdown or {}).items() if float(a or 0) > 0]
+            pm_vals = [float(a or 0) for m, a in (zrep.payment_method_breakdown or {}).items() if float(a or 0) > 0]
+            chart_data = (
+                {
+                    "title": "Sales by Payment Method",
+                    "type": "donut",
+                    "center_label": "Sales",
+                    "labels": pm_labels,
+                    "values": pm_vals,
+                }
+                if pm_labels
+                else None
+            )
+            secondary_chart_data = {
+                "title": "Cash Register Reconciliation",
+                "type": "col",
+                "labels": ["Opening", "Cash Sales", "Refunds", "Expected"],
+                "values": [
+                    float(zrep.opening_cash_float or 0),
+                    float(zrep.cash_sales or 0),
+                    float(zrep.cash_refunds or 0),
+                    float(zrep.expected_cash or 0),
+                ],
+            }
+            key_takeaways = [
+                f"Shift #{zrep.shift_id} ({zrep.status.upper()}) processed {zrep.total_transactions} transactions totaling ₹{float(zrep.total_sales_amount or 0):,.2f}.",
+                f"Expected register cash is ₹{float(zrep.expected_cash or 0):,.2f} (Variance status: {zrep.variance_status}).",
+            ]
 
             pdf_bytes = DocumentRenderer().render_report_pdf(
                 title=title,
+                subtitle="Cash Register Reconciliation, Tender Breakdown & Variance Audit",
                 metadata=metadata,
                 kpi_summary=kpis,
                 headers=headers,
                 rows=rows,
                 branding=branding,
                 report_type="pos_z_report",
+                generated_by=zrep.closed_by_name or zrep.cashier_name,
+                chart_data=chart_data,
+                secondary_chart_data=secondary_chart_data,
+                notes=[
+                    f"Register: {zrep.register_id or 'Default'} | Cashier: {zrep.cashier_name}",
+                    "Reconciles opening float, cash drops, payouts, refunds, and tender modes.",
+                ],
+                key_takeaways=key_takeaways,
             )
             from app.core.pdf_utils import render_pdf_or_preview
             return render_pdf_or_preview(
@@ -1240,17 +1431,7 @@ class POSShiftService:
             )
 
         elif fmt == "excel":
-            from app.services.document_settings_service import DocumentSettingsService
             from app.services.excel_export_service import ExcelExportService
-
-            branding = None
-            try:
-                branding = DocumentSettingsService(self.db).resolve_branding(
-                    tenant_id=user.tenant_id,
-                    store_id=zrep.store_id,
-                )
-            except Exception:
-                branding = None
 
             return ExcelExportService().create_report_streaming_response(
                 sheet_title=title,
@@ -1264,36 +1445,15 @@ class POSShiftService:
             )
 
         elif fmt == "csv":
-            import csv
-            output = io.StringIO()
-            writer = csv.writer(output)
-            writer.writerow(["POS SHIFT Z-REPORT"])
-            writer.writerow(["Shift ID", str(zrep.shift_id)])
-            writer.writerow(["Store", zrep.store_name])
-            writer.writerow(["Cashier", zrep.cashier_name])
-            if zrep.register_id:
-                writer.writerow(["Register", zrep.register_id])
-            writer.writerow(["Status", zrep.status.upper()])
-            writer.writerow(["Opened At", zrep.opened_at.strftime("%Y-%m-%d %H:%M:%S") if zrep.opened_at else "N/A"])
-            writer.writerow(["Closed At", zrep.closed_at.strftime("%Y-%m-%d %H:%M:%S") if zrep.closed_at else "N/A"])
-            if zrep.closed_by_name:
-                writer.writerow(["Closed By", zrep.closed_by_name])
-            writer.writerow([])
-            writer.writerow(["KEY PERFORMANCE INDICATORS"])
-            writer.writerow(["Opening Float", str(zrep.opening_cash_float)])
-            writer.writerow(["Total Sales", str(zrep.total_sales_amount)])
-            writer.writerow(["Expected Cash", str(zrep.expected_cash)])
-            writer.writerow(["Cash Variance", str(zrep.cash_variance if zrep.cash_variance is not None else "Pending")])
-            writer.writerow(["Variance Status", zrep.variance_status])
-            writer.writerow([])
-            writer.writerow(["Financial Component", "Amount"])
-            for row in rows:
-                writer.writerow(row)
+            from app.core.export_utils import build_csv_response
 
-            return Response(
-                content=output.getvalue().encode("utf-8"),
-                media_type="text/csv",
-                headers={"Content-Disposition": f"attachment; filename=z_report_shift_{shift_id}.csv"},
+            return build_csv_response(
+                headers=headers,
+                rows=rows,
+                filename=f"z_report_shift_{shift_id}.csv",
+                branding=branding,
+                title="POS SHIFT Z-REPORT",
+                metadata=metadata,
             )
         else:
             raise AppException(f"Unsupported export format '{format}'. Choose from: pdf, excel, csv")
@@ -1303,3 +1463,57 @@ class POSShiftService:
 
     def export_z_report_excel(self, user: User, shift_id: int) -> Response:
         return self.export_z_report(user, shift_id, format="excel", mode="download")
+
+    def edit_shift(self, user: User, shift_id: int, data: POSShiftEditRequest) -> POSShiftEditResponse:
+        if user.tenant_id is None:
+            raise NotFoundException("Tenant context required")
+
+        shift = (
+            self.db.query(POSShift)
+            .filter(
+                POSShift.id == shift_id,
+                POSShift.tenant_id == user.tenant_id,
+            )
+            .first()
+        )
+        if not shift:
+            raise NotFoundException("Shift not found")
+
+        # Only allow editing open shifts
+        if shift.status != "open":
+            raise AppException("Only open shifts can be edited")
+
+        # Validate store/cashier access
+        from app.core.security import resolve_authorized_store_id
+        try:
+            resolve_authorized_store_id(
+                self.db,
+                user,
+                shift.store_id,
+                allow_tenant_default=False,
+                require_active=True,
+                missing_store_msg="Shift's store not found or is inactive",
+                cross_store_msg="Access denied: cannot edit shift for another store",
+            )
+        except Exception:
+            raise ForbiddenException("Access denied: cannot edit shift for another store")
+
+        # Validate cashier is the shift owner or a manager/admin
+        user_role_name = getattr(user.role, "name", "").lower() if user.role else ""
+        is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
+        is_manager = user_role_name == "manager"
+        if shift.cashier_id != user.id and not (is_admin_or_owner or is_manager):
+            raise ForbiddenException("Only the shift cashier or a manager/administrator can edit this shift")
+
+        # Update register_id if provided
+        if data.register_id is not None:
+            shift.register_id = data.register_id.strip() if data.register_id.strip() else None
+
+        # Update notes if provided
+        if data.notes is not None:
+            shift.notes = data.notes.strip() if data.notes.strip() else None
+
+        self.db.commit()
+        self.db.refresh(shift)
+
+        return POSShiftEditResponse.model_validate(shift)

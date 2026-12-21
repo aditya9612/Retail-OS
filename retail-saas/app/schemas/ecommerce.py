@@ -84,9 +84,13 @@ class TopSellingProductsResponse(BaseModel):
 
 
 class EcommerceDashboardResponse(BaseModel):
+    store_id: Optional[int] = Field(default=None, description="Effective store ID filter applied (null for all stores)")
+    period: str = Field(default="this_year", description="Analytics period applied")
     kpis: EcommerceKPIsResponse
     revenue_comparison: RevenueComparisonResponse
     order_status_breakdown: OrderStatusBreakdownResponse
     recent_orders: list[RecentOnlineOrderItem] = Field(default_factory=list)
+    recent_orders_total: int = Field(default=0, description="Total online orders matching the filter")
     top_products: list[TopSellingProductItem] = Field(default_factory=list)
+    top_products_total: int = Field(default=0, description="Total distinct top-selling online products matching the filter")
 

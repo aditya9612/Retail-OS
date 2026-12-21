@@ -1,0 +1,16 @@
+#!/bin/sh
+# Block pushing if any pushed commit tree still contains test files
+zero_sha="0000000000000000000000000000000000000000"
+while read local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" = "$zero_sha" ]; then
+    continue
+  fi
+  blocked=$(git ls-tree -r --name-only "$local_sha" | grep -E '(^|/)(tests/|test_[^/]*\.py$|[^/]*_test\.py$|conftest\.py$)' || true)
+  if [ -n "$blocked" ]; then
+    echo "ERROR: Refusing push to $remote_ref - test files are present in commit tree ($local_sha):" >&2
+    echo "$blocked" | head -n 20 >&2
+    echo "Untrack test files first: git rm -r --cached retail-saas/tests" >&2
+    exit 1
+  fi
+done
+exit 0

@@ -3,9 +3,13 @@ import re
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from typing import Any, Literal, Optional
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator
+
+from app.schemas._decimal import QuantityDecimal
+from app.schemas.payment import validate_transaction_id
+from app.utils.validators import validate_decimal_quantity_input
 
 VALID_REFUND_METHODS = ["cash", "upi", "store_credit"]
 VALID_PAYMENT_MODES = [
@@ -42,11 +46,9 @@ DISALLOWED_REFUND_PLACEHOLDERS = {
 class InvoiceThermalMode(str, Enum):
     preview = "preview"
     view = "view"
-    download = "download"
     pdf = "pdf"
-    html = "html"
+    escpos = "escpos"
     json = "json"
-    text = "text"
 
     @classmethod
     def _missing_(cls, value):
@@ -115,15 +117,28 @@ class InvoiceThermalResponse(BaseModel):
     store_name: str
     grand_total: Decimal
     is_reprint: bool = False
+    printer_type: str = "generic"
+    paper_width_mm: int = 80
     text_payload: str
     html: str
+    escpos_base64: Optional[str] = None
+    escpos_hex: Optional[str] = None
+    raster_escpos_base64: Optional[str] = None
 
 
 class InvoiceReprintRequest(BaseModel):
     printer_type: str = Field(default="generic", min_length=1, max_length=50)
     mode: Optional[InvoiceThermalMode] = Field(
         default=None,
-        description="Optional thermal output mode: preview, view, download, pdf, html, json, text",
+        description="Optional thermal output mode: preview, view, pdf, escpos, json",
+    )
+    paper_width: Optional[Literal["80mm", "58mm"]] = Field(
+        default=None,
+        description="Optional thermal roll width ('80mm' for Epson TM-T82X / TVS, '58mm' for compact printers)",
+    )
+    open_cash_drawer: bool = Field(
+        default=False,
+        description="Whether to prepend standard ESC/POS cash drawer kick pulse",
     )
 
 
@@ -156,7 +171,75 @@ class InvoicePdfStatusResponse(BaseModel):
     pdf_url: Optional[str] = None
 
 
+def _validate_meaningful_billing_text(
+    v,
+    field_name: str = "Reason",
+    min_length: int = 3,
+    max_length: int = 500,
+    empty_as_none: bool = False,
+    strict_whitespace: bool = False,
+) -> Optional[str]:
+    """Validate optional billing reason/notes text against empty, whitespace, placeholder, symbol spam, and gibberish inputs."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError(f"{field_name} must be a string")
+
+    if strict_whitespace:
+        if not v.strip():
+            raise ValueError(f"{field_name} cannot be empty or whitespace")
+        if v != v.strip():
+            raise ValueError(f"{field_name} cannot start or end with whitespace")
+        if re.search(r"\s{2,}", v) or any(ch in "\t\r\n" for ch in v):
+            raise ValueError(f"{field_name} cannot contain consecutive or control whitespace")
+    else:
+        v = v.strip()
+        if not v:
+            if empty_as_none:
+                return None
+            raise ValueError(f"{field_name} cannot be empty or whitespace")
+
+    if len(v) < min_length or len(v) > max_length:
+        raise ValueError(f"{field_name} must be between {min_length} and {max_length} characters")
+
+    clean_norm = re.sub(r"[^a-zA-Z]", "", v.lower())
+    extra_placeholders = DISALLOWED_REFUND_PLACEHOLDERS | {"notes", "note", "reason", "invalid", "fake"}
+    if v.lower() in extra_placeholders or clean_norm in extra_placeholders:
+        raise ValueError(f"Please provide a valid {field_name.lower()}")
+
+    if v.isdigit():
+        raise ValueError(f"{field_name} cannot contain only numbers")
+
+    alpha_chars = [c.lower() for c in v if c.isalpha()]
+    if len(alpha_chars) < 3:
+        raise ValueError(f"{field_name} must contain at least 3 alphabetic letters")
+
+    if len(set(alpha_chars)) < 2:
+        raise ValueError(f"{field_name} cannot consist of repetitive characters")
+
+    if re.search(r"[-+*/=_./\\|@#$%^&*!~`?;:]{2,}", v):
+        raise ValueError(f"{field_name} cannot contain consecutive special characters")
+
+    if not re.fullmatch(r"[A-Za-z0-9\s,./#&'()\-:!?%₹]+", v):
+        raise ValueError(f"{field_name} contains invalid special characters")
+
+    for word in v.split():
+        if len(word) > 25:
+            raise ValueError(f"{field_name} cannot contain excessively long unbroken words or random gibberish")
+
+    for token in re.findall(r"[A-Za-z]+", v):
+        tok_low = token.lower()
+        if (len(tok_low) >= 6 and not any(ch in "aeiouy" for ch in tok_low)) or re.search(
+            r"[bcdfghjklmnpqrstvwxz]{6,}", tok_low
+        ):
+            raise ValueError(f"{field_name} contains unrecognizable random characters")
+
+    return v
+
+
 class RefundCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     invoice_id: int = Field(gt=0, description="Invoice ID must be positive")
     refund_amount: Decimal = Field(
         gt=0,
@@ -165,11 +248,6 @@ class RefundCreate(BaseModel):
     )
     refund_method: str = Field(description="Must be cash, upi or store_credit")
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
-    approved_by: Optional[int] = Field(
-        default=None,
-        validation_alias=AliasChoices("approved_by", "approver_id"),
-        description="Approver user ID",
-    )
 
     @field_validator("refund_method")
     @classmethod
@@ -183,52 +261,13 @@ class RefundCreate(BaseModel):
     @field_validator("reason", mode="before")
     @classmethod
     def validate_reason(cls, v):
-        if v is None:
-            return v
-        if not isinstance(v, str):
-            raise ValueError("Reason must be a string")
-        v = v.strip()
-        if not v:
-            return None
-        if len(v) < 3 or len(v) > 500:
-            raise ValueError(
-                "Reason must be between 3 and 500 characters"
-            )
-
-        clean_norm = re.sub(r"[^a-zA-Z]", "", v.lower())
-        if v.lower() in DISALLOWED_REFUND_PLACEHOLDERS or clean_norm in DISALLOWED_REFUND_PLACEHOLDERS:
-            raise ValueError("Please provide a valid refund reason")
-
-        if v.isdigit():
-            raise ValueError("Reason cannot contain only numbers")
-
-        alpha_chars = [c.lower() for c in v if c.isalpha()]
-        if len(alpha_chars) < 3:
-            raise ValueError("Reason must contain at least 3 alphabetic letters")
-
-        if len(set(alpha_chars)) < 2:
-            raise ValueError("Reason cannot consist of repetitive characters")
-
-        if re.search(r"[-+*/=_./\\|@#$%^&*!~`?]{2,}", v):
-            raise ValueError("Reason cannot contain consecutive special characters")
-
-        if not re.fullmatch(r"[A-Za-z0-9\s,./#&'()\-:;!?]+", v):
-            raise ValueError("Reason contains invalid characters")
-
-        return v
-
-    @field_validator("approved_by", mode="before")
-    @classmethod
-    def validate_approved_by(cls, v):
-        if v is None or v == "":
-            return None
-        try:
-            val = int(v)
-            if val <= 0:
-                raise ValueError("approved_by must be a positive integer")
-            return val
-        except (ValueError, TypeError):
-            raise ValueError("approved_by must be a valid user ID integer")
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Reason",
+            min_length=3,
+            max_length=500,
+            empty_as_none=True,
+        )
 
 
 class RefundRejectRequest(BaseModel):
@@ -307,6 +346,8 @@ class CreditNoteResponse(BaseModel):
 
 
 class CreditNoteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     invoice_id: int = Field(gt=0, description="Invoice ID must be positive")
     refund_amount: Decimal = Field(
         gt=0,
@@ -314,24 +355,47 @@ class CreditNoteCreate(BaseModel):
         description="Refund amount must be greater than 0",
     )
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
-    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit, cash, upi, bank_transfer")
+    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit, cash, upi")
     valid_days: Optional[int] = Field(default=90, ge=1, le=365, description="Validity period in days (default: 90)")
-    notes: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[str] = Field(default=None, min_length=3, max_length=500)
+
+    @field_validator("refund_method", mode="before")
+    @classmethod
+    def validate_refund_method(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("refund_method must be a string")
+        v_clean = v.strip().lower()
+        if not v_clean:
+            raise ValueError("refund_method cannot be empty or whitespace")
+        if v_clean not in VALID_REFUND_METHODS:
+            raise ValueError(f"refund_method must be one of {VALID_REFUND_METHODS}")
+        return v_clean
 
     @field_validator("reason", mode="before")
     @classmethod
     def validate_reason(cls, v):
-        if v is None:
-            return v
-        if isinstance(v, str):
-            v = v.strip()
-            if len(v) < 3:
-                raise ValueError(
-                    "Reason must contain at least 3 non-whitespace characters"
-                )
-            if len(v) > 500:
-                raise ValueError("Reason cannot exceed 500 characters")
-        return v
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Reason",
+            min_length=3,
+            max_length=500,
+            empty_as_none=False,
+            strict_whitespace=True,
+        )
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def validate_notes(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Notes",
+            min_length=3,
+            max_length=500,
+            empty_as_none=False,
+            strict_whitespace=True,
+        )
 
 
 class CreditNoteValidateRequest(BaseModel):
@@ -356,11 +420,39 @@ class CreditNoteValidateResponse(BaseModel):
 
 
 class CreditNoteRedeemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     credit_note_no: str = Field(min_length=1, max_length=50, description="Credit note number to redeem")
     amount_to_redeem: Decimal = Field(gt=0, le=Decimal("999999.99"), description="Amount to deduct from credit note balance")
-    invoice_id: Optional[int] = Field(default=None, gt=0, description="Invoice ID where credit note is being applied")
-    order_id: Optional[int] = Field(default=None, gt=0, description="Order ID where credit note is being applied")
-    notes: Optional[str] = Field(default=None, max_length=255, description="Optional redemption notes")
+    invoice_id: Optional[StrictInt] = Field(default=None, gt=0, description="Invoice ID where credit note is being applied")
+    order_id: Optional[StrictInt] = Field(default=None, gt=0, description="Order ID where credit note is being applied")
+    notes: Optional[str] = Field(default=None, min_length=3, max_length=255, description="Optional redemption notes")
+
+    @field_validator("credit_note_no", mode="before")
+    @classmethod
+    def validate_credit_note_no(cls, v):
+        if v is None:
+            raise ValueError("Credit note number is required")
+        if not isinstance(v, str):
+            raise ValueError("Credit note number must be a string")
+        v_clean = v.strip()
+        if not v_clean:
+            raise ValueError("Credit note number cannot be empty or whitespace")
+        if v_clean.lower() in {"string", "null", "none", "undefined", "test"}:
+            raise ValueError(f"Credit note number cannot be placeholder '{v_clean}'")
+        return v_clean
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def validate_notes(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Notes",
+            min_length=3,
+            max_length=255,
+            empty_as_none=False,
+            strict_whitespace=True,
+        )
 
 
 class CreditNoteRedeemResponse(BaseModel):
@@ -397,26 +489,30 @@ class CreditNoteThermalResponse(BaseModel):
 
 
 class PaymentSplit(BaseModel):
-    payment_mode: str = Field(description="Must be a valid payment mode")
+    payment_mode: str = Field(description="Must be a valid payment mode", examples=["cash"])
     amount: Decimal = Field(
         gt=0,
         le=Decimal("999999.99"),
         description="Amount must be greater than 0",
+        examples=["500.00"],
     )
     transaction_reference: Optional[str] = Field(
         default=None,
         max_length=255,
+        examples=["TXN-20261216-001"],
     )
     amount_tendered: Optional[Decimal] = Field(
         default=None,
         ge=0,
         le=Decimal("999999.99"),
         description="Cash tendered amount by customer (applicable for cash payments)",
+        examples=["500.00"],
     )
     change_due: Optional[Decimal] = Field(
         default=None,
         ge=0,
         description="Change due returned to customer",
+        examples=["0.00"],
     )
 
     @field_validator("payment_mode")
@@ -436,9 +532,9 @@ class PaymentSplit(BaseModel):
         if not isinstance(value, str):
             raise ValueError("transaction_reference must be a string")
         value = value.strip()
-        if not value or value.lower() in {"string", "null", "none", "undefined"}:
-            raise ValueError("transaction_reference cannot be empty or a placeholder")
-        return value
+        if not value:
+            return None
+        return validate_transaction_id(value)
 
 
 class TenderPaymentSplit(BaseModel):
@@ -471,7 +567,7 @@ class InvoiceItemCreate(BaseModel):
         gt=0,
         description="Optional Product Variant ID",
     )
-    quantity: int = Field(gt=0, description="Quantity must be positive")
+    quantity: Decimal = Field(gt=0, le=100000, description="Quantity must be positive")
     unit_price: Optional[Decimal] = Field(
         default=None,
         gt=0,
@@ -483,9 +579,20 @@ class InvoiceItemCreate(BaseModel):
         description="Line item discount",
     )
 
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
+
 
 class InvoiceCreate(BaseModel):
-    store_id: int = Field(gt=0, description="Store ID must be positive")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Store ID (auto-resolved from cart or main store for Admin/Owner)")
     customer_id: Optional[int] = Field(default=None, gt=0)
     same_state: bool = True
     discount_amount: Decimal = Field(
@@ -522,6 +629,35 @@ class InvoiceCreate(BaseModel):
         max_length=100,
         description="Optional idempotency key to prevent duplicate checkouts",
     )
+    credit_note_no: Optional[str] = Field(
+        default=None,
+        max_length=50,
+        description="Optional Credit Note number to redeem atomically during checkout",
+    )
+    credit_note_amount: Optional[Decimal] = Field(
+        default=None,
+        ge=0,
+        description="Optional amount to redeem from Credit Note (defaults to applicable balance)",
+    )
+    loyalty_points_redeemed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Optional loyalty points to redeem atomically during checkout",
+    )
+    gst_rate_override: Optional[Decimal] = Field(
+        default=None,
+        ge=0,
+        le=Decimal("100"),
+        description="Optional manual GST rate override percentage",
+    )
+
+
+class InvoiceCustomerUpdateRequest(BaseModel):
+    customer_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Customer ID to attach to the invoice (set null to detach)",
+    )
 
 
 class InvoicePreviewRequest(BaseModel):
@@ -530,6 +666,9 @@ class InvoicePreviewRequest(BaseModel):
     same_state: bool = True
     discount_amount: Decimal = Field(default=Decimal("0.00"), ge=0, le=Decimal("100"))
     coupon_code: Optional[str] = Field(default=None, min_length=3, max_length=50)
+    loyalty_points: int = Field(default=0, ge=0, description="Optional loyalty points to preview redemption")
+    credit_note_no: Optional[str] = Field(default=None, max_length=50, description="Optional credit note to preview deduction")
+    gst_rate_override: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("100"), description="Optional manual GST slab override")
     items: list[InvoiceItemCreate] = Field(min_length=1, max_length=500)
 
 
@@ -543,7 +682,7 @@ class InvoicePreviewItemResponse(BaseModel):
     hsn_code: Optional[str] = None
     unit: str = "pcs"
     mrp: Decimal = Decimal("0.00")
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal
     discount_amount: Decimal = Decimal("0.00")
     taxable_amount: Decimal
@@ -553,7 +692,7 @@ class InvoicePreviewItemResponse(BaseModel):
     sgst_amount: Decimal
     igst_amount: Decimal
     total_amount: Decimal
-    available_stock: Decimal = Decimal("0.0000")
+    available_stock: QuantityDecimal = Decimal("0.0000")
     is_stock_sufficient: bool = True
 
 
@@ -571,6 +710,105 @@ class InvoicePreviewResponse(BaseModel):
     grand_total: Decimal
     all_items_in_stock: bool
     items: list[InvoicePreviewItemResponse]
+    store_name: Optional[str] = None
+    store_address: Optional[str] = None
+    store_phone: Optional[str] = None
+    store_gstin: Optional[str] = None
+    store_state: Optional[str] = None
+    store_upi_id: Optional[str] = None
+    store_upi_payee_name: Optional[str] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    customer_gstin: Optional[str] = None
+    customer_address: Optional[str] = None
+    place_of_supply: Optional[str] = None
+    bill_date: Optional[str] = None
+    loyalty_points_applied: int = 0
+    loyalty_discount: Decimal = Decimal("0.00")
+    credit_note_no: Optional[str] = None
+    credit_note_applied: Decimal = Decimal("0.00")
+    net_payable: Optional[Decimal] = None
+    loyalty_points_to_earn: int = 0
+
+
+class PendingCartOrderRequest(BaseModel):
+    store_id: Optional[int] = Field(default=None, gt=0, description="Selected POS store ID")
+    customer_id: Optional[int] = Field(default=None, gt=0)
+    same_state: bool = True
+    payment_method: str = Field(default="upi", max_length=30)
+    discount_amount: Decimal = Field(default=Decimal("0.00"), ge=0, le=Decimal("100"))
+    coupon_code: Optional[str] = Field(default=None, min_length=3, max_length=50)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+    upi_id: Optional[str] = Field(default=None, max_length=120, description="Optional VPA override; defaults to store UPI")
+    items: Optional[list[InvoiceItemCreate]] = Field(default=None, max_length=500)
+    idempotency_key: Optional[str] = Field(default=None, max_length=100)
+
+
+class PendingCartOrderResponse(BaseModel):
+    order_id: int
+    order_number: str
+    store_id: int
+    customer_id: Optional[int] = None
+    status: str
+    payment_status: str
+    payment_id: int
+    payment_method: str
+    subtotal: Decimal
+    discount_amount: Decimal
+    tax_amount: Decimal
+    total_amount: Decimal
+    upi_id: str
+    payee_name: str
+    qr_payload: str
+    qr_code_base64: str
+    qr_url: str
+
+
+class PendingOrderStatusResponse(BaseModel):
+    order_id: int
+    order_number: str
+    payment_id: Optional[int] = None
+    status: Literal["pending", "paid", "failed", "expired"]
+    payment_status: str
+    order_status: str
+    amount_paid: Decimal = Decimal("0.00")
+    utr: Optional[str] = None
+    transaction_reference: Optional[str] = None
+    gateway_name: Optional[str] = None
+    verified_at: Optional[datetime] = None
+    verified_by_webhook: bool = False
+    invoice_id: Optional[int] = None
+
+
+class PendingOrderCompleteRequest(BaseModel):
+    payment_id: Optional[int] = Field(default=None, gt=0)
+    payment_method: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("payment_method", "payment_mode"),
+        max_length=30,
+    )
+    transaction_reference: Optional[str] = Field(default=None, max_length=100)
+    gateway_response: Optional[str] = Field(default=None, max_length=500)
+    same_state: bool = True
+    shift_id: Optional[int] = Field(default=None, gt=0)
+    amount_tendered: Optional[Decimal] = Field(default=None, ge=0)
+    credit_note_no: Optional[str] = Field(default=None, max_length=50)
+    credit_note_amount: Optional[Decimal] = Field(default=None, ge=0)
+    loyalty_points_redeemed: Optional[int] = Field(default=None, ge=0)
+    payments: Optional[list["PaymentSplit"]] = Field(default=None, max_length=5)
+
+
+class PendingOrderFailRequest(BaseModel):
+    payment_id: Optional[int] = Field(default=None, gt=0)
+    reason: Optional[str] = Field(default="Payment cancelled or failed", max_length=500)
+
+
+class PendingOrderFailResponse(BaseModel):
+    success: bool = True
+    order_id: int
+    order_status: str
+    payment_status: str
+    message: str
 
 
 class ReturnItemRequest(BaseModel):
@@ -581,6 +819,17 @@ class ReturnItemRequest(BaseModel):
         le=Decimal("10000"),
         description="Return quantity must be greater than 0",
     )
+
+    @field_validator("return_quantity", mode="before")
+    @classmethod
+    def validate_return_quantity(cls, value: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            value,
+            field_name="Return quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("10000"),
+        )
     reason: Optional[str] = Field(
         default=None,
         min_length=3,
@@ -654,49 +903,47 @@ class ThermalPrintResponse(BaseModel):
     byte_payload: str
 
 
+class PendingOrderSummaryItem(BaseModel):
+    order_id: int
+    order_number: str
+    store_id: int
+    customer_id: Optional[int] = None
+    customer_name: Optional[str] = None
+    customer_phone: Optional[str] = None
+    status: str
+    payment_status: str
+    payment_method: Optional[str] = None
+    items_count: int = 0
+    total_amount: Decimal
+    created_at: datetime
 
-# ==============================================================================
-# Voice AI (Voice-Assisted POS) Schemas
-# ==============================================================================
 
-class VoiceBillingCommandRequest(BaseModel):
-    command: str = Field(
-        ...,
-        min_length=2,
-        max_length=1000,
-        description="Spoken cashier voice command (e.g. '२ किलो बासमती तांदूळ, १ लिटर फॉर्च्युन तेल, रोख ५००')",
+class PendingOrderListResponse(BaseModel):
+    success: bool = True
+    message: str
+    items: list[PendingOrderSummaryItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class InvoicePayRequest(BaseModel):
+    payments: list["PaymentSplit"] = Field(
+        min_length=1,
+        max_length=5,
+        description="One or more payment entries to collect against this invoice",
     )
-    store_id: Optional[int] = Field(
+    shift_id: Optional[int] = Field(
         default=None,
         gt=0,
-        description="Optional Store ID context",
+        description="Optional active POS Shift ID to link payment collection",
     )
-    same_state: Optional[bool] = Field(
-        default=True,
-        description="Intra-state GST transaction flag",
+    notes: Optional[str] = Field(
+        default=None,
+        max_length=255,
+        description="Optional payment collection note",
     )
-    language: Optional[str] = Field(
-        default="mr",
-        description="Spoken language code: mr (Marathi), hi (Hindi), en (English)",
-    )
-
-
-class VoiceBillingItemResponse(BaseModel):
-    product_id: int
-    product_name: str
-    sku: str
-    quantity: Decimal
-    unit: str
-    unit_price: Decimal
-    tax_amount: Decimal
-    total_amount: Decimal
-
-
-class VoiceBillingTenderResponse(BaseModel):
-    payment_mode: str
-    tendered_amount: Decimal
-    grand_total: Decimal
-    change_due: Decimal
 
 
 class InvoiceCounts(BaseModel):
@@ -707,6 +954,7 @@ class InvoiceCounts(BaseModel):
     unpaid: int = 0
     partial: int = 0
     cancelled: int = 0
+    refunded: int = 0
 
 
 class CreditNoteCounts(BaseModel):
@@ -726,12 +974,3 @@ class RefundCounts(BaseModel):
     pending: int = 0
     approved: int = 0
     rejected: int = 0
-
-
-class VoiceBillingResponse(BaseModel):
-    recognized_command: str
-    items_added: list[VoiceBillingItemResponse]
-    unmatched_items: list[str] = []
-    tender: Optional[VoiceBillingTenderResponse] = None
-    cart: dict
-    voice_feedback: str

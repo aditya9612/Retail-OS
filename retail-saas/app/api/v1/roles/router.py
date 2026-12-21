@@ -5,11 +5,10 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import AppException, ForbiddenException
-from app.core.security import require_permission
+from app.core.security import is_tenant_wide_authorized, require_permission
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.role import (
-    PermissionGroup,
     RoleCounts,
     RoleCreate,
     RoleDeleteResponse,
@@ -76,22 +75,14 @@ def list_roles(
 
 @router.get(
     "/permissions",
-    response_model=list[PermissionGroup] | dict[str, list[str]],
+    response_model=dict[str, list[str]],
     summary="List Available Permissions",
-    description="Returns all system permissions organized by module. Defaults to full metadata group list ('detailed'), or clean {module: [codes]} map ('simple').",
+    description="Returns all system permissions organized by module as a clean {module: [codes]} dictionary.",
 )
 def list_permissions(
-    format: Optional[str] = Query(
-        default="detailed",
-        pattern="^(detailed|simple)$",
-        description="Format: 'detailed' (default) returns full metadata group list, 'simple' returns clean {module: [permissions]} dictionary",
-    ),
-    module: Optional[str] = Query(None, description="Filter permissions for a specific module (e.g. 'billing', 'inventory')"),
     current_user: User = Depends(require_permission("users:read")),
 ):
-    if format == "simple":
-        return RoleService.get_simple_permissions_map(module=module)
-    return RoleService.get_available_permissions(module=module)
+    return RoleService.get_simple_permissions_map()
 
 
 @router.get(
@@ -144,6 +135,7 @@ def list_role_users(
         store_id=store_id,
         is_active=is_active,
         current_user_store_id=current_user.store_id,
+        current_user=current_user,
     )
 
 
@@ -159,7 +151,7 @@ def create_role(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None:
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can create new roles")
 
     return RoleService(db).create_role(tenant_id=current_user.tenant_id, data=data)
@@ -177,7 +169,7 @@ def reassign_role_users(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None:
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can reassign roles in bulk")
 
     return RoleService(db).reassign_users(
@@ -198,7 +190,7 @@ def reset_role_to_default(
     current_user: User = Depends(require_permission("users:create")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None:
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can reset roles")
 
     return RoleService(db).reset_default_role(
@@ -211,12 +203,7 @@ def reset_role_to_default(
     "/{role_id}",
     response_model=RoleDetailResponse,
     summary="Update Role",
-    description="Store Owner updates the name or permissions of an existing role.",
-)
-@router.put(
-    "/{role_id}",
-    response_model=RoleDetailResponse,
-    include_in_schema=False,
+    description="Updates role details; permissions, when provided, replace the role's full permission list.",
 )
 def update_role(
     role_id: Annotated[str, Depends(resolve_role_param)],
@@ -224,7 +211,7 @@ def update_role(
     current_user: User = Depends(require_permission("users:update")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None:
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can update roles")
 
     return RoleService(db).update_role(
@@ -245,7 +232,7 @@ def delete_role(
     current_user: User = Depends(require_permission("users:delete")),
     db: Session = Depends(get_db),
 ):
-    if current_user.store_id is not None:
+    if not is_tenant_wide_authorized(current_user, db):
         raise ForbiddenException("Only Store Owner or Tenant Administrator can delete roles")
 
     return RoleService(db).delete_role(

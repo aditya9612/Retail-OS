@@ -6,16 +6,25 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
-from app.core.security import require_permission
+from app.core.security import (
+    enforce_single_store_access,
+    is_tenant_wide_authorized,
+    require_operational_write,
+    require_permission,
+)
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.store import (
     StoreCounts,
     StoreCreate,
     StoreDeleteResponse,
+    StoreEODCloseRequest,
+    StoreEODReportListResponse,
+    StoreEODReportResponse,
     StoreInventorySummaryResponse,
     StoreResponse,
     StoreSetMainResponse,
+    StoreShareLinkResponse,
     StoreStaffListResponse,
     StoreStatusResponse,
     StoreSummaryResponse,
@@ -35,6 +44,31 @@ def get_store_service(
     return StoreService(db)
 
 
+def _ensure_tenant_wide_store_admin(
+    user: User,
+    db: Session,
+    error_msg: str,
+) -> None:
+    """Allow only verified tenant-wide admins; reject unassigned non-admin staff."""
+    if not is_tenant_wide_authorized(user, db):
+        raise ForbiddenException(error_msg)
+
+
+def _ensure_store_access(
+    user: User,
+    db: Session,
+    store_id: int,
+) -> None:
+    """Allow tenant-wide admins any store when unscoped (or matching X-Store-Id), or assigned staff strictly their assigned store."""
+    enforce_single_store_access(
+        db,
+        user,
+        store_id,
+        cross_store_msg="Access denied to this store",
+        not_found_msg="Store not found",
+    )
+
+
 # ============================================================
 # STORE APIs
 # ============================================================
@@ -46,9 +80,13 @@ def get_store_service(
     description="Store Owner sees all stores in their organization with optional filters. Store-assigned staff only sees their assigned store.",
 )
 def list_stores(
+    is_active: bool | None = Query(
+        None,
+        description="Filter stores by status: true = active only, false = inactive/deleted only (takes precedence over include_inactive)",
+    ),
     include_inactive: bool = Query(
         False,
-        description="Include deactivated or soft-deleted stores in the list",
+        description="Include deactivated or soft-deleted stores in the list when is_active is not set",
     ),
     search: str | None = Query(
         None,
@@ -76,10 +114,15 @@ def list_stores(
         get_store_service
     ),
 ):
+    tenant_wide = is_tenant_wide_authorized(user, service.db)
+    if not tenant_wide and user.store_id is None:
+        raise ForbiddenException("Access denied: user has no assigned store")
+
     return service.list_stores_with_counts(
         tenant_id=user.tenant_id,
-        store_id=user.store_id,
+        store_id=None if tenant_wide else user.store_id,
         include_inactive=include_inactive,
+        is_active=is_active,
         search=search,
         is_warehouse=is_warehouse,
         page=page,
@@ -102,10 +145,9 @@ def create_store(
     user: User = Depends(require_permission("stores:create")),
     service: StoreService = Depends(get_store_service),
 ):
-    if user.store_id is not None:
-        raise ForbiddenException(
-            "Only Store Owner can create new stores"
-        )
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can create new stores"
+    )
 
     return service.create_store(
         user.tenant_id,
@@ -135,8 +177,7 @@ def get_store(
         get_store_service
     ),
 ):
-    if user.store_id is not None and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store(
         user.tenant_id,
@@ -170,8 +211,14 @@ def update_store(
     user: User = Depends(require_permission("stores:update")),
     service: StoreService = Depends(get_store_service),
 ):
-    if user.store_id is not None and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
+    if (
+        ("is_active" in data.model_fields_set or "is_main" in data.model_fields_set)
+        and not is_tenant_wide_authorized(user, service.db)
+    ):
+        raise ForbiddenException(
+            "Only Store Owner can change store status or main store designation"
+        )
 
     return service.update_store(
         user.tenant_id,
@@ -184,7 +231,11 @@ def update_store(
     "/{store_id}",
     response_model=StoreDeleteResponse,
     summary="Delete Store",
-    description="Soft-deletes a store if it has no active inventory or stock movements. Requires store owner privileges.",
+    description=(
+        "Soft-deletes a store by default (permanent=false). "
+        "When permanent=true, permanently deletes an active or inactive store only if it is not the main store "
+        "and has zero linked records (staff, inventory, orders, invoices, settings, etc.)."
+    ),
 )
 def delete_store(
     store_id: Annotated[
@@ -195,23 +246,32 @@ def delete_store(
             description="Store ID must be a positive integer up to 999999",
         ),
     ],
+    permanent: bool = Query(
+        False,
+        description="Set true to permanently delete the store from the database (requires the store to be completely empty and not main)",
+    ),
     user: User = Depends(require_permission("stores:delete")),
     service: StoreService = Depends(get_store_service),
 ):
-    if user.store_id is not None:
-        raise ForbiddenException(
-            "Only Store Owner can delete stores"
-        )
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can delete stores"
+    )
 
     service.delete_store(
         user.tenant_id,
         store_id,
+        permanent=permanent,
     )
 
     return StoreDeleteResponse(
         success=True,
-        message="Store deleted successfully",
+        message=(
+            "Store permanently deleted successfully"
+            if permanent
+            else "Store deleted successfully"
+        ),
         store_id=store_id,
+        permanent=permanent,
     )
 
 
@@ -241,8 +301,7 @@ def get_store_summary(
         get_store_service
     ),
 ):
-    if user.store_id is not None and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_summary(
         user.tenant_id,
@@ -272,8 +331,7 @@ def get_store_staff(
         get_store_service
     ),
 ):
-    if user.store_id is not None and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_staff(
         user.tenant_id,
@@ -297,14 +355,15 @@ def set_main_store(
         ),
     ],
     user: User = Depends(
-        require_permission("stores:create")
+        require_permission("stores:update")
     ),
     service: StoreService = Depends(
         get_store_service
     ),
 ):
-    if user.store_id is not None:
-        raise ForbiddenException("Only Store Owner can designate the main store")
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can designate the main store"
+    )
 
     return service.set_main_store(
         user.tenant_id,
@@ -334,8 +393,9 @@ def activate_store(
         get_store_service
     ),
 ):
-    if user.store_id is not None:
-        raise ForbiddenException("Only Store Owner can activate stores")
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can activate stores"
+    )
 
     return service.activate_store(
         user.tenant_id,
@@ -365,8 +425,9 @@ def deactivate_store(
         get_store_service
     ),
 ):
-    if user.store_id is not None:
-        raise ForbiddenException("Only Store Owner can deactivate stores")
+    _ensure_tenant_wide_store_admin(
+        user, service.db, "Only Store Owner can deactivate stores"
+    )
 
     return service.deactivate_store(
         user.tenant_id,
@@ -396,10 +457,76 @@ def get_store_inventory_summary(
         get_store_service
     ),
 ):
-    if user.store_id is not None and user.store_id != store_id:
-        raise ForbiddenException("Access denied to this store")
+    _ensure_store_access(user, service.db, store_id)
 
     return service.get_store_inventory_summary(
         user.tenant_id,
         store_id,
+    )
+
+
+@router.get(
+    "/{store_id}/share-link",
+    response_model=StoreShareLinkResponse,
+    summary="Get Public Store Catalogue Share Link",
+    description="Returns the store's shareable public storefront catalogue slug, public API paths, and UPI readiness.",
+)
+def get_store_share_link(
+    store_id: Annotated[
+        int,
+        Path(gt=0, le=999999),
+    ],
+    user: User = Depends(require_permission("stores:read")),
+    service: StoreService = Depends(get_store_service),
+):
+    _ensure_store_access(user, service.db, store_id)
+    from app.services.public_storefront_service import PublicStorefrontService
+    return PublicStorefrontService(service.db).get_store_share_link(
+        user.tenant_id,
+        store_id,
+    )
+
+
+@router.post(
+    "/{store_id}/eod-close",
+    response_model=StoreEODReportResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_operational_write)],
+    summary="Perform Store End-of-Day (EOD) Financial Close",
+    description="Verifies all POS shifts are closed, sums tender totals, refunds, expenses, and cash variance, and creates a StoreEODReport.",
+)
+def close_store_eod(
+    store_id: Annotated[int, Path(gt=0, le=999999)],
+    payload: StoreEODCloseRequest = StoreEODCloseRequest(),
+    user: User = Depends(require_permission("pos:shift_manage", "reports:read")),
+    service: StoreService = Depends(get_store_service),
+):
+    _ensure_store_access(user, service.db, store_id)
+    return service.close_store_eod(
+        user.tenant_id,
+        store_id,
+        payload,
+        user=user,
+    )
+
+
+@router.get(
+    "/{store_id}/eod-reports",
+    response_model=StoreEODReportListResponse,
+    summary="List Store End-of-Day (EOD) Reports",
+)
+def list_store_eod_reports(
+    store_id: Annotated[int, Path(gt=0, le=999999)],
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    user: User = Depends(require_permission("reports:read", "pos:shift_manage")),
+    service: StoreService = Depends(get_store_service),
+):
+    _ensure_store_access(user, service.db, store_id)
+    return service.list_store_eod_reports(
+        user.tenant_id,
+        store_id,
+        user=user,
+        page=page,
+        page_size=page_size,
     )

@@ -30,12 +30,17 @@ class StoreRepository:
         self,
         tenant_id: int,
         include_inactive: bool = False,
+        is_active: bool | None = None,
         search: str | None = None,
         is_warehouse: bool | None = None,
     ) -> list[Store]:
         query = self.db.query(Store).filter(Store.tenant_id == tenant_id)
 
-        if not include_inactive:
+        if is_active is True:
+            query = query.filter(Store.is_active == True)
+        elif is_active is False:
+            query = query.filter(Store.is_active == False)
+        elif not include_inactive:
             query = query.filter(Store.is_active == True)
 
         if search and search.strip():
@@ -50,7 +55,7 @@ class StoreRepository:
         if is_warehouse is not None:
             query = query.filter(Store.is_warehouse == is_warehouse)
 
-        return query.order_by(Store.id.asc()).all()
+        return query.order_by(Store.id.desc()).all()
 
     def get_counts(self, tenant_id: int, store_id: int | None = None) -> dict[str, int]:
         """Return store status and type counts in a single query."""
@@ -84,6 +89,10 @@ class StoreRepository:
         self.db.refresh(store)
         return store
 
+    def hard_delete(self, store: Store) -> None:
+        self.db.delete(store)
+        self.db.commit()
+
     def get_by_name(self, name: str, tenant_id: int):
         return (
             self.db.query(Store)
@@ -91,7 +100,9 @@ class StoreRepository:
             .first()
         )
 
-    def get_by_code(self, code: str, tenant_id: int):
+    def get_by_code(self, code: str | None, tenant_id: int):
+        if not code:
+            return None
         return (
             self.db.query(Store)
             .filter(Store.code == code, Store.tenant_id == tenant_id)

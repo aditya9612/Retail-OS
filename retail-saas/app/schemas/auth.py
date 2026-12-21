@@ -3,8 +3,10 @@ from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 import re
 
+from app.schemas.category import CategoryTemplateType
 from app.utils.phone import normalize_phone_number
 from app.utils.validators import validate_email_address
+from typing import Any, Optional, Literal
 
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
@@ -36,6 +38,14 @@ class RegisterRequest(BaseModel):
     phone: str | None = Field(default=None, min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$", description="Administrator/Owner phone number")
     plan_id: int | None = Field(default=None, description="Optional subscription plan ID")
     plan_code: str | None = Field(default=None, max_length=50, description="Optional subscription plan code")
+    seed_default_categories: bool = Field(
+        default=True,
+        description="Automatically seed default retail categories and subcategories for the new tenant",
+    )
+    category_templates: Optional[list[CategoryTemplateType]] = Field(
+        default=None,
+        description="Optional default category templates to seed (defaults to all templates when omitted)",
+    )
 
     # Store Owner aliases
     store_name: Optional[str] = Field(default=None, max_length=255)
@@ -142,7 +152,6 @@ class TokenResponse(BaseModel):
 
 
 class AuthMessageResponse(BaseModel):
-    """Generic status response for authentication operations."""
     model_config = ConfigDict(str_strip_whitespace=True)
 
     success: bool = Field(default=True, description="Whether the operation succeeded", examples=[True])
@@ -150,7 +159,6 @@ class AuthMessageResponse(BaseModel):
 
 
 class OTPRequestResponse(BaseModel):
-    """Response schema when requesting an OTP."""
     model_config = ConfigDict(str_strip_whitespace=True)
 
     success: bool = Field(default=True, description="Whether the request was processed", examples=[True])
@@ -159,7 +167,6 @@ class OTPRequestResponse(BaseModel):
 
 
 class OTPVerifyResponse(BaseModel):
-    """Response schema when verifying an OTP."""
     model_config = ConfigDict(str_strip_whitespace=True)
 
     success: bool = Field(default=True, description="Whether OTP verification succeeded", examples=[True])
@@ -169,6 +176,15 @@ class OTPVerifyResponse(BaseModel):
 
 
 PINResetVerifyResponse = OTPVerifyResponse
+
+
+class PasswordResetOTPVerifiedResponse(BaseModel):
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    success: bool = True
+    message: str
+    expires_in: int = Field(default=600, description="Reset authorization lifetime in seconds")
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -202,23 +218,30 @@ class VerifyOTPRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    token: str = Field(..., description="Password reset authorization token", examples=["reset_token_xyz123"])
     new_password: str = Field(..., description="New account password (min 6 chars)", examples=["NewSecurePass@123"])
-
-    @field_validator("token")
-    @classmethod
-    def validate_token(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Reset token is required")
-        return value
+    confirm_password: str = Field(
+        ...,
+        description="Must match the new account password",
+        examples=["NewSecurePass@123"],
+    )
 
     @field_validator("new_password")
     @classmethod
     def validate_new_password(cls, value: str) -> str:
         return validate_password_value(value)
+
+    @field_validator("confirm_password")
+    @classmethod
+    def validate_confirm_password(cls, value: str) -> str:
+        return validate_password_value(value)
+
+    @model_validator(mode="after")
+    def passwords_must_match(self):
+        if self.new_password != self.confirm_password:
+            raise ValueError("New password and confirm password must match")
+        return self
 
 
 class ChangePasswordRequest(BaseModel):
@@ -249,7 +272,6 @@ class ChangePasswordRequest(BaseModel):
 
 
 class MobileOTPRequestSchema(BaseModel):
-    """Request schema for POST /api/v1/auth/login/mobile-otp/request."""
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -265,7 +287,6 @@ class MobileOTPRequestSchema(BaseModel):
 
 
 class MobileOTPVerifySchema(BaseModel):
-    """Request schema for POST /api/v1/auth/login/mobile-otp/verify."""
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -289,7 +310,6 @@ class MobileOTPVerifySchema(BaseModel):
 
 
 class MobilePINLoginRequest(BaseModel):
-    """Request schema for POST /api/v1/auth/login/mobile-pin."""
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -317,7 +337,7 @@ MobilePinLoginRequest = MobilePINLoginRequest
 
 
 class PINSetupRequest(BaseModel):
-    """Request schema for POST /api/v1/auth/pin/setup."""
+    
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -333,7 +353,7 @@ class PINSetupRequest(BaseModel):
 
 
 class PINChangeRequest(BaseModel):
-    """Request schema for POST /api/v1/auth/pin/change."""
+    
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -358,7 +378,7 @@ class PINChangeRequest(BaseModel):
 
 
 class PINResetRequestSchema(BaseModel):
-    """Request schema for POST /api/v1/auth/pin/reset/request."""
+   
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -374,7 +394,7 @@ class PINResetRequestSchema(BaseModel):
 
 
 class PINResetVerifySchema(BaseModel):
-    """Request schema for POST /api/v1/auth/pin/reset/verify."""
+    
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -398,7 +418,7 @@ class PINResetVerifySchema(BaseModel):
 
 
 class ResetPINRequest(BaseModel):
-    """Request schema for POST /api/v1/auth/pin/reset."""
+  
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -420,4 +440,40 @@ class ResetPINRequest(BaseModel):
         if len(val) != 4 or not val.isdigit():
             raise ValueError("New PIN must be exactly 4 digits")
         return val
+
+class SupervisorPINVerifyRequest(BaseModel):
+   
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    supervisor_pin: str = Field(
+        ...,
+        min_length=4,
+        max_length=4,
+        description="Supervisor's 4-digit security PIN",
+    )
+    action: Literal["price_override", "sale_void", "discount"] = Field(
+        ...,
+        description="Operation requiring supervisor approval",
+    )
+    resource_id: int = Field(
+        ...,
+        gt=0,
+        description="Sale ID for sale_void; product ID for other actions",
+    )
+
+    @field_validator("supervisor_pin")
+    @classmethod
+    def validate_supervisor_pin(cls, value: str) -> str:
+        value = str(value).strip()
+        if len(value) != 4 or not value.isdigit():
+            raise ValueError("Supervisor PIN must be exactly 4 digits")
+        return value
+
+
+class SupervisorPINVerifyResponse(BaseModel):
+    success: bool = True
+    message: str
+    override_token: str
+    expires_in: int = 300
 

@@ -12,6 +12,7 @@ celery_app = Celery(
     include=[
         "app.tasks.invoice_tasks",
         "app.tasks.whatsapp_tasks",
+        "app.tasks.sms_tasks",
         "app.tasks.report_tasks",
         "app.tasks.saas_lifecycle_tasks",
         "app.tasks.store_target_tasks",
@@ -44,6 +45,10 @@ celery_app.conf.update(
         "store-target-expiration-hourly": {
             "task": "process_expired_store_targets",
             "schedule": crontab(minute=15, hour="*"),
+        },
+        "sms-auto-khata-reminders-daily": {
+            "task": "process_auto_khata_sms_reminders",
+            "schedule": crontab(minute=0, hour=10),
         },
     },
 )

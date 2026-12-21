@@ -20,7 +20,6 @@ class Role(Base, TimestampMixin):
         autoincrement=True,
     )
 
-  
     tenant_id: Mapped[int | None] = mapped_column(
         ForeignKey("tenants.id"),
         nullable=True,

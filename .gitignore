@@ -76,3 +76,11 @@ Desktop.ini
 # ---- Uploads ----
 uploads/
 
+# ---- Automated / Local Test Files (keep local only, never push to branches) ----
+tests/
+retail-saas/tests/
+**/tests/
+**/test_*.py
+**/*_test.py
+**/conftest.py
+

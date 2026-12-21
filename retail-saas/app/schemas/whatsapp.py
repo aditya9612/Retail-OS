@@ -3,6 +3,8 @@ from decimal import Decimal
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field, ConfigDict
 
+from app.schemas._decimal import QuantityDecimal
+
 
 class WhatsAppSettingBase(BaseModel):
     phone_number_id: Optional[str] = Field(default=None, max_length=50, description="Meta Phone Number ID")
@@ -75,6 +77,7 @@ class WhatsAppSendInvoiceRequest(BaseModel):
 class WhatsAppSendCustomRequest(BaseModel):
     phone: str = Field(..., min_length=10, max_length=15, pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$", description="Recipient phone number (e.g. 9876543210 or +919876543210)")
     message: str = Field(..., min_length=1, max_length=2000, description="Text message content")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID")
 
 
 class WhatsAppTestRequest(BaseModel):
@@ -112,8 +115,8 @@ class WhatsAppLogListResponse(BaseModel):
 
 class ExtractedGroceryItem(BaseModel):
     raw_text: str = Field(..., description="Raw text snippet read from handwritten list")
-    item_name: str = Field(..., description="Normalized item name (e.g. बासमती तांदूळ, साखर)")
-    quantity: float = Field(default=1.0, description="Requested quantity number (supports decimals like 0.5, 1.5)")
+    item_name: str = Field(..., description="Normalized item name (e.g. Basmati Rice, Sugar)")
+    quantity: QuantityDecimal = Field(default=Decimal("1"), description="Requested quantity number (supports decimals like 0.5, 1.5)")
     unit: str = Field(default="pcs", description="Unit of measurement (kg, g, l, ml, pcs, pack)")
     confidence: float = Field(default=0.9, description="Recognition confidence score")
 
@@ -122,7 +125,7 @@ class MappedOrderItemDetail(BaseModel):
     product_id: int
     product_name: str
     sku: str
-    quantity: float
+    quantity: QuantityDecimal
     unit: str
     unit_price: float
     tax_amount: float
@@ -201,7 +204,7 @@ class KhataReminderBroadcastRequest(BaseModel):
 
 class KhataProcessReplyRequest(BaseModel):
     customer_id: int = Field(..., description="Customer ID")
-    reply_message: str = Field(..., description="Customer's WhatsApp reply message (e.g. 'मी उद्या देतो', 'after 2 days')")
+    reply_message: str = Field(..., description="Customer's WhatsApp reply message (e.g. 'I will pay tomorrow', 'after 2 days')")
 
 
 class KhataFollowupResponse(BaseModel):

@@ -119,6 +119,15 @@ class UPITransactionListResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class SaaSUPITransactionListResponse(BaseModel):
+    items: list[UPITransactionResponse]
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+    model_config = ConfigDict(from_attributes=True)
+
+
 class UPIVerifyRequest(BaseModel):
     pass
 

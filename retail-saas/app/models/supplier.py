@@ -18,6 +18,12 @@ class Supplier(Base, TimestampMixin):
         index=True,
     )
 
+    store_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stores.id"),
+        nullable=True,
+        index=True,
+    )
+
     name: Mapped[str] = mapped_column(
         String(255),
         nullable=False,

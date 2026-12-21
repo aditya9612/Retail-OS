@@ -14,7 +14,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from app.utils.validators import validate_single_pincode
+from app.schemas._decimal import QuantityDecimal
+from app.schemas.payment import validate_transaction_id
+from app.utils.validators import validate_decimal_quantity_input, validate_single_pincode
 
 
 VALID_ORDER_TYPES = ["pos", "ecommerce", "online"]
@@ -79,6 +81,33 @@ INVALID_STRING_VALUES = [
 FORBIDDEN_VARIANT_SYMBOLS = set(r"\|[]{}<>~`^")
 
 
+def validate_delivery_pincode_value(v: Optional[str]) -> Optional[str]:
+    """Normalize and validate an optional 6-digit Indian delivery pincode."""
+    if v is None:
+        return None
+    v = v.strip()
+    if not v:
+        return None
+    if v.lower() in INVALID_STRING_VALUES:
+        raise ValueError("Invalid delivery pincode")
+    if not re.fullmatch(r"^[1-9]\d{5}$", v):
+        raise ValueError("Delivery pincode must be a valid 6-digit pincode starting with 1-9")
+    return v
+
+
+def validate_order_items_list(v: List["OrderItemCreate"]) -> List["OrderItemCreate"]:
+    """Ensure order items list is non-empty and has no duplicate (product_id, variant_id) entries."""
+    if not v:
+        raise ValueError("Order must contain at least one item")
+    item_keys = [
+        (item.product_id, getattr(item, "variant_id", None))
+        for item in v
+    ]
+    if len(item_keys) != len(set(item_keys)):
+        raise ValueError("Order cannot contain duplicate products or variants")
+    return v
+
+
 class OrderItemCreate(BaseModel):
 
     model_config = ConfigDict(
@@ -92,12 +121,23 @@ class OrderItemCreate(BaseModel):
         description="Product ID must be a positive integer",
     )
 
-    quantity: int = Field(
+    quantity: Decimal = Field(
         ...,
         gt=0,
         le=10000,
-        description="Quantity must be between 1 and 10000",
+        description="Quantity must be greater than 0 and at most 10000",
     )
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def validate_quantity(cls, v: Any) -> Decimal:
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Quantity",
+            allow_zero=False,
+            max_decimal_places=3,
+            max_value=Decimal("10000"),
+        )
 
     unit_price: Optional[Decimal] = Field(
         default=None,
@@ -208,7 +248,7 @@ class OrderItemBatchAllocationResponse(BaseModel):
     id: int
     order_item_id: int
     batch_id: int
-    quantity: Decimal
+    quantity: QuantityDecimal
     unit_cost: Decimal
     created_at: datetime
 
@@ -223,7 +263,7 @@ class OrderItemResponse(BaseModel):
     product_id: int
     product_name: str = ""
     sku: str = ""
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal = Decimal("0.00")
     discount: Decimal = Decimal("0.00")
     discount_amount: Decimal = Decimal("0.00")
@@ -270,10 +310,10 @@ class OrderCreate(BaseModel):
         str_strip_whitespace=True,
     )
 
-    store_id: int = Field(
-        ...,
+    store_id: Optional[int] = Field(
+        default=None,
         gt=0,
-        description="Store ID must be a positive integer",
+        description="Store ID must be a positive integer (defaults to X-Store-Id header or assigned user store)",
     )
 
     customer_id: Optional[int] = Field(
@@ -490,19 +530,7 @@ class OrderCreate(BaseModel):
         cls,
         v: Optional[str],
     ) -> Optional[str]:
-
-        if v is None:
-            return None
-
-        v = v.strip()
-
-        if not v:
-            return None
-
-        if v.lower() in INVALID_STRING_VALUES:
-            raise ValueError("Invalid delivery pincode")
-
-        return validate_single_pincode(v)
+        return validate_delivery_pincode_value(v)
 
     @field_validator("notes")
     @classmethod
@@ -530,19 +558,7 @@ class OrderCreate(BaseModel):
         cls,
         v: List[OrderItemCreate],
     ) -> List[OrderItemCreate]:
-
-        if not v:
-            raise ValueError("Order must contain at least one item")
-
-        item_keys = [
-            (item.product_id, getattr(item, "variant_id", None))
-            for item in v
-        ]
-
-        if len(item_keys) != len(set(item_keys)):
-            raise ValueError("Order cannot contain duplicate products or variants")
-
-        return v
+        return validate_order_items_list(v)
 
 
 class OrderUpdate(BaseModel):
@@ -552,7 +568,7 @@ class OrderUpdate(BaseModel):
         str_strip_whitespace=True,
     )
 
-    customer_id: Optional[int] = Field(
+    customer_id: Optional[StrictInt] = Field(
         default=None,
         gt=0,
         description="Customer ID must be positive",
@@ -613,8 +629,20 @@ class OrderUpdate(BaseModel):
 
     items: Optional[List[OrderItemCreate]] = Field(
         default=None,
-        description="Optional replacement items for draft order",
+        min_length=1,
+        max_length=100,
+        description="Optional replacement items for draft order (1 to 100 items)",
     )
+
+    @field_validator("items")
+    @classmethod
+    def validate_items(
+        cls,
+        v: Optional[List[OrderItemCreate]],
+    ) -> Optional[List[OrderItemCreate]]:
+        if v is None:
+            return None
+        return validate_order_items_list(v)
 
     @field_validator("coupon_code")
     @classmethod
@@ -687,19 +715,7 @@ class OrderUpdate(BaseModel):
         cls,
         v: Optional[str],
     ) -> Optional[str]:
-
-        if v is None:
-            return None
-
-        v = v.strip()
-
-        if not v:
-            return None
-
-        if v.lower() in INVALID_STRING_VALUES:
-            raise ValueError("Invalid delivery pincode")
-
-        return validate_single_pincode(v)
+        return validate_delivery_pincode_value(v)
 
     @field_validator("notes")
     @classmethod
@@ -870,16 +886,16 @@ class InvoiceItemResponse(BaseModel):
     barcode: Optional[str] = None
     hsn_code: Optional[str] = None
     unit: str = "pcs"
-    quantity: Decimal
-    unit_price: Decimal
-    discount_amount: Decimal
-    gst_rate: Decimal
-    gst_amount: Decimal
-    cgst_amount: Decimal = Decimal("0.00")
-    sgst_amount: Decimal = Decimal("0.00")
-    igst_amount: Decimal = Decimal("0.00")
-    total_amount: Decimal
-    returned_quantity: Decimal = Decimal("0.0000")
+    quantity: QuantityDecimal = Field(..., examples=["1.00"])
+    unit_price: Decimal = Field(..., examples=["450.00"])
+    discount_amount: Decimal = Field(..., examples=["0.00"])
+    gst_rate: Decimal = Field(..., examples=["5.00"])
+    gst_amount: Decimal = Field(..., examples=["22.50"])
+    cgst_amount: Decimal = Field(default=Decimal("0.00"), examples=["11.25"])
+    sgst_amount: Decimal = Field(default=Decimal("0.00"), examples=["11.25"])
+    igst_amount: Decimal = Field(default=Decimal("0.00"), examples=["0.00"])
+    total_amount: Decimal = Field(..., examples=["472.50"])
+    returned_quantity: QuantityDecimal = Field(default=Decimal("0.0000"), examples=["0.0000"])
 
     model_config = {"from_attributes": True}
 
@@ -922,19 +938,22 @@ class PaymentResponse(BaseModel):
     id: int
     tenant_id: int
     order_id: int
+    invoice_id: Optional[int] = None
+    customer_id: Optional[int] = None
     payment_method: str
     payment_mode: str = Field(
         validation_alias=AliasChoices("payment_mode", "payment_method")
     )
     status: str
-    amount: Decimal
-    transaction_id: Optional[str]
+    amount: Decimal = Field(..., examples=["500.00"])
+    transaction_id: Optional[str] = Field(default=None, examples=["TXN-20261216-001"])
     transaction_reference: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("transaction_reference", "transaction_id"),
+        examples=["TXN-20261216-001"],
     )
-    amount_tendered: Optional[Decimal] = None
-    change_due: Optional[Decimal] = None
+    amount_tendered: Optional[Decimal] = Field(default=None, examples=["500.00"])
+    change_due: Optional[Decimal] = Field(default=None, examples=["0.00"])
     created_at: datetime
     qr_payload: Optional[str] = None
     qr_code_base64: Optional[str] = None
@@ -959,6 +978,7 @@ class InvoiceResponse(BaseModel):
     order_id: int
     customer_id: Optional[int] = None
     same_state: Optional[bool] = None
+    is_b2b: bool = False
     invoice_number: str
     status: str
     subtotal: Decimal = Decimal("0.00")
@@ -968,6 +988,9 @@ class InvoiceResponse(BaseModel):
     igst_amount: Decimal = Decimal("0.00")
     total_amount: Decimal = Decimal("0.00")
     pdf_url: Optional[str] = None
+    loyalty_points_redeemed: int = 0
+    loyalty_points_earned: int = 0
+    credit_note_applied_amount: Decimal = Decimal("0.00")
     items: List[InvoiceItemResponse] = Field(default_factory=list)
     payments: List[PaymentResponse] = Field(default_factory=list)
     created_at: datetime
@@ -1118,6 +1141,18 @@ class POSPaymentData(BaseModel):
         max_length=255,
     )
 
+    @field_validator("transaction_id", mode="before")
+    @classmethod
+    def validate_pos_transaction_id(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Transaction ID must be a string")
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        return validate_transaction_id(cleaned)
+
     @field_validator("payment_method")
     @classmethod
     def validate_pos_payment_method(cls, v: str) -> str:
@@ -1135,10 +1170,10 @@ class POSCheckoutRequest(BaseModel):
         str_strip_whitespace=True,
     )
 
-    store_id: int = Field(
-        ...,
+    store_id: Optional[int] = Field(
+        default=None,
         gt=0,
-        description="Store ID where POS transaction is occurring",
+        description="Store ID where POS transaction is occurring (defaults to X-Store-Id header or assigned user store)",
     )
 
     customer_id: Optional[int] = Field(
@@ -1243,9 +1278,16 @@ class OrderStatsResponse(BaseModel):
     total_orders: int
     total_revenue: Decimal
     draft_orders: int
+    pending_orders: int = 0
     confirmed_orders: int
+    processing_orders: int = 0
+    shipped_orders: int = 0
     completed_orders: int
     cancelled_orders: int
+    partially_returned_orders: int = 0
+    returned_orders: int = 0
+    refunded_orders: int = 0
+    other_orders: int = 0
     average_order_value: Decimal
 
     model_config = {
@@ -1255,7 +1297,7 @@ class OrderStatsResponse(BaseModel):
 
 class OrderReceiptItemResponse(BaseModel):
     name: str
-    quantity: int
+    quantity: QuantityDecimal
     unit_price: Decimal = Decimal("0.00")
     tax_amount: Decimal = Decimal("0.00")
     discount_amount: Decimal = Decimal("0.00")

@@ -14,6 +14,13 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas._decimal import OptionalQuantityDecimal, QuantityDecimal
+from app.utils.validators import (
+    validate_decimal_quantity_input,
+    validate_product_uom,
+    validate_quantity_for_uom,
+)
+
 
 VALID_GST_SLABS = [
     Decimal("0"),
@@ -44,7 +51,6 @@ PLACEHOLDER_VALUES = {
     "dummy",
     "product",
     "item",
-    "test product",
     "dummy product",
     "unknown",
     "placeholder",
@@ -54,6 +60,33 @@ PLACEHOLDER_VALUES = {
     "bar",
     "untitled",
 }
+
+
+def validate_product_batch_number(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Batch number must be a string")
+    cleaned = v.strip()
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    forbidden = PLACEHOLDER_VALUES | {"abc", "dummy", "placeholder", "batch", "default"}
+    norm = re.sub(r"[-_\s/.]", "", lower)
+    if lower in forbidden or norm in forbidden:
+        raise ValueError(f"Batch number cannot be placeholder '{cleaned}'")
+    if len(cleaned) < 2 or len(cleaned) > 100:
+        raise ValueError("Batch number must be between 2 and 100 characters")
+    if cleaned.isdigit():
+        raise ValueError("Batch number cannot contain only numbers (use an alphanumeric code like BATCH-2026-01)")
+    if not re.search(r"[A-Za-z]", cleaned):
+        raise ValueError("Batch number must contain at least one alphabetic character")
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9\-_/.]*$", cleaned):
+        raise ValueError("Batch number contains invalid special characters")
+    alnum_only = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
+    if alnum_only and len(set(alnum_only.lower())) == 1 and len(alnum_only) > 1:
+        raise ValueError("Batch number cannot consist of repeating dummy characters")
+    return cleaned
 
 
 def validate_product_name(v: str) -> str:
@@ -562,7 +595,7 @@ class ProductBase(BaseModel):
     barcode: Optional[str] = Field(
         default=None,
         max_length=100,
-        description="Barcode (8-50 digits)",
+        description="13-digit Indian EAN-13 barcode starting with 890 (auto-generated if omitted)",
     )
 
     description: Optional[str] = Field(
@@ -642,7 +675,7 @@ class ProductBase(BaseModel):
 
     unit: str = Field(
         default="pcs",
-        max_length=50,
+        max_length=20,
     )
 
     is_active: bool = True
@@ -710,7 +743,7 @@ class ProductBase(BaseModel):
         description="Optional store ID to seed opening stock when creating the product",
     )
 
-    opening_stock: Optional[int] = Field(
+    opening_stock: Optional[Decimal] = Field(
         default=None,
         ge=0,
         le=100000,
@@ -760,6 +793,24 @@ class ProductBase(BaseModel):
     @classmethod
     def validate_sku(cls, v: str) -> str:
         return validate_product_sku(v)
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def validate_unit(cls, v: Any) -> str:
+        return validate_product_uom(v, allow_unknown=False, field_name="Unit")
+
+    @field_validator("opening_stock", mode="before")
+    @classmethod
+    def validate_opening_stock(cls, v: Any) -> Optional[Decimal]:
+        if v is None:
+            return None
+        return validate_decimal_quantity_input(
+            v,
+            field_name="Opening stock",
+            allow_zero=True,
+            max_decimal_places=3,
+            max_value=Decimal("100000"),
+        )
 
     @field_validator("barcode")
     @classmethod
@@ -958,22 +1009,17 @@ class ProductBase(BaseModel):
                 "SKU and Barcode cannot have the same value"
             )
 
+        if self.batch_number is not None:
+            batch_value = str(self.batch_number).strip()
+            if not batch_value:
+                self.batch_number = None
+            else:
+                self.batch_number = validate_product_batch_number(batch_value)
+
         if self.track_batch:
-            if (
-                not self.batch_number
-                or not str(self.batch_number).strip()
-            ):
+            if not self.batch_number:
                 raise ValueError(
                     "batch_number is required when track_batch is true"
-                )
-
-            batch_value = str(
-                self.batch_number
-            ).strip()
-
-            if batch_value.lower() in PLACEHOLDER_VALUES:
-                raise ValueError(
-                    f"Batch number cannot be placeholder '{batch_value}'"
                 )
 
         if self.track_expiry:
@@ -986,6 +1032,20 @@ class ProductBase(BaseModel):
                 raise ValueError(
                     "expiry_date cannot be in the past"
                 )
+        elif self.expiry_date is not None and self.expiry_date < date.today():
+            raise ValueError(
+                "expiry_date cannot be in the past"
+            )
+
+        if self.opening_stock is not None:
+            self.opening_stock = validate_quantity_for_uom(
+                self.opening_stock,
+                unit=self.unit,
+                field_name="Opening stock",
+                allow_zero=True,
+                max_decimal_places=3,
+                max_value=Decimal("100000"),
+            )
 
         return self
 
@@ -1073,8 +1133,7 @@ class ProductUpdate(BaseModel):
 
     min_stock_alert: Optional[int] = Field(default=None, ge=0, le=999999, description="Minimum stock threshold for low stock alert")
     stock_status: Optional[str] = None
-    unit: Optional[str] = None
-    is_active: Optional[bool] = None
+    unit: Optional[str] = Field(default=None, max_length=20)
 
     price: Optional[Decimal] = Field(
         default=None,
@@ -1138,6 +1197,11 @@ class ProductUpdate(BaseModel):
         data: Any,
     ) -> Any:
         if isinstance(data, dict):
+            if "is_active" in data:
+                raise ValueError(
+                    "Use the product status endpoint to change is_active"
+                )
+
             if (
                 data.get("selling_price") is None
                 and data.get("price") is not None
@@ -1163,6 +1227,13 @@ class ProductUpdate(BaseModel):
                 data["gst_rate"] = data["tax_rate"]
 
         return data
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def validate_update_unit(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        return validate_product_uom(v, allow_unknown=True, field_name="Unit")
 
     @field_validator("name")
     @classmethod
@@ -1407,14 +1478,7 @@ class ProductUpdate(BaseModel):
             )
 
         if self.batch_number is not None:
-            batch_value = str(
-                self.batch_number
-            ).strip()
-
-            if not batch_value or batch_value.lower() in PLACEHOLDER_VALUES:
-                raise ValueError(
-                    f"Batch number cannot be placeholder '{batch_value}'"
-                )
+            self.batch_number = validate_product_batch_number(self.batch_number)
 
         if self.expiry_date is not None:
             if self.expiry_date < date.today():
@@ -1428,6 +1492,7 @@ class ProductUpdate(BaseModel):
 class ProductResponse(BaseModel):
     id: int
     tenant_id: int
+    store_id: Optional[int] = None
     name: str
     sku: str
     barcode: Optional[str] = None
@@ -1441,6 +1506,8 @@ class ProductResponse(BaseModel):
     mrp: Decimal
     tax_rate: Decimal
     category_name: Optional[str] = None
+    parent_category_id: Optional[int] = None
+    parent_category_name: Optional[str] = None
     min_stock_alert: int = 5
     stock_status: str = "in_stock"
     unit: str = "pcs"
@@ -1467,8 +1534,13 @@ class ProductResponse(BaseModel):
     expiry_date: Optional[date] = None
     image_url: Optional[str] = None
     is_active: bool
-    available_stock: Optional[Decimal] = None
+    available_stock: OptionalQuantityDecimal = None
     effective_gst_rate: Optional[Decimal] = None
+    matched_variant_id: Optional[int] = None
+    matched_variant_name: Optional[str] = None
+    matched_variant_sku: Optional[str] = None
+    matched_variant_barcode: Optional[str] = None
+    matched_variant_price: Optional[Decimal] = None
     created_at: datetime
     updated_at: datetime
     images: list[ProductImageResponse] = Field(
@@ -1477,7 +1549,12 @@ class ProductResponse(BaseModel):
 
     @model_validator(mode="after")
     def adjust_expired_status(self) -> "ProductResponse":
-        if self.expiry_date and self.expiry_date < date.today():
+        if (
+            self.track_expiry
+            and not self.track_batch
+            and self.expiry_date
+            and self.expiry_date < date.today()
+        ):
             self.is_active = False
         return self
 
@@ -1490,7 +1567,12 @@ class ProductResponse(BaseModel):
         self,
         v: bool,
     ) -> bool:
-        if self.expiry_date and self.expiry_date < date.today():
+        if (
+            self.track_expiry
+            and not self.track_batch
+            and self.expiry_date
+            and self.expiry_date < date.today()
+        ):
             return False
         return bool(v)
 
@@ -1511,8 +1593,8 @@ class ProductResponse(BaseModel):
         return float(v) if v is not None else 0.0
 
     @field_serializer(
-        "available_stock",
         "effective_gst_rate",
+        "matched_variant_price",
         mode="plain",
         check_fields=False,
     )
@@ -1529,16 +1611,17 @@ class ProductResponse(BaseModel):
 
 class ProductLowStockResponse(ProductResponse):
     store_id: int = Field(
-        description="Store ID where stock is low"
+        default=0,
+        description="Store ID where stock is low",
     )
 
-    current_stock: int = Field(
-        default=0,
+    current_stock: QuantityDecimal = Field(
+        default=Decimal("0"),
         description="Current quantity in store",
     )
 
-    quantity: int = Field(
-        default=0,
+    quantity: QuantityDecimal = Field(
+        default=Decimal("0"),
         description="Current quantity in store (alias)",
     )
 
@@ -1582,6 +1665,8 @@ class ProductCatalogSummaryResponse(BaseModel):
 
 class ProductBarcodeLabelResponse(BaseModel):
     product_id: int
+    variant_id: Optional[int] = None
+    variant_name: Optional[str] = None
     product_name: str
     sku: str
     barcode: str
@@ -1603,6 +1688,7 @@ class ProductCounts(BaseModel):
     total: int = 0
     active: int = 0
     inactive: int = 0
+    expired: int = 0
     in_stock: int = 0
     out_of_stock: int = 0
     low_stock: int = 0

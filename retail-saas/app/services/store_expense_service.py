@@ -6,6 +6,11 @@ from typing import Optional
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.security import (
+    enforce_single_store_access,
+    resolve_authorized_store_id,
+    resolve_effective_store_id,
+)
 from app.models.store_expense import StoreExpense
 from app.repositories.store_expense_repo import (
     StoreExpenseRepository,
@@ -27,7 +32,19 @@ class StoreExpenseService:
         data: StoreExpenseCreate,
         created_by: Optional[int] = None,
         tenant_id: int = None,
+        user=None,
     ):
+        if user is not None:
+            data.store_id = resolve_authorized_store_id(
+                db,
+                user,
+                data.store_id,
+                allow_tenant_default=False,
+                require_active=False,
+                missing_store_msg="Access denied: user has no assigned store",
+                cross_store_msg="Access denied: cannot create expense for another store",
+                not_found_msg="Store not found",
+            )
         # Verify store
         from app.models.store import Store
 
@@ -91,6 +108,7 @@ class StoreExpenseService:
         db: Session,
         expense_id: int,
         tenant_id: int,
+        user=None,
     ):
         expense = StoreExpenseRepository.get_by_id(
             db,
@@ -102,6 +120,15 @@ class StoreExpenseService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Expense not found",
+            )
+
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                expense.store_id,
+                cross_store_msg="Access denied: expense belongs to another store",
+                not_found_msg="Expense not found",
             )
 
         return expense
@@ -117,7 +144,15 @@ class StoreExpenseService:
         end_date: Optional[date] = None,
         skip: int = 0,
         limit: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expenses for another store",
+            )
         if (
             start_date
             and end_date
@@ -164,6 +199,7 @@ class StoreExpenseService:
         expense_id: int,
         data: StoreExpenseUpdate,
         tenant_id: int,
+        user=None,
     ):
         expense = StoreExpenseRepository.get_by_id(
             db,
@@ -175,6 +211,15 @@ class StoreExpenseService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Expense not found",
+            )
+
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                expense.store_id,
+                cross_store_msg="Access denied: cannot update expense for another store",
+                not_found_msg="Expense not found",
             )
 
         # Prevent store reassignment on update
@@ -241,6 +286,7 @@ class StoreExpenseService:
         db: Session,
         expense_id: int,
         tenant_id: int,
+        user=None,
     ):
         expense = StoreExpenseRepository.get_by_id(
             db,
@@ -252,6 +298,15 @@ class StoreExpenseService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Expense not found",
+            )
+
+        if user is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                expense.store_id,
+                cross_store_msg="Access denied: cannot delete expense for another store",
+                not_found_msg="Expense not found",
             )
 
         return StoreExpenseRepository.delete(
@@ -266,7 +321,15 @@ class StoreExpenseService:
         store_id: Optional[int] = None,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expense summary for another store",
+            )
         if (
             start_date
             and end_date
@@ -293,7 +356,15 @@ class StoreExpenseService:
         category: Optional[str] = None,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expense analytics for another store",
+            )
         if (
             start_date
             and end_date
@@ -411,7 +482,15 @@ class StoreExpenseService:
         tenant_id: int,
         store_id: Optional[int] = None,
         report_date: Optional[date] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view daily expense report for another store",
+            )
         if report_date is None:
             report_date = date.today()
 
@@ -471,7 +550,15 @@ class StoreExpenseService:
         db: Session,
         tenant_id: int,
         store_id: Optional[int] = None,
+        user=None,
     ):
+        if user is not None:
+            store_id = resolve_effective_store_id(
+                db,
+                user,
+                store_id,
+                cross_store_msg="Access denied: cannot view expense categories for another store",
+            )
         return StoreExpenseRepository.get_categories(
             db=db,
             tenant_id=tenant_id,

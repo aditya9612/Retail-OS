@@ -339,6 +339,57 @@ class SaaSUPIService:
         """Retrieves a tenant-isolated transaction by reference."""
         return self._get_txn_for_tenant(tenant_id, reference)
 
+    def list_transactions_tenant(
+        self,
+        tenant_id: int,
+        page: int = 1,
+        page_size: int = 20,
+        status: Optional[str] = None,
+        invoice_id: Optional[int] = None,
+    ) -> dict:
+        """Paginated list of UPI transactions strictly isolated to the authenticated tenant."""
+        page = max(1, page)
+        page_size = max(1, min(100, page_size))
+
+        query = self.db.query(SaaSUPITransaction).filter(
+            SaaSUPITransaction.tenant_id == tenant_id
+        )
+
+        if status:
+            norm_status = status.strip().lower()
+            allowed_statuses = {PENDING, SUBMITTED, VERIFIED, REJECTED}
+            if norm_status not in allowed_statuses:
+                raise AppException(
+                    f"Invalid UPI status '{status}'. Must be one of: {', '.join(sorted(allowed_statuses))}"
+                )
+            query = query.filter(SaaSUPITransaction.status == norm_status)
+
+        if invoice_id is not None:
+            query = query.filter(SaaSUPITransaction.invoice_id == invoice_id)
+
+        total = query.count()
+        total_pages = math.ceil(total / page_size) if total > 0 else 0
+        skip = (page - 1) * page_size
+
+        items = (
+            query
+            .order_by(
+                SaaSUPITransaction.created_at.desc(),
+                SaaSUPITransaction.id.desc(),
+            )
+            .offset(skip)
+            .limit(page_size)
+            .all()
+        )
+
+        return {
+            "items": items,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": total_pages,
+        }
+
     # ------------------------------------------------------------------
     # Super Admin-facing
     # ------------------------------------------------------------------
@@ -528,6 +579,13 @@ class SaaSUPIService:
                 subscription.current_period_end = old_period_end + relativedelta(years=1)
             else:
                 subscription.current_period_end = old_period_end + relativedelta(months=1)
+        elif invoice.billing_reason == "trial_conversion" and subscription.status == "trialing":
+            subscription.current_period_start = now
+            subscription.trial_end_date = None
+            if subscription.billing_interval.strip().lower() == "yearly":
+                subscription.current_period_end = now + relativedelta(years=1)
+            else:
+                subscription.current_period_end = now + relativedelta(months=1)
         elif invoice.billing_reason == "plan_upgrade":
             if not subscription.pending_plan_id:
                 raise AppException(
