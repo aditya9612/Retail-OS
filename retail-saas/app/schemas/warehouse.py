@@ -295,24 +295,6 @@ class WarehouseUpdate(BaseModel):
         return value
 
 
-class WarehouseStatusUpdateRequest(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-
-    is_active: StrictBool = Field(..., description="Active status as boolean (true or false)")
-
-    @field_validator("is_active")
-    @classmethod
-    def validate_is_active(cls, value: bool | None) -> bool:
-        if value is None:
-            raise ValueError("is_active cannot be null")
-        return value
-
-
-WarehouseStatusUpdate = WarehouseStatusUpdateRequest
-
-
 class WarehouseResponse(BaseModel):
     model_config = ConfigDict(
         from_attributes=True,
