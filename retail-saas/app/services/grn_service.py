@@ -539,6 +539,39 @@ class GRNService:
             "counts": counts,
         }
 
+    def _enforce_grn_store_access(
+        self,
+        grn: GRN,
+        user,
+        *,
+        not_found_msg: str = "GRN not found",
+    ) -> None:
+        if user is None:
+            return
+        grn_store_id = self._resolve_grn_store_id(grn)
+        enforce_single_store_access(
+            self.db,
+            user,
+            grn_store_id,
+            cross_store_msg="Access denied: GRN belongs to another store",
+            not_found_msg=not_found_msg,
+        )
+
+    def _resolve_authorized_grn(
+        self,
+        tenant_id: int,
+        grn_id: int,
+        user=None,
+        grn: Optional[GRN] = None,
+    ) -> GRN:
+        if user is not None and user.tenant_id is not None and int(user.tenant_id) != int(tenant_id):
+            raise NotFoundException("GRN not found")
+        if grn is None or grn.id != grn_id or grn.tenant_id != tenant_id:
+            return self.get(tenant_id, grn_id, user=user)
+        if user is not None:
+            self._enforce_grn_store_access(grn, user)
+        return grn
+
     def get(
         self,
         tenant_id: int,
@@ -551,19 +584,7 @@ class GRNService:
         )
         if not grn:
             raise NotFoundException("GRN not found")
-        if user is not None:
-            grn_store_id = (
-                grn.store_id
-                or (grn.warehouse.store_id if getattr(grn, "warehouse", None) else None)
-                or (grn.purchase_order.store_id if getattr(grn, "purchase_order", None) else None)
-            )
-            enforce_single_store_access(
-                self.db,
-                user,
-                grn_store_id,
-                cross_store_msg="Access denied: GRN belongs to another store",
-                not_found_msg="GRN not found",
-            )
+        self._enforce_grn_store_access(grn, user)
         return grn
 
     def get_by_number(
@@ -578,19 +599,11 @@ class GRNService:
         )
         if not grn:
             raise NotFoundException(f"GRN with number '{grn_number}' not found")
-        if user is not None:
-            grn_store_id = (
-                grn.store_id
-                or (grn.warehouse.store_id if getattr(grn, "warehouse", None) else None)
-                or (grn.purchase_order.store_id if getattr(grn, "purchase_order", None) else None)
-            )
-            enforce_single_store_access(
-                self.db,
-                user,
-                grn_store_id,
-                cross_store_msg="Access denied: GRN belongs to another store",
-                not_found_msg=f"GRN with number '{grn_number}' not found",
-            )
+        self._enforce_grn_store_access(
+            grn,
+            user,
+            not_found_msg=f"GRN with number '{grn_number}' not found",
+        )
         return grn
 
     def stats(
@@ -1438,8 +1451,9 @@ class GRNService:
         tenant_id: int,
         grn_id: int,
         user=None,
+        grn: Optional[GRN] = None,
     ) -> bytes:
-        grn = self.get(tenant_id, grn_id, user=user)
+        grn = self._resolve_authorized_grn(tenant_id, grn_id, user=user, grn=grn)
 
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
@@ -1454,18 +1468,20 @@ class GRNService:
 
         items_data = []
         for item in grn.items:
-            accepted = item.accepted_quantity if item.accepted_quantity is not None else item.received_quantity
+            accepted = get_effective_grn_item_accepted_qty(item)
             items_data.append({
                 "product_name": item.product_name or (item.product.name if getattr(item, "product", None) else "Product"),
                 "product_sku": item.product_sku or (item.product.sku if getattr(item, "product", None) else ""),
                 "batch_number": item.batch_number or "-",
                 "expiry_date": item.expiry_date.strftime("%d-%m-%Y") if item.expiry_date else "-",
                 "ordered_quantity": item.ordered_quantity or 0,
-                "accepted_quantity": accepted or 0,
+                "received_quantity": item.received_quantity or 0,
+                "accepted_quantity": accepted,
                 "rejected_quantity": item.rejected_quantity or 0,
                 "unit_cost": float(item.unit_cost) if item.unit_cost is not None else None,
             })
 
+        is_rejected = (grn.status or "").strip().lower() == "rejected"
         data = {
             "grn_number": grn.grn_number,
             "status": grn.status or "pending",
@@ -1473,13 +1489,16 @@ class GRNService:
             "received_at": grn.received_at,
             "purchase_order_number": grn.purchase_order_number,
             "invoice_number": grn.invoice_number,
+            "invoice_date": grn.invoice_date,
             "transporter_name": grn.transporter_name,
             "vehicle_number": grn.vehicle_number,
             "supplier_name": grn.supplier_name,
             "destination": grn.warehouse_name or grn.store_name or "Main Storage",
             "store_name": grn.store_name,
             "received_by_name": grn.received_by_name,
+            "rejection_reason": grn.rejection_reason if is_rejected else None,
             "total_ordered_quantity": grn.total_ordered_quantity,
+            "total_received_quantity": grn.total_received_quantity,
             "total_accepted_quantity": grn.total_accepted_quantity,
             "total_rejected_quantity": grn.total_rejected_quantity,
             "total_cost_value": float(grn.total_cost_value or 0),
@@ -1584,11 +1603,11 @@ class GRNService:
             metadata=metadata,
         )
 
-    def generate_excel(self, tenant_id: int, grn_id: int, user=None) -> bytes:
+    def generate_excel(self, tenant_id: int, grn_id: int, user=None, grn: Optional[GRN] = None) -> bytes:
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.excel_export_service import ExcelExportService
 
-        grn = self.get(tenant_id, grn_id, user=user)
+        grn = self._resolve_authorized_grn(tenant_id, grn_id, user=user, grn=grn)
         branding = None
         try:
             branding = DocumentSettingsService(self.db).resolve_branding(
@@ -1673,11 +1692,11 @@ class GRNService:
         wb.save(stream)
         return stream.getvalue()
 
-    def generate_single_csv(self, tenant_id: int, grn_id: int, user=None) -> bytes:
+    def generate_single_csv(self, tenant_id: int, grn_id: int, user=None, grn: Optional[GRN] = None) -> bytes:
         from app.core.export_utils import build_csv_bytes
         from app.services.document_settings_service import DocumentSettingsService
 
-        grn = self.get(tenant_id, grn_id, user=user)
+        grn = self._resolve_authorized_grn(tenant_id, grn_id, user=user, grn=grn)
         branding = None
         try:
             branding = DocumentSettingsService(self.db).resolve_branding(

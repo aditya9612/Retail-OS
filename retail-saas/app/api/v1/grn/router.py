@@ -2,7 +2,7 @@ from datetime import date, datetime
 import re
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Path, Query, Response, status
 from fastapi.responses import HTMLResponse
 
 from sqlalchemy.orm import Session
@@ -214,13 +214,16 @@ def receive_grn(
     description="Rejects a Goods Received Note with a mandatory rejection reason provided in the query parameter.",
 )
 def reject_grn(
-    grn_id: int,
+    grn_id: int = Path(
+        ...,
+        gt=0,
+        description="GRN ID must be a positive integer",
+    ),
     reason: str = Query(
         ...,
         min_length=3,
         max_length=1000,
         description="Rejection reason is required to reject a Goods Received Note (GRN)",
-        openapi_examples={"example": {"summary": "Valid rejection reason", "value": "Shipment boxes completely waterlogged and damaged in transit"}},
     ),
     user: User = Depends(require_permission("grn:create")),
     db: Session = Depends(get_db),
@@ -299,8 +302,9 @@ def print_grn_slip(
         "Exports Goods Received Note document. "
         "Supports 'pdf' (default), 'excel' (.xlsx formatted workbook), "
         "or 'csv' formats via the `format` query parameter. "
-        "Delivery mode can be `download` (attachment) or `preview` (inline display). "
-        "Requires 'inventory:read' permission."
+        "Delivery mode can be `download` (attachment), `preview` (inline PNG preview), "
+        "or `view` (inline PDF). "
+        "Requires 'grn:read' permission."
     ),
     responses={
         200: {
@@ -315,29 +319,34 @@ def print_grn_slip(
     },
 )
 def download_grn_pdf(
-    grn_id: int,
+    grn_id: int = Path(
+        ...,
+        gt=0,
+        description="GRN ID must be a positive integer",
+    ),
     format: Literal["pdf", "excel", "csv"] = Query(default="pdf", description="Export format: 'pdf', 'excel', or 'csv'"),
-    mode: str = Query("download", description="'preview' for browser inline view, 'download' for file attachment"),
+    mode: Literal["download", "preview", "view"] = Query("download", description="'preview' for PNG preview, 'view' for inline PDF, 'download' for file attachment"),
     user: User = Depends(require_permission("grn:read")),
     db: Session = Depends(get_db),
 ):
-    grn = GRNService(db).get(user.tenant_id, grn_id, user=user)
-    disposition = "inline" if mode == "preview" else "attachment"
+    grn_service = GRNService(db)
+    grn = grn_service.get(user.tenant_id, grn_id, user=user)
+    disposition = "inline" if mode in ("preview", "view") else "attachment"
 
     if format == "pdf":
-        file_bytes = GRNService(db).generate_pdf(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
+        file_bytes = grn_service.generate_pdf(tenant_id=user.tenant_id, grn_id=grn_id, user=user, grn=grn)
         return render_pdf_or_preview(
             pdf_content=file_bytes,
             filename_base=grn.grn_number,
             mode=mode,
         )
     elif format == "excel":
-        file_bytes = GRNService(db).generate_excel(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
+        file_bytes = grn_service.generate_excel(tenant_id=user.tenant_id, grn_id=grn_id, user=user, grn=grn)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
         disposition = "attachment"
     elif format == "csv":
-        file_bytes = GRNService(db).generate_single_csv(tenant_id=user.tenant_id, grn_id=grn_id, user=user)
+        file_bytes = grn_service.generate_single_csv(tenant_id=user.tenant_id, grn_id=grn_id, user=user, grn=grn)
         media_type = "text/csv; charset=utf-8"
         ext = "csv"
     else:

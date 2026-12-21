@@ -3627,22 +3627,31 @@ class DocumentRenderer:
             fallback_biz_name=biz_name,
         )
 
-        # 4. Supplier & Destination Cards
+        # 4. Supplier/Invoice & Destination/Transport Cards
         card_w = (width - 2 * margin - 15) / 2.0
-        card_h = 52
+        card_h = 72
         # Supplier Card (Left)
         c.setFillColor(colors.white)
         c.setStrokeColor(border_color)
         c.rect(margin, y - card_h, card_w, card_h, fill=1, stroke=1)
         c.setFillColor(primary_color)
-        c.setFont(self.bold_font, 8.5)
-        c.drawString(margin + 8, y - 13, "SUPPLIER / VENDOR")
+        c.setFont(self.bold_font, 8.2)
+        c.drawString(margin + 8, y - 12, "SUPPLIER & INVOICE DETAILS")
         c.setFillColor(text_dark)
-        c.setFont(self.bold_font, 8.5)
-        c.drawString(margin + 8, y - 27, str(data.get("supplier_name") or "Direct Inward")[:42])
-        c.setFont(self.default_font, 8)
+        c.setFont(self.bold_font, 8.2)
+        c.drawString(margin + 8, y - 24, str(data.get("supplier_name") or "Direct Inward")[:42])
+        c.setFont(self.default_font, 7.6)
         c.setFillColor(text_muted)
-        c.drawString(margin + 8, y - 40, f"Received By: {data.get('received_by_name') or 'Pending Verification'}"[:44])
+        c.drawString(margin + 8, y - 36, f"Received By: {data.get('received_by_name') or 'Pending Verification'}"[:48])
+        inv_num_str = str(data.get("invoice_number") or "N/A")
+        inv_dt_raw = data.get("invoice_date")
+        inv_dt_str = (
+            inv_dt_raw.strftime("%d-%m-%Y")
+            if hasattr(inv_dt_raw, "strftime")
+            else (str(inv_dt_raw) if inv_dt_raw else "N/A")
+        )
+        c.drawString(margin + 8, y - 48, f"Invoice No: {inv_num_str}"[:48])
+        c.drawString(margin + 8, y - 60, f"Invoice Date: {inv_dt_str}"[:48])
 
         # Destination Card (Right)
         dest_x = margin + card_w + 15
@@ -3650,17 +3659,21 @@ class DocumentRenderer:
         c.setStrokeColor(border_color)
         c.rect(dest_x, y - card_h, card_w, card_h, fill=1, stroke=1)
         c.setFillColor(primary_color)
-        c.setFont(self.bold_font, 8.5)
-        c.drawString(dest_x + 8, y - 13, "DESTINATION & RECEIPT")
+        c.setFont(self.bold_font, 8.2)
+        c.drawString(dest_x + 8, y - 12, "DESTINATION, RECEIPT & TRANSPORT")
         c.setFillColor(text_dark)
-        c.setFont(self.bold_font, 8.5)
-        c.drawString(dest_x + 8, y - 27, str(data.get("destination") or "Main Storage")[:42])
+        c.setFont(self.bold_font, 8.2)
+        c.drawString(dest_x + 8, y - 24, str(data.get("destination") or "Main Storage")[:42])
         rcv_val = data.get("received_at")
         rcv_str = rcv_val.strftime("%d-%m-%Y %H:%M") if hasattr(rcv_val, "strftime") else (date_str or "Pending")
-        c.setFont(self.default_font, 8)
+        c.setFont(self.default_font, 7.6)
         c.setFillColor(text_muted)
-        c.drawString(dest_x + 8, y - 40, f"Receipt Time: {rcv_str}"[:44])
-        y -= (card_h + 12)
+        c.drawString(dest_x + 8, y - 36, f"Receipt Time: {rcv_str}"[:48])
+        t_name = str(data.get("transporter_name") or "").strip() or "N/A"
+        v_num = str(data.get("vehicle_number") or "").strip() or "N/A"
+        c.drawString(dest_x + 8, y - 48, f"Transporter: {t_name}"[:48])
+        c.drawString(dest_x + 8, y - 60, f"Vehicle No: {v_num}"[:48])
+        y -= (card_h + 10)
 
         def _draw_running_header(curr_y: float) -> float:
             c.setFont(self.bold_font, 9)
@@ -3675,16 +3688,58 @@ class DocumentRenderer:
             c.setFillColor(primary_color)
             c.rect(margin, curr_y - 15, width - 2 * margin, 16, fill=1, stroke=0)
             c.setFillColor(colors.white)
-            c.setFont(self.bold_font, 8)
-            c.drawString(margin + 5, curr_y - 11, "#")
-            c.drawString(margin + 24, curr_y - 11, "Product / SKU")
-            c.drawString(margin + 195, curr_y - 11, "Batch")
-            c.drawString(margin + 275, curr_y - 11, "Expiry")
-            c.drawRightString(margin + 365, curr_y - 11, "Ordered")
-            c.drawRightString(margin + 415, curr_y - 11, "Accepted")
-            c.drawRightString(margin + 462, curr_y - 11, "Rejected")
-            c.drawRightString(width - margin - 5, curr_y - 11, "Cost (INR)")
+            c.setFont(self.bold_font, 7.6)
+            c.drawString(margin + 4, curr_y - 11, "#")
+            c.drawString(margin + 20, curr_y - 11, "Product / SKU")
+            c.drawString(margin + 172, curr_y - 11, "Batch")
+            c.drawString(margin + 239, curr_y - 11, "Expiry")
+            c.drawRightString(margin + 324, curr_y - 11, "Ord")
+            c.drawRightString(margin + 362, curr_y - 11, "Recv")
+            c.drawRightString(margin + 400, curr_y - 11, "Acc")
+            c.drawRightString(margin + 438, curr_y - 11, "Rej")
+            c.drawRightString(width - margin - 4, curr_y - 11, "Cost (INR)")
             return curr_y - 21
+
+        # Rejection Reason Callout (full multi-line rendering with safe page breaks, only when rejected)
+        rej_reason = str(data.get("rejection_reason") or "").strip()
+        if status_text == "REJECTED" and rej_reason:
+            rej_font = self._get_font(rej_reason, False)
+            rej_lines = simpleSplit(rej_reason, rej_font, 8.0, width - 2 * margin - 18) or [rej_reason]
+            line_step = 10.5
+            footer_safe_y = 58.0
+            idx_pos = 0
+            is_cont = False
+            while idx_pos < len(rej_lines):
+                if y - 36.0 < footer_safe_y:
+                    c.showPage()
+                    y = height - margin
+                    y = _draw_running_header(y)
+
+                avail_h = y - footer_safe_y
+                max_fit = max(1, int((avail_h - 22.0) // line_step))
+                chunk = rej_lines[idx_pos : idx_pos + max_fit]
+                rej_box_h = 22.0 + len(chunk) * line_step
+
+                c.setFillColor(colors.HexColor("#FEF2F2"))
+                c.setStrokeColor(colors.HexColor("#FCA5A5"))
+                c.rect(margin, y - rej_box_h, width - 2 * margin, rej_box_h, fill=1, stroke=1)
+                c.setFillColor(colors.HexColor("#B91C1C"))
+                c.setFont(self.bold_font, 8.0)
+                heading_lbl = "REJECTION REASON (Continued)" if is_cont else "REJECTION REASON"
+                c.drawString(margin + 8, y - 12, heading_lbl)
+                c.setFillColor(colors.HexColor("#7F1D1D"))
+                c.setFont(rej_font, 8.0)
+                for r_idx, r_line in enumerate(chunk):
+                    c.drawString(margin + 8, y - 24 - (r_idx * line_step), r_line)
+
+                y -= (rej_box_h + 10)
+                idx_pos += len(chunk)
+                is_cont = True
+
+        if y < 140:
+            c.showPage()
+            y = height - margin
+            y = _draw_running_header(y)
 
         y = _draw_grn_table_header(y)
 
@@ -3702,23 +3757,24 @@ class DocumentRenderer:
                 c.rect(margin, y - row_h, width - 2 * margin, row_h, fill=1, stroke=0)
 
             c.setFillColor(text_dark)
-            c.setFont(self.default_font, 8)
-            c.drawString(margin + 5, y - 12, str(idx))
+            c.setFont(self.default_font, 7.6)
+            c.drawString(margin + 4, y - 12, str(idx))
 
             p_name = item.get("product_name") or "Product"
             sku = item.get("product_sku") or ""
             desc = f"{p_name} ({sku})" if sku else str(p_name)
-            c.setFont(self._get_font(desc, False), 8)
-            c.drawString(margin + 24, y - 12, desc[:31])
+            c.setFont(self._get_font(desc, False), 7.6)
+            c.drawString(margin + 20, y - 12, desc[:26])
 
-            c.setFont(self.default_font, 8)
-            c.drawString(margin + 195, y - 12, str(item.get("batch_number") or "-")[:14])
-            c.drawString(margin + 275, y - 12, str(item.get("expiry_date") or "-"))
-            c.drawRightString(margin + 365, y - 12, str(item.get("ordered_quantity") or 0))
-            c.drawRightString(margin + 415, y - 12, str(item.get("accepted_quantity") or 0))
-            c.drawRightString(margin + 462, y - 12, str(item.get("rejected_quantity") or 0))
+            c.setFont(self.default_font, 7.6)
+            c.drawString(margin + 172, y - 12, str(item.get("batch_number") or "-")[:11])
+            c.drawString(margin + 239, y - 12, str(item.get("expiry_date") or "-"))
+            c.drawRightString(margin + 324, y - 12, str(item.get("ordered_quantity") or 0))
+            c.drawRightString(margin + 362, y - 12, str(item.get("received_quantity") or 0))
+            c.drawRightString(margin + 400, y - 12, str(item.get("accepted_quantity") or 0))
+            c.drawRightString(margin + 438, y - 12, str(item.get("rejected_quantity") or 0))
             unit_cost = item.get("unit_cost")
-            c.drawRightString(width - margin - 5, y - 12, f"{float(unit_cost):.2f}" if unit_cost is not None else "-")
+            c.drawRightString(width - margin - 4, y - 12, f"{float(unit_cost):.2f}" if unit_cost is not None else "-")
             y -= row_h
 
         c.setStrokeColor(border_color)
@@ -3731,15 +3787,20 @@ class DocumentRenderer:
             y = _draw_running_header(y)
 
         # 5. Summary Box
-        totals_x = margin + 290
+        totals_x = margin + 245
         total_cost = float(data.get("total_cost_value") or 0)
-        c.setFont(self.bold_font, 8.5)
+        c.setFont(self.bold_font, 8.2)
         c.setFillColor(text_dark)
-        c.drawString(totals_x, y, "Ordered / Accepted / Rejected:")
+        c.drawString(totals_x, y, "Ord / Recv / Acc / Rej:")
         c.drawRightString(
-            width - margin - 5,
+            width - margin - 4,
             y,
-            f"{data.get('total_ordered_quantity', 0)} / {data.get('total_accepted_quantity', 0)} / {data.get('total_rejected_quantity', 0)}",
+            (
+                f"{data.get('total_ordered_quantity', 0)} / "
+                f"{data.get('total_received_quantity', 0)} / "
+                f"{data.get('total_accepted_quantity', 0)} / "
+                f"{data.get('total_rejected_quantity', 0)}"
+            ),
         )
         y -= 14
 
@@ -3771,8 +3832,12 @@ class DocumentRenderer:
 
         # 7. Signatory Handover Block
         y -= 8
+        if y < 78:
+            c.showPage()
+            y = height - margin
+            y = _draw_running_header(y)
         sig_w = (width - 2 * margin - 30) / 3.0
-        sig_y = max(y - 10, 42)
+        sig_y = y - 10
         if branding and getattr(branding, "show_signature", False) and getattr(branding, "signature_image_url", None):
             self._prepare_and_draw_logo(c, branding.signature_image_url, width - margin, sig_y + 16, max_w=90.0, max_h=20.0)
 
