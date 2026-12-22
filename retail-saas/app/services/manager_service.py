@@ -45,6 +45,20 @@ from app.schemas.manager import (
 from app.services.audit_service import AuditService
 
 
+def _as_date(value) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+    raise ValueError(f"Invalid date: {value!r}")
+
+
 class ManagerService:
     def __init__(self, db):
         self.db = db
@@ -333,8 +347,8 @@ class ManagerService:
         self, db, user: User, data: StoreTargetRequest
     ) -> StoreTargetResponse:
         store = self._get_manager_store(db, user)
-        start_date = date.fromisoformat(data.start_date)
-        end_date = date.fromisoformat(data.end_date)
+        start_date = _as_date(data.start_date)
+        end_date = _as_date(data.end_date)
 
         # Validation: prevent overlapping active targets for same store, type, period
         overlapping = (
@@ -414,8 +428,8 @@ class ManagerService:
         if not target:
             raise NotFoundException("Store target not found")
 
-        start_date = date.fromisoformat(data.start_date)
-        end_date = date.fromisoformat(data.end_date)
+        start_date = _as_date(data.start_date)
+        end_date = _as_date(data.end_date)
 
         # Validation: prevent overlapping active targets (excluding self)
         overlapping = (

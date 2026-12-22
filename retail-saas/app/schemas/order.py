@@ -991,6 +991,8 @@ class InvoiceResponse(BaseModel):
     loyalty_points_redeemed: int = 0
     loyalty_points_earned: int = 0
     credit_note_applied_amount: Decimal = Decimal("0.00")
+    idempotency_key: Optional[str] = None
+    idempotent_replay: bool = False
     items: List[InvoiceItemResponse] = Field(default_factory=list)
     payments: List[PaymentResponse] = Field(default_factory=list)
     created_at: datetime

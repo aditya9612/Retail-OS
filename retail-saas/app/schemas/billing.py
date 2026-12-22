@@ -629,6 +629,19 @@ class InvoiceCreate(BaseModel):
         max_length=100,
         description="Optional idempotency key to prevent duplicate checkouts",
     )
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def validate_idempotency_key(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        value = v.strip()
+        if not value:
+            return None
+        if any(character.isspace() for character in value):
+            raise ValueError("idempotency_key must not contain whitespace")
+        return value
+
     credit_note_no: Optional[str] = Field(
         default=None,
         max_length=50,

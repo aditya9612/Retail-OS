@@ -4,13 +4,14 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import ConflictException, NotFoundException
+from app.core.exceptions import AppException, ConflictException, NotFoundException
 from app.models.gst_rate import GstRate
 from app.schemas.gst_rate import (
     GstBulkImportItem,
     GstRateCreate,
     GstRateResponse,
     GstRateUpdate,
+    VALID_GST_SLABS,
 )
 
 
@@ -45,6 +46,9 @@ def _validate_gst_rate(value: Decimal) -> Decimal:
 
     if value < ZERO or value > HUNDRED:
         raise ValueError("GST rate must be between 0 and 100")
+
+    if value not in VALID_GST_SLABS:
+        raise ValueError(f"GST rate must be one of {[str(s) for s in VALID_GST_SLABS]}")
 
     return _money(value)
 
@@ -406,10 +410,18 @@ class GstService:
         created_count = 0
         updated_count = 0
         errors = []
+        results = []
 
-        for item in items:
-            hsn = item.hsn_code.strip()
-            rate_val = _validate_gst_rate(item.gst_rate)
+        for idx, item in enumerate(items, start=1):
+            hsn = (item.hsn_code or "").strip()
+            try:
+                if not hsn.isdigit() or not (4 <= len(hsn) <= 8) or hsn.strip("0") == "":
+                    raise ValueError("HSN/SAC code must be 4-8 digits and not all zeroes")
+                rate_val = _validate_gst_rate(item.gst_rate)
+            except Exception as exc:
+                errors.append(f"Item {idx} ({hsn or 'missing'}): {exc}")
+                continue
+
             cgst, sgst, igst = self._split_rate(rate_val)
 
             existing = (
@@ -432,6 +444,7 @@ class GstService:
                     existing.code_type = item.code_type
                 existing.status = True
                 updated_count += 1
+                results.append({"hsn_code": hsn, "gst_rate": str(rate_val), "status": "updated"})
             else:
                 new_rate = GstRate(
                     tenant_id=tenant_id,
@@ -446,6 +459,15 @@ class GstService:
                 )
                 self.db.add(new_rate)
                 created_count += 1
+                results.append({"hsn_code": hsn, "gst_rate": str(rate_val), "status": "created"})
+
+        if errors:
+            self.db.rollback()
+            raise AppException(
+                f"Bulk import failed: {len(errors)} invalid item(s)",
+                status_code=422,
+                detail=errors,
+            )
 
         self.db.commit()
         all_rates = self.list_rates(tenant_id)
@@ -456,4 +478,5 @@ class GstService:
             "updated_count": updated_count,
             "errors": errors,
             "rates": all_rates,
+            "items": results,
         }

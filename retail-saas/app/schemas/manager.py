@@ -46,6 +46,20 @@ class ShiftCloseByManagerRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _parse_target_date(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+    raise ValueError("Invalid date; expected YYYY-MM-DD")
+
+
 class StoreTargetRequest(BaseModel):
     target_type: str = Field(
         ..., min_length=1, max_length=30, description="Target type e.g. sales, revenue"
@@ -54,9 +68,20 @@ class StoreTargetRequest(BaseModel):
     period: str = Field(
         ..., min_length=1, max_length=20, description="daily, monthly, or yearly"
     )
-    start_date: str = Field(..., description="Target start date (YYYY-MM-DD)")
-    end_date: str = Field(..., description="Target end date (YYYY-MM-DD)")
+    start_date: date = Field(..., description="Target start date (YYYY-MM-DD)")
+    end_date: date = Field(..., description="Target end date (YYYY-MM-DD)")
     status: str = Field(default="active", min_length=1, max_length=20)
+
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def coerce_target_dates(cls, v):
+        return _parse_target_date(v)
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> "StoreTargetRequest":
+        if self.end_date < self.start_date:
+            raise ValueError("end_date must be on or after start_date")
+        return self
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -73,6 +98,11 @@ class StoreTargetResponse(BaseModel):
     status: str
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def coerce_target_response_dates(cls, v):
+        return _parse_target_date(v)
 
     model_config = ConfigDict(from_attributes=True)
 

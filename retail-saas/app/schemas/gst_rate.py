@@ -200,12 +200,19 @@ class GstBulkImportRequest(BaseModel):
     }
 
 
+class GstBulkImportItemResult(BaseModel):
+    hsn_code: str
+    gst_rate: str
+    status: Literal["created", "updated"]
+
+
 class GstBulkImportResponse(BaseModel):
     message: str
     created_count: int
     updated_count: int
     errors: list[str] = []
     rates: list[GstRateResponse]
+    items: list[GstBulkImportItemResult] = []
 
 
 class GstRateDeleteResponse(BaseModel):

@@ -221,10 +221,11 @@ def list_invoices(
 
 @router.get(
     "/export",
-    summary="Export Invoices / GST Register to Excel or CSV",
+    summary="Export Invoices / GST Register to Excel, CSV or PDF (ZIP)",
+    description="Exports filtered invoices as Excel (.xlsx), CSV, or a ZIP of per-invoice PDF tax invoices.",
 )
 def export_invoices(
-    format: Literal["excel", "csv"] = Query(default="excel", description="Export format: excel or csv"),
+    format: Literal["excel", "csv", "pdf"] = Query(default="excel", description="Export format: excel, csv or pdf (ZIP of invoice PDFs)"),
     search: Optional[str] = Query(default=None, min_length=1, max_length=100),
     status: Optional[
         Literal["issued", "paid", "unpaid", "partial", "cancelled", "void", "refunded", "partially_refunded"]

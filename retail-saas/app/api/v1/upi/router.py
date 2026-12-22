@@ -46,7 +46,14 @@ def create_upi_intent(
     service=Depends(get_upi_service),
 ):
     provider = payload.provider or UPIProvider.PHONEPE
-    if provider not in [UPIProvider.PHONEPE, UPIProvider.CASH_FREE, UPIProvider.RAZORPAY, UPIProvider.GOOGLE_PAY]:
+    if provider not in [
+        UPIProvider.PHONEPE,
+        UPIProvider.CASH_FREE,
+        UPIProvider.RAZORPAY,
+        UPIProvider.GOOGLE_PAY,
+        UPIProvider.PAYTM,
+        UPIProvider.BHARATPE,
+    ]:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
     result = service.create_upi_intent(
