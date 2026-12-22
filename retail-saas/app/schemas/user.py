@@ -318,6 +318,12 @@ class UserUpdate(BaseModel):
         examples=[2],
     )
 
+    is_active: Optional[bool] = Field(
+        default=None,
+        description="Account active status (true to activate, false to deactivate)",
+        examples=[True],
+    )
+
     password: Optional[str] = Field(
         default=None,
         min_length=8,
@@ -485,90 +491,11 @@ class UserUpdate(BaseModel):
         ):
             raise ValueError("Password cannot be null")
 
-        return self
-
-
-class MyProfileUpdate(BaseModel):
-
-    full_name: Optional[str] = Field(
-        default=None,
-        min_length=2,
-        max_length=100,
-        description="Updated full name",
-        examples=["Amit Sharma"],
-    )
-
-    phone: Optional[str] = Field(
-        default=None,
-        min_length=10,
-        max_length=15,
-        pattern=r"^(?:\+91|91|0)?[6-9]\d{9}$",
-        description="Updated 10-digit phone number",
-        examples=["9876543210"],
-    )
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-
-    @field_validator("full_name")
-    @classmethod
-    def validate_full_name(
-        cls,
-        value: Optional[str],
-    ) -> Optional[str]:
-
-        if value is None:
-            return value
-
-        value = value.strip()
-
-        if len(value) < 2:
-            raise ValueError(
-                "Full name must contain at least 2 characters"
-            )
-
-        if len(value) > 100:
-            raise ValueError(
-                "Full name cannot exceed 100 characters"
-            )
-
-        if not FULL_NAME_PATTERN.fullmatch(value):
-            raise ValueError(
-                "Full name may contain only letters, spaces, dots, hyphens and apostrophes"
-            )
-
-        return value
-
-    @field_validator("phone", mode="before")
-    @classmethod
-    def validate_phone(
-        cls,
-        value: Optional[str],
-    ) -> Optional[str]:
-        if value is None or (isinstance(value, str) and not value.strip()):
-            return None
-        return normalize_phone_number(value)
-
-    @model_validator(mode="after")
-    def validate_updates(self):
-
-        if not self.model_fields_set:
-            raise ValueError(
-                "At least one field must be provided for update"
-            )
-
         if (
-            "full_name" in self.model_fields_set
-            and self.full_name is None
+            "is_active" in self.model_fields_set
+            and self.is_active is None
         ):
-            raise ValueError("Full name cannot be null")
-
-        if (
-            "phone" in self.model_fields_set
-            and self.phone is None
-        ):
-            raise ValueError("Phone cannot be null")
+            raise ValueError("is_active cannot be null")
 
         return self
 

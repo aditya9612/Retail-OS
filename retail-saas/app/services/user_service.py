@@ -17,7 +17,6 @@ from app.models.store import Store
 from app.models.user import User
 from app.repositories.user_repo import UserRepository
 from app.schemas.user import (
-    MyProfileUpdate,
     StoreUserItem,
     StoreUsersSummary,
     UserCreate,
@@ -347,6 +346,7 @@ class UserService:
         user_id: int,
         data: UserUpdate,
         current_user_store_id: Optional[int] = None,
+        current_user_id: Optional[int] = None,
     ) -> User:
         user = self.get_user(tenant_id, user_id)
 
@@ -357,6 +357,31 @@ class UserService:
 
         if not update_data:
             raise ConflictException("No fields provided for update")
+
+        if "is_active" in update_data:
+            target_is_active = update_data["is_active"]
+
+            if target_is_active is False:
+                if (
+                    current_user_id is not None
+                    and user.id == current_user_id
+                ):
+                    raise ConflictException(
+                        "You cannot deactivate your own account"
+                    )
+
+                if user.role and user.role.name.lower() == "owner":
+                    raise ConflictException(
+                        "Store Owner account cannot be deactivated"
+                    )
+            elif target_is_active is True and not user.is_active:
+                entitlement_svc = SaaSEntitlementService(self.db)
+                entitlement_svc.require_limit(
+                    tenant_id=tenant_id,
+                    dimension=EntitlementDimension.USERS,
+                    requested_amount=1,
+                    lock_tenant=True,
+                )
 
         if "role_id" in update_data:
             role = (
@@ -493,131 +518,6 @@ class UserService:
             raise ConflictException(
                 "Failed to update user due to a conflict"
             ) from exc
-
-    def update_my_profile(
-        self,
-        tenant_id: int,
-        user_id: int,
-        data: MyProfileUpdate,
-    ) -> User:
-        user = self.get_user(tenant_id, user_id)
-
-        update_data = data.model_dump(exclude_unset=True)
-
-        if not update_data:
-            raise ConflictException("No fields provided for update")
-
-        if "full_name" in update_data:
-            full_name = update_data["full_name"].strip()
-
-            if not full_name:
-                raise ConflictException(
-                    "Full name cannot be empty"
-                )
-
-            update_data["full_name"] = full_name
-
-        if "phone" in update_data:
-            raw_phone = update_data["phone"]
-
-            if raw_phone:
-                canonical_phone = normalize_phone_number(raw_phone)
-                update_data["phone"] = canonical_phone
-
-                if canonical_phone != user.phone:
-                    existing_phone_user = (
-                        self.repo.get_active_user_by_phone(canonical_phone)
-                    )
-
-                    if (
-                        existing_phone_user
-                        and existing_phone_user.id != user.id
-                    ):
-                        raise ConflictException(
-                            "Phone number is already in use"
-                        )
-            else:
-                update_data["phone"] = None
-
-        try:
-            for key, value in update_data.items():
-                setattr(user, key, value)
-
-            user = self.repo.update(user)
-            self.db.commit()
-            self.db.refresh(user)
-            return user
-
-        except IntegrityError as exc:
-            self.db.rollback()
-
-            if (
-                "uq_users_active_phone" in str(exc)
-                or "active_phone" in str(exc).lower()
-            ):
-                raise ConflictException(
-                    "Phone number is already in use"
-                ) from exc
-
-            raise ConflictException(
-                "Failed to update profile due to a conflict"
-            ) from exc
-
-    def set_user_active(
-        self,
-        tenant_id: int,
-        user_id: int,
-        current_user_id: int,
-        is_active: bool,
-        current_user_store_id: Optional[int] = None,
-    ) -> User:
-        user = self.repo.get_by_id(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            include_deleted=True,
-        )
-
-        if not user:
-            raise NotFoundException("User not found")
-
-        self._ensure_store_scope(user, current_user_store_id)
-
-        if user.is_deleted:
-            raise ConflictException(
-                "Deleted user cannot be activated"
-            )
-
-        if is_active:
-            if user.is_active:
-                raise ConflictException("User is already active")
-
-            entitlement_svc = SaaSEntitlementService(self.db)
-            entitlement_svc.require_limit(
-                tenant_id=tenant_id,
-                dimension=EntitlementDimension.USERS,
-                requested_amount=1,
-                lock_tenant=True,
-            )
-
-        else:
-            if user.id == current_user_id:
-                raise ConflictException(
-                    "You cannot deactivate your own account"
-                )
-
-            if user.role and user.role.name.lower() == "owner":
-                raise ConflictException(
-                    "Store Owner account cannot be deactivated"
-                )
-
-            if not user.is_active:
-                raise ConflictException("User is already inactive")
-
-        user.is_active = is_active
-        user = self.repo.update(user)
-        self.db.commit()
-        self.db.refresh(user)
-        return user
 
     def delete_user(
         self,

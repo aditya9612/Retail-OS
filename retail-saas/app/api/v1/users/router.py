@@ -30,9 +30,8 @@ from app.core.security import (
     resolve_effective_store_id,
 )
 from app.models.user import User
-from app.schemas.common import ActiveStatusUpdate, BasicStatusCounts, ListWithCountsResponse
+from app.schemas.common import BasicStatusCounts, ListWithCountsResponse
 from app.schemas.user import (
-    MyProfileUpdate,
     RoleResponse,
     UserCreate,
     UserResponse,
@@ -466,27 +465,6 @@ def get_my_profile(
     )
 
 
-@router.put(
-    "/me",
-    response_model=UserResponse,
-)
-@router.patch(
-    "/me",
-    response_model=UserResponse,
-    include_in_schema=False,
-)
-def update_my_profile(
-    data: MyProfileUpdate,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    return UserService(db).update_my_profile(
-        current_user.tenant_id,
-        current_user.id,
-        data,
-    )
-
-
 @router.get(
     "/by-store",
     response_model=UsersByStoreResponse,
@@ -590,33 +568,7 @@ def update_user(
         user_id,
         data,
         current_user_store_id=scoped_store_id,
-    )
-
-
-@router.patch(
-    "/{user_id}/status",
-    response_model=UserResponse,
-    summary="Update User Status",
-    description="Activates or deactivates a user based on the is_active value.",
-)
-def update_user_status(
-    user_id: Annotated[int, Path(gt=0, le=999999, description="Target User ID")],
-    data: ActiveStatusUpdate,
-    current_user: User = Depends(require_permission("users:update")),
-    db: Session = Depends(get_db),
-):
-    _, scoped_store_id = _get_authorized_target_user(
-        db,
-        current_user,
-        user_id,
-    )
-
-    return UserService(db).set_user_active(
-        current_user.tenant_id,
-        user_id,
-        current_user.id,
-        data.is_active,
-        current_user_store_id=scoped_store_id,
+        current_user_id=current_user.id,
     )
 
 
