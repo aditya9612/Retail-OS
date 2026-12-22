@@ -248,7 +248,10 @@ class WarehouseUpdate(BaseModel):
 
     address: str | None = None
 
-    is_active: StrictBool | None = None
+    is_active: StrictBool | None = Field(
+        default=None,
+        description="Active status as boolean (true or false)",
+    )
 
     @model_validator(mode="after")
     def validate_update(self):
@@ -293,24 +296,6 @@ class WarehouseUpdate(BaseModel):
         if value is None:
             raise ValueError("is_active cannot be null")
         return value
-
-
-class WarehouseStatusUpdateRequest(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-
-    is_active: StrictBool = Field(..., description="Active status as boolean (true or false)")
-
-    @field_validator("is_active")
-    @classmethod
-    def validate_is_active(cls, value: bool | None) -> bool:
-        if value is None:
-            raise ValueError("is_active cannot be null")
-        return value
-
-
-WarehouseStatusUpdate = WarehouseStatusUpdateRequest
 
 
 class WarehouseResponse(BaseModel):

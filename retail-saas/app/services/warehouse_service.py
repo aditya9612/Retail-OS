@@ -393,18 +393,6 @@ class WarehouseService:
                 detail="Invalid warehouse data",
             )
 
-    def update_status(
-        self,
-        tenant_id: int,
-        warehouse_id: int,
-        is_active: bool,
-        user=None,
-    ) -> Warehouse:
-        warehouse = self.get(tenant_id, warehouse_id, user=user)
-        warehouse.is_active = is_active
-        updated = self.repo.update(warehouse)
-        return self._attach_store_name(updated)
-
     def delete(
         self,
         tenant_id: int,

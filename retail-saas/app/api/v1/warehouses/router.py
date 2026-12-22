@@ -12,7 +12,6 @@ from app.schemas.warehouse import (
     WarehouseResponse,
     WarehouseDeleteResponse,
     WarehouseDashboardResponse,
-    WarehouseStatusUpdate,
     WarehouseStockResponse,
     WarehouseTransfersResponse,
 )
@@ -133,9 +132,11 @@ def get_warehouse(
     )
 
 
-@router.patch(
+@router.put(
     "/{warehouse_id}",
     response_model=WarehouseResponse,
+    summary="Update Warehouse",
+    description="Update warehouse details including active status.",
 )
 def update_warehouse(
     data: WarehouseUpdate,
@@ -153,30 +154,6 @@ def update_warehouse(
         tenant_id=user.tenant_id,
         warehouse_id=warehouse_id,
         data=data,
-        user=user,
-    )
-
-
-@router.patch(
-    "/{warehouse_id}/status",
-    response_model=WarehouseResponse,
-)
-def update_warehouse_status(
-    data: WarehouseStatusUpdate,
-    warehouse_id: int = Path(
-        ...,
-        gt=0,
-        description="Warehouse ID must be a positive integer",
-    ),
-    user: User = Depends(
-        require_permission("warehouses:update")
-    ),
-    db: Session = Depends(get_db),
-):
-    return WarehouseService(db).update_status(
-        tenant_id=user.tenant_id,
-        warehouse_id=warehouse_id,
-        is_active=data.is_active,
         user=user,
     )
 

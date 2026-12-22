@@ -186,12 +186,6 @@ def get_store(
     )
 
 
-@router.patch(
-    "/{store_id}",
-    response_model=StoreResponse,
-    summary="Update Store Details",
-    description="Update store attributes. Quota verification applies when reactivating an inactive store.",
-)
 @router.put(
     "/{store_id}",
     response_model=StoreResponse,

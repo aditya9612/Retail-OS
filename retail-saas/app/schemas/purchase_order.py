@@ -434,6 +434,45 @@ class PurchaseOrderUpdate(BaseModel):
         description="Optional updated list of items (allowed for draft purchase orders)",
     )
 
+    status: Optional[Literal["draft"]] = Field(
+        default=None,
+        description=(
+            "Optional target status ('draft' only, to reopen an unreceived approved PO for editing). "
+            "Use POST /approve, POST /receive, or POST /cancel for workflow transitions."
+        ),
+    )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def validate_status(cls, value: Any) -> str:
+        if value is None or not isinstance(value, str):
+            raise ValueError("Status must be 'draft'")
+
+        cleaned = value.strip().lower()
+        if not cleaned or cleaned in DISALLOWED_PO_PLACEHOLDERS:
+            raise ValueError(
+                "Status cannot be empty or a placeholder value; only 'draft' is allowed here"
+            )
+
+        if cleaned == "approved":
+            raise ValueError(
+                "Duplicate status transition blocked: use POST /purchase-orders/{id}/approve to approve a purchase order"
+            )
+        if cleaned in ("partially_received", "received"):
+            raise ValueError(
+                "Duplicate status transition blocked: use POST /purchase-orders/{id}/receive to receive inventory and update status"
+            )
+        if cleaned == "cancelled":
+            raise ValueError(
+                "Duplicate status transition blocked: use POST /purchase-orders/{id}/cancel to cancel a purchase order with a reason"
+            )
+        if cleaned != "draft":
+            raise ValueError(
+                "Status must be 'draft'. Use /approve, /receive, or /cancel for other transitions"
+            )
+
+        return cleaned
+
     @field_validator("invoice_number")
     @classmethod
     def validate_invoice_number(cls, value: Optional[str]) -> Optional[str]:
@@ -590,47 +629,6 @@ class PurchaseOrderReceive(BaseModel):
                     )
                 seen_ids.add(item.product_id)
         return self
-
-
-class PurchaseOrderStatusUpdate(BaseModel):
-    status: Literal["draft"] = Field(
-        default="draft",
-        description=(
-            "Target status ('draft' only, to reopen an unreceived approved PO for editing). "
-            "Use POST /approve, POST /receive, or POST /cancel for workflow transitions."
-        ),
-    )
-
-    @field_validator("status", mode="before")
-    @classmethod
-    def validate_status(cls, value: Any) -> str:
-        if value is None or not isinstance(value, str):
-            raise ValueError("Status must be 'draft'")
-
-        cleaned = value.strip().lower()
-        if not cleaned or cleaned in DISALLOWED_PO_PLACEHOLDERS:
-            raise ValueError(
-                "Status cannot be empty or a placeholder value; only 'draft' is allowed here"
-            )
-
-        if cleaned == "approved":
-            raise ValueError(
-                "Duplicate status transition blocked: use POST /purchase-orders/{id}/approve to approve a purchase order"
-            )
-        if cleaned in ("partially_received", "received"):
-            raise ValueError(
-                "Duplicate status transition blocked: use POST /purchase-orders/{id}/receive to receive inventory and update status"
-            )
-        if cleaned == "cancelled":
-            raise ValueError(
-                "Duplicate status transition blocked: use POST /purchase-orders/{id}/cancel to cancel a purchase order with a reason"
-            )
-        if cleaned != "draft":
-            raise ValueError(
-                "Status must be 'draft'. Use /approve, /receive, or /cancel for other transitions"
-            )
-
-        return cleaned
 
 
 class PurchaseOrderApproveRequest(BaseModel):

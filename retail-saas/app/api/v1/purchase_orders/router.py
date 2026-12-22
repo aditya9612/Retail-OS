@@ -20,7 +20,6 @@ from app.schemas.purchase_order import (
     PurchaseOrderDeleteResponse,
     PurchaseOrderReceive,
     PurchaseOrderResponse,
-    PurchaseOrderStatusUpdate,
     PurchaseOrderStatsResponse,
     PurchaseOrderUpdate,
 )
@@ -239,6 +238,12 @@ def get_purchase_order_pdf(
     "/{purchase_order_id}",
     response_model=PurchaseOrderResponse,
     dependencies=[Depends(require_operational_write)],
+    summary="Update Purchase Order",
+    description=(
+        "Updates a draft purchase order, or reopens an unreceived 'approved' purchase order back to 'draft' "
+        "(by passing status='draft') for editing. Workflow transitions ('approved', 'partially_received', "
+        "'received', 'cancelled') must use POST /approve, POST /receive, and POST /cancel."
+    ),
 )
 def update_purchase_order(
     purchase_order_id: int,
@@ -266,31 +271,6 @@ def receive_purchase_order(
     db: Session = Depends(get_db),
 ):
     return PurchaseOrderService(db).receive_purchase_order(
-        tenant_id=user.tenant_id,
-        purchase_order_id=purchase_order_id,
-        data=data,
-        user=user,
-    )
-
-
-@router.patch(
-    "/{purchase_order_id}/status",
-    response_model=PurchaseOrderResponse,
-    dependencies=[Depends(require_operational_write)],
-    summary="Update Purchase Order Status",
-    description=(
-        "Reopens an unreceived 'approved' purchase order back to 'draft' for editing. "
-        "Workflow transitions ('approved', 'partially_received', 'received', 'cancelled') must use "
-        "POST /approve, POST /receive, and POST /cancel."
-    ),
-)
-def update_purchase_order_status(
-    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
-    data: PurchaseOrderStatusUpdate = ...,
-    user: User = Depends(require_permission("purchase_orders:update")),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderService(db).update_purchase_order_status(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
         data=data,
