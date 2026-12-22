@@ -205,19 +205,51 @@ class DeliveryRepository:
         tenant_id: int,
         status: str | None = None,
         store_id: int | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
     ) -> list[Delivery]:
         from sqlalchemy.orm import joinedload
 
         query = (
             self.db.query(Delivery)
-            .options(joinedload(Delivery.order))
+            .options(
+                joinedload(Delivery.order).joinedload(Order.store),
+                joinedload(Delivery.order).joinedload(Order.customer),
+                joinedload(Delivery.partner),
+                joinedload(Delivery.delivery_method),
+                joinedload(Delivery.zone),
+            )
             .filter(Delivery.tenant_id == tenant_id)
         )
         if status:
             query = query.filter(Delivery.status == status)
         if store_id is not None:
             query = query.join(Delivery.order).filter(Order.store_id == store_id)
-        return query.order_by(Delivery.created_at.desc()).all()
+        if date_from is not None:
+            query = query.filter(Delivery.created_at >= date_from)
+        if date_to is not None:
+            query = query.filter(Delivery.created_at <= date_to)
+        return query.order_by(Delivery.created_at.desc(), Delivery.id.desc()).all()
+
+    def get_order_tracking_for_orders(
+        self,
+        order_ids: list[int],
+    ) -> dict[int, list]:
+        """Batch-load OrderTracking entries keyed by order_id to prevent N+1 queries."""
+        if not order_ids:
+            return {}
+        from app.models.order import OrderTracking
+
+        rows = (
+            self.db.query(OrderTracking)
+            .filter(OrderTracking.order_id.in_(order_ids))
+            .order_by(OrderTracking.created_at.asc(), OrderTracking.id.asc())
+            .all()
+        )
+        grouped: dict[int, list] = {}
+        for row in rows:
+            grouped.setdefault(row.order_id, []).append(row)
+        return grouped
 
     def get_cod_reconciliation(
         self,

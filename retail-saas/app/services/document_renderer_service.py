@@ -4540,3 +4540,525 @@ class DocumentRenderer:
         buffer.seek(0)
         return buffer.getvalue()
 
+    def render_delivery_report_pdf(self, payload: dict[str, Any]) -> bytes:
+        """Render a DB-backed A4 Landscape Delivery Management PDF with real Store/Business details and no mock fallbacks."""
+        page_size = landscape(A4)
+        page_w, _page_h = page_size
+        margin_x = 28.0
+        printable_width = page_w - 2.0 * margin_x
+
+        report_title = str(payload.get("report_title") or "Delivery Management Report").strip()
+        subtitle = str(payload.get("subtitle") or "Order Fulfillment, Dispatch & Delivery Tracking Summary").strip()
+        generated_at = str(payload.get("generated_at") or datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"))
+        status_filter = str(payload.get("status_filter") or "All")
+        date_filter = str(payload.get("date_filter") or "All Dates")
+        total_records = int(payload.get("total_records") or 0)
+        store_ctx = dict(payload.get("store_context") or {})
+        store_breakdown = list(payload.get("store_breakdown") or [])
+        kpis = list(payload.get("kpis") or [])
+        records = list(payload.get("records") or [])
+
+        business_name = str(store_ctx.get("business_name") or "").strip()
+        store_label = str(store_ctx.get("store_label") or "All Stores").strip()
+        is_multi_store = bool(store_ctx.get("is_multi_store"))
+        address = str(store_ctx.get("address") or "").strip()
+        phone = str(store_ctx.get("phone") or "").strip()
+        email = str(store_ctx.get("email") or "").strip()
+        gstin = str(store_ctx.get("gstin") or "").strip()
+        show_gstin = bool(store_ctx.get("show_gstin", True))
+        footer_text = str(store_ctx.get("footer_text") or "").strip()
+        logo_url = store_ctx.get("logo_path")
+
+        footer_left_text = business_name or (store_label if not is_multi_store else "") or "Delivery Management Report"
+        footer_center_text = footer_text or report_title.upper()
+
+        class _DeliveryLandscapeCanvas(canvas.Canvas):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._saved_page_states: list[dict[str, Any]] = []
+
+            def showPage(self):
+                self._saved_page_states.append(dict(self.__dict__))
+                self._startPage()
+
+            def save(self):
+                if not self._saved_page_states:
+                    self.showPage()
+                num_pages = len(self._saved_page_states)
+                for state in self._saved_page_states:
+                    self.__dict__.update(state)
+                    self._draw_delivery_footer(num_pages)
+                    super().showPage()
+                super().save()
+
+            def _draw_delivery_footer(self, page_count: int) -> None:
+                self.saveState()
+                self.setStrokeColor(colors.HexColor("#CBD5E1"))
+                self.setLineWidth(0.6)
+                self.line(margin_x, 28, page_w - margin_x, 28)
+
+                self.setFont("Helvetica", 7.5)
+                self.setFillColor(colors.HexColor("#64748B"))
+                right_txt = f"Page {self._pageNumber} of {page_count} | {generated_at}"
+                right_w = self.stringWidth(right_txt, "Helvetica", 7.5)
+                max_left_w = max(80.0, (page_w - 2.0 * margin_x) * 0.36)
+                left_lines = simpleSplit(footer_left_text, "Helvetica", 7.5, max_left_w) or [footer_left_text]
+                left_txt = left_lines[0]
+
+                self.drawString(margin_x, 15, left_txt)
+                self.drawRightString(page_w - margin_x, 15, right_txt)
+
+                left_end = margin_x + self.stringWidth(left_txt, "Helvetica", 7.5) + 12.0
+                right_start = (page_w - margin_x) - right_w - 12.0
+                max_center_w = max(60.0, right_start - left_end)
+                center_lines = simpleSplit(footer_center_text, "Helvetica", 7.5, max_center_w) or [footer_center_text]
+                self.drawCentredString(page_w / 2.0, 15, center_lines[0])
+                self.restoreState()
+
+        buffer = io.BytesIO()
+        doc = SimpleDocTemplate(
+            buffer,
+            pagesize=page_size,
+            leftMargin=margin_x,
+            rightMargin=margin_x,
+            topMargin=24,
+            bottomMargin=40,
+        )
+
+        unicode_font = self._ensure_report_unicode_font()
+        styles = getSampleStyleSheet()
+        normal = styles["Normal"]
+        normal.fontName = unicode_font
+        cell_style_base = ParagraphStyle(
+            "DeliveryTableCell",
+            parent=normal,
+            fontName=unicode_font,
+            fontSize=7.2,
+            leading=9.0,
+            splitLongWords=1,
+        )
+        hdr_style_base = ParagraphStyle(
+            "DeliveryTableHeader",
+            parent=normal,
+            fontName=unicode_font,
+            fontSize=7.4,
+            leading=9.2,
+            splitLongWords=0,
+        )
+
+        theme = get_theme_for_report("deliveries_export")
+        elements: list[Flowable] = []
+
+        # 1. Real Store / Business Header (no mock defaults)
+        left_w = round(printable_width * 0.56, 2)
+        right_w = round(printable_width - left_w, 2)
+
+        display_org = business_name or (store_label if not is_multi_store else "Tenant Summary")
+        org_lines = [
+            f"<font size='11.5' color='#0F172A' name='{_pick_report_font(display_org, bold=True, unicode_font=unicode_font)}'><b>{_xml_escape(display_org)}</b></font>"
+        ]
+        if not is_multi_store:
+            org_lines.append(
+                f"<font size='8.0' color='#1E3A8A' name='{_pick_report_font(store_label, bold=True, unicode_font=unicode_font)}'><b>Store:</b> {_xml_escape(store_label)}</font>"
+            )
+            org_lines.append(
+                f"<font size='7.4' color='#334155' name='{_pick_report_font(address or 'N/A', unicode_font=unicode_font)}'><b>Address:</b> {_xml_escape(address or 'N/A')}</font>"
+            )
+            contact_parts = [
+                f"<b>Phone:</b> {_xml_escape(phone or 'N/A')}",
+                f"<b>Email:</b> {_xml_escape(email or 'N/A')}",
+            ]
+            contact_line = " &nbsp;|&nbsp; ".join(contact_parts)
+            org_lines.append(
+                f"<font size='7.4' color='#334155' name='{_pick_report_font(contact_line, unicode_font=unicode_font)}'>{contact_line}</font>"
+            )
+            if show_gstin:
+                org_lines.append(
+                    f"<font size='7.4' color='#334155' name='Helvetica'><b>GSTIN:</b> {_xml_escape(gstin or 'N/A')}</font>"
+                )
+        else:
+            org_lines.append(
+                f"<font size='8.0' color='#1E3A8A' name='Helvetica-Bold'><b>Scope:</b> All Stores ({len(store_breakdown)} Active in Export)</font>"
+            )
+            if address:
+                org_lines.append(
+                    f"<font size='7.4' color='#334155' name='{_pick_report_font(address, unicode_font=unicode_font)}'><b>Registered Office:</b> {_xml_escape(address)}</font>"
+                )
+            tenant_contacts = []
+            if phone:
+                tenant_contacts.append(f"<b>Phone:</b> {_xml_escape(phone)}")
+            if email:
+                tenant_contacts.append(f"<b>Email:</b> {_xml_escape(email)}")
+            if show_gstin and gstin:
+                tenant_contacts.append(f"<b>GSTIN:</b> {_xml_escape(gstin)}")
+            if tenant_contacts:
+                joined_tc = " &nbsp;|&nbsp; ".join(tenant_contacts)
+                org_lines.append(
+                    f"<font size='7.4' color='#334155' name='{_pick_report_font(joined_tc, unicode_font=unicode_font)}'>{joined_tc}</font>"
+                )
+
+        org_para = Paragraph("<br/>".join(org_lines), cell_style_base)
+        logo_path = self._validate_logo_path(logo_url)
+        loaded_logo = _load_clean_logo_image(logo_path, max_w=72.0, max_h=46.0) if logo_path else None
+        if loaded_logo is not None:
+            img_reader, lw, lh = loaded_logo
+            logo_flow = PlatyImage(logo_path, width=lw, height=lh)
+            left_cell: Any = PlatyTable(
+                [[logo_flow, org_para]],
+                colWidths=[lw + 8.0, max(120.0, left_w - lw - 20.0)],
+            )
+            left_cell.setStyle(
+                PlatyTableStyle([
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ])
+            )
+        else:
+            left_cell = org_para
+
+        right_lines = [
+            f"<font size='12.5' color='#1E3A8A' name='Helvetica-Bold'><b>{_xml_escape(report_title.upper())}</b></font>",
+            f"<font size='7.8' color='#475569' name='Helvetica'>{_xml_escape(subtitle)}</font>",
+            f"<font size='7.4' color='#334155' name='Helvetica'><b>Generated:</b> {_xml_escape(generated_at)}</font>",
+            f"<font size='7.4' color='#334155' name='Helvetica'><b>Status:</b> {_xml_escape(status_filter)} &nbsp;|&nbsp; <b>Total Records:</b> {total_records:,}</font>",
+        ]
+        right_cell = Paragraph(f"<para align='right'>{'<br/>'.join(right_lines)}</para>", cell_style_base)
+
+        header_card = PlatyTable([[left_cell, right_cell]], colWidths=[left_w, right_w])
+        header_card.setStyle(
+            PlatyTableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("LINEABOVE", (0, 0), (-1, 0), 3.0, colors.HexColor("#1E3A8A")),
+                ("LINEBEFORE", (1, 0), (1, 0), 0.5, colors.HexColor("#CBD5E1")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 7),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ])
+        )
+        elements.append(header_card)
+        elements.append(Spacer(1, 5))
+
+        # 2. Applied Filter Metadata Strip
+        meta_cells = [
+            Paragraph(
+                f"<font size='7.4' color='#0F172A' name='{_pick_report_font(store_label, unicode_font=unicode_font)}'><b>Store Filter:</b> {_xml_escape(store_label)}</font>",
+                cell_style_base,
+            ),
+            Paragraph(
+                f"<font size='7.4' color='#0F172A' name='Helvetica'><b>Status Filter:</b> {_xml_escape(status_filter)}</font>",
+                cell_style_base,
+            ),
+            Paragraph(
+                f"<font size='7.4' color='#0F172A' name='Helvetica'><b>Date Filter:</b> {_xml_escape(date_filter)}</font>",
+                cell_style_base,
+            ),
+            Paragraph(
+                f"<font size='7.4' color='#0F172A' name='Helvetica'><b>Total Records:</b> {total_records:,}</font>",
+                cell_style_base,
+            ),
+        ]
+        meta_widths = [
+            round(printable_width * 0.28, 2),
+            round(printable_width * 0.19, 2),
+            round(printable_width * 0.35, 2),
+        ]
+        meta_widths.append(round(printable_width - sum(meta_widths), 2))
+        meta_strip = PlatyTable([meta_cells], colWidths=meta_widths)
+        meta_strip.setStyle(
+            PlatyTableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EFF6FF")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#93C5FD")),
+                ("LINEAFTER", (0, 0), (-2, 0), 0.5, colors.HexColor("#BFDBFE")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4.0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4.0),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        elements.append(meta_strip)
+        elements.append(Spacer(1, 6))
+
+        # 3. KPI Summary Strip
+        if kpis:
+            tint_configs = {
+                "blue": {"bg": "#EFF6FF", "border": "#BFDBFE", "val_col": "#0F172A"},
+                "green": {"bg": "#ECFDF5", "border": "#A7F3D0", "val_col": "#0F172A"},
+                "orange": {"bg": "#FFF7ED", "border": "#FED7AA", "val_col": "#C2410C"},
+                "purple": {"bg": "#F5F3FF", "border": "#DDD6FE", "val_col": "#0F172A"},
+            }
+            gap = 8.0
+            n_cards = min(len(kpis), 4)
+            card_w = (printable_width - gap * (n_cards - 1)) / n_cards
+            kpi_row: list[Any] = []
+            kpi_widths: list[float] = []
+            for idx, card in enumerate(kpis[:4]):
+                cfg = tint_configs.get(card.get("tint") or "blue", tint_configs["blue"])
+                lbl = str(card.get("label") or "METRIC").upper()
+                raw_v = card.get("value")
+                val_str = f"{raw_v:,}" if isinstance(raw_v, int) else str(raw_v if raw_v is not None else "-")
+                card_box = PlatyTable(
+                    [[
+                        Paragraph(
+                            f"<para align='left'>"
+                            f"<font size='6.8' color='#334155' name='Helvetica-Bold'><b>{_xml_escape(lbl)}</b></font><br/>"
+                            f"<font size='12.0' color='{cfg['val_col']}' name='Helvetica-Bold'><b>{_xml_escape(val_str)}</b></font>"
+                            f"</para>",
+                            normal,
+                        )
+                    ]],
+                    colWidths=[card_w],
+                )
+                card_box.setStyle(
+                    PlatyTableStyle([
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(cfg["bg"])),
+                        ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor(cfg["border"])),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                        ("TOPPADDING", (0, 0), (-1, -1), 4.5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
+                    ])
+                )
+                kpi_row.append(card_box)
+                kpi_widths.append(card_w)
+                if idx < n_cards - 1:
+                    kpi_row.append("")
+                    kpi_widths.append(gap)
+            kpi_tbl = PlatyTable([kpi_row], colWidths=kpi_widths)
+            kpi_tbl.setStyle(
+                PlatyTableStyle([
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ])
+            )
+            elements.append(kpi_tbl)
+            elements.append(Spacer(1, 6))
+
+        # 4. Participating Stores Breakdown (only for multi-store exports when stores exist)
+        if is_multi_store and store_breakdown:
+            elements.append(
+                Paragraph(
+                    "<font size='8.5' color='#0F172A' name='Helvetica-Bold'><b>Participating Store Details</b></font>",
+                    normal,
+                )
+            )
+            elements.append(Spacer(1, 3))
+            sb_widths = [
+                135.0,
+                255.0,
+                165.0,
+                110.0,
+                round(printable_width - (135.0 + 255.0 + 165.0 + 110.0), 2),
+            ]
+            sb_headers = ["Store Name", "Store Address", "Phone / Email", "GSTIN", "Deliveries"]
+            sb_rows: list[list[Any]] = [
+                [
+                    Paragraph(
+                        f"<para align='{'right' if hi == 4 else 'left'}'><font size='7.2' color='#FFFFFF' name='Helvetica-Bold'><b>{_xml_escape(h)}</b></font></para>",
+                        hdr_style_base,
+                    )
+                    for hi, h in enumerate(sb_headers)
+                ]
+            ]
+            for st_item in store_breakdown:
+                st_title = st_item["store_name"]
+                if st_item.get("store_code"):
+                    st_title = f"{st_title} ({st_item['store_code']})"
+                st_addr = st_item.get("address") or "N/A"
+                contact_items = [x for x in (st_item.get("phone"), st_item.get("email")) if x]
+                st_contact = " | ".join(contact_items) if contact_items else "N/A"
+                st_gstin = (st_item.get("gstin") or "N/A") if show_gstin else "N/A"
+                st_cnt = f"{st_item.get('delivery_count', 0)} ({st_item.get('delivered_count', 0)} delivered)"
+                sb_rows.append([
+                    Paragraph(f"<font size='7.1' color='#0F172A' name='{_pick_report_font(st_title, bold=True, unicode_font=unicode_font)}'><b>{_xml_escape(st_title)}</b></font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#334155' name='{_pick_report_font(st_addr, unicode_font=unicode_font)}'>{_xml_escape(st_addr)}</font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#334155' name='{_pick_report_font(st_contact, unicode_font=unicode_font)}'>{_xml_escape(st_contact)}</font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#334155' name='Helvetica'>{_xml_escape(st_gstin)}</font>", cell_style_base),
+                    Paragraph(f"<para align='right'><font size='7.1' color='#0F172A' name='Helvetica'>{_xml_escape(st_cnt)}</font></para>", cell_style_base),
+                ])
+            sb_tbl = PlatyTable(sb_rows, colWidths=sb_widths, repeatRows=1, splitByRow=1)
+            sb_tbl.setStyle(
+                PlatyTableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A8A")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                ])
+            )
+            elements.append(sb_tbl)
+            elements.append(Spacer(1, 7))
+
+        # 5. Main Delivery Records Table
+        elements.append(
+            Paragraph(
+                "<font size='9.0' color='#0F172A' name='Helvetica-Bold'><b>Delivery Dispatch Records</b></font>",
+                normal,
+            )
+        )
+        elements.append(Spacer(1, 4))
+
+        col_headers = [
+            "Del ID",
+            "Order / Store",
+            "Customer",
+            "Delivery Address",
+            "Agent / Courier",
+            "Tracking No.",
+            "Status",
+            "Timeline",
+            "Charges",
+            "Payment",
+            "Remarks",
+        ]
+        col_widths = [36.0, 82.0, 80.0, 112.0, 76.0, 64.0, 60.0, 86.0, 44.0, 60.0]
+        col_widths.append(round(printable_width - sum(col_widths), 2))
+
+        header_row = [
+            Paragraph(
+                f"<para align='{'center' if hi in (0, 6) else ('right' if hi == 8 else 'left')}'><font size='7.3' color='#FFFFFF' name='Helvetica-Bold'><b>{_xml_escape(h)}</b></font></para>",
+                hdr_style_base,
+            )
+            for hi, h in enumerate(col_headers)
+        ]
+        t_data: list[list[Any]] = [header_row]
+
+        def _fmt_dt(dt_val: Any) -> str:
+            if not dt_val:
+                return ""
+            return dt_val.strftime("%Y-%m-%d %H:%M")
+
+        if records:
+            for rec in records:
+                del_id_txt = str(rec.get("delivery_id") or "-")
+                order_parts = []
+                if rec.get("order_number"):
+                    order_parts.append(f"<b>{_xml_escape(rec['order_number'])}</b>")
+                if rec.get("order_id") is not None:
+                    order_parts.append(f"Order #{rec['order_id']}")
+                if rec.get("store_name"):
+                    order_parts.append(_xml_escape(rec["store_name"]))
+                order_html = "<br/>".join(order_parts) or "-"
+
+                cust_parts = []
+                if rec.get("customer_name"):
+                    cust_parts.append(f"<b>{_xml_escape(rec['customer_name'])}</b>")
+                if rec.get("customer_phone"):
+                    cust_parts.append(_xml_escape(rec["customer_phone"]))
+                cust_html = "<br/>".join(cust_parts) or "-"
+
+                addr_txt = rec.get("delivery_address") or "-"
+
+                agent_parts = []
+                if rec.get("delivery_person"):
+                    agent_parts.append(f"<b>{_xml_escape(rec['delivery_person'])}</b>")
+                if rec.get("partner_name") and rec["partner_name"] != rec.get("delivery_person"):
+                    agent_parts.append(_xml_escape(rec["partner_name"]))
+                if rec.get("delivery_method"):
+                    agent_parts.append(_xml_escape(rec["delivery_method"]))
+                if rec.get("zone_name"):
+                    agent_parts.append(f"Zone: {_xml_escape(rec['zone_name'])}")
+                agent_html = "<br/>".join(agent_parts) or "-"
+
+                tracking_txt = rec.get("tracking_number") or "-"
+
+                raw_status = str(rec.get("status") or "").strip()
+                disp_status = raw_status.replace("_", " ").title() if raw_status else "-"
+                if raw_status and _resolve_status_pill_colors(raw_status):
+                    status_cell: Any = _StatusPillFlowable(
+                        disp_status,
+                        width=col_widths[6] - 8.0,
+                        height=13.5,
+                        unicode_font=unicode_font,
+                    )
+                else:
+                    status_cell = Paragraph(
+                        f"<para align='center'><font size='7.1' color='#1E293B' name='Helvetica'>{_xml_escape(disp_status)}</font></para>",
+                        cell_style_base,
+                    )
+
+                date_parts = []
+                if rec.get("created_at"):
+                    date_parts.append(f"Crd: {_fmt_dt(rec['created_at'])}")
+                if rec.get("assigned_at"):
+                    date_parts.append(f"Asg: {_fmt_dt(rec['assigned_at'])}")
+                if rec.get("pickup_at"):
+                    date_parts.append(f"Pkp: {_fmt_dt(rec['pickup_at'])}")
+                if rec.get("delivered_at"):
+                    date_parts.append(f"Del: {_fmt_dt(rec['delivered_at'])}")
+                timeline_html = "<br/>".join(date_parts) or "-"
+
+                charges_val = rec.get("delivery_charges")
+                charges_txt = f"INR {charges_val:.2f}" if charges_val is not None else "-"
+
+                pay_parts = []
+                if rec.get("payment_status"):
+                    pay_parts.append(_xml_escape(rec["payment_status"]))
+                if rec.get("cod_amount") is not None:
+                    pay_parts.append(f"INR {rec['cod_amount']:.2f}")
+                pay_html = "<br/>".join(pay_parts) or "-"
+
+                remarks_txt = rec.get("remarks") or "-"
+
+                t_data.append([
+                    Paragraph(f"<para align='center'><font size='7.2' color='#0F172A' name='Helvetica-Bold'><b>{_xml_escape(del_id_txt)}</b></font></para>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#1E293B' name='{_pick_report_font(order_html, unicode_font=unicode_font)}'>{order_html}</font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#1E293B' name='{_pick_report_font(cust_html, unicode_font=unicode_font)}'>{cust_html}</font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#1E293B' name='{_pick_report_font(addr_txt, unicode_font=unicode_font)}'>{_xml_escape(addr_txt)}</font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#1E293B' name='{_pick_report_font(agent_html, unicode_font=unicode_font)}'>{agent_html}</font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#1E293B' name='{_pick_report_font(tracking_txt, unicode_font=unicode_font)}'>{_xml_escape(tracking_txt)}</font>", cell_style_base),
+                    status_cell,
+                    Paragraph(f"<font size='6.9' color='#334155' name='Helvetica'>{timeline_html}</font>", cell_style_base),
+                    Paragraph(f"<para align='right'><font size='7.1' color='#1E293B' name='Helvetica'>{_xml_escape(charges_txt)}</font></para>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#1E293B' name='Helvetica'>{pay_html}</font>", cell_style_base),
+                    Paragraph(f"<font size='7.1' color='#334155' name='{_pick_report_font(remarks_txt, unicode_font=unicode_font)}'>{_xml_escape(remarks_txt)}</font>", cell_style_base),
+                ])
+        else:
+            empty_msg = "No delivery records found matching the selected filters."
+            empty_font = _pick_report_font(empty_msg, unicode_font=unicode_font)
+            empty_row: list[Any] = [
+                Paragraph(
+                    f"<para align='center'><font size='8.0' color='#64748B' name='{empty_font}'>{_xml_escape(empty_msg)}</font></para>",
+                    normal,
+                )
+            ] + ["" for _ in range(len(col_headers) - 1)]
+            t_data.append(empty_row)
+
+        navy_bg = colors.HexColor("#172554") if theme.name == "Cobalt Blue" else theme.secondary_color
+        tbl = PlatyTable(t_data, colWidths=col_widths, repeatRows=1, splitByRow=1)
+        t_styles: list[Any] = [
+            ("BACKGROUND", (0, 0), (-1, 0), navy_bg),
+            ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
+            ("VALIGN", (0, 1), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, 0), 5.0),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 5.0),
+            ("TOPPADDING", (0, 1), (-1, -1), 4.0),
+            ("BOTTOMPADDING", (0, 1), (-1, -1), 4.0),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+        ]
+        if not records:
+            t_styles.append(("SPAN", (0, 1), (-1, 1)))
+            t_styles.append(("TOPPADDING", (0, 1), (-1, 1), 12.0))
+            t_styles.append(("BOTTOMPADDING", (0, 1), (-1, 1), 12.0))
+        tbl.setStyle(PlatyTableStyle(t_styles))
+        elements.append(tbl)
+
+        doc.build(elements, canvasmaker=_DeliveryLandscapeCanvas)
+        buffer.seek(0)
+        return buffer.getvalue()
+

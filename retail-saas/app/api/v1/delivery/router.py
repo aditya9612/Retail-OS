@@ -194,9 +194,9 @@ def get_delivery_stats(
     summary="Export Deliveries to Excel, CSV, or PDF",
     description=(
         "Exports tenant delivery and shipment dispatch records as a styled Excel workbook (.xlsx with highlighted headings), "
-        "structured UTF-8 CSV report (with report metadata, section headings, sanitized cells, and summary), "
-        "or professional PDF report. Supports filtering by delivery status ('pending', "
-        "'assigned', 'out_for_delivery', 'delivered', 'cancelled') and store_id. Requires 'delivery:read' permission."
+        "structured UTF-8 CSV report (with report title, metadata, clear headings, sanitized cells, and real DB fields), "
+        "or professional PDF report backed by live Store/Business database details. Supports filtering by delivery status ('pending', "
+        "'assigned', 'out_for_delivery', 'delivered', 'cancelled'), store_id, date_from, and date_to. Requires 'delivery:read' permission."
     ),
     responses={
         200: {
@@ -213,6 +213,8 @@ def export_deliveries(
     format: str = Query(..., description="Export format: excel, csv, or pdf (required)"),
     status: Optional[str] = Query(None, description="Optional status filter"),
     store_id: Optional[int] = Query(None, gt=0, description="Filter exported deliveries by store ID"),
+    date_from: Optional[datetime] = Query(None, description="Optional start datetime filter (inclusive)"),
+    date_to: Optional[datetime] = Query(None, description="Optional end datetime filter (inclusive)"),
     user: User = Depends(
         require_permission("delivery:read")
     ),
@@ -253,6 +255,8 @@ def export_deliveries(
             status=filter_status,
             format=export_format,
             store_id=store_id,
+            date_from=date_from,
+            date_to=date_to,
             user=user,
         )
         return StreamingResponse(
