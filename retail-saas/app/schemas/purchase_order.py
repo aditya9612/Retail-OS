@@ -476,7 +476,7 @@ def validate_po_receive_batch_number(value: Optional[str]) -> Optional[str]:
 
     cleaned = value.strip()
     if not cleaned:
-        return None
+        raise ValueError("Batch number cannot be empty or whitespace")
 
     lower = cleaned.lower()
     forbidden = DISALLOWED_PO_PLACEHOLDERS | {"abc", "temp", "batch", "default"}

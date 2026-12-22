@@ -859,6 +859,12 @@ class PurchaseOrderService:
                     if not product:
                         raise NotFoundException(f"Product #{po_item.product_id} not found")
 
+                    if not getattr(product, "track_batch", False) and rec_item.batch_number is not None:
+                        raise AppException(
+                            f"Batch number cannot be provided for non-batch-tracked product '{product.name}'.",
+                            status_code=422,
+                        )
+
                     validated_item = validate_and_resolve_receiving_item(
                         product=product,
                         batch_number=rec_item.batch_number,
