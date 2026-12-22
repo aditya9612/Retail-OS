@@ -330,9 +330,6 @@ def _apply_empty_store_context(cart: dict, effective_store_id: Optional[int]) ->
 )
 def cart_add_item(
     payload: CartItemCreate,
-    store_id: Optional[int] = Query(default=None, gt=0),
-    same_state: Optional[bool] = Query(default=None),
-    cart_id: Optional[int] = Query(default=None, gt=0, description="Cart identifier to target a specific cart"),
     user: User = Depends(
         require_permission("billing:create")
     ),
@@ -343,12 +340,10 @@ def cart_add_item(
         db,
         user,
         cart_svc,
-        payload.store_id or store_id,
+        payload.store_id,
         allow_tenant_default=True,
         cross_store_msg="Access denied: cannot add cart items for another store",
     )
-
-    effective_same_state = payload.same_state if payload.same_state is not None else (same_state if same_state is not None else True)
 
     _ensure_price_override_allowed(
         user,
@@ -357,7 +352,6 @@ def cart_add_item(
         payload.product_id,
         payload.unit_price,
         variant_id=payload.variant_id,
-        supervisor_override_token=getattr(payload, "supervisor_override_token", None),
     )
 
     cart = cart_svc.add_item(
@@ -368,9 +362,8 @@ def cart_add_item(
         payload.quantity,
         payload.unit_price,
         payload.discount,
-        effective_same_state,
+        payload.same_state,
         variant_id=payload.variant_id,
-        cart_id=payload.cart_id or cart_id,
     )
 
     return _to_cart_response(cart)

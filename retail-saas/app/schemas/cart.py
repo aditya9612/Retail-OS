@@ -20,11 +20,6 @@ VALID_DISCOUNT_TYPES = {
 
 
 class CartItemCreate(BaseModel):
-    cart_id: Optional[int] = Field(
-        default=None,
-        gt=0,
-        description="Optional cart identifier to target a specific cart",
-    )
     product_id: int = Field(gt=0)
     variant_id: Optional[int] = Field(default=None, gt=0)
     quantity: Decimal = Field(gt=0, max_digits=12, decimal_places=3)
@@ -34,19 +29,17 @@ class CartItemCreate(BaseModel):
         max_digits=12,
         decimal_places=2,
     )
-    supervisor_override_token: Optional[str] = Field(
-        default=None,
-        min_length=20,
-        max_length=512,
-        description="Single-use supervisor approval token for price override",
-    )
     discount: Decimal = Field(
         default=Decimal("0.00"),
         ge=0,
         max_digits=12,
         decimal_places=2,
     )
-    store_id: Optional[int] = Field(default=None, gt=0)
+    store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional store identifier for multi-store cart operations",
+    )
     same_state: bool = Field(
         default=True,
         description="Whether transaction is within the same state",
