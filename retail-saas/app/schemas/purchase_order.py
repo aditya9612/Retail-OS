@@ -592,45 +592,79 @@ class PurchaseOrderReceive(BaseModel):
         return self
 
 
+def validate_po_cancellation_reason(value: Optional[str]) -> str:
+    if value is None or not isinstance(value, str):
+        raise ValueError("Cancellation reason is required when status is 'cancelled'")
+
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Cancellation reason cannot be empty or whitespace")
+
+    if len(cleaned) < 3 or len(cleaned) > 500:
+        raise ValueError("Cancellation reason must be between 3 and 500 characters")
+
+    if cleaned.lower() in DISALLOWED_PO_PLACEHOLDERS:
+        raise ValueError(f"Cancellation reason cannot be placeholder '{cleaned}'")
+
+    return cleaned
+
+
 class PurchaseOrderStatusUpdate(BaseModel):
-    status: Literal["draft"] = Field(
-        default="draft",
+    status: Literal["draft", "approved", "cancelled"] = Field(
+        ...,
         description=(
-            "Target status ('draft' only, to reopen an unreceived approved PO for editing). "
-            "Use POST /approve, POST /receive, or POST /cancel for workflow transitions."
+            "Target lifecycle status: 'approved' (approve draft), 'cancelled' (cancel draft/approved), "
+            "or 'draft' (reopen unreceived approved PO for editing). "
+            "Use POST /receive for 'partially_received' or 'received'."
         ),
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional approval notes (used when transitioning status to 'approved')",
+    )
+    reason: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Mandatory cancellation reason (required when status is 'cancelled', 3–500 characters)",
     )
 
     @field_validator("status", mode="before")
     @classmethod
     def validate_status(cls, value: Any) -> str:
         if value is None or not isinstance(value, str):
-            raise ValueError("Status must be 'draft'")
+            raise ValueError("Status must be 'draft', 'approved', or 'cancelled'")
 
         cleaned = value.strip().lower()
         if not cleaned or cleaned in DISALLOWED_PO_PLACEHOLDERS:
             raise ValueError(
-                "Status cannot be empty or a placeholder value; only 'draft' is allowed here"
+                "Status cannot be empty or a placeholder value; choose 'draft', 'approved', or 'cancelled'"
             )
 
-        if cleaned == "approved":
-            raise ValueError(
-                "Duplicate status transition blocked: use POST /purchase-orders/{id}/approve to approve a purchase order"
-            )
         if cleaned in ("partially_received", "received"):
             raise ValueError(
                 "Duplicate status transition blocked: use POST /purchase-orders/{id}/receive to receive inventory and update status"
             )
-        if cleaned == "cancelled":
+        if cleaned not in ("draft", "approved", "cancelled"):
             raise ValueError(
-                "Duplicate status transition blocked: use POST /purchase-orders/{id}/cancel to cancel a purchase order with a reason"
-            )
-        if cleaned != "draft":
-            raise ValueError(
-                "Status must be 'draft'. Use /approve, /receive, or /cancel for other transitions"
+                "Status must be 'draft', 'approved', or 'cancelled'. Use /receive for stock receipt transitions"
             )
 
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_action_fields(self):
+        if self.notes is not None:
+            cleaned_notes = self.notes.strip()
+            self.notes = cleaned_notes if cleaned_notes else None
+
+        if self.status == "cancelled":
+            self.reason = validate_po_cancellation_reason(self.reason)
+        elif self.reason is not None:
+            cleaned_reason = self.reason.strip()
+            self.reason = cleaned_reason if cleaned_reason else None
+
+        return self
 
 
 class PurchaseOrderApproveRequest(BaseModel):
@@ -638,14 +672,6 @@ class PurchaseOrderApproveRequest(BaseModel):
         default=None,
         max_length=500,
         description="Approval notes or vendor dispatch authorization comments",
-    )
-
-
-class PurchaseOrderCancelRequest(BaseModel):
-    reason: str = Field(
-        min_length=3,
-        max_length=500,
-        description="Mandatory reason for cancelling the purchase order",
     )
 
 

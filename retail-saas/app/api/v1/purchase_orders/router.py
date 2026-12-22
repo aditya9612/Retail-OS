@@ -5,16 +5,14 @@ from fastapi import APIRouter, Depends, Path as FastAPIPath, Query, Response, st
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.exceptions import AppException
+from app.core.exceptions import AppException, ForbiddenException
 from app.core.pdf_utils import render_pdf_or_preview
-from app.core.security import require_operational_write, require_permission
+from app.core.security import has_permission, require_operational_write, require_permission
 from app.models.user import User
 
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.grn import GRNResponse
 from app.schemas.purchase_order import (
-    PurchaseOrderApproveRequest,
-    PurchaseOrderCancelRequest,
     PurchaseOrderCounts,
     PurchaseOrderCreate,
     PurchaseOrderDeleteResponse,
@@ -276,71 +274,42 @@ def receive_purchase_order(
     )
 
 
+def _enforce_po_status_action_permission(user: User, target_status: str) -> None:
+    """Preserve exact action-specific permission checks across consolidated status transitions."""
+    required_perm = "purchase_orders:update" if target_status == "draft" else "purchase_orders:create"
+    perms = user.role.permissions if user.role else []
+    if "*" in perms or (user.role and user.role.name.lower() in ["admin", "owner", "superadmin"]):
+        return
+    if has_permission(perms, required_perm):
+        return
+    raise ForbiddenException(f"Missing permission: {required_perm}")
+
+
 @router.patch(
     "/{purchase_order_id}/status",
     response_model=PurchaseOrderResponse,
     dependencies=[Depends(require_operational_write)],
     summary="Update Purchase Order Status",
     description=(
-        "Reopens an unreceived 'approved' purchase order back to 'draft' for editing. "
-        "Workflow transitions ('approved', 'partially_received', 'received', 'cancelled') must use "
-        "POST /approve, POST /receive, and POST /cancel."
+        "Consolidated Purchase Order lifecycle status endpoint. Supports 'approved' (draft -> approved), "
+        "'cancelled' (draft/approved -> cancelled with mandatory reason), and 'draft' (reopen unreceived "
+        "approved PO for editing). Inventory receiving ('partially_received', 'received') must use "
+        "POST /purchase-orders/{purchase_order_id}/receive."
     ),
 )
 def update_purchase_order_status(
     purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
     data: PurchaseOrderStatusUpdate = ...,
-    user: User = Depends(require_permission("purchase_orders:update")),
+    user: User = Depends(require_permission("purchase_orders:create", "purchase_orders:update")),
     db: Session = Depends(get_db),
 ):
+    _enforce_po_status_action_permission(user, data.status)
     return PurchaseOrderService(db).update_purchase_order_status(
         tenant_id=user.tenant_id,
         purchase_order_id=purchase_order_id,
         data=data,
         user=user,
-    )
-
-
-@router.post(
-    "/{purchase_order_id}/approve",
-    response_model=PurchaseOrderResponse,
-    dependencies=[Depends(require_operational_write)],
-    summary="Approve Purchase Order",
-    description="Marks a draft purchase order as approved and ready for supplier dispatch.",
-)
-def approve_purchase_order(
-    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
-    data: PurchaseOrderApproveRequest = PurchaseOrderApproveRequest(),
-    user: User = Depends(require_permission("purchase_orders:create")),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderService(db).approve_purchase_order(
-        tenant_id=user.tenant_id,
-        purchase_order_id=purchase_order_id,
-        data=data,
         user_id=user.id,
-        user=user,
-    )
-
-
-@router.post(
-    "/{purchase_order_id}/cancel",
-    response_model=PurchaseOrderResponse,
-    dependencies=[Depends(require_operational_write)],
-    summary="Cancel Purchase Order",
-    description="Cancels an unreceived purchase order with a mandatory cancellation reason.",
-)
-def cancel_purchase_order(
-    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
-    data: PurchaseOrderCancelRequest = ...,
-    user: User = Depends(require_permission("purchase_orders:create")),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderService(db).cancel_purchase_order(
-        tenant_id=user.tenant_id,
-        purchase_order_id=purchase_order_id,
-        data=data,
-        user=user,
     )
 
 

@@ -38,12 +38,12 @@ from app.utils.validators import normalize_uom, validate_quantity_for_uom
 
 from app.schemas.purchase_order import (
     PurchaseOrderApproveRequest,
-    PurchaseOrderCancelRequest,
     PurchaseOrderCreate,
     PurchaseOrderReceive,
     PurchaseOrderStatusUpdate,
     PurchaseOrderStatsResponse,
     PurchaseOrderUpdate,
+    validate_po_cancellation_reason,
 )
 
 
@@ -963,6 +963,7 @@ class PurchaseOrderService:
         purchase_order_id: int,
         data: PurchaseOrderStatusUpdate,
         user=None,
+        user_id: Optional[int] = None,
     ) -> PurchaseOrder:
         purchase_order = self.get_purchase_order(
             tenant_id,
@@ -970,71 +971,118 @@ class PurchaseOrderService:
             user=user,
         )
 
-        current_status = purchase_order.status
-        new_status = data.status
-
-        if new_status == "approved":
-            raise ConflictException(
-                "Use POST /purchase-orders/{purchase_order_id}/approve to approve a purchase order"
-            )
+        current_status = (purchase_order.status or "").strip().lower()
+        new_status = (data.status or "").strip().lower()
+        effective_user_id = user_id if user_id is not None else getattr(user, "id", None)
 
         if new_status in ("partially_received", "received"):
             raise ConflictException(
                 "Use POST /purchase-orders/{purchase_order_id}/receive to receive items and update inventory"
             )
 
-        if new_status == "cancelled":
-            raise ConflictException(
-                "Use POST /purchase-orders/{purchase_order_id}/cancel with a mandatory reason to cancel a purchase order"
-            )
-
-        if current_status == "received":
-            raise ConflictException(
-                f"Cannot change status of purchase order '{purchase_order.order_number}' from 'received' to '{new_status}'. Inwarded inventory cannot be reverted via status update."
-            )
-
-        if current_status == "cancelled":
-            raise ConflictException(
-                f"Cannot change status of cancelled purchase order '{purchase_order.order_number}'"
-            )
-
-        if current_status == "partially_received":
-            raise ConflictException(
-                f"Cannot revert purchase order in '{current_status}' status back to '{new_status}' as partial stock has already been inwarded"
-            )
-
-        if current_status == "draft":
-            raise ConflictException(
-                f"Purchase order '{purchase_order.order_number}' is already in 'draft' status"
-            )
-
-        if current_status != "approved" or new_status != "draft":
+        if new_status not in ("draft", "approved", "cancelled"):
             raise ConflictException(
                 f"Invalid status transition from '{current_status}' to '{new_status}'"
             )
 
-        if purchase_order.total_received_quantity > 0:
-            raise ConflictException(
-                f"Cannot reopen purchase order '{purchase_order.order_number}' to 'draft' because stock has already been received"
-            )
+        if new_status == "approved":
+            if current_status != "draft":
+                raise ConflictException(
+                    f"Cannot approve purchase order '{purchase_order.order_number}': current status is '{current_status}' (must be 'draft')"
+                )
+            purchase_order.status = "approved"
+            purchase_order.approved_by_id = effective_user_id
+            purchase_order.approved_at = datetime.utcnow()
+            approval_notes = getattr(data, "notes", None)
+            if isinstance(approval_notes, str) and approval_notes.strip():
+                existing_notes = purchase_order.notes or ""
+                purchase_order.notes = f"{existing_notes}\n[Approved]: {approval_notes.strip()}".strip()
 
-        grn_count = (
-            self.db.query(GRN)
-            .filter(
-                GRN.tenant_id == tenant_id,
-                GRN.purchase_order_id == purchase_order_id,
-            )
-            .count()
-        )
-        if grn_count > 0:
-            raise ConflictException(
-                f"Cannot reopen purchase order '{purchase_order.order_number}' to 'draft': {grn_count} Goods Receipt Note(s) are linked to it"
-            )
+        elif new_status == "cancelled":
+            if current_status in ("received", "partially_received") or purchase_order.total_received_quantity > 0:
+                raise ConflictException(
+                    f"Cannot cancel purchase order in '{current_status}' status because stock has already been inwarded"
+                )
+            if current_status == "cancelled":
+                raise ConflictException(
+                    f"Purchase order '{purchase_order.order_number}' is already cancelled"
+                )
+            if current_status not in ("draft", "approved"):
+                raise ConflictException(
+                    f"Invalid status transition from '{current_status}' to 'cancelled'"
+                )
 
-        purchase_order.status = "draft"
-        purchase_order.approved_by_id = None
-        purchase_order.approved_at = None
-        return self.repo.update(purchase_order)
+            try:
+                validated_reason = validate_po_cancellation_reason(getattr(data, "reason", None))
+            except ValueError as exc:
+                raise AppException(str(exc), status_code=422) from exc
+
+            grn_count = (
+                self.db.query(GRN)
+                .filter(
+                    GRN.tenant_id == tenant_id,
+                    GRN.purchase_order_id == purchase_order_id,
+                )
+                .count()
+            )
+            if grn_count > 0:
+                raise ConflictException(
+                    f"Cannot cancel purchase order: {grn_count} Goods Receipt Note(s) are linked to it"
+                )
+
+            purchase_order.status = "cancelled"
+            purchase_order.cancelled_at = datetime.utcnow()
+            purchase_order.cancellation_reason = validated_reason
+
+        else:
+            # new_status == "draft": reopen unreceived approved PO
+            if current_status == "received":
+                raise ConflictException(
+                    f"Cannot change status of purchase order '{purchase_order.order_number}' from 'received' to '{new_status}'. Inwarded inventory cannot be reverted via status update."
+                )
+            if current_status == "cancelled":
+                raise ConflictException(
+                    f"Cannot change status of cancelled purchase order '{purchase_order.order_number}'"
+                )
+            if current_status == "partially_received":
+                raise ConflictException(
+                    f"Cannot revert purchase order in '{current_status}' status back to '{new_status}' as partial stock has already been inwarded"
+                )
+            if current_status == "draft":
+                raise ConflictException(
+                    f"Purchase order '{purchase_order.order_number}' is already in 'draft' status"
+                )
+            if current_status != "approved":
+                raise ConflictException(
+                    f"Invalid status transition from '{current_status}' to '{new_status}'"
+                )
+            if purchase_order.total_received_quantity > 0:
+                raise ConflictException(
+                    f"Cannot reopen purchase order '{purchase_order.order_number}' to 'draft' because stock has already been received"
+                )
+
+            grn_count = (
+                self.db.query(GRN)
+                .filter(
+                    GRN.tenant_id == tenant_id,
+                    GRN.purchase_order_id == purchase_order_id,
+                )
+                .count()
+            )
+            if grn_count > 0:
+                raise ConflictException(
+                    f"Cannot reopen purchase order '{purchase_order.order_number}' to 'draft': {grn_count} Goods Receipt Note(s) are linked to it"
+                )
+
+            purchase_order.status = "draft"
+            purchase_order.approved_by_id = None
+            purchase_order.approved_at = None
+
+        try:
+            return self.repo.update(purchase_order)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def approve_purchase_order(
         self,
@@ -1044,69 +1092,13 @@ class PurchaseOrderService:
         user_id: Optional[int] = None,
         user=None,
     ) -> PurchaseOrder:
-        purchase_order = self.get_purchase_order(
-            tenant_id,
-            purchase_order_id,
+        return self.update_purchase_order_status(
+            tenant_id=tenant_id,
+            purchase_order_id=purchase_order_id,
+            data=PurchaseOrderStatusUpdate(status="approved", notes=data.notes),
             user=user,
+            user_id=user_id,
         )
-
-        if purchase_order.status != "draft":
-            raise ConflictException(
-                f"Cannot approve purchase order '{purchase_order.order_number}': current status is '{purchase_order.status}' (must be 'draft')"
-            )
-
-        purchase_order.status = "approved"
-        purchase_order.approved_by_id = user_id
-        purchase_order.approved_at = datetime.utcnow()
-
-        if data.notes:
-            existing_notes = purchase_order.notes or ""
-            purchase_order.notes = f"{existing_notes}\n[Approved]: {data.notes}".strip()
-
-        return self.repo.update(purchase_order)
-
-    def cancel_purchase_order(
-        self,
-        tenant_id: int,
-        purchase_order_id: int,
-        data: PurchaseOrderCancelRequest,
-        user=None,
-    ) -> PurchaseOrder:
-        purchase_order = self.get_purchase_order(
-            tenant_id,
-            purchase_order_id,
-            user=user,
-        )
-
-        if purchase_order.status in ("received", "partially_received"):
-            raise ConflictException(
-                f"Cannot cancel purchase order in '{purchase_order.status}' status because stock has already been inwarded"
-            )
-
-        if purchase_order.status == "cancelled":
-            raise ConflictException(
-                f"Purchase order '{purchase_order.order_number}' is already cancelled"
-            )
-
-        # Check linked GRNs
-        grn_count = (
-            self.db.query(GRN)
-            .filter(
-                GRN.tenant_id == tenant_id,
-                GRN.purchase_order_id == purchase_order_id,
-            )
-            .count()
-        )
-        if grn_count > 0:
-            raise ConflictException(
-                f"Cannot cancel purchase order: {grn_count} Goods Receipt Note(s) are linked to it"
-            )
-
-        purchase_order.status = "cancelled"
-        purchase_order.cancelled_at = datetime.utcnow()
-        purchase_order.cancellation_reason = data.reason
-
-        return self.repo.update(purchase_order)
 
     def delete_purchase_order(
         self,
