@@ -84,7 +84,7 @@ def list_customers(
     mobile: Optional[str] = Query(None, pattern=r"^[6-9]\d{9}$"),
     segment: Optional[str] = Query(
         None,
-        pattern=r"^(new|regular|vip|inactive)$"
+        pattern=r"^(new|regular|vip|whatsapp|inactive)$"
     ),
     status: Optional[str] = Query(
         None,
@@ -133,7 +133,7 @@ def list_customers(
         segment_clean = segment.strip()
         if not segment_clean:
             raise HTTPException(status_code=422, detail="Segment filter cannot be empty or whitespace")
-        if segment_clean not in ("new", "regular", "vip", "inactive"):
+        if segment_clean not in ("new", "regular", "vip", "whatsapp", "inactive"):
             raise HTTPException(status_code=422, detail="Invalid segment filter")
         segment = segment_clean
 
