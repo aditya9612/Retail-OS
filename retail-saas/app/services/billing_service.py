@@ -953,6 +953,8 @@ class BillingService:
                             .first()
                         )
                         if existing:
+                            existing.idempotency_key = idempotency_key
+                            existing.idempotent_replay = True
                             return existing
             except Exception:
                 pass
@@ -1174,8 +1176,17 @@ class BillingService:
 
             # Step 5: Update invoice status, link payments, and apply atomic credit-note & loyalty operations
             if data.payments or (has_benefit_params and expected_payable == Decimal("0.00")):
-                invoice.status = "paid"
-                order.payment_status = "paid"
+                paid_sum = sum((p.amount for p in payment_records), Decimal("0.00"))
+                invoice_total = Decimal(str(invoice.total_amount or 0))
+                if paid_sum >= invoice_total and invoice_total > 0:
+                    invoice.status = "paid"
+                    order.payment_status = "paid"
+                elif paid_sum > 0:
+                    invoice.status = "partial"
+                    order.payment_status = "partial"
+                else:
+                    invoice.status = "unpaid"
+                    order.payment_status = "unpaid"
                 if data.payments:
                     order.payment_method = (
                         data.payments[0].payment_mode
@@ -1277,6 +1288,8 @@ class BillingService:
             result_inv.loyalty_points_redeemed = redeemed_pts
             result_inv.loyalty_points_earned = earned_pts
             result_inv.credit_note_applied_amount = cn_applied
+            result_inv.idempotency_key = idempotency_key
+            result_inv.idempotent_replay = False
             return result_inv
 
         except Exception:
@@ -2775,7 +2788,7 @@ class BillingService:
         from app.services.excel_export_service import ExcelExportService
 
         f_clean = (format or "excel").strip().lower()
-        if f_clean not in {"excel", "csv"}:
+        if f_clean not in {"excel", "csv", "pdf"}:
             raise AppException(f"Unsupported export format: '{format}'", status_code=422)
 
         base_query, effective_store_id = self._build_invoice_list_query(
@@ -2881,6 +2894,19 @@ class BillingService:
             store_id=effective_store_id,
         )
         ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        if f_clean == "pdf":
+            import zipfile
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for inv in invoices:
+                    try:
+                        pdf_bytes = self.generate_pdf(tenant_id, inv.id, user=user)
+                        zf.writestr(f"{inv.invoice_number}.pdf", pdf_bytes)
+                    except Exception as exc:
+                        logger.warning("Failed to generate PDF for invoice %s: %s", inv.id, exc)
+            buf.seek(0)
+            return buf, "application/zip", f"invoices_{ts}.zip"
         if f_clean == "excel":
             buf = ExcelExportService().export_to_stream(
                 sheet_title="Invoices",

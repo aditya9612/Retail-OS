@@ -40,22 +40,42 @@ class UPIProvider:
 
 
 class UPIService:
+    UPI_PROVIDERS = [
+        UPIProvider.PHONEPE,
+        UPIProvider.CASH_FREE,
+        UPIProvider.RAZORPAY,
+        UPIProvider.GOOGLE_PAY,
+        UPIProvider.PAYTM,
+        UPIProvider.BHARATPE,
+    ]
+
     def __init__(self, db: Session, tenant_id: int):
         self.db = db
         self.tenant_id = tenant_id
         self.payment_service = PaymentService(db, tenant_id)
 
     def _get_upi_gateway(self, store_id: Optional[int] = None) -> Optional[PaymentGateway]:
-        query = self.db.query(PaymentGateway).filter(
+        providers = [p.lower() for p in self.UPI_PROVIDERS]
+        base_filters = (
             PaymentGateway.tenant_id == self.tenant_id,
-            PaymentGateway.provider.in_([UPIProvider.PHONEPE, UPIProvider.CASH_FREE, UPIProvider.RAZORPAY, UPIProvider.GOOGLE_PAY]),
+            func.lower(PaymentGateway.provider).in_(providers),
             PaymentGateway.is_active == True,
         )
         if store_id:
-            query = query.filter(
-                (PaymentGateway.store_id == store_id) | (PaymentGateway.store_id.is_(None))
+            store_gateway = (
+                self.db.query(PaymentGateway)
+                .filter(*base_filters, PaymentGateway.store_id == store_id)
+                .order_by(PaymentGateway.id.asc())
+                .first()
             )
-        return query.first()
+            if store_gateway:
+                return store_gateway
+        return (
+            self.db.query(PaymentGateway)
+            .filter(*base_filters, PaymentGateway.store_id.is_(None))
+            .order_by(PaymentGateway.id.asc())
+            .first()
+        )
 
     def create_upi_intent(
         self,
@@ -78,9 +98,30 @@ class UPIService:
             cross_store_msg="Access denied: order belongs to another store"
         )
 
-        gateway = self._get_upi_gateway(store_id or order.store_id)
+        if store_id and store_id != order.store_id:
+            raise AppException(
+                "Access denied: order does not belong to the selected store",
+                status_code=403,
+            )
+
+        gateway = self._get_upi_gateway(order.store_id)
         if not gateway:
-            raise AppException("No active UPI gateway configured for this store", status_code=503)
+            configured = (
+                self.db.query(PaymentGateway.provider)
+                .filter(
+                    PaymentGateway.tenant_id == self.tenant_id,
+                    PaymentGateway.is_active == True,
+                    func.lower(PaymentGateway.provider).in_([p.lower() for p in self.UPI_PROVIDERS]),
+                )
+                .distinct()
+                .all()
+            )
+            available = sorted({row[0] for row in configured})
+            raise AppException(
+                "No active UPI gateway configured for this store. "
+                f"Available providers: {', '.join(available) if available else 'none'}",
+                status_code=503,
+            )
 
         merchant_order_id = f"ORD_{order_id}_{uuid.uuid4().hex[:12]}"
         callback_url = f"{settings.APP_BASE_URL}/api/v1/payments/upi/callback"
@@ -193,7 +234,9 @@ class UPIService:
     def _create_generic_upi_deeplink(
         self, gateway: PaymentGateway, order: Order, amount: Decimal, customer_vpa: Optional[str]
     ) -> dict:
-        payee_vpa = customer_vpa or gateway.config.get("upi_vpa") if gateway.config else None
+        payee_vpa = customer_vpa
+        if not payee_vpa and gateway.config:
+            payee_vpa = gateway.config.get("upi_vpa")
         if not payee_vpa:
             payee_vpa = "merchant@upi"
 

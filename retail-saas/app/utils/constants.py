@@ -165,6 +165,10 @@ DEFAULT_ROLE_PERMISSIONS = {
 
         "pos:shift_manage",
 
+        "store_transfers:read", "store_transfers:update",
+        "refunds:read", "refunds:update",
+        "order_returns:read", "order_returns:update",
+
         "notifications:read", "notifications:create",
         "notifications:update", "notifications:delete",
         "notifications:logs",
