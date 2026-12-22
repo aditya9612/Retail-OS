@@ -121,7 +121,7 @@ def get_purchase_order_stats(
     response_model=PurchaseOrderResponse,
 )
 def get_purchase_order(
-    purchase_order_id: int,
+    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
     user: User = Depends(require_permission("purchase_orders:read")),
     db: Session = Depends(get_db),
 ):
@@ -198,6 +198,7 @@ def get_purchase_order_pdf(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
             user=user,
+            po=po,
         )
         return render_pdf_or_preview(
             pdf_content=file_bytes,
@@ -209,6 +210,7 @@ def get_purchase_order_pdf(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
             user=user,
+            po=po,
         )
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
@@ -218,6 +220,7 @@ def get_purchase_order_pdf(
             tenant_id=user.tenant_id,
             purchase_order_id=purchase_order_id,
             user=user,
+            po=po,
         )
         media_type = "text/csv; charset=utf-8"
         ext = "csv"

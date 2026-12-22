@@ -521,6 +521,34 @@ class PurchaseOrderService:
 
         return po
 
+    def _enforce_po_store_access(self, purchase_order: PurchaseOrder, user) -> None:
+        if user is None:
+            return
+        po_store_id = purchase_order.store_id or (
+            purchase_order.warehouse.store_id if getattr(purchase_order, "warehouse", None) else None
+        )
+        enforce_single_store_access(
+            self.db,
+            user,
+            po_store_id,
+            cross_store_msg="Access denied: purchase order belongs to another store",
+            not_found_msg="Purchase Order not found",
+        )
+
+    def _resolve_authorized_po(
+        self,
+        tenant_id: int,
+        purchase_order_id: int,
+        user=None,
+        po: Optional[PurchaseOrder] = None,
+    ) -> PurchaseOrder:
+        if user is not None and user.tenant_id is not None and int(user.tenant_id) != int(tenant_id):
+            raise NotFoundException("Purchase Order not found")
+        if po is None or po.id != purchase_order_id or po.tenant_id != tenant_id:
+            return self.get_purchase_order(tenant_id, purchase_order_id, user=user)
+        self._enforce_po_store_access(po, user)
+        return po
+
     def get_purchase_order(
         self,
         tenant_id: int,
@@ -537,17 +565,7 @@ class PurchaseOrderService:
                 "Purchase Order not found"
             )
 
-        if user is not None:
-            po_store_id = purchase_order.store_id or (
-                purchase_order.warehouse.store_id if getattr(purchase_order, "warehouse", None) else None
-            )
-            enforce_single_store_access(
-                self.db,
-                user,
-                po_store_id,
-                cross_store_msg="Access denied: purchase order belongs to another store",
-                not_found_msg="Purchase Order not found",
-            )
+        self._enforce_po_store_access(purchase_order, user)
 
         return self._enrich_po_received_batches(purchase_order)
 
@@ -1311,12 +1329,18 @@ class PurchaseOrderService:
             return cleaned
         return value
 
-    def _validate_exportable_po(self, tenant_id: int, purchase_order_id: int, user=None) -> PurchaseOrder:
+    def _validate_exportable_po(
+        self,
+        tenant_id: int,
+        purchase_order_id: int,
+        user=None,
+        po: Optional[PurchaseOrder] = None,
+    ) -> PurchaseOrder:
         """Validate PO ID, tenant ownership, order number, and line-item integrity prior to export."""
         if not isinstance(purchase_order_id, int) or purchase_order_id <= 0:
             raise BadRequestException("Purchase order ID must be a positive integer")
 
-        po = self.get_purchase_order(tenant_id, purchase_order_id, user=user)
+        po = self._resolve_authorized_po(tenant_id, purchase_order_id, user=user, po=po)
 
         if not po.order_number or not str(po.order_number).strip():
             raise BadRequestException("Purchase order is missing an order number and cannot be exported")
@@ -1339,11 +1363,17 @@ class PurchaseOrderService:
 
         return po
 
-    def generate_pdf(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+    def generate_pdf(
+        self,
+        tenant_id: int,
+        purchase_order_id: int,
+        user=None,
+        po: Optional[PurchaseOrder] = None,
+    ) -> bytes:
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
 
-        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user, po=po)
         supplier = po.supplier
         store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
 
@@ -1359,6 +1389,7 @@ class PurchaseOrderService:
             items_data.append({
                 "product_name": product_name,
                 "sku": sku,
+                "hsn_code": item.hsn_code,
                 "quantity": item.quantity,
                 "unit_cost": float(self._to_decimal(item.unit_cost)),
                 "total_cost": float(self._to_decimal(item.total_cost)),
@@ -1367,26 +1398,35 @@ class PurchaseOrderService:
                 "unit_of_measure": item.unit_of_measure or "pcs",
             })
 
+        store_name = po.store.name if po.store else None
+        warehouse_name = po.warehouse.name if po.warehouse else None
+        dest_parts = [p for p in (store_name, warehouse_name) if p]
+        destination = " / ".join(dest_parts) if dest_parts else None
+
         data = {
             "order_number": po.order_number,
             "po_number": po.order_number,
             "order_date": po.created_at,
             "expected_delivery_date": po.expected_delivery_date,
-            "destination": po.store.name if po.store else (po.warehouse.name if po.warehouse else None),
+            "store_name": store_name,
+            "warehouse_name": warehouse_name,
+            "destination": destination,
             "invoice_number": po.invoice_number,
             "status": po.status or "draft",
             "notes": po.notes,
+            "created_by_name": po.created_by_name,
+            "approved_by_name": po.approved_by_name,
             "subtotal": float(self._to_decimal(po.subtotal)),
             "tax_amount": float(self._to_decimal(po.tax_amount)),
             "discount_amount": float(self._to_decimal(po.discount_amount)),
             "shipping_charges": float(self._to_decimal(po.shipping_charges)),
             "total_amount": float(self._to_decimal(po.total_amount)),
             "supplier": {
-                "name": supplier.name if supplier else "Vendor",
-                "phone": supplier.phone if supplier else "",
-                "email": supplier.email if supplier else "",
-                "address": supplier.address if supplier else "",
-                "gstin": getattr(supplier, "gstin", "") if supplier else "",
+                "name": supplier.name if supplier else None,
+                "phone": supplier.phone if supplier else None,
+                "email": supplier.email if supplier else None,
+                "address": supplier.address if supplier else None,
+                "gstin": getattr(supplier, "gstin", None) if supplier else None,
             } if supplier else None,
             "items": items_data,
         }
@@ -1394,24 +1434,35 @@ class PurchaseOrderService:
         renderer = DocumentRenderer()
         return renderer.render("purchase_order", data, branding)
 
-    def generate_excel(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+    def generate_excel(
+        self,
+        tenant_id: int,
+        purchase_order_id: int,
+        user=None,
+        po: Optional[PurchaseOrder] = None,
+    ) -> bytes:
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
         from app.services.document_settings_service import DocumentSettingsService
 
-        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user, po=po)
         store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,
             store_id=store_id,
         )
         supplier_name = po.supplier.name if po.supplier else "N/A"
-        destination = po.store.name if po.store else (po.warehouse.name if po.warehouse else "N/A")
+        store_name = po.store.name if po.store else None
+        warehouse_name = po.warehouse.name if po.warehouse else None
+        dest_parts = [p for p in (store_name, warehouse_name) if p]
+        destination = " / ".join(dest_parts) if dest_parts else "N/A"
         status_text = (po.status or "draft").upper()
-        order_date_str = po.created_at.strftime("%Y-%m-%d %H:%M") if po.created_at else "N/A"
-        expected_delivery_str = (
-            po.expected_delivery_date.strftime("%Y-%m-%d") if po.expected_delivery_date else "N/A"
+        order_date_val = po.created_at.replace(tzinfo=None) if getattr(po.created_at, "tzinfo", None) else po.created_at
+        expected_delivery_val = (
+            po.expected_delivery_date.date()
+            if isinstance(po.expected_delivery_date, datetime)
+            else po.expected_delivery_date
         )
         invoice_str = po.invoice_number or "N/A"
 
@@ -1445,20 +1496,21 @@ class PurchaseOrderService:
         cell_border = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
         grand_border = Border(left=thin_gray, right=thin_gray, top=med_purple, bottom=med_purple)
 
+        num_cols = 12
         merged_full_rows: set[int] = set()
 
         # 1. Title & Sub-banner
-        ws.merge_cells("A1:I1")
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
         biz_label = f"{branding.business_name} - PURCHASE ORDER" if getattr(branding, "business_name", None) else "PURCHASE ORDER"
         c_title = ws.cell(row=1, column=1, value=biz_label)
         c_title.font = title_font
         c_title.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[1].height = 28
-        for col_i in range(1, 10):
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=1, column=col_i).fill = primary_fill
         merged_full_rows.add(1)
 
-        ws.merge_cells("A2:I2")
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=num_cols)
         sub_parts = [f"PO Number: {po.order_number}", f"Status: {status_text}"]
         if getattr(branding, "address", None):
             sub_parts.append(str(branding.address))
@@ -1472,34 +1524,35 @@ class PurchaseOrderService:
         c_sub.font = sub_banner_font
         c_sub.alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[2].height = 20
-        for col_i in range(1, 10):
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=2, column=col_i).fill = secondary_fill
         merged_full_rows.add(2)
 
         # 2. Order Metadata Block
         curr_row = 4
-        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=9)
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=num_cols)
         c_meta_hdr = ws.cell(row=curr_row, column=1, value="ORDER DETAILS")
         c_meta_hdr.font = section_font
         c_meta_hdr.alignment = Alignment(horizontal="left", vertical="center", indent=1)
         ws.row_dimensions[curr_row].height = 22
-        for col_i in range(1, 10):
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=curr_row, column=col_i).fill = secondary_fill
         merged_full_rows.add(curr_row)
         curr_row += 1
 
+        total_qty_dec = Decimal(str(po.total_quantity or 0))
         meta_pairs = [
-            ("PO Number", po.order_number, "Order Date", order_date_str),
-            ("Supplier", supplier_name, "Expected Delivery", expected_delivery_str),
-            ("Destination", destination, "Invoice / DC No", invoice_str),
-            ("Status", status_text, "Total Quantity", po.total_quantity),
+            ("PO Number", po.order_number, None, "Order Date", order_date_val if order_date_val else "N/A", "yyyy-mm-dd hh:mm" if order_date_val else None),
+            ("Supplier", supplier_name, None, "Expected Delivery", expected_delivery_val if expected_delivery_val else "N/A", "yyyy-mm-dd" if expected_delivery_val else None),
+            ("Destination", destination, None, "Invoice / DC No", invoice_str, None),
+            ("Status", status_text, None, "Total Quantity", total_qty_dec, "#,##0.###"),
         ]
-        for lbl_l, val_l, lbl_r, val_r in meta_pairs:
+        for lbl_l, val_l, fmt_l, lbl_r, val_r, fmt_r in meta_pairs:
             ws.row_dimensions[curr_row].height = 20
             ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=2)
-            ws.merge_cells(start_row=curr_row, start_column=3, end_row=curr_row, end_column=5)
-            ws.merge_cells(start_row=curr_row, start_column=6, end_row=curr_row, end_column=7)
-            ws.merge_cells(start_row=curr_row, start_column=8, end_row=curr_row, end_column=9)
+            ws.merge_cells(start_row=curr_row, start_column=3, end_row=curr_row, end_column=6)
+            ws.merge_cells(start_row=curr_row, start_column=7, end_row=curr_row, end_column=8)
+            ws.merge_cells(start_row=curr_row, start_column=9, end_row=curr_row, end_column=12)
 
             c1 = ws.cell(row=curr_row, column=1, value=lbl_l)
             c1.font = meta_lbl_font
@@ -1509,19 +1562,23 @@ class PurchaseOrderService:
             c2 = ws.cell(row=curr_row, column=3, value=val_l)
             c2.font = meta_val_font
             c2.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+            if fmt_l:
+                c2.number_format = fmt_l
 
-            c3 = ws.cell(row=curr_row, column=6, value=lbl_r)
+            c3 = ws.cell(row=curr_row, column=7, value=lbl_r)
             c3.font = meta_lbl_font
             c3.fill = meta_lbl_fill
             c3.alignment = Alignment(horizontal="left", vertical="center", indent=1)
 
-            c4 = ws.cell(row=curr_row, column=8, value=val_r)
+            c4 = ws.cell(row=curr_row, column=9, value=val_r)
             c4.font = meta_val_font
             c4.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+            if fmt_r:
+                c4.number_format = fmt_r
 
-            for col_i in range(1, 10):
+            for col_i in range(1, num_cols + 1):
                 ws.cell(row=curr_row, column=col_i).border = cell_border
-                if col_i in (1, 2, 6, 7):
+                if col_i in (1, 2, 7, 8):
                     ws.cell(row=curr_row, column=col_i).fill = meta_lbl_fill
             merged_full_rows.add(curr_row)
             curr_row += 1
@@ -1529,12 +1586,12 @@ class PurchaseOrderService:
         curr_row += 1  # Blank spacer row
 
         # 3. Line Items Section Header + Highlighted Column Headings
-        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=9)
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=num_cols)
         c_items_sec = ws.cell(row=curr_row, column=1, value="LINE ITEMS")
         c_items_sec.font = section_font
         c_items_sec.alignment = Alignment(horizontal="left", vertical="center", indent=1)
         ws.row_dimensions[curr_row].height = 22
-        for col_i in range(1, 10):
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=curr_row, column=col_i).fill = secondary_fill
         merged_full_rows.add(curr_row)
         curr_row += 1
@@ -1544,7 +1601,10 @@ class PurchaseOrderService:
             "Product Name",
             "SKU",
             "Quantity",
+            "Received Qty",
+            "Remaining Qty",
             "Unit of Measure",
+            "HSN Code",
             "Unit Cost (INR)",
             "Tax Rate (%)",
             "Tax Amount (INR)",
@@ -1557,9 +1617,9 @@ class PurchaseOrderService:
             cell.font = header_font
             cell.fill = primary_fill
             cell.border = cell_border
-            if col_idx in (1, 5):
+            if col_idx in (1, 7, 8):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif col_idx in (4, 6, 7, 8, 9):
+            elif col_idx in (4, 5, 6, 9, 10, 11, 12):
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
@@ -1570,6 +1630,10 @@ class PurchaseOrderService:
         for idx, item in enumerate(po.items, 1):
             p_name = item.product.name if item.product else f"Product #{item.product_id}"
             sku = (item.product.sku if item.product else "") or "-"
+            ord_qty = Decimal(str(item.quantity or 0))
+            rec_qty = Decimal(str(item.received_quantity or 0))
+            rem_qty = max(Decimal("0"), ord_qty - rec_qty)
+            hsn_val = item.hsn_code or (getattr(item.product, "hsn_code", None) if item.product else None) or "-"
             unit_cost = float(self._to_decimal(item.unit_cost))
             tax_rate = float(self._to_decimal(item.tax_rate))
             tax_amt = float(self._to_decimal(item.tax_amount))
@@ -1579,8 +1643,11 @@ class PurchaseOrderService:
                 idx,
                 p_name,
                 sku,
-                Decimal(str(item.quantity or 0)),
+                ord_qty,
+                rec_qty,
+                rem_qty,
                 item.unit_of_measure or "pcs",
+                hsn_val,
                 unit_cost,
                 tax_rate,
                 tax_amt,
@@ -1599,15 +1666,15 @@ class PurchaseOrderService:
                 if col_idx == 1:
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                     cell.number_format = "#,##0"
-                elif col_idx == 4:
+                elif col_idx in (4, 5, 6):
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                     cell.number_format = "#,##0.###"
-                elif col_idx == 5:
+                elif col_idx in (7, 8):
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif col_idx in (6, 8, 9):
+                elif col_idx in (9, 11, 12):
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                     cell.number_format = "₹#,##0.00"
-                elif col_idx == 7:
+                elif col_idx == 10:
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                     cell.number_format = "0.00"
                 else:
@@ -1632,9 +1699,9 @@ class PurchaseOrderService:
         ]
         for lbl, amt, is_grand in summary_rows:
             ws.row_dimensions[curr_row].height = 23 if is_grand else 20
-            ws.merge_cells(start_row=curr_row, start_column=7, end_row=curr_row, end_column=8)
-            c_lbl = ws.cell(row=curr_row, column=7, value=lbl)
-            c_val = ws.cell(row=curr_row, column=9, value=amt)
+            ws.merge_cells(start_row=curr_row, start_column=10, end_row=curr_row, end_column=11)
+            c_lbl = ws.cell(row=curr_row, column=10, value=lbl)
+            c_val = ws.cell(row=curr_row, column=12, value=amt)
 
             c_lbl.font = grand_total_font if is_grand else total_lbl_font
             c_val.font = grand_total_font if is_grand else data_font
@@ -1642,7 +1709,7 @@ class PurchaseOrderService:
             c_val.alignment = Alignment(horizontal="right", vertical="center")
             c_val.number_format = "₹#,##0.00"
 
-            for col_i in (7, 8, 9):
+            for col_i in (10, 11, 12):
                 cell_s = ws.cell(row=curr_row, column=col_i)
                 cell_s.border = grand_border if is_grand else cell_border
                 if is_grand:
@@ -1653,11 +1720,11 @@ class PurchaseOrderService:
             curr_row += 1
 
         # 5. Auto-fit column widths (ignoring full-width merged banners)
-        min_widths = {1: 8, 2: 26, 3: 16, 4: 12, 5: 16, 6: 16, 7: 14, 8: 18, 9: 18}
-        for col_idx in range(1, 10):
+        min_widths = {1: 8, 2: 26, 3: 16, 4: 12, 5: 14, 6: 14, 7: 16, 8: 13, 9: 16, 10: 14, 11: 18, 12: 18}
+        for col_idx in range(1, num_cols + 1):
             max_len = 0
             for row_idx in range(header_row, curr_row):
-                if row_idx in merged_full_rows and col_idx < 7:
+                if row_idx in merged_full_rows and col_idx < 10:
                     continue
                 val = ws.cell(row=row_idx, column=col_idx).value
                 if val is not None:
@@ -1669,11 +1736,17 @@ class PurchaseOrderService:
         wb.save(stream)
         return stream.getvalue()
 
-    def generate_single_csv(self, tenant_id: int, purchase_order_id: int, user=None) -> bytes:
+    def generate_single_csv(
+        self,
+        tenant_id: int,
+        purchase_order_id: int,
+        user=None,
+        po: Optional[PurchaseOrder] = None,
+    ) -> bytes:
         from app.core.export_utils import build_csv_bytes
         from app.services.document_settings_service import DocumentSettingsService
 
-        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user)
+        po = self._validate_exportable_po(tenant_id, purchase_order_id, user=user, po=po)
         store_id = po.store_id or (po.warehouse.store_id if getattr(po, "warehouse", None) else None)
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,
