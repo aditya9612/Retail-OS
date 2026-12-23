@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional, TYPE_CHECKING
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin
@@ -25,6 +25,18 @@ class CreditNote(Base, TimestampMixin):
     refund_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     balance_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"), nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="issued", nullable=False, index=True)
+    document_type: Mapped[str] = mapped_column(
+        String(30),
+        default="gst_credit_note",
+        server_default="gst_credit_note",
+        nullable=False,
+    )
+    is_redeemable: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="0",
+        nullable=False,
+    )
     customer_id: Mapped[Optional[int]] = mapped_column(ForeignKey("customers.id"), nullable=True, index=True)
     valid_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

@@ -2040,6 +2040,7 @@ class WalletDebitRequest(WalletOperationBase):
 class WalletResponse(BaseModel):
 
     id: Optional[int] = None
+    tenant_id: Optional[int] = None
     customer_id: int
     current_balance: Optional[float] = None
     balance: Optional[Decimal] = None
@@ -2079,14 +2080,19 @@ class WalletTransactionResponse(BaseModel):
     )
 
     id: int
+    tenant_id: Optional[int] = None
     wallet_id: Optional[int] = None
     customer_id: Optional[int] = None
+    refund_id: Optional[int] = None
+    invoice_id: Optional[int] = None
+    order_id: Optional[int] = None
     transaction_type: str
     amount: float
     reference_no: Optional[str] = None
     remarks: Optional[str] = None
     balance_after: Optional[Decimal] = None
     reason: Optional[str] = None
+    expires_at: Optional[datetime] = None
     created_at: datetime
 
 

@@ -39,8 +39,7 @@ def create_credit_note(
     db: Session = Depends(get_db),
 ):
     """
-    Creates a new Credit Note against an issued invoice with proportional GST breakdown.
-    Supports store_credit refund method, validity period, and custom notes.
+    Creates a statutory non-redeemable GST Credit Note against an invoice (and settles Store Credit to Customer Wallet when refund_method is 'store_credit').
     """
     return BillingService(db).create_credit_note(
         user.tenant_id,
@@ -51,6 +50,8 @@ def create_credit_note(
         refund_method=payload.refund_method if payload.refund_method else "store_credit",
         valid_days=getattr(payload, "valid_days", 90) or 90,
         notes=getattr(payload, "notes", None),
+        customer_consent=bool(getattr(payload, "customer_consent", False)),
+        shift_id=getattr(payload, "shift_id", None),
         user=user,
     )
 
@@ -90,8 +91,8 @@ def list_credit_notes(
 @router.post(
     "/validate",
     response_model=CreditNoteValidateResponse,
-    summary="Validate Credit Note at POS Checkout",
-    description="Validates a Credit Note number, remaining balance, expiry, and calculates applicable deduction against a bill.",
+    summary="Validate Credit Note (Legacy / Non-Redeemable GST Check)",
+    description="Checks a Credit Note number. Non-redeemable GST Credit Notes return valid=false because Store Credit lives in Customer Wallet.",
 )
 def validate_credit_note(
     payload: CreditNoteValidateRequest,
@@ -110,8 +111,8 @@ def validate_credit_note(
     "/redeem",
     response_model=CreditNoteRedeemResponse,
     dependencies=[Depends(require_operational_write)],
-    summary="Redeem Credit Note towards Bill",
-    description="Redeems an amount from an active credit note, updates remaining balance, and logs a redemption audit entry.",
+    summary="Redeem Credit Note (Legacy Voucher Only)",
+    description="Legacy voucher redemption endpoint. Non-redeemable GST Credit Notes are rejected with 422; use payment_mode='wallet' at checkout.",
 )
 def redeem_credit_note(
     payload: CreditNoteRedeemRequest,

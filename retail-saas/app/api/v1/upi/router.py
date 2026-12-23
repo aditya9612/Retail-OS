@@ -270,6 +270,7 @@ def process_upi_refund(
         amount=payload.amount,
         reason=payload.reason,
         user=user,
+        refund_id=payload.refund_id,
     )
     return UPIRefundResponse(**result)
 

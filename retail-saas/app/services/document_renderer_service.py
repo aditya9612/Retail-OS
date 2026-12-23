@@ -2839,7 +2839,14 @@ class DocumentRenderer:
         date_str = created_at_val.strftime("%d-%m-%Y") if hasattr(created_at_val, "strftime") else (str(created_at_val)[:10] if created_at_val else "N/A")
         reason = str(data.get("reason") or "").strip()
         refund_no = str(data.get("refund_number") or "").strip()
-        subtitle_txt = f"Against {orig_inv}" + (f" | {refund_no}" if refund_no else "")
+        doc_type = str(data.get("document_type") or "gst_credit_note").strip().lower()
+        is_redeemable = bool(data.get("is_redeemable", False))
+        doc_title = "CREDIT NOTE VOUCHER" if is_redeemable else "GST CREDIT NOTE"
+        subtitle_txt = (
+            f"Against {orig_inv}"
+            + (f" | {refund_no}" if refund_no else "")
+            + (" | Non-Redeemable Tax Document" if not is_redeemable else "")
+        )
 
         def _draw_cn_header() -> float:
             return self._draw_transactional_header_and_banner(
@@ -2849,7 +2856,7 @@ class DocumentRenderer:
                 margin=margin,
                 branding=branding,
                 primary_color=primary_color,
-                doc_title="CREDIT NOTE",
+                doc_title=doc_title,
                 doc_subtitle=subtitle_txt,
                 meta_rows=[("Credit Note", cn_number), ("Against Inv", orig_inv), ("Date", date_str)],
                 status_text=str(data.get("status") or "ISSUED").upper(),
@@ -3044,6 +3051,12 @@ class DocumentRenderer:
             left_meta.append(("Refund Ref", refund_no))
         if data.get("refund_method"):
             left_meta.append(("Payment Mode", str(data["refund_method"]).upper()))
+        if data.get("refund_status"):
+            left_meta.append(("Settlement", str(data["refund_status"]).replace("_", " ").upper()))
+        if data.get("refund_reference"):
+            left_meta.append(("UTR / Ref", str(data["refund_reference"])))
+        if not is_redeemable:
+            left_meta.append(("Document Type", "GST Credit Note (Non-Redeemable Tax Document)"))
         if data.get("authorized_by"):
             left_meta.append(("Authorized By", str(data["authorized_by"])))
         approved_at_val = data.get("approved_at")
@@ -3066,7 +3079,7 @@ class DocumentRenderer:
                 left_meta.append(("Valid Until", vu_str.strip()))
         raw_bal = data.get("balance_amount")
         status_upper = str(data.get("status") or "ISSUED").upper()
-        if raw_bal is not None:
+        if is_redeemable and raw_bal is not None:
             bal_dec = Decimal(str(raw_bal)).quantize(Decimal("0.01"))
             if bal_dec != refund_dec or status_upper in ("PARTIALLY_REDEEMED", "REDEEMED"):
                 left_meta.append(("Remaining Bal.", f"INR {bal_dec:.2f}"))

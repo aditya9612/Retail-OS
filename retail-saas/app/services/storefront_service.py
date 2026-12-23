@@ -1357,37 +1357,17 @@ class StorefrontService:
 
             # 6. Acquire CustomerWallet lock ONLY AFTER all stock, batch, and allocation locks
             if payload.payment_method == "wallet":
-                from app.models.customer import CustomerWallet
-                wallet_obj = (
-                    self.db.query(CustomerWallet)
-                    .filter(CustomerWallet.customer_id == customer.id)
-                    .with_for_update()
-                    .first()
+                from app.services.customer_service import CustomerService
+                CustomerService(self.db).apply_wallet_debit(
+                    tenant_id=tenant_id,
+                    customer_id=customer.id,
+                    amount=order_total,
+                    reference_no=order_number,
+                    remarks=f"Payment for online order #{order_number}",
+                    order_id=order.id,
+                    commit=False,
+                    enforce_store_access=False,
                 )
-                wallet_bal = Decimal(str(getattr(wallet_obj, "current_balance", getattr(wallet_obj, "balance", 0)) or 0))
-                if wallet_bal < cart.total_amount:
-                    raise AppException(f"Insufficient wallet balance (Available: Rs.{wallet_bal}, Required: Rs.{cart.total_amount})")
-                new_bal = wallet_bal - cart.total_amount
-                if hasattr(wallet_obj, "current_balance"):
-                    wallet_obj.current_balance = new_bal
-                if hasattr(wallet_obj, "balance"):
-                    wallet_obj.balance = new_bal
-
-                if wallet_obj:
-                    try:
-                        from app.models.customer import WalletTransaction
-                        wallet_tx = WalletTransaction(
-                            wallet_id=wallet_obj.id,
-                            transaction_type="DEBIT",
-                            amount=order_total,
-                            reference_no=order_number,
-                            remarks=f"Payment for online order #{order_number}",
-                        )
-                        self.db.add(wallet_tx)
-                    except OperationalError:
-                        raise
-                    except Exception as e:
-                        logger.warning(f"Wallet transaction logging failed: {e}")
 
             self.db.commit()
             self.db.refresh(order)
@@ -1820,33 +1800,16 @@ class StorefrontService:
             refunded_to_wallet = False
             refund_amount = None
             if str(order.payment_method).upper() == "WALLET" and (order.payment_status or "").lower() == "paid":
-                from app.models.customer import CustomerWallet, WalletTransaction
-                wallet = (
-                    self.db.query(CustomerWallet)
-                    .filter(CustomerWallet.customer_id == customer_id)
-                    .with_for_update()
-                    .first()
-                )
-                if not wallet:
-                    wallet = CustomerWallet(customer_id=customer_id, current_balance=Decimal("0.00"))
-                    self.db.add(wallet)
-                    self.db.flush()
-
-                cur_bal = Decimal(str(getattr(wallet, "current_balance", getattr(wallet, "balance", 0)) or 0))
-                new_bal = cur_bal + order.total_amount
-                if hasattr(wallet, "current_balance"):
-                    wallet.current_balance = new_bal
-                if hasattr(wallet, "balance"):
-                    wallet.balance = new_bal
-
-                tx = WalletTransaction(
-                    wallet_id=wallet.id,
-                    transaction_type="CREDIT",
+                from app.services.customer_service import CustomerService
+                CustomerService(self.db).apply_wallet_credit(
+                    tenant_id=tenant_id,
+                    customer_id=customer_id,
                     amount=order.total_amount,
                     reference_no=f"REFUND-{order.order_number}",
                     remarks=f"Refund for cancelled order #{order.order_number}",
+                    order_id=order.id,
+                    commit=False,
                 )
-                self.db.add(tx)
 
                 refunded_to_wallet = True
                 refund_amount = order.total_amount

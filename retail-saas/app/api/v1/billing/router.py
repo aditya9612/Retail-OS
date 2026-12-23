@@ -1094,6 +1094,8 @@ def process_item_return(
         idempotency_key=payload.idempotency_key,
         issue_credit_note=payload.issue_credit_note,
         refund_method=payload.refund_method,
+        customer_consent=payload.customer_consent,
+        shift_id=payload.shift_id,
     )
 
 

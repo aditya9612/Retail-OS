@@ -95,6 +95,15 @@ class RefundStatus(str, Enum):
     REJECTED = "rejected"
 
 
+class RefundSettlementStatus(str, Enum):
+    AWAITING_APPROVAL = "awaiting_approval"
+    AWAITING_TRANSFER = "awaiting_transfer"
+    INITIATED = "initiated"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    REJECTED = "rejected"
+
+
 class POSShiftStatus(str, Enum):
     OPEN = "open"
     CLOSED = "closed"

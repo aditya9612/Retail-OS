@@ -493,6 +493,7 @@ class UPIService:
         amount: Optional[Decimal] = None,
         reason: str = "Customer request",
         user=None,
+        refund_id: Optional[int] = None,
     ) -> dict:
         payment = self.db.query(Payment).filter(
             Payment.id == payment_id,
@@ -502,30 +503,42 @@ class UPIService:
         if not payment:
             raise NotFoundException("Payment not found")
 
-        if payment.status not in ("completed", "success"):
-            raise AppException("Only completed payments can be refunded")
+        if payment.status not in ("completed", "success", "paid"):
+            raise AppException("Only completed payments can be refunded", status_code=422)
 
         gateway = self.db.query(PaymentGateway).filter(
-            PaymentGateway.id == payment.gateway_id
+            PaymentGateway.id == payment.gateway_id,
+            PaymentGateway.tenant_id == self.tenant_id,
         ).first() if payment.gateway_id else None
 
         if not gateway:
-            raise AppException("Payment has no associated gateway for refund")
+            raise AppException(
+                "Payment has no associated gateway for automatic refund; use manual UTR confirmation on /api/v1/refunds/{refund_id}/confirm-transfer",
+                status_code=422,
+            )
 
-        refund_amount = amount or payment.amount
-        if refund_amount > payment.amount:
-            raise AppException("Refund amount cannot exceed payment amount")
+        if gateway.provider not in (UPIProvider.RAZORPAY, UPIProvider.PHONEPE, UPIProvider.CASH_FREE):
+            raise AppException(
+                f"Automatic gateway refund is not supported for provider '{gateway.provider}'; use manual UTR confirmation",
+                status_code=422,
+            )
+
+        refund_amount = Decimal(str(amount or payment.amount)).quantize(Decimal("0.01"))
+        if refund_amount <= Decimal("0.00") or refund_amount > Decimal(str(payment.amount)):
+            raise AppException("Refund amount must be positive and cannot exceed payment amount", status_code=422)
 
         if gateway.provider == UPIProvider.RAZORPAY:
-            return self._refund_razorpay(payment, gateway, refund_amount, reason)
+            return self._refund_razorpay(payment, gateway, refund_amount, reason, refund_id=refund_id, user=user)
         elif gateway.provider == UPIProvider.PHONEPE:
-            return self._refund_phonepe(payment, gateway, refund_amount, reason)
+            return self._refund_phonepe(payment, gateway, refund_amount, reason, refund_id=refund_id, user=user)
         elif gateway.provider == UPIProvider.CASH_FREE:
-            return self._refund_cashfree(payment, gateway, refund_amount, reason)
-        else:
-            raise AppException(f"Refund not supported for provider {gateway.provider}")
+            return self._refund_cashfree(payment, gateway, refund_amount, reason, refund_id=refund_id, user=user)
+        raise AppException(f"Automatic refund not supported for provider {gateway.provider}", status_code=422)
 
-    def _refund_razorpay(self, payment: Payment, gateway: PaymentGateway, amount: Decimal, reason: str) -> dict:
+    def _refund_razorpay(
+        self, payment: Payment, gateway: PaymentGateway, amount: Decimal, reason: str,
+        *, refund_id: Optional[int] = None, user=None,
+    ) -> dict:
         rz_config = gateway.config or {}
         key_id = rz_config.get("key_id") or gateway.api_key
         key_secret = rz_config.get("key_secret") or gateway.api_secret
@@ -539,22 +552,32 @@ class UPIService:
                 resp.raise_for_status()
                 data = resp.json()
 
-            refund = self._record_refund(payment, amount, reason, data.get("id"), "razorpay")
-            return {"success": True, "refund_id": data.get("id"), "status": data.get("status"), "refund": refund}
+            gw_status = str(data.get("status") or "initiated").lower()
+            refund = self._record_refund(
+                payment, amount, reason, data.get("id"), "razorpay",
+                gateway_status=gw_status, refund_id=refund_id, user=user,
+            )
+            return {"success": True, "refund_id": data.get("id"), "status": refund.refund_status, "refund": {"id": refund.id, "status": refund.status, "refund_status": refund.refund_status}}
+        except AppException:
+            raise
         except Exception as e:
-            raise AppException(f"Razorpay refund failed: {str(e)}")
+            self._mark_refund_gateway_failure(refund_id=refund_id, provider="razorpay", error=str(e))
+            raise AppException(f"Razorpay refund failed: {str(e)}", status_code=502)
 
-    def _refund_phonepe(self, payment: Payment, gateway: PaymentGateway, amount: Decimal, reason: str) -> dict:
+    def _refund_phonepe(
+        self, payment: Payment, gateway: PaymentGateway, amount: Decimal, reason: str,
+        *, refund_id: Optional[int] = None, user=None,
+    ) -> dict:
         phonepe_config = gateway.config or {}
         merchant_id = phonepe_config.get("merchant_id") or gateway.api_key
         salt_key = phonepe_config.get("salt_key") or gateway.api_secret
         salt_index = phonepe_config.get("salt_index", 1)
         base_url = phonepe_config.get("base_url", "https://api.phonepe.com/apis/hermes")
 
-        refund_id = f"REF_{payment.id}_{uuid.uuid4().hex[:12]}"
+        gw_ref = f"REF_{payment.id}_{uuid.uuid4().hex[:12]}"
         payload = {
             "merchantId": merchant_id,
-            "merchantTransactionId": refund_id,
+            "merchantTransactionId": gw_ref,
             "originalTransactionId": payment.gateway_transaction_id,
             "amount": int(amount * 100),
         }
@@ -576,20 +599,31 @@ class UPIService:
                 resp.raise_for_status()
                 data = resp.json()
 
-            refund = self._record_refund(payment, amount, reason, data.get("data", {}).get("refundId"), "phonepe")
-            return {"success": True, "refund_id": data.get("data", {}).get("refundId"), "status": "initiated", "refund": refund}
+            gw_id = data.get("data", {}).get("refundId") or gw_ref
+            gw_status = str(data.get("data", {}).get("state") or "initiated").lower()
+            refund = self._record_refund(
+                payment, amount, reason, gw_id, "phonepe",
+                gateway_status=gw_status, refund_id=refund_id, user=user,
+            )
+            return {"success": True, "refund_id": gw_id, "status": refund.refund_status, "refund": {"id": refund.id, "status": refund.status, "refund_status": refund.refund_status}}
+        except AppException:
+            raise
         except Exception as e:
-            raise AppException(f"PhonePe refund failed: {str(e)}")
+            self._mark_refund_gateway_failure(refund_id=refund_id, provider="phonepe", error=str(e))
+            raise AppException(f"PhonePe refund failed: {str(e)}", status_code=502)
 
-    def _refund_cashfree(self, payment: Payment, gateway: PaymentGateway, amount: Decimal, reason: str) -> dict:
+    def _refund_cashfree(
+        self, payment: Payment, gateway: PaymentGateway, amount: Decimal, reason: str,
+        *, refund_id: Optional[int] = None, user=None,
+    ) -> dict:
         cf_config = gateway.config or {}
         app_id = cf_config.get("app_id") or gateway.api_key
         secret_key = cf_config.get("secret_key") or gateway.api_secret
         base_url = cf_config.get("base_url", "https://api.cashfree.com/pg")
 
-        refund_id = f"REF_{payment.id}_{uuid.uuid4().hex[:12]}"
+        gw_ref = f"REF_{payment.id}_{uuid.uuid4().hex[:12]}"
         payload = {
-            "refund_id": refund_id,
+            "refund_id": gw_ref,
             "refund_amount": float(amount),
             "refund_note": reason,
         }
@@ -609,24 +643,145 @@ class UPIService:
                 resp.raise_for_status()
                 data = resp.json()
 
-            refund = self._record_refund(payment, amount, reason, data.get("refund_id"), "cashfree")
-            return {"success": True, "refund_id": data.get("refund_id"), "status": data.get("refund_status"), "refund": refund}
+            gw_id = data.get("refund_id") or gw_ref
+            gw_status = str(data.get("refund_status") or "initiated").lower()
+            refund = self._record_refund(
+                payment, amount, reason, gw_id, "cashfree",
+                gateway_status=gw_status, refund_id=refund_id, user=user,
+            )
+            return {"success": True, "refund_id": gw_id, "status": refund.refund_status, "refund": {"id": refund.id, "status": refund.status, "refund_status": refund.refund_status}}
+        except AppException:
+            raise
         except Exception as e:
-            raise AppException(f"Cashfree refund failed: {str(e)}")
+            self._mark_refund_gateway_failure(refund_id=refund_id, provider="cashfree", error=str(e))
+            raise AppException(f"Cashfree refund failed: {str(e)}", status_code=502)
 
-    def _record_refund(self, payment: Payment, amount: Decimal, reason: str, gateway_refund_id: str, provider: str):
+    def _mark_refund_gateway_failure(self, *, refund_id: Optional[int], provider: str, error: str) -> None:
+        if refund_id is None:
+            return
         from app.models.refund import Refund
-        refund = Refund(
-            tenant_id=self.tenant_id,
-            payment_id=payment.id,
-            order_id=payment.order_id,
-            amount=amount,
-            reason=reason,
-            status="initiated",
-            gateway_refund_id=gateway_refund_id,
-            gateway_name=provider,
+        refund = (
+            self.db.query(Refund)
+            .filter(Refund.id == refund_id, Refund.tenant_id == self.tenant_id)
+            .first()
         )
-        self.db.add(refund)
+        if refund and refund.refund_status != "completed":
+            refund.gateway_provider = provider
+            refund.refund_status = "failed"
+            refund.failure_reason = error[:500]
+            self.db.commit()
+
+    def _record_refund(
+        self,
+        payment: Payment,
+        amount: Decimal,
+        reason: str,
+        gateway_refund_id: Optional[str],
+        provider: str,
+        *,
+        gateway_status: str = "initiated",
+        refund_id: Optional[int] = None,
+        user=None,
+    ):
+        from app.models.invoice import Invoice
+        from app.models.refund import Refund
+        from app.services.billing_service import BillingService
+
+        if gateway_refund_id:
+            dup = (
+                self.db.query(Refund)
+                .filter(
+                    Refund.tenant_id == self.tenant_id,
+                    Refund.gateway_refund_id == str(gateway_refund_id),
+                )
+                .first()
+            )
+            if dup is not None and (refund_id is None or dup.id != refund_id):
+                return dup
+
+        invoice = (
+            self.db.query(Invoice)
+            .filter(Invoice.id == payment.invoice_id, Invoice.tenant_id == self.tenant_id)
+            .first()
+            if payment.invoice_id
+            else (
+                self.db.query(Invoice)
+                .filter(Invoice.order_id == payment.order_id, Invoice.tenant_id == self.tenant_id)
+                .first()
+                if payment.order_id
+                else None
+            )
+        )
+        if not invoice:
+            raise AppException("Cannot record UPI refund: original payment has no linked invoice", status_code=422)
+
+        is_settled = gateway_status in ("processed", "completed", "success", "settled")
+        now_ts = datetime.utcnow()
+        bill_svc = BillingService(self.db)
+
+        if refund_id is not None:
+            refund = (
+                self.db.query(Refund)
+                .filter(Refund.id == refund_id, Refund.tenant_id == self.tenant_id)
+                .with_for_update()
+                .first()
+            )
+            if not refund:
+                raise NotFoundException("Refund not found")
+            if refund.refund_status == "completed":
+                raise ConflictException("Refund transfer has already been completed")
+            refund.transaction_id = payment.id
+            refund.gateway_provider = provider
+            refund.gateway_refund_id = str(gateway_refund_id) if gateway_refund_id else refund.gateway_refund_id
+            refund.initiated_at = refund.initiated_at or now_ts
+            refund.refund_status = "completed" if is_settled else "initiated"
+            refund.failure_reason = None
+            if is_settled:
+                refund.settled_at = now_ts
+                refund.refund_reference = str(gateway_refund_id) if gateway_refund_id else refund.refund_reference
+            if refund.status == "pending":
+                bill_svc._approve_refund_internal(
+                    tenant_id=self.tenant_id,
+                    refund=refund,
+                    approved_by_user_id=getattr(user, "id", 1) if user else (refund.approved_by or 1),
+                    user=user,
+                    commit=False,
+                )
+            elif is_settled:
+                self.db.flush()
+                ord_obj = self.db.query(Order).filter(Order.id == invoice.order_id, Order.tenant_id == self.tenant_id).first() if invoice.order_id else None
+                bill_svc._sync_invoice_refunded_status(invoice, ord_obj)
+            self.db.commit()
+            self.db.refresh(refund)
+            return refund
+
+        refund = bill_svc.create_refund(
+            self.tenant_id,
+            invoice.id,
+            amount,
+            "upi",
+            reason,
+            user=user,
+            commit=False,
+        )
+        refund.transaction_id = payment.id
+        refund.gateway_provider = provider
+        refund.gateway_refund_id = str(gateway_refund_id) if gateway_refund_id else None
+        refund.initiated_at = now_ts
+        bill_svc._approve_refund_internal(
+            tenant_id=self.tenant_id,
+            refund=refund,
+            approved_by_user_id=getattr(user, "id", 1) if user else 1,
+            user=user,
+            commit=False,
+        )
+        refund.refund_status = "completed" if is_settled else "initiated"
+        if is_settled:
+            refund.settled_at = now_ts
+            refund.refund_reference = str(gateway_refund_id) if gateway_refund_id else refund.refund_reference
+            self.db.flush()
+            ord_obj = self.db.query(Order).filter(Order.id == invoice.order_id, Order.tenant_id == self.tenant_id).first() if invoice.order_id else None
+            bill_svc._sync_invoice_refunded_status(invoice, ord_obj)
         self.db.commit()
         self.db.refresh(refund)
         return refund

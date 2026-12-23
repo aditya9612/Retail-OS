@@ -304,6 +304,25 @@ class RefundCreate(BaseModel):
     )
     refund_method: str = Field(description="Must be cash, upi or store_credit")
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
+    customer_consent: bool = Field(
+        default=False,
+        description="Customer consent confirmation for Store Credit or alternative refund method",
+    )
+    idempotency_key: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional idempotency key to prevent duplicate refund requests",
+    )
+    transaction_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional original Payment ID against which this refund is issued",
+    )
+    shift_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional active POS Shift ID for cash refund drawer attribution",
+    )
 
     @field_validator("refund_method")
     @classmethod
@@ -313,6 +332,18 @@ class RefundCreate(BaseModel):
                 f"refund_method must be one of {VALID_REFUND_METHODS}"
             )
         return v
+
+    @field_validator("idempotency_key", mode="before")
+    @classmethod
+    def validate_idempotency_key(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("idempotency_key must be a string")
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in {"string", "null", "none", "undefined"} or any(c.isspace() for c in cleaned):
+            raise ValueError("idempotency_key must be a non-empty token without spaces")
+        return cleaned
 
     @field_validator("reason", mode="before")
     @classmethod
@@ -330,13 +361,103 @@ class RefundRejectRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=500, description="Reason for rejecting the refund request")
 
 
+class RefundTransferConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    refund_reference: str = Field(
+        min_length=6,
+        max_length=100,
+        description="Bank UTR / UPI payout transaction reference confirming settlement",
+    )
+    gateway_provider: Optional[str] = Field(
+        default="manual_utr",
+        max_length=50,
+        description="Transfer settlement channel or provider (default 'manual_utr')",
+    )
+    settled_at: Optional[datetime] = Field(
+        default=None,
+        description="Optional settlement timestamp; defaults to current UTC time",
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        min_length=3,
+        max_length=500,
+        description="Optional transfer confirmation notes",
+    )
+
+    @field_validator("refund_reference", mode="before")
+    @classmethod
+    def validate_utr(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("refund_reference must be a string")
+        cleaned = value.strip()
+        if len(cleaned) < 6 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", cleaned):
+            raise ValueError("Invalid UTR / bank refund reference format")
+        if cleaned.lower() in DISALLOWED_REFUND_PLACEHOLDERS | {"utr", "sample123", "verified"}:
+            raise ValueError("Placeholder refund_reference is not accepted; provide an authentic UTR/RRN")
+        return cleaned
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def validate_confirm_notes(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Notes",
+            min_length=3,
+            max_length=500,
+            empty_as_none=True,
+        )
+
+
+class RefundTransferFailRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=500, description="Reason the UPI/bank refund transfer failed")
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def validate_fail_reason(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Reason",
+            min_length=3,
+            max_length=500,
+            empty_as_none=False,
+        )
+
+
+class RefundRetryTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    use_gateway: bool = Field(
+        default=False,
+        description="Whether to re-initiate refund via payment gateway if supported",
+    )
+    payment_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional original payment ID if initiating gateway refund on retry",
+    )
+
+
 class RefundResponse(BaseModel):
     id: int
     tenant_id: int
     invoice_id: int
+    transaction_id: Optional[int] = None
+    shift_id: Optional[int] = None
     refund_amount: Decimal
     refund_method: str
     status: str
+    refund_status: Optional[str] = None
+    refund_reference: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    gateway_provider: Optional[str] = None
+    gateway_refund_id: Optional[str] = None
+    initiated_at: Optional[datetime] = None
+    settled_at: Optional[datetime] = None
+    failure_reason: Optional[str] = None
+    customer_consent: bool = False
     reason: Optional[str] = None
     approved_by: Optional[int] = None
     created_at: datetime
@@ -360,6 +481,8 @@ class RefundThermalResponse(BaseModel):
     refund_amount: Decimal
     refund_method: str
     status: str
+    refund_status: Optional[str] = None
+    refund_reference: Optional[str] = None
     reason: Optional[str] = None
     customer_name: str
     customer_phone: str
@@ -384,6 +507,8 @@ class CreditNoteResponse(BaseModel):
     refund_amount: Decimal
     balance_amount: Optional[Decimal] = Decimal("0.00")
     status: Optional[str] = "issued"
+    document_type: str = "gst_credit_note"
+    is_redeemable: bool = False
     customer_id: Optional[int] = None
     customer_name: Optional[str] = None
     customer_phone: Optional[str] = None
@@ -411,8 +536,15 @@ class CreditNoteCreate(BaseModel):
         description="Refund amount must be greater than 0",
     )
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
-    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit")
-    valid_days: Optional[int] = Field(default=90, ge=1, le=365, description="Validity period in days (default: 90)")
+    refund_method: Optional[str] = Field(
+        default=None,
+        description="Refund method for GST Credit Note / settlement: cash, upi, or store_credit (defaults to store_credit)",
+    )
+    customer_consent: bool = Field(
+        default=False,
+        description="Customer consent confirmation when settling via Store Credit or alternative refund method",
+    )
+    valid_days: Optional[int] = Field(default=90, ge=1, le=365, description="Validity period in days when issuing Store Credit")
     notes: Optional[str] = Field(default=None, min_length=3, max_length=500)
 
     @field_validator("refund_method", mode="before")
@@ -427,8 +559,6 @@ class CreditNoteCreate(BaseModel):
             raise ValueError("refund_method cannot be empty or whitespace")
         if v_clean not in VALID_REFUND_METHODS:
             raise ValueError(f"refund_method must be one of {VALID_REFUND_METHODS}")
-        if v_clean != "store_credit":
-            raise ValueError("Credit notes can only be issued for 'store_credit' refunds; use /api/v1/refunds for cash or upi refunds")
         return v_clean
 
     @field_validator("reason", mode="before")
@@ -903,7 +1033,16 @@ class ReturnItemRequest(BaseModel):
     )
     refund_method: str = Field(
         default="cash",
-        description="Refund method if issuing credit note",
+        description="Refund method if issuing refund/GST credit note",
+    )
+    customer_consent: bool = Field(
+        default=False,
+        description="Customer consent confirmation for Store Credit or alternative refund method",
+    )
+    shift_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional active POS Shift ID for cash refund drawer attribution",
     )
 
     @field_validator("condition", mode="before")

@@ -65,7 +65,14 @@ from app.services.batch_allocation_service import BatchAllocationService
 from app.services.cart_service import CartService
 from app.services.inventory_service import InventoryService
 from app.services.order_service import OrderService
-from app.utils.constants import InvoiceStatus, OrderStatus, PaymentStatus, RefundStatus, StockMovementType
+from app.utils.constants import (
+    InvoiceStatus,
+    OrderStatus,
+    PaymentStatus,
+    RefundSettlementStatus,
+    RefundStatus,
+    StockMovementType,
+)
 from app.utils.gst_engine import aggregate_taxes, calculate_line_tax, resolve_gst_rate
 from app.utils.pdf_generator import generate_invoice_pdf
 from app.utils.thermal_printer import generate_thermal_payload
@@ -497,6 +504,16 @@ class BillingService:
         cn_applied = Decimal("0.00")
 
         if cn_clean:
+            cn_obj = (
+                self.db.query(CreditNote)
+                .filter(CreditNote.tenant_id == tenant_id, CreditNote.credit_note_no == cn_clean)
+                .first()
+            )
+            if cn_obj is not None and not bool(getattr(cn_obj, "is_redeemable", False)):
+                raise AppException(
+                    "Credit Notes are non-redeemable GST tax documents; use Customer Wallet store credit payment instead",
+                    status_code=422,
+                )
             cn_info = self.validate_credit_note(
                 tenant_id,
                 cn_clean,
@@ -928,6 +945,48 @@ class BillingService:
             change_due = computed_change
         return amount_tendered, change_due
 
+    def _deduct_wallet_for_payments(
+        self,
+        *,
+        tenant_id: int,
+        store_id: Optional[int],
+        customer_id: Optional[int],
+        invoice: Invoice,
+        order: Optional[Order],
+        payment_records: list[Payment],
+        user: Optional[User] = None,
+    ) -> None:
+        wallet_entries = [
+            (idx, p)
+            for idx, p in enumerate(payment_records)
+            if (getattr(p, "payment_method", "") or "").strip().lower() == "wallet"
+        ]
+        if not wallet_entries:
+            return
+        if not customer_id:
+            raise AppException(
+                "Registered customer is required for wallet / store credit payment",
+                status_code=422,
+            )
+        from app.services.customer_service import CustomerService
+        cust_svc = CustomerService(self.db)
+        for idx, p_rec in wallet_entries:
+            tx_ref = (getattr(p_rec, "transaction_id", None) or "").strip() or f"INV-{invoice.invoice_number}-WLT-{idx + 1}"
+            p_rec.transaction_id = tx_ref
+            cust_svc.apply_wallet_debit(
+                tenant_id=tenant_id,
+                customer_id=customer_id,
+                amount=Decimal(str(p_rec.amount)).quantize(Decimal("0.01")),
+                reference_no=tx_ref,
+                remarks=f"Store credit wallet payment for invoice {invoice.invoice_number}",
+                invoice_id=invoice.id,
+                order_id=order.id if order else invoice.order_id,
+                user=user,
+                store_id=store_id,
+                commit=False,
+                enforce_store_access=False,
+            )
+
     def create_invoice_from_cart(
         self,
         tenant_id: int,
@@ -1203,6 +1262,16 @@ class BillingService:
                             invoice_number=invoice.invoice_number,
                             commit=False,
                         )
+
+                self._deduct_wallet_for_payments(
+                    tenant_id=tenant_id,
+                    store_id=data.store_id,
+                    customer_id=order.customer_id,
+                    invoice=invoice,
+                    order=order,
+                    payment_records=payment_records,
+                    user=user,
+                )
 
             redeemed_pts, earned_pts, cn_applied = self._apply_atomic_checkout_benefits(
                 tenant_id=tenant_id,
@@ -2031,24 +2100,35 @@ class BillingService:
             )
             invoice.status = "paid"
             payment_rec.invoice_id = invoice.id
+            verified_payments: list[Payment] = [payment_rec]
             if data.payments and len(data.payments) > 1:
                 for extra_p in data.payments[1:]:
-                    self.db.add(
-                        Payment(
-                            tenant_id=tenant_id,
-                            order_id=order.id,
-                            invoice_id=invoice.id,
-                            shift_id=data.shift_id,
-                            customer_id=order.customer_id,
-                            payment_method=extra_p.payment_mode,
-                            amount=extra_p.amount,
-                            amount_tendered=extra_p.amount_tendered,
-                            change_due=extra_p.change_due,
-                            transaction_id=extra_p.transaction_reference,
-                            status=PaymentStatus.COMPLETED.value,
-                            paid_at=datetime.utcnow(),
-                        )
+                    extra_rec = Payment(
+                        tenant_id=tenant_id,
+                        order_id=order.id,
+                        invoice_id=invoice.id,
+                        shift_id=data.shift_id,
+                        customer_id=order.customer_id,
+                        payment_method=extra_p.payment_mode,
+                        amount=extra_p.amount,
+                        amount_tendered=extra_p.amount_tendered,
+                        change_due=extra_p.change_due,
+                        transaction_id=extra_p.transaction_reference,
+                        status=PaymentStatus.COMPLETED.value,
+                        paid_at=datetime.utcnow(),
                     )
+                    self.db.add(extra_rec)
+                    verified_payments.append(extra_rec)
+
+            self._deduct_wallet_for_payments(
+                tenant_id=tenant_id,
+                store_id=order.store_id,
+                customer_id=order.customer_id,
+                invoice=invoice,
+                order=order,
+                payment_records=verified_payments,
+                user=user,
+            )
 
             redeemed_pts, earned_pts, cn_applied = self._apply_atomic_checkout_benefits(
                 tenant_id=tenant_id,
@@ -2704,7 +2784,8 @@ class BillingService:
             user=user,
         )
 
-        customer_id = order.customer_id if order else None
+        customer_id = (order.customer_id if order else None) or getattr(invoice, "customer_id", None)
+        collected_payments: list[Payment] = []
         for ps in payload.payments:
             pm_val = str(ps.payment_mode).strip().lower()
             amt_dec = Decimal(str(ps.amount)).quantize(Decimal("0.01"))
@@ -2744,6 +2825,17 @@ class BillingService:
                 shift_id=effective_shift_id,
             )
             self.db.add(pmt)
+            collected_payments.append(pmt)
+
+        self._deduct_wallet_for_payments(
+            tenant_id=tenant_id,
+            store_id=invoice.store_id or (order.store_id if order else None),
+            customer_id=customer_id,
+            invoice=invoice,
+            order=order,
+            payment_records=collected_payments,
+            user=user,
+        )
 
         new_paid_total = existing_paid + collect_total
         is_fully_paid = new_paid_total + Decimal("0.01") >= Decimal(str(invoice.total_amount or 0))
@@ -4345,9 +4437,13 @@ class BillingService:
 
         data = {
             "credit_note_no": credit_note.credit_note_no,
+            "document_type": getattr(credit_note, "document_type", "gst_credit_note"),
+            "is_redeemable": bool(getattr(credit_note, "is_redeemable", False)),
             "refund_id": refund.id if refund else None,
             "refund_number": f"REF-{refund.id}" if refund else None,
             "refund_method": refund.refund_method if refund else None,
+            "refund_status": getattr(refund, "refund_status", None) if refund else None,
+            "refund_reference": getattr(refund, "refund_reference", None) if refund else None,
             "authorized_by": authorized_by,
             "approved_at": approved_at,
             "valid_until": credit_note.valid_until,
@@ -4425,6 +4521,8 @@ class BillingService:
         idempotency_key: str | None = None,
         issue_credit_note: bool = False,
         refund_method: str = "cash",
+        customer_consent: bool = False,
+        shift_id: Optional[int] = None,
     ) -> dict:
         self.get_invoice(
             tenant_id,
@@ -4458,11 +4556,6 @@ class BillingService:
         if refund_method not in {"cash", "upi", "store_credit"}:
             raise AppException(
                 "Refund method must be one of: cash, upi, store_credit"
-            )
-        if issue_credit_note and refund_method != "store_credit":
-            raise AppException(
-                "Redeemable credit notes can only be issued when refund_method is 'store_credit'",
-                status_code=422,
             )
 
         if idempotency_key:
@@ -4522,9 +4615,13 @@ class BillingService:
                     "status": "return_processed",
                     "credit_note_id": cn.id if cn else None,
                     "credit_note_no": cn.credit_note_no if cn else None,
+                    "gst_credit_note_no": cn.credit_note_no if cn else None,
                     "refund_id": existing_return.refund_id,
                     "refund_method": (
                         existing_refund.refund_method if existing_refund else None
+                    ),
+                    "refund_status": (
+                        getattr(existing_refund, "refund_status", None) if existing_refund else None
                     ),
                     "issue_credit_note": bool(cn or existing_refund),
                 }
@@ -4716,9 +4813,10 @@ class BillingService:
             total_invoiced = sum((i.quantity for i in invoice.items), Decimal("0"))
             total_returned = sum(((getattr(i, "returned_quantity", None) or Decimal("0")) for i in invoice.items), Decimal("0"))
             if total_returned >= total_invoiced:
-                invoice.status = "refunded"
                 if order:
                     order.status = OrderStatus.RETURNED.value
+                if not issue_credit_note:
+                    invoice.status = "refunded"
 
             created_credit_note = None
             created_refund = None
@@ -4730,6 +4828,8 @@ class BillingService:
                     refund_method=refund_method or "cash",
                     reason=reason or f"Return for item {product_id}",
                     user=user,
+                    customer_consent=customer_consent,
+                    shift_id=shift_id,
                     commit=False,
                 )
                 created_credit_note = self._approve_refund_internal(
@@ -4780,9 +4880,13 @@ class BillingService:
                 "restored_batches": restored_batches,
                 "credit_note_id": created_credit_note.id if created_credit_note else None,
                 "credit_note_no": created_credit_note.credit_note_no if created_credit_note else None,
+                "gst_credit_note_no": created_credit_note.credit_note_no if created_credit_note else None,
                 "refund_id": created_refund.id if created_refund else None,
                 "refund_method": (
                     created_refund.refund_method if created_refund else None
+                ),
+                "refund_status": (
+                    getattr(created_refund, "refund_status", None) if created_refund else None
                 ),
                 "issue_credit_note": bool(created_credit_note),
             }
@@ -4791,6 +4895,59 @@ class BillingService:
             raise
         finally:
             _return_mutex.release()
+
+    def _eligible_paid_amount(self, invoice: Invoice) -> Decimal:
+        """Compute total eligible refundable amount from completed payments (legacy fallback to total_amount if paid without rows)."""
+        completed_payments = (
+            self.db.query(func.coalesce(func.sum(Payment.amount), 0))
+            .filter(
+                Payment.invoice_id == invoice.id,
+                Payment.tenant_id == invoice.tenant_id,
+                Payment.status.in_([PaymentStatus.COMPLETED.value, "success", "paid"]),
+            )
+            .scalar()
+        )
+        paid_amount = Decimal(str(completed_payments or 0)).quantize(Decimal("0.01"))
+        inv_total = Decimal(str(invoice.total_amount or 0)).quantize(Decimal("0.01"))
+        if paid_amount <= Decimal("0.00") and (invoice.status or "").strip().lower() == "paid":
+            return inv_total
+        if paid_amount > Decimal("0.00"):
+            return min(paid_amount, inv_total)
+        return inv_total
+
+    def _sync_invoice_refunded_status(
+        self,
+        invoice: Invoice,
+        order: Optional[Order] = None,
+    ) -> None:
+        """Mark invoice/order refunded only once settled approved refunds cover invoice total."""
+        settled_total = Decimal(
+            str(
+                self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0))
+                .filter(
+                    Refund.invoice_id == invoice.id,
+                    Refund.tenant_id == invoice.tenant_id,
+                    Refund.status == RefundStatus.APPROVED.value,
+                    func.coalesce(Refund.refund_status, RefundSettlementStatus.COMPLETED.value)
+                    == RefundSettlementStatus.COMPLETED.value,
+                )
+                .scalar()
+                or 0
+            )
+        ).quantize(Decimal("0.01"))
+        inv_total = Decimal(str(invoice.total_amount or 0)).quantize(Decimal("0.01"))
+        if inv_total > Decimal("0.00") and settled_total + Decimal("0.01") >= inv_total:
+            invoice.status = "refunded"
+            target_order = order
+            if target_order is None and invoice.order_id:
+                target_order = (
+                    self.db.query(Order)
+                    .filter(Order.id == invoice.order_id, Order.tenant_id == invoice.tenant_id)
+                    .with_for_update()
+                    .first()
+                )
+            if target_order is not None:
+                target_order.status = OrderStatus.REFUNDED.value
 
     def create_refund(
         self,
@@ -4803,7 +4960,12 @@ class BillingService:
         idempotency_key: Optional[str] = None,
         commit: bool = True,
         approved_by: Optional[int] = None,
+        customer_consent: bool = False,
+        shift_id: Optional[int] = None,
+        transaction_id: Optional[int] = None,
     ) -> Refund:
+        from app.services.refund_policy_service import RefundPolicyService
+
         self.get_invoice(
             tenant_id,
             invoice_id,
@@ -4812,6 +4974,7 @@ class BillingService:
 
         if not isinstance(refund_amount, Decimal):
             refund_amount = Decimal(str(refund_amount))
+        refund_amount = refund_amount.quantize(Decimal("0.01"))
 
         if refund_amount <= 0:
             raise AppException(
@@ -4819,19 +4982,23 @@ class BillingService:
             )
 
         if idempotency_key:
+            idempotency_key = idempotency_key.strip()
             existing_idemp = (
                 self.db.query(Refund)
                 .filter(
                     Refund.tenant_id == tenant_id,
-                    Refund.refund_reference == idempotency_key,
+                    or_(
+                        Refund.idempotency_key == idempotency_key,
+                        Refund.refund_reference == idempotency_key,
+                    ),
                 )
                 .first()
             )
             if existing_idemp:
                 if (
                     existing_idemp.invoice_id != invoice_id
-                    or existing_idemp.refund_amount != refund_amount
-                    or existing_idemp.refund_method != refund_method
+                    or Decimal(str(existing_idemp.refund_amount)).quantize(Decimal("0.01")) != refund_amount
+                    or (existing_idemp.refund_method or "").strip().lower() != (refund_method or "").strip().lower()
                 ):
                     raise AppException("Idempotency key collision: refund request payload does not match existing refund")
                 return existing_idemp
@@ -4855,33 +5022,71 @@ class BillingService:
                 raise AppException("Refund method must be one of: cash, upi, store_credit", status_code=422)
             refund_method = method_norm
 
-            if method_norm == "store_credit":
-                order = (
-                    self.db.query(Order)
-                    .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
+            order = (
+                self.db.query(Order)
+                .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
+                .first()
+                if invoice.order_id
+                else None
+            )
+            customer_id = (order.customer_id if order else None) or getattr(invoice, "customer_id", None)
+
+            policy = RefundPolicyService(self.db).validate_refund_against_policy(
+                tenant_id,
+                invoice=invoice,
+                order=order,
+                refund_method=method_norm,
+                refund_amount=refund_amount,
+                customer_id=customer_id,
+                customer_consent=bool(customer_consent),
+                user=user,
+            )
+
+            if transaction_id is not None:
+                linked_pmt = (
+                    self.db.query(Payment)
+                    .filter(
+                        Payment.id == transaction_id,
+                        Payment.tenant_id == tenant_id,
+                        or_(
+                            Payment.invoice_id == invoice_id,
+                            Payment.order_id == invoice.order_id,
+                        )
+                        if invoice.order_id is not None
+                        else (Payment.invoice_id == invoice_id),
+                    )
                     .first()
-                    if invoice.order_id
-                    else None
                 )
-                customer_id = (order.customer_id if order else None) or getattr(invoice, "customer_id", None)
-                if not customer_id:
-                    raise AppException("Store credit refund requires a registered customer on the invoice/order")
-
-
-            completed_payments = (
-                self.db.query(func.coalesce(func.sum(Payment.amount), 0))
-                .filter(
-                    Payment.invoice_id == invoice_id,
-                    Payment.status == PaymentStatus.COMPLETED.value,
+                if not linked_pmt:
+                    raise NotFoundException("Original payment transaction not found for this invoice")
+                if (linked_pmt.status or "").strip().lower() not in ("completed", "success", "paid"):
+                    raise AppException("Cannot refund an uncompleted payment transaction", status_code=422)
+                pmt_prior = Decimal(
+                    str(
+                        self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0))
+                        .filter(
+                            Refund.tenant_id == tenant_id,
+                            Refund.transaction_id == transaction_id,
+                            or_(
+                                Refund.status == RefundStatus.PENDING.value,
+                                and_(
+                                    Refund.status == RefundStatus.APPROVED.value,
+                                    func.coalesce(Refund.refund_status, RefundSettlementStatus.COMPLETED.value)
+                                    != RefundSettlementStatus.FAILED.value,
+                                ),
+                            ),
+                        )
+                        .scalar()
+                        or 0
+                    )
                 )
-                .scalar()
-            )
-            paid_amount = Decimal(str(completed_payments))
-            eligible_paid_amount = (
-                invoice.total_amount
-                if (paid_amount <= Decimal("0") and invoice.status == "paid")
-                else (min(paid_amount, invoice.total_amount) if paid_amount > Decimal("0") else invoice.total_amount)
-            )
+                if pmt_prior + refund_amount > Decimal(str(linked_pmt.amount)):
+                    raise AppException(
+                        f"Refund amount exceeds remaining refundable balance on payment #{transaction_id}",
+                        status_code=422,
+                    )
+
+            eligible_paid_amount = self._eligible_paid_amount(invoice)
 
             existing_refunds = (
                 self.db.query(
@@ -4892,21 +5097,33 @@ class BillingService:
                 )
                 .filter(
                     Refund.invoice_id == invoice_id,
-                    Refund.status.in_(
-                        [
-                            RefundStatus.PENDING.value,
-                            RefundStatus.APPROVED.value,
-                        ]
+                    Refund.tenant_id == tenant_id,
+                    or_(
+                        Refund.status == RefundStatus.PENDING.value,
+                        and_(
+                            Refund.status == RefundStatus.APPROVED.value,
+                            func.coalesce(Refund.refund_status, RefundSettlementStatus.COMPLETED.value)
+                            != RefundSettlementStatus.FAILED.value,
+                        ),
                     ),
                 )
                 .with_for_update()
                 .scalar()
             )
-            total_active = Decimal(str(existing_refunds))
+            total_active = Decimal(str(existing_refunds or 0))
 
             if total_active + refund_amount > eligible_paid_amount:
                 raise AppException(
                     f"Cumulative refund amount ({total_active + refund_amount}) cannot exceed eligible paid amount ({eligible_paid_amount})"
+                )
+
+            resolved_shift_id: Optional[int] = None
+            if method_norm == "cash":
+                resolved_shift_id = self._resolve_pos_shift_id(
+                    tenant_id=tenant_id,
+                    store_id=invoice.store_id or (order.store_id if order else None),
+                    requested_shift_id=shift_id,
+                    user=user,
                 )
 
             approver_user_id = approved_by
@@ -4927,20 +5144,44 @@ class BillingService:
             refund = Refund(
                 tenant_id=tenant_id,
                 invoice_id=invoice_id,
+                transaction_id=transaction_id,
+                shift_id=resolved_shift_id,
                 refund_amount=refund_amount,
                 refund_method=refund_method,
                 status=RefundStatus.PENDING.value,
+                refund_status=RefundSettlementStatus.AWAITING_APPROVAL.value,
                 reason=reason,
+                idempotency_key=idempotency_key,
                 refund_reference=idempotency_key,
+                customer_consent=bool(customer_consent),
                 approved_by=approver_user_id,
             )
 
             self.db.add(refund)
-            if commit:
+            self.db.flush()
+
+            auto_threshold = policy.get("auto_approve_below_amount")
+            should_auto_approve = bool(
+                commit
+                and approver_user_id is None
+                and user is not None
+                and (
+                    not policy.get("require_approval", True)
+                    or (auto_threshold is not None and refund_amount <= Decimal(str(auto_threshold)))
+                )
+            )
+            if should_auto_approve:
+                self._approve_refund_internal(
+                    tenant_id=tenant_id,
+                    refund=refund,
+                    approved_by_user_id=user.id,
+                    user=user,
+                    commit=True,
+                )
+                self.db.refresh(refund)
+            elif commit:
                 self.db.commit()
                 self.db.refresh(refund)
-            else:
-                self.db.flush()
 
             return refund
         except Exception:
@@ -4989,18 +5230,20 @@ class BillingService:
         return_id: Optional[int] = None,
         commit: bool = True,
         credit_wallet: bool = True,
+        store_credit_valid_days: Optional[int] = None,
     ) -> Optional[CreditNote]:
+        from datetime import timedelta
+        from app.services.customer_service import CustomerService
+        from app.services.refund_policy_service import RefundPolicyService
+
         if refund.status != RefundStatus.PENDING.value:
             raise AppException(
                 "Only pending refunds can be approved"
             )
 
         method_norm = (refund.refund_method or "").strip().lower()
-        if method_norm == "upi":
-            raise AppException(
-                "UPI/Bank refund cannot be marked completed without transfer confirmation; external payout confirmation is not implemented in the current workflow",
-                status_code=422,
-            )
+        if method_norm not in ("cash", "upi", "store_credit"):
+            raise AppException("Refund method must be one of: cash, upi, store_credit", status_code=422)
 
         invoice = (
             self.db.query(Invoice)
@@ -5020,20 +5263,80 @@ class BillingService:
             user=user,
         )
 
+        eligible_paid_amount = self._eligible_paid_amount(invoice)
         prior_approved = (
             self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0))
             .filter(
                 Refund.invoice_id == refund.invoice_id,
+                Refund.tenant_id == tenant_id,
                 Refund.id != refund.id,
                 Refund.status == RefundStatus.APPROVED.value,
+                func.coalesce(Refund.refund_status, RefundSettlementStatus.COMPLETED.value)
+                != RefundSettlementStatus.FAILED.value,
             )
             .scalar()
         )
-        if Decimal(str(prior_approved)) + refund.refund_amount > invoice.total_amount:
-            raise AppException("Approved refund exceeds invoice total")
+        if Decimal(str(prior_approved or 0)) + refund.refund_amount > eligible_paid_amount:
+            raise AppException("Approved refund exceeds eligible paid invoice total")
 
+        order = (
+            self.db.query(Order)
+            .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
+            .first()
+            if invoice.order_id
+            else None
+        )
+        customer_id = (order.customer_id if order else None) or getattr(invoice, "customer_id", None)
+
+        if method_norm == "store_credit" and not customer_id:
+            raise AppException(
+                "Store Credit requires a registered customer; register walk-in customer before approval",
+                status_code=422,
+            )
+
+        now_ts = datetime.utcnow()
         refund.status = RefundStatus.APPROVED.value
         refund.approved_by = approved_by_user_id
+
+        if method_norm == "upi":
+            if getattr(refund, "refund_status", None) in (None, RefundSettlementStatus.AWAITING_APPROVAL.value):
+                refund.refund_status = RefundSettlementStatus.AWAITING_TRANSFER.value
+        elif method_norm == "cash":
+            refund.refund_status = RefundSettlementStatus.COMPLETED.value
+            refund.settled_at = refund.settled_at or now_ts
+            if getattr(refund, "shift_id", None) is None and user is not None:
+                refund.shift_id = self._resolve_pos_shift_id(
+                    tenant_id=tenant_id,
+                    store_id=invoice.store_id or (order.store_id if order else None),
+                    requested_shift_id=None,
+                    user=user,
+                )
+        elif method_norm == "store_credit":
+            policy = RefundPolicyService(self.db).get_policy(
+                tenant_id,
+                store_id=invoice.store_id or (order.store_id if order else None),
+                user=None,
+            )
+            eff_days = store_credit_valid_days if store_credit_valid_days is not None else policy.get("store_credit_validity_days")
+            expires_at = (now_ts + timedelta(days=int(eff_days))) if (eff_days and int(eff_days) > 0) else None
+            if credit_wallet:
+                CustomerService(self.db).apply_wallet_credit(
+                    tenant_id=tenant_id,
+                    customer_id=customer_id,
+                    amount=Decimal(str(refund.refund_amount)).quantize(Decimal("0.01")),
+                    reference_no=f"REF-{refund.id}",
+                    remarks=refund.reason or f"Store credit refund for invoice {invoice.invoice_number}",
+                    refund_id=refund.id,
+                    invoice_id=invoice.id,
+                    order_id=order.id if order else None,
+                    expires_at=expires_at,
+                    store_id=invoice.store_id,
+                    user=user,
+                    commit=False,
+                )
+            refund.refund_status = RefundSettlementStatus.COMPLETED.value
+            refund.settled_at = refund.settled_at or now_ts
+
         self.db.flush()
 
         linked_returns = self._fetch_linked_returns(
@@ -5080,6 +5383,7 @@ class BillingService:
             "invoice_id": refund.invoice_id,
             "refund_amount": str(refund.refund_amount),
             "refund_method": refund.refund_method,
+            "refund_status": refund.refund_status,
             "tax_allocation_available": gst_allocation_status == "verified",
             "gst_allocation_status": gst_allocation_status,
         }
@@ -5096,30 +5400,28 @@ class BillingService:
             commit=commit,
         )
 
-        from datetime import timedelta
-        order = (
-            self.db.query(Order)
-            .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
+        # Statutory GST Credit Note is always issued as a non-redeemable tax document irrespective of refund method.
+        # Redeemable Store Credit is maintained solely in CustomerWallet.
+        credit_note = (
+            self.db.query(CreditNote)
+            .filter(CreditNote.tenant_id == tenant_id, CreditNote.refund_id == refund.id)
             .first()
-            if invoice.order_id
-            else None
         )
-        customer_id = (order.customer_id if order else None) or getattr(invoice, "customer_id", None)
-
-        credit_note: Optional[CreditNote] = None
-        if method_norm == "store_credit":
+        if credit_note is None:
             credit_note = CreditNote(
                 tenant_id=tenant_id,
                 credit_note_no=self._generate_credit_note_number(
                     tenant_id, store_id=invoice.store_id
                 ),
+                document_type="gst_credit_note",
+                is_redeemable=False,
                 invoice_id=refund.invoice_id,
                 refund_id=refund.id,
                 refund_amount=refund.refund_amount,
-                balance_amount=refund.refund_amount,
+                balance_amount=Decimal("0.00"),
                 status="issued",
                 customer_id=customer_id,
-                valid_until=datetime.utcnow() + timedelta(days=90),
+                valid_until=None,
                 notes=gst_allocation_reason,
                 cgst_amount=gst["cgst_amount"],
                 sgst_amount=gst["sgst_amount"],
@@ -5127,21 +5429,15 @@ class BillingService:
                 return_id=return_id,
             )
             self.db.add(credit_note)
+            self.db.flush()
 
-        total_approved = Decimal(str(prior_approved)) + refund.refund_amount
-        if total_approved >= invoice.total_amount:
-            invoice.status = "refunded"
-            order = (
-                self.db.query(Order)
-                .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
-                .with_for_update()
-                .first()
-            )
-            if order:
-                order.status = OrderStatus.REFUNDED.value
+        for ret_row in linked_returns:
+            if ret_row.refund_id is None:
+                ret_row.refund_id = refund.id
+            if ret_row.credit_note_id is None:
+                ret_row.credit_note_id = credit_note.id
 
-        # Store credit issues a redeemable CreditNote voucher; never double-credit CustomerWallet.
-        # Cash and UPI/bank refunds settle externally without creating a CreditNote or crediting CustomerWallet.
+        self._sync_invoice_refunded_status(invoice, order)
 
         if commit:
             self.db.commit()
@@ -5170,6 +5466,241 @@ class BillingService:
 
         return credit_note
 
+    def confirm_refund_transfer(
+        self,
+        tenant_id: int,
+        refund_id: int,
+        utr_number: str,
+        gateway_provider: Optional[str] = "manual_utr",
+        settled_at: Optional[datetime] = None,
+        notes: Optional[str] = None,
+        user: Optional[User] = None,
+    ) -> Refund:
+        refund = (
+            self.db.query(Refund)
+            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not refund:
+            raise NotFoundException("Refund not found")
+
+        invoice = self.get_invoice(tenant_id, refund.invoice_id, user=user)
+        if (refund.refund_method or "").strip().lower() != "upi":
+            raise AppException("Transfer confirmation only applies to UPI/Bank refunds", status_code=422)
+        if refund.status != RefundStatus.APPROVED.value:
+            raise AppException("Refund must be approved before confirming transfer", status_code=422)
+
+        utr_clean = (utr_number or "").strip()
+        if not utr_clean:
+            raise AppException("UTR / bank transfer reference is required", status_code=422)
+
+        if refund.refund_status == RefundSettlementStatus.COMPLETED.value:
+            if (refund.refund_reference or "").strip() == utr_clean:
+                return refund
+            raise ConflictException("UPI refund transfer has already been completed with a different reference")
+        if refund.refund_status == RefundSettlementStatus.FAILED.value:
+            raise ConflictException("Failed UPI transfer cannot be confirmed directly; call retry-transfer first")
+
+        dup = (
+            self.db.query(Refund)
+            .filter(
+                Refund.tenant_id == tenant_id,
+                Refund.refund_reference == utr_clean,
+                Refund.id != refund.id,
+            )
+            .first()
+        )
+        if dup is not None:
+            raise ConflictException("This UTR / transfer reference is already linked to another refund")
+
+        refund.refund_status = RefundSettlementStatus.COMPLETED.value
+        refund.refund_reference = utr_clean
+        refund.gateway_provider = (gateway_provider or refund.gateway_provider or "manual_utr").strip()
+        refund.settled_at = settled_at or datetime.utcnow()
+        refund.failure_reason = None
+        if notes and notes.strip():
+            clean_note = notes.strip()
+            refund.reason = f"{refund.reason} [UTR Note: {clean_note}]".strip() if refund.reason else f"[UTR Note: {clean_note}]"
+
+        self.db.flush()
+
+        inv_locked = (
+            self.db.query(Invoice)
+            .filter(Invoice.id == refund.invoice_id, Invoice.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if inv_locked:
+            self._sync_invoice_refunded_status(inv_locked)
+
+        AuditService(self.db).log(
+            tenant_id,
+            user.id if user else None,
+            "refund_transfer_confirmed",
+            "refund",
+            refund.id,
+            {
+                "invoice_id": refund.invoice_id,
+                "refund_amount": str(refund.refund_amount),
+                "utr_number": utr_clean,
+                "gateway_provider": refund.gateway_provider,
+            },
+            commit=False,
+        )
+        self.db.commit()
+        self.db.refresh(refund)
+        return refund
+
+    def fail_refund_transfer(
+        self,
+        tenant_id: int,
+        refund_id: int,
+        failure_reason: str,
+        user: Optional[User] = None,
+    ) -> Refund:
+        refund = (
+            self.db.query(Refund)
+            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not refund:
+            raise NotFoundException("Refund not found")
+
+        self.get_invoice(tenant_id, refund.invoice_id, user=user)
+        if (refund.refund_method or "").strip().lower() != "upi":
+            raise AppException("Transfer failure only applies to UPI/Bank refunds", status_code=422)
+        if refund.status != RefundStatus.APPROVED.value:
+            raise AppException("Only approved UPI refunds can be marked transfer failed", status_code=422)
+        if refund.refund_status == RefundSettlementStatus.COMPLETED.value:
+            raise ConflictException("Completed UPI refund cannot be marked as failed")
+
+        clean_reason = (failure_reason or "").strip()
+        if not clean_reason:
+            raise AppException("Failure reason is required", status_code=422)
+
+        refund.refund_status = RefundSettlementStatus.FAILED.value
+        refund.failure_reason = clean_reason
+
+        AuditService(self.db).log(
+            tenant_id,
+            user.id if user else None,
+            "refund_transfer_failed",
+            "refund",
+            refund.id,
+            {"invoice_id": refund.invoice_id, "failure_reason": clean_reason},
+            commit=False,
+        )
+        self.db.commit()
+        self.db.refresh(refund)
+        return refund
+
+    def retry_refund_transfer(
+        self,
+        tenant_id: int,
+        refund_id: int,
+        payment_id: Optional[int] = None,
+        initiate_gateway: bool = False,
+        user: Optional[User] = None,
+    ) -> Refund:
+        refund = (
+            self.db.query(Refund)
+            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not refund:
+            raise NotFoundException("Refund not found")
+
+        invoice = self.get_invoice(tenant_id, refund.invoice_id, user=user)
+        if (refund.refund_method or "").strip().lower() != "upi":
+            raise AppException("Transfer retry only applies to UPI/Bank refunds", status_code=422)
+        if refund.status != RefundStatus.APPROVED.value:
+            raise AppException("Only approved UPI refunds can be retried", status_code=422)
+        if refund.refund_status == RefundSettlementStatus.COMPLETED.value:
+            raise ConflictException("UPI refund transfer has already settled; duplicate retry blocked")
+
+        # Reconciliation guard: verify if gateway webhook/settled_at already recorded settlement before retrying
+        if refund.settled_at is not None or (
+            refund.gateway_refund_id and refund.refund_reference == refund.gateway_refund_id
+        ):
+            refund.refund_status = RefundSettlementStatus.COMPLETED.value
+            refund.settled_at = refund.settled_at or datetime.utcnow()
+            refund.failure_reason = None
+            self.db.flush()
+            inv_locked = (
+                self.db.query(Invoice)
+                .filter(Invoice.id == refund.invoice_id, Invoice.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
+            )
+            if inv_locked:
+                self._sync_invoice_refunded_status(inv_locked)
+            self.db.commit()
+            self.db.refresh(refund)
+            return refund
+
+        eligible_paid = self._eligible_paid_amount(invoice)
+        other_active = Decimal(
+            str(
+                self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0))
+                .filter(
+                    Refund.invoice_id == invoice.id,
+                    Refund.tenant_id == tenant_id,
+                    Refund.id != refund.id,
+                    or_(
+                        Refund.status == RefundStatus.PENDING.value,
+                        and_(
+                            Refund.status == RefundStatus.APPROVED.value,
+                            func.coalesce(Refund.refund_status, RefundSettlementStatus.COMPLETED.value)
+                            != RefundSettlementStatus.FAILED.value,
+                        ),
+                    ),
+                )
+                .scalar()
+                or 0
+            )
+        )
+        if other_active + refund.refund_amount > eligible_paid:
+            raise ConflictException(
+                "Cannot retry failed UPI transfer: cumulative active refunds would exceed paid invoice amount"
+            )
+
+        refund.refund_status = RefundSettlementStatus.AWAITING_TRANSFER.value
+        refund.failure_reason = None
+        AuditService(self.db).log(
+            tenant_id,
+            user.id if user else None,
+            "refund_transfer_retried",
+            "refund",
+            refund.id,
+            {"invoice_id": refund.invoice_id, "initiate_gateway": initiate_gateway},
+            commit=False,
+        )
+        self.db.commit()
+
+        if initiate_gateway:
+            target_pmt_id = payment_id or refund.transaction_id
+            if not target_pmt_id:
+                raise AppException(
+                    "payment_id is required to initiate gateway refund on retry",
+                    status_code=422,
+                )
+            from app.services.upi_service import UPIService
+            UPIService(self.db, tenant_id).process_upi_refund(
+                payment_id=target_pmt_id,
+                amount=refund.refund_amount,
+                reason=refund.reason or "UPI refund transfer retry",
+                refund_id=refund.id,
+                user=user,
+            )
+            self.db.refresh(refund)
+            return refund
+
+        self.db.refresh(refund)
+        return refund
+
     def reject_refund(
         self,
         tenant_id: int,
@@ -5197,6 +5728,7 @@ class BillingService:
             )
 
         refund.status = RefundStatus.REJECTED.value
+        refund.refund_status = RefundSettlementStatus.REJECTED.value
         refund.approved_by = None
         if reason:
             cleaned_reason = reason.strip()
@@ -5231,9 +5763,10 @@ class BillingService:
         refund_method: str = "store_credit",
         valid_days: int = 90,
         notes: Optional[str] = None,
+        customer_consent: bool = False,
+        shift_id: Optional[int] = None,
         user: Optional[User] = None,
     ) -> CreditNote:
-        from datetime import timedelta
         from app.schemas.billing import validate_credit_note_notes
 
         cleaned_notes: Optional[str] = None
@@ -5244,9 +5777,9 @@ class BillingService:
                 raise AppException(str(exc), status_code=422) from exc
 
         method_norm = (refund_method or "store_credit").strip().lower()
-        if method_norm != "store_credit":
+        if method_norm not in ("cash", "upi", "store_credit"):
             raise AppException(
-                "Credit notes can only be issued for 'store_credit' refunds; use /api/v1/refunds for cash or upi refunds",
+                "Refund method must be one of: cash, upi, store_credit",
                 status_code=422,
             )
 
@@ -5259,16 +5792,19 @@ class BillingService:
                 reason,
                 user=user,
                 commit=False,
+                customer_consent=customer_consent,
+                shift_id=shift_id,
             )
 
-            # Standalone Credit Note issuance creates a redeemable CreditNote voucher; never double-credit CustomerWallet.
+            # Issues a non-redeemable GST Credit Note regardless of method; Store Credit credits CustomerWallet.
             credit_note = self._approve_refund_internal(
                 tenant_id,
                 refund,
                 approved_by_user_id,
                 user=user,
                 commit=False,
-                credit_wallet=False,
+                credit_wallet=(method_norm == "store_credit"),
+                store_credit_valid_days=valid_days if valid_days and valid_days > 0 else None,
             )
 
             if cleaned_notes:
@@ -5277,8 +5813,6 @@ class BillingService:
                     credit_note.notes = f"{existing_note} | Note: {cleaned_notes}"
                 else:
                     credit_note.notes = cleaned_notes
-            if valid_days and valid_days > 0:
-                credit_note.valid_until = datetime.utcnow() + timedelta(days=valid_days)
 
             self.db.commit()
             self.db.refresh(credit_note)
@@ -5347,6 +5881,7 @@ class BillingService:
         invoice_id: int | None = None,
         store_id: int | None = None,
         status: Optional[str] = None,
+        refund_status: Optional[str] = None,
         refund_method: Optional[str] = None,
         search: Optional[str] = None,
         page: int = 1,
@@ -5387,6 +5922,9 @@ class BillingService:
         if status:
             query = query.filter(func.lower(Refund.status) == status.strip().lower())
 
+        if refund_status:
+            query = query.filter(func.lower(Refund.refund_status) == refund_status.strip().lower())
+
         if refund_method:
             query = query.filter(func.lower(Refund.refund_method) == refund_method.strip().lower())
 
@@ -5425,6 +5963,7 @@ class BillingService:
         invoice_id: int | None = None,
         store_id: int | None = None,
         status: Optional[str] = None,
+        refund_status: Optional[str] = None,
         refund_method: Optional[str] = None,
         search: Optional[str] = None,
         page: int = 1,
@@ -5440,6 +5979,7 @@ class BillingService:
             invoice_id=invoice_id,
             store_id=store_id,
             status=status,
+            refund_status=refund_status,
             refund_method=refund_method,
             search=search,
             page=page,
@@ -5454,6 +5994,7 @@ class BillingService:
             invoice_id=invoice_id,
             store_id=store_id,
             status=status,
+            refund_status=refund_status,
             refund_method=refund_method,
             search=search,
             page=None,
@@ -5593,6 +6134,9 @@ class BillingService:
         created_str = refund.created_at.strftime("%Y-%m-%d %H:%M:%S") if refund.created_at else ""
 
         status_str = (refund.status or "pending").strip().upper()
+        refund_status_raw = str(getattr(refund, "refund_status", None) or "").strip()
+        refund_status_str = refund_status_raw.replace("_", " ").upper() if refund_status_raw else None
+        refund_ref_str = (getattr(refund, "refund_reference", None) or "").strip() or None
         method_str = (refund.refund_method or "").strip().upper()
 
         item_text_lines: list[str] = []
@@ -5619,6 +6163,8 @@ class BillingService:
             *( [f"Credit Note  : {cn_no}"] if cn_no else [] ),
             f"Date         : {created_str}",
             f"Status       : {status_str}",
+            *( [f"Settlement   : {refund_status_str}"] if refund_status_str else [] ),
+            *( [f"UTR / Ref    : {refund_ref_str}"] if refund_ref_str else [] ),
             dashes,
             f"Customer     : {cust_name}",
             f"Phone        : {cust_phone}",
@@ -5644,6 +6190,8 @@ class BillingService:
             "refund_amount": refund.refund_amount,
             "refund_method": refund.refund_method,
             "status": refund.status,
+            "refund_status": refund_status_raw or None,
+            "refund_reference": refund_ref_str,
             "reason": refund.reason,
             "customer_name": cust_name,
             "customer_phone": cust_phone,
@@ -5817,6 +6365,10 @@ class BillingService:
         status_val = str(ctx.get("status") or "pending").strip().upper()
         status_fill = (22, 101, 52) if status_val == "APPROVED" else ((180, 83, 9) if status_val == "PENDING" else (185, 28, 28))
         draw_kv("Status", status_val, fill_r=status_fill)
+        if ctx.get("refund_status"):
+            draw_kv("Settlement", str(ctx["refund_status"]).replace("_", " ").upper(), font_r=font_bold)
+        if ctx.get("refund_reference"):
+            draw_kv("UTR / Ref", str(ctx["refund_reference"]), font_r=font_regular)
 
         y += 6
         draw_dashed_line(draw, y, width)
@@ -6083,6 +6635,8 @@ class BillingService:
   {cn_html}
   <div class="row"><span class="lbl">Date & Time</span><span class="val">{html.escape(dt_str)}</span></div>
   <div class="row"><span class="lbl">Status</span><span class="status-badge" style="{badge_style}">{html.escape(status_str)}</span></div>
+  {f'<div class="row"><span class="lbl">Settlement</span><span class="val">{html.escape(str(ctx["refund_status"]).replace("_", " ").upper())}</span></div>' if ctx.get("refund_status") else ''}
+  {f'<div class="row"><span class="lbl">UTR / Ref</span><span class="val">{html.escape(str(ctx["refund_reference"]))}</span></div>' if ctx.get("refund_reference") else ''}
   <div class="divider"></div>
   <div class="row"><span class="lbl">Customer</span><span class="val">{html.escape(str(ctx.get('customer_name', 'Walk-in Customer')))}</span></div>
   {phone_html}
@@ -6214,6 +6768,10 @@ class BillingService:
                 draw_kv("Credit Note", str(ctx["credit_note_no"]))
             draw_kv("Date & Time", dt_str)
             draw_kv("Status", status_val)
+            if ctx.get("refund_status"):
+                draw_kv("Settlement", str(ctx["refund_status"]).replace("_", " ").upper())
+            if ctx.get("refund_reference"):
+                draw_kv("UTR / Ref", str(ctx["refund_reference"]))
 
             draw_dashed(8.0)
             draw_kv("Customer", str(ctx.get("customer_name") or "Walk-in Customer"))
@@ -6372,6 +6930,8 @@ class BillingService:
                 refund_amount=receipt_data["refund_amount"],
                 refund_method=receipt_data["refund_method"],
                 status=receipt_data["status"],
+                refund_status=receipt_data.get("refund_status"),
+                refund_reference=receipt_data.get("refund_reference"),
                 reason=receipt_data.get("reason"),
                 customer_name=receipt_data["customer_name"],
                 customer_phone=receipt_data["customer_phone"],
@@ -6609,7 +7169,10 @@ class BillingService:
         is_valid = True
         msg = "Credit note is valid and available for redemption"
 
-        if status not in ("issued", "partially_redeemed"):
+        if not bool(getattr(cn, "is_redeemable", False)) or getattr(cn, "document_type", None) == "gst_credit_note":
+            is_valid = False
+            msg = "GST Credit Note is a non-redeemable tax document; store credit balance is maintained in Customer Wallet"
+        elif status not in ("issued", "partially_redeemed"):
             is_valid = False
             msg = f"Credit note cannot be redeemed: current status is '{status}'"
         elif is_expired:
@@ -6725,6 +7288,12 @@ class BillingService:
         )
         if not cn:
             raise NotFoundException(f"Credit note '{credit_note_no}' not found")
+
+        if not bool(getattr(cn, "is_redeemable", False)) or getattr(cn, "document_type", None) == "gst_credit_note":
+            raise AppException(
+                "GST Credit Notes are non-redeemable tax documents; use Customer Wallet balance ('wallet' payment mode) at checkout",
+                status_code=422,
+            )
 
         cn_invoice = self.get_invoice(tenant_id, cn.invoice_id, user=user)
 
@@ -7080,6 +7649,14 @@ class BillingService:
         sep = "=" * 32
         dashes = "-" * 32
 
+        is_redeemable_cn = bool(getattr(credit_note, "is_redeemable", False)) and getattr(credit_note, "document_type", None) != "gst_credit_note"
+        doc_title_label = "CREDIT NOTE VOUCHER" if is_redeemable_cn else "GST CREDIT NOTE"
+        bal_or_type_line = (
+            f"REMAINING BAL : Rs. {bal:.2f}"
+            if is_redeemable_cn
+            else "DOC TYPE      : NON-REDEEMABLE TAX DOC"
+        )
+
         thermal_lines = [
             sep,
             f"{header_business_name[:32].center(32)}",
@@ -7087,12 +7664,12 @@ class BillingService:
             *( [store_address[:32].center(32)] if store_address else [] ),
             *( [f"Tel: {store_phone}"[:32].center(32)] if store_phone else [] ),
             *( [f"GSTIN: {gstin}"[:32].center(32)] if gstin else [] ),
-            "CREDIT NOTE VOUCHER".center(32),
+            doc_title_label.center(32),
             sep,
             f"Credit Note No: {credit_note.credit_note_no}",
             f"Ref Invoice   : {invoice.invoice_number}",
             f"Date Issued   : {created_str}",
-            *( [f"Valid Until   : {valid_until_str}"] if valid_until_str else [] ),
+            *( [f"Valid Until   : {valid_until_str}"] if (is_redeemable_cn and valid_until_str) else [] ),
             f"Status        : {stat}",
             dashes,
             f"Customer      : {cust_name}",
@@ -7102,7 +7679,7 @@ class BillingService:
             f"CREDIT AMOUNT : Rs. {credit_note.refund_amount:.2f}",
             *tax_text_lines,
             dashes,
-            f"REMAINING BAL : Rs. {bal:.2f}",
+            bal_or_type_line,
             *( [f"Reason        : {cn_reason}"] if cn_reason else [] ),
             *( [f"Notes         : {user_cn_notes}"] if (user_cn_notes and user_cn_notes != cn_reason) else [] ),
             sep,
@@ -7116,6 +7693,8 @@ class BillingService:
         return {
             "credit_note_id": credit_note.id,
             "credit_note_no": credit_note.credit_note_no,
+            "document_type": getattr(credit_note, "document_type", "gst_credit_note"),
+            "is_redeemable": is_redeemable_cn,
             "invoice_id": invoice.id,
             "invoice_number": invoice.invoice_number,
             "refund_amount": credit_note.refund_amount,
@@ -7259,7 +7838,8 @@ class BillingService:
             draw_centered_wrapped(f"GSTIN: {ctx['gstin']}", font_small, fill_rgb=(20, 20, 20), pad_y=5)
 
         y += 4
-        draw_centered_wrapped("CREDIT NOTE VOUCHER", font_head, fill_rgb=(30, 64, 175), pad_y=6)
+        cn_title_txt = "CREDIT NOTE VOUCHER" if ctx.get("is_redeemable") else "GST CREDIT NOTE"
+        draw_centered_wrapped(cn_title_txt, font_head, fill_rgb=(30, 64, 175), pad_y=6)
 
         def draw_dashed_line(draw_ctx, cur_y, w):
             for x in range(20, w - 20, 10):
@@ -7358,8 +7938,11 @@ class BillingService:
         else:
             draw_kv("Tax Breakup", "Unavailable", font_l=font_small, font_r=font_small, fill_r=(100, 100, 100))
 
-        bal_str = f"Rs. {Decimal(str(ctx.get('balance_amount', ctx.get('refund_amount', 0)))):.2f}"
-        draw_kv("REMAINING BALANCE", bal_str, font_l=font_bold, font_r=font_bold, fill_l=(0, 0, 0), fill_r=(22, 101, 52))
+        if ctx.get("is_redeemable"):
+            bal_str = f"Rs. {Decimal(str(ctx.get('balance_amount', ctx.get('refund_amount', 0)))):.2f}"
+            draw_kv("REMAINING BALANCE", bal_str, font_l=font_bold, font_r=font_bold, fill_l=(0, 0, 0), fill_r=(22, 101, 52))
+        else:
+            draw_kv("DOCUMENT TYPE", "Non-Redeemable GST Tax Doc", font_l=font_small, font_r=font_small, fill_l=(25, 25, 25), fill_r=(30, 64, 175))
 
         if ctx.get("reason") or ctx.get("notes"):
             y += 4
@@ -7555,7 +8138,7 @@ class BillingService:
     {store_addr_html}
     {store_phone_html}
     {gstin_html}
-    <div class="doc-title">CREDIT NOTE VOUCHER</div>
+    <div class="doc-title">{'CREDIT NOTE VOUCHER' if ctx.get('is_redeemable') else 'GST CREDIT NOTE'}</div>
   </div>
 
   <div class="divider"></div>
@@ -7579,7 +8162,7 @@ class BillingService:
     <span class="hl-val">Rs. {amt_str}</span>
   </div>
   {tax_html}
-  <div class="row"><span class="lbl" style="font-weight: bold; color: #111;">REMAINING BALANCE</span><span class="val" style="color: #166534; font-size: 14px;">Rs. {bal_str}</span></div>
+  {f'<div class="row"><span class="lbl" style="font-weight: bold; color: #111;">REMAINING BALANCE</span><span class="val" style="color: #166534; font-size: 14px;">Rs. {bal_str}</span></div>' if ctx.get('is_redeemable') else '<div class="row"><span class="lbl" style="font-weight: bold; color: #111;">DOCUMENT TYPE</span><span class="val" style="color: #1e40af; font-size: 12px;">Non-Redeemable GST Tax Document</span></div>'}
   {reason_html}
   {notes_html}
 
@@ -7694,13 +8277,13 @@ class BillingService:
                 draw_center(f"GSTIN: {ctx['gstin']}", reg_font, 6.5, step=8.2)
 
             y -= 2.0
-            draw_center("CREDIT NOTE VOUCHER", bold_font, 8.2, step=10.5)
+            draw_center("CREDIT NOTE VOUCHER" if ctx.get("is_redeemable") else "GST CREDIT NOTE", bold_font, 8.2, step=10.5)
             draw_dashed(8.0)
 
             draw_kv("Credit Note No", str(ctx.get("credit_note_no") or ""))
             draw_kv("Ref Invoice", str(ctx.get("invoice_number") or ""))
             draw_kv("Date Issued", dt_str)
-            if ctx.get("valid_until"):
+            if ctx.get("is_redeemable") and ctx.get("valid_until"):
                 draw_kv("Valid Until", str(ctx["valid_until"]))
             draw_kv("Status", status_val)
 
@@ -7758,8 +8341,11 @@ class BillingService:
             else:
                 draw_kv("Tax Breakup", "Unavailable", fl=reg_font, fr=reg_font, sz=6.8, step=8.8)
 
-            bal_d = Decimal(str(ctx.get("balance_amount", ctx.get("refund_amount", 0))))
-            draw_kv("REMAINING BALANCE", f"{curr}{bal_d:.2f}", fl=bold_font, fr=bold_font, sz=7.2, step=9.5)
+            if ctx.get("is_redeemable"):
+                bal_d = Decimal(str(ctx.get("balance_amount", ctx.get("refund_amount", 0))))
+                draw_kv("REMAINING BALANCE", f"{curr}{bal_d:.2f}", fl=bold_font, fr=bold_font, sz=7.2, step=9.5)
+            else:
+                draw_kv("DOCUMENT TYPE", "Non-Redeemable GST Tax Doc", fl=reg_font, fr=bold_font, sz=6.8, step=8.8)
 
             if ctx.get("reason") or ctx.get("notes"):
                 draw_dashed(8.0)
@@ -7975,8 +8561,21 @@ class BillingService:
             if invoice.status in ["void", "cancelled"]:
                 raise ConflictException(f"Invoice {invoice.invoice_number} is already {invoice.status}")
 
-            if invoice.credit_notes:
-                raise ConflictException("Cannot void invoice with existing credit notes; process via refunds")
+            if invoice.credit_notes or invoice.refunds:
+                raise ConflictException("Cannot void invoice with existing refunds or credit notes; process via refunds")
+
+            has_wallet_payment = (
+                self.db.query(Payment.id)
+                .filter(
+                    Payment.tenant_id == tenant_id,
+                    Payment.invoice_id == invoice.id,
+                    func.lower(Payment.payment_method) == "wallet",
+                    Payment.status.in_(["completed", "success", "paid"]),
+                )
+                .first()
+            )
+            if has_wallet_payment:
+                raise ConflictException("Cannot void invoice with completed wallet payments; process via refunds")
 
             existing_returns = (
                 self.db.query(InvoiceItemReturn)

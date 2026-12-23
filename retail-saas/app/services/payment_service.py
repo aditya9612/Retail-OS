@@ -120,10 +120,16 @@ class PaymentService:
                 detail="Cash payment must not contain a transaction ID",
             )
 
-        if data.payment_method != "cash" and not tx_clean:
+        if data.payment_method not in ("cash", "wallet") and not tx_clean:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Transaction ID is required for non-cash payments",
+            )
+
+        if data.payment_method == "wallet" and not order_read.customer_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Registered customer is required for wallet payments",
             )
 
         if data.payment_method == "upi" and tx_clean:
@@ -215,6 +221,28 @@ class PaymentService:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=f"Payment amount ({data.amount}) cannot exceed remaining order balance ({remaining_balance})",
+                    )
+
+                if data.payment_method == "wallet":
+                    if not order.customer_id:
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="Registered customer is required for wallet payments",
+                        )
+                    import uuid
+                    from app.services.customer_service import CustomerService
+                    wlt_ref = tx_clean or f"PAY-ORD-{order.id}-{uuid.uuid4().hex[:8]}"
+                    tx_clean = tx_clean or wlt_ref
+                    CustomerService(self.db).apply_wallet_debit(
+                        tenant_id=self.tenant_id,
+                        customer_id=order.customer_id,
+                        amount=data.amount,
+                        reference_no=wlt_ref,
+                        remarks=f"Order payment #{order.order_number}",
+                        invoice_id=order_inv.id if order_inv else None,
+                        order_id=order.id,
+                        commit=False,
+                        enforce_store_access=False,
                     )
 
                 payment = Payment(
@@ -1536,9 +1564,9 @@ class PaymentService:
         from app.services.inventory_service import InventoryService
 
         order_id = payment_read.order_id
-        if data.status == "failed" or data.event_type == "payment.failed":
+        if data.status == "failed" or data.event_type in ("payment.failed", "refund.failed"):
             normalized_status = "failed"
-        elif data.event_type == "payment.refunded":
+        elif data.event_type in ("payment.refunded", "refund.processed"):
             normalized_status = "refunded"
         elif data.event_type == "payment.completed":
             normalized_status = "completed"
@@ -1604,12 +1632,76 @@ class PaymentService:
             cur_pay_status = (locked_payment.status or "pending").strip().lower()
             if cur_pay_status in ("cancelled", "canceled"):
                 raise ConflictException("Cannot process webhook for cancelled payment")
-            if cur_pay_status == "refunded" and normalized_status != "refunded":
+            if cur_pay_status == "refunded" and normalized_status != "refunded" and data.event_type not in ("refund.processed", "refund.failed"):
                 raise ConflictException("Cannot change status of refunded payment via webhook")
-            if cur_pay_status == "completed" and normalized_status == "failed":
+            if cur_pay_status == "completed" and normalized_status == "failed" and data.event_type != "refund.failed":
                 raise ConflictException("Cannot mark completed payment as failed via webhook")
 
-            locked_payment.status = normalized_status
+            if data.event_type in ("refund.processed", "refund.failed", "payment.refunded"):
+                from app.models.invoice import Invoice
+                from app.models.refund import Refund
+                from app.services.billing_service import BillingService
+
+                gw_ref_id = (
+                    (data.payload or {}).get("gateway_refund_id")
+                    or (data.payload or {}).get("refund_id")
+                    or (data.payload or {}).get("id")
+                )
+                utr_ref = (data.payload or {}).get("refund_reference") or (data.payload or {}).get("utr")
+                matched_refund = None
+                if gw_ref_id:
+                    matched_refund = (
+                        self.db.query(Refund)
+                        .filter(
+                            Refund.tenant_id == self.tenant_id,
+                            Refund.gateway_refund_id == str(gw_ref_id),
+                        )
+                        .with_for_update()
+                        .first()
+                    )
+                if matched_refund is None:
+                    matched_refund = (
+                        self.db.query(Refund)
+                        .filter(
+                            Refund.tenant_id == self.tenant_id,
+                            Refund.transaction_id == locked_payment.id,
+                            Refund.refund_method == "upi",
+                            Refund.refund_status.in_(["awaiting_transfer", "initiated"]),
+                        )
+                        .order_by(Refund.id.asc())
+                        .with_for_update()
+                        .first()
+                    )
+                if matched_refund is not None:
+                    if data.event_type == "refund.failed" or normalized_status == "failed":
+                        if matched_refund.refund_status != "completed":
+                            matched_refund.refund_status = "failed"
+                            matched_refund.failure_reason = str(
+                                (data.payload or {}).get("failure_reason")
+                                or (data.payload or {}).get("reason")
+                                or "Gateway refund failed"
+                            )
+                    else:
+                        if matched_refund.refund_status != "completed":
+                            matched_refund.refund_status = "completed"
+                            matched_refund.settled_at = datetime.utcnow()
+                            matched_refund.failure_reason = None
+                            if utr_ref:
+                                matched_refund.refund_reference = str(utr_ref).strip()
+                            elif gw_ref_id and not matched_refund.refund_reference:
+                                matched_refund.refund_reference = str(gw_ref_id).strip()
+                            self.db.flush()
+                            inv_obj = (
+                                self.db.query(Invoice)
+                                .filter(Invoice.id == matched_refund.invoice_id, Invoice.tenant_id == self.tenant_id)
+                                .with_for_update()
+                                .first()
+                            )
+                            if inv_obj is not None:
+                                BillingService(self.db)._sync_invoice_refunded_status(inv_obj, order)
+
+            if data.event_type not in ("refund.processed", "refund.failed"):
+                locked_payment.status = normalized_status
             if normalized_status == "completed":
                 locked_payment.paid_at = locked_payment.paid_at or datetime.utcnow()
                 if order is not None:
