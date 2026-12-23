@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
-from app.core.security import require_permission
+from app.core.security import require_operational_write, require_permission
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.billing import (
@@ -27,7 +27,12 @@ from app.services.billing_service import BillingService
 router = APIRouter(prefix="/credit-notes", tags=["Credit Notes"])
 
 
-@router.post("", response_model=CreditNoteResponse, status_code=201)
+@router.post(
+    "",
+    response_model=CreditNoteResponse,
+    status_code=201,
+    dependencies=[Depends(require_operational_write)],
+)
 def create_credit_note(
     payload: CreditNoteCreate,
     user: User = Depends(require_permission("credit_notes:create")),
@@ -35,7 +40,7 @@ def create_credit_note(
 ):
     """
     Creates a new Credit Note against an issued invoice with proportional GST breakdown.
-    Supports refund method (store_credit, cash, upi), validity period, and custom notes.
+    Supports store_credit refund method, validity period, and custom notes.
     """
     return BillingService(db).create_credit_note(
         user.tenant_id,
@@ -43,7 +48,7 @@ def create_credit_note(
         payload.refund_amount,
         payload.reason,
         user.id,
-        refund_method=payload.refund_method if payload.refund_method else "cash",
+        refund_method=payload.refund_method if payload.refund_method else "store_credit",
         valid_days=getattr(payload, "valid_days", 90) or 90,
         notes=getattr(payload, "notes", None),
         user=user,
@@ -104,6 +109,7 @@ def validate_credit_note(
 @router.post(
     "/redeem",
     response_model=CreditNoteRedeemResponse,
+    dependencies=[Depends(require_operational_write)],
     summary="Redeem Credit Note towards Bill",
     description="Redeems an amount from an active credit note, updates remaining balance, and logs a redemption audit entry.",
 )

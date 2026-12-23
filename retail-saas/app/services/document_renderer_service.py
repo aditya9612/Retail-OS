@@ -3014,6 +3014,8 @@ class DocumentRenderer:
             desc_font = self._get_font(adj_desc, False)
             desc_lines = simpleSplit(adj_desc, desc_font, 8.5, desc_max_w) or [adj_desc]
             row_h = max(14.0, len(desc_lines) * 11.0 + 3.0)
+            if y - row_h < 90:
+                y = _next_cn_page(with_table_header=True)
             c.setFillColor(text_dark)
             c.setFont(self.default_font, 8.5)
             c.drawString(margin + 8, y - 8, "1")
@@ -3053,8 +3055,26 @@ class DocumentRenderer:
             )
             if approved_at_str.strip():
                 left_meta.append(("Approved At", approved_at_str.strip()))
+        valid_until_val = data.get("valid_until")
+        if valid_until_val is not None:
+            vu_str = (
+                valid_until_val.strftime("%d-%m-%Y")
+                if hasattr(valid_until_val, "strftime")
+                else str(valid_until_val)[:10]
+            )
+            if vu_str.strip():
+                left_meta.append(("Valid Until", vu_str.strip()))
+        raw_bal = data.get("balance_amount")
+        status_upper = str(data.get("status") or "ISSUED").upper()
+        if raw_bal is not None:
+            bal_dec = Decimal(str(raw_bal)).quantize(Decimal("0.01"))
+            if bal_dec != refund_dec or status_upper in ("PARTIALLY_REDEEMED", "REDEEMED"):
+                left_meta.append(("Remaining Bal.", f"INR {bal_dec:.2f}"))
         if reason:
             left_meta.append(("Reason", reason))
+        cn_user_notes = str(data.get("notes") or "").strip()
+        if cn_user_notes and cn_user_notes != reason:
+            left_meta.append(("Notes", cn_user_notes))
         if not tax_allocation_available:
             left_meta.append(("Tax Breakup", tax_note))
 

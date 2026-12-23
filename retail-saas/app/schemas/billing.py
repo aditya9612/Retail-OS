@@ -237,6 +237,62 @@ def _validate_meaningful_billing_text(
     return v
 
 
+def validate_credit_note_notes(v: Any) -> Optional[str]:
+    """Validate optional Credit Note notes: allows English + Marathi/Devanagari Unicode and ordinary punctuation, rejects control/placeholder/numeric/symbol-only inputs."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Notes must be a string")
+
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+        raise ValueError("Notes cannot contain control characters")
+
+    v = v.strip()
+    if not v:
+        raise ValueError("Notes cannot be empty or whitespace")
+
+    if len(v) < 3 or len(v) > 500:
+        raise ValueError("Notes must be between 3 and 500 characters")
+
+    clean_norm = re.sub(r"[^a-zA-Z]", "", v.lower())
+    extra_placeholders = DISALLOWED_REFUND_PLACEHOLDERS | {"notes", "note", "reason", "invalid", "fake"}
+    if v.lower() in extra_placeholders or (clean_norm and clean_norm in extra_placeholders):
+        raise ValueError("Please provide a valid notes")
+
+    if v.isdigit():
+        raise ValueError("Notes cannot contain only numbers")
+
+    if not re.fullmatch(r"[A-Za-z0-9\u0900-\u097F\s,./#&'()\-:!?%₹]+", v):
+        raise ValueError("Notes contains invalid special characters")
+
+    if re.search(r"[-+*/=_./\\|@#$%^&*!~`?;:]{2,}", v):
+        raise ValueError("Notes cannot contain consecutive special characters")
+
+    meaningful_letters = [
+        ch.lower()
+        for ch in v
+        if ("A" <= ch <= "Z")
+        or ("a" <= ch <= "z")
+        or ("\u0904" <= ch <= "\u0939")
+        or ("\u0958" <= ch <= "\u0961")
+        or ("\u0972" <= ch <= "\u097F")
+    ]
+    if len(meaningful_letters) < 3:
+        raise ValueError("Notes must contain at least 3 alphabetic letters")
+
+    if len(set(meaningful_letters)) < 2:
+        raise ValueError("Notes cannot consist of repetitive characters")
+
+    for token in re.findall(r"[A-Za-z]+", v):
+        tok_low = token.lower()
+        if (len(tok_low) >= 6 and not any(ch in "aeiouy" for ch in tok_low)) or re.search(
+            r"[bcdfghjklmnpqrstvwxz]{6,}", tok_low
+        ):
+            raise ValueError("Notes contains unrecognizable random characters")
+
+    return v
+
+
 class RefundCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -355,7 +411,7 @@ class CreditNoteCreate(BaseModel):
         description="Refund amount must be greater than 0",
     )
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
-    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit, cash, upi")
+    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit")
     valid_days: Optional[int] = Field(default=90, ge=1, le=365, description="Validity period in days (default: 90)")
     notes: Optional[str] = Field(default=None, min_length=3, max_length=500)
 
@@ -371,6 +427,8 @@ class CreditNoteCreate(BaseModel):
             raise ValueError("refund_method cannot be empty or whitespace")
         if v_clean not in VALID_REFUND_METHODS:
             raise ValueError(f"refund_method must be one of {VALID_REFUND_METHODS}")
+        if v_clean != "store_credit":
+            raise ValueError("Credit notes can only be issued for 'store_credit' refunds; use /api/v1/refunds for cash or upi refunds")
         return v_clean
 
     @field_validator("reason", mode="before")
@@ -388,14 +446,7 @@ class CreditNoteCreate(BaseModel):
     @field_validator("notes", mode="before")
     @classmethod
     def validate_notes(cls, v):
-        return _validate_meaningful_billing_text(
-            v,
-            field_name="Notes",
-            min_length=3,
-            max_length=500,
-            empty_as_none=False,
-            strict_whitespace=True,
-        )
+        return validate_credit_note_notes(v)
 
 
 class CreditNoteValidateRequest(BaseModel):

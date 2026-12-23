@@ -171,6 +171,9 @@ class PaymentService:
                             detail="Transaction ID already exists",
                         )
 
+                from app.models.credit_note_redemption import CreditNoteRedemption
+                from app.models.invoice import Invoice
+
                 order_total = Decimal(str(order.total_amount))
                 completed_amount = (
                     self.db.query(func.coalesce(func.sum(Payment.amount), Decimal("0.00")))
@@ -181,7 +184,25 @@ class PaymentService:
                     )
                     .scalar()
                 )
-                completed_amount = Decimal(str(completed_amount or "0.00"))
+                order_inv = (
+                    self.db.query(Invoice.id)
+                    .filter(Invoice.order_id == data.order_id, Invoice.tenant_id == self.tenant_id)
+                    .first()
+                )
+                redemp_filter = (
+                    or_(
+                        CreditNoteRedemption.order_id == data.order_id,
+                        CreditNoteRedemption.invoice_id == order_inv.id,
+                    )
+                    if order_inv
+                    else (CreditNoteRedemption.order_id == data.order_id)
+                )
+                cn_redeemed_amount = (
+                    self.db.query(func.coalesce(func.sum(CreditNoteRedemption.amount_redeemed), Decimal("0.00")))
+                    .filter(CreditNoteRedemption.tenant_id == self.tenant_id, redemp_filter)
+                    .scalar()
+                )
+                completed_amount = Decimal(str(completed_amount or "0.00")) + Decimal(str(cn_redeemed_amount or "0.00"))
                 remaining_balance = order_total - completed_amount
 
                 if remaining_balance <= Decimal("0.00"):
