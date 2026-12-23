@@ -39,6 +39,7 @@ from app.repositories.payment_repo import (
     get_payment_split,
     list_gateways,
     list_payment_splits,
+    resolve_gateway_credentials,
     update_gateway,
     verify_payment,
 )
@@ -1436,11 +1437,13 @@ class PaymentService:
                 .order_by(PaymentGateway.id.asc())
                 .all()
             )
-            non_empty = [g for g in active_with_secret if (g.webhook_secret or "").strip()]
+            non_empty = [g for g in active_with_secret if (resolve_gateway_credentials(g)["webhook_secret"] or "").strip()]
             if len(non_empty) == 1:
                 gateway = non_empty[0]
 
-        secret = (gateway.webhook_secret or "").strip() if gateway else ""
+        secret = resolve_gateway_credentials(gateway)["webhook_secret"] if gateway else ""
+        if not secret and (gateway is None or (gateway.provider or "").lower() == "razorpay"):
+            secret = (settings.RAZORPAY_WEBHOOK_SECRET or "").strip()
         if not secret:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1472,6 +1475,313 @@ class PaymentService:
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid webhook signature",
             )
+
+    @staticmethod
+    def resolve_payment_by_transaction_global(
+        db: Session,
+        transaction_ids: list[str],
+    ) -> Payment | None:
+        cleaned = [str(tx).strip() for tx in transaction_ids if tx and str(tx).strip()]
+        if not cleaned:
+            return None
+        return (
+            db.query(Payment)
+            .filter(
+                or_(
+                    Payment.transaction_id.in_(cleaned),
+                    Payment.gateway_transaction_id.in_(cleaned),
+                )
+            )
+            .order_by(Payment.id.desc())
+            .first()
+        )
+
+    def _dispatch_payment_notifications(
+        self,
+        locked_payment: Payment,
+        order: Order | None,
+    ) -> None:
+        notify_order = order or getattr(locked_payment, "order", None)
+        if (locked_payment.status or "").strip().lower() == "completed":
+            try:
+                customer = getattr(notify_order, "customer", None) if notify_order else None
+                if customer and customer.phone and getattr(customer, "whatsapp_opt_in", True):
+                    from app.tasks.whatsapp_tasks import send_whatsapp_message_task
+                    send_whatsapp_message_task.delay(
+                        phone=customer.phone,
+                        message=(
+                            f"Payment received for order #{notify_order.order_number}. "
+                            f"Amount: Rs. {locked_payment.amount:,.2f}. Thank you."
+                        ),
+                        tenant_id=self.tenant_id,
+                        store_id=notify_order.store_id,
+                    )
+                if customer and customer.phone:
+                    from app.services.sms_service import SMSService
+
+                    sms_service = SMSService(self.db)
+                    if sms_service.is_automation_enabled(
+                        self.tenant_id,
+                        "auto_send_payment_confirm",
+                        store_id=notify_order.store_id,
+                    ):
+                        sms_service.send_payment_confirmation_sms(
+                            tenant_id=self.tenant_id,
+                            store_id=notify_order.store_id,
+                            customer_id=customer.id,
+                            order_id=notify_order.id,
+                            order_number=notify_order.order_number,
+                            amount=locked_payment.amount,
+                            phone=customer.phone,
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "Could not queue payment confirmation for payment %s: %s",
+                    locked_payment.id,
+                    exc,
+                )
+
+        try:
+            from app.api.v1.realtime.router import notify_payment_update
+            notify_payment_update(
+                self.db,
+                self.tenant_id,
+                locked_payment.transaction_id or locked_payment.gateway_transaction_id or "",
+                locked_payment.status,
+                {
+                    "payment_id": locked_payment.id,
+                    "order_id": locked_payment.order_id,
+                    "amount": float(locked_payment.amount),
+                    "gateway_transaction_id": locked_payment.gateway_transaction_id,
+                },
+            )
+        except Exception as exc:
+            logger.debug("Realtime payment notification skipped: %s", exc)
+
+    def _apply_webhook_transition(
+        self,
+        *,
+        payment_id: int,
+        event_type: str,
+        transaction_key: str,
+        normalized_status: str,
+        raw_status: str,
+        payload_data,
+        gateway_transaction_id: str | None = None,
+        store_gateway_response: str | None = None,
+    ) -> dict:
+        from app.services.inventory_service import InventoryService
+
+        try:
+            payment_meta = (
+                self.db.query(Payment)
+                .filter(
+                    Payment.id == payment_id,
+                    Payment.tenant_id == self.tenant_id,
+                )
+                .first()
+            )
+            if payment_meta is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment transaction not found",
+                )
+
+            order_id = payment_meta.order_id
+
+            # Strict global lock order: Order -> Payment
+            order = None
+            if order_id is not None:
+                order = (
+                    self.db.query(Order)
+                    .populate_existing()
+                    .filter(
+                        Order.id == order_id,
+                        Order.tenant_id == self.tenant_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+
+            locked_payment = (
+                self.db.query(Payment)
+                .populate_existing()
+                .filter(
+                    Payment.id == payment_id,
+                    Payment.tenant_id == self.tenant_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if locked_payment is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment transaction not found",
+                )
+
+            existing_log = (
+                self.db.query(PaymentWebhookLog)
+                .filter(
+                    PaymentWebhookLog.tenant_id == self.tenant_id,
+                    PaymentWebhookLog.event_type == event_type,
+                    PaymentWebhookLog.transaction_id == transaction_key,
+                )
+                .with_for_update()
+                .first()
+            )
+            if existing_log is not None:
+                return {
+                    "message": "Webhook event already processed",
+                    "webhook_id": existing_log.id,
+                    "payment_id": locked_payment.id,
+                    "transaction_id": locked_payment.transaction_id,
+                    "status": locked_payment.status,
+                    "idempotent": True,
+                }
+
+            if order is not None and (order.status or "").strip().lower() in ("cancelled", "canceled"):
+                raise ConflictException(
+                    f"Cannot process payment webhook for cancelled order #{order.order_number}"
+                )
+
+            cur_pay_status = (locked_payment.status or "pending").strip().lower()
+            if cur_pay_status in ("cancelled", "canceled"):
+                raise ConflictException("Cannot process webhook for cancelled payment")
+            if cur_pay_status == "refunded" and normalized_status != "refunded":
+                raise ConflictException("Cannot change status of refunded payment via webhook")
+            if cur_pay_status == "completed" and normalized_status == "failed":
+                raise ConflictException("Cannot mark completed payment as failed via webhook")
+
+            locked_payment.status = normalized_status
+            if gateway_transaction_id:
+                locked_payment.gateway_transaction_id = gateway_transaction_id
+            if store_gateway_response is not None:
+                locked_payment.gateway_response = store_gateway_response
+
+            if normalized_status == "completed":
+                locked_payment.paid_at = locked_payment.paid_at or datetime.utcnow()
+                if order is not None:
+                    cur_order_status = (order.status or "").strip().lower()
+                    if cur_order_status in ("pending", "pending_payment"):
+                        claimed_order = (
+                            self.db.query(Order)
+                            .filter(
+                                Order.id == order.id,
+                                Order.tenant_id == self.tenant_id,
+                                func.lower(func.coalesce(Order.status, "")).in_(
+                                    ["pending", "pending_payment"]
+                                ),
+                            )
+                            .update(
+                                {
+                                    Order.status: "confirmed",
+                                    Order.payment_status: "paid",
+                                },
+                                synchronize_session=False,
+                            )
+                        )
+                        if claimed_order == 0:
+                            raise ConflictException(
+                                f"Order #{order.order_number} status changed concurrently during webhook"
+                            )
+                        order.status = "confirmed"
+                        order.payment_status = "paid"
+                    else:
+                        order.payment_status = "paid"
+            elif normalized_status == "failed" and order is not None:
+                if (order.payment_status or "").strip().lower() != "paid":
+                    order.payment_status = "failed"
+            elif normalized_status == "refunded" and order is not None:
+                order.payment_status = "refunded"
+
+            payload_str = (
+                payload_data
+                if isinstance(payload_data, str)
+                else json.dumps(payload_data)
+            )
+            webhook = PaymentWebhookLog(
+                tenant_id=self.tenant_id,
+                event_type=event_type,
+                transaction_id=transaction_key,
+                payload=payload_str,
+                status=raw_status,
+            )
+            self.db.add(webhook)
+            self.db.flush()
+
+            self.db.commit()
+            self.db.refresh(webhook)
+            self.db.refresh(locked_payment)
+
+            self._dispatch_payment_notifications(locked_payment, order)
+
+            return {
+                "message": "Webhook processed successfully",
+                "webhook_id": webhook.id,
+                "payment_id": locked_payment.id,
+                "transaction_id": locked_payment.transaction_id,
+                "status": locked_payment.status,
+            }
+        except IntegrityError:
+            self.db.rollback()
+            existing_after = (
+                self.db.query(PaymentWebhookLog)
+                .filter(
+                    PaymentWebhookLog.tenant_id == self.tenant_id,
+                    PaymentWebhookLog.event_type == event_type,
+                    PaymentWebhookLog.transaction_id == transaction_key,
+                )
+                .first()
+            )
+            if existing_after is not None:
+                p_after = get_payment_by_transaction_id(self.db, self.tenant_id, transaction_key)
+                return {
+                    "message": "Webhook event already processed",
+                    "webhook_id": existing_after.id,
+                    "payment_id": p_after.id if p_after else payment_id,
+                    "transaction_id": p_after.transaction_id if p_after else transaction_key,
+                    "status": p_after.status if p_after else normalized_status,
+                    "idempotent": True,
+                }
+            raise ConflictException("Webhook conflict while processing payment event")
+        except OperationalError as exc:
+            self.db.rollback()
+            InventoryService._raise_if_mysql_lock_conflict(exc)
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def finalize_gateway_webhook(
+        self,
+        *,
+        payment_id: int,
+        event_type: str,
+        transaction_key: str,
+        normalized_status: str,
+        raw_status: str,
+        payload: dict,
+        gateway_transaction_id: str | None = None,
+    ) -> dict:
+        if normalized_status == "pending":
+            return {
+                "success": True,
+                "message": "Webhook received with pending status",
+                "payment_id": payment_id,
+                "status": "pending",
+            }
+        result = self._apply_webhook_transition(
+            payment_id=payment_id,
+            event_type=event_type,
+            transaction_key=transaction_key,
+            normalized_status=normalized_status,
+            raw_status=raw_status,
+            payload_data=payload,
+            gateway_transaction_id=gateway_transaction_id,
+            store_gateway_response=json.dumps(payload),
+        )
+        result["success"] = True
+        return result
 
     def webhook_handler(
         self,
@@ -1512,9 +1822,6 @@ class PaymentService:
             raw_body=raw_body,
         )
 
-        from app.services.inventory_service import InventoryService
-
-        order_id = payment_read.order_id
         if data.status == "failed" or data.event_type == "payment.failed":
             normalized_status = "failed"
         elif data.event_type == "payment.refunded":
@@ -1524,197 +1831,14 @@ class PaymentService:
         else:
             normalized_status = "completed" if data.status in ("processed", "success") else data.status
 
-        try:
-            # Strict global lock order: Order -> Payment
-            order = None
-            if order_id is not None:
-                order = (
-                    self.db.query(Order)
-                    .populate_existing()
-                    .filter(
-                        Order.id == order_id,
-                        Order.tenant_id == self.tenant_id,
-                    )
-                    .with_for_update()
-                    .first()
-                )
-
-            locked_payment = (
-                self.db.query(Payment)
-                .populate_existing()
-                .filter(
-                    Payment.id == payment_read.id,
-                    Payment.tenant_id == self.tenant_id,
-                )
-                .with_for_update()
-                .first()
-            )
-            if locked_payment is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Payment transaction not found",
-                )
-
-            existing_log = (
-                self.db.query(PaymentWebhookLog)
-                .filter(
-                    PaymentWebhookLog.tenant_id == self.tenant_id,
-                    PaymentWebhookLog.event_type == data.event_type,
-                    PaymentWebhookLog.transaction_id == transaction_id,
-                )
-                .with_for_update()
-                .first()
-            )
-            if existing_log is not None:
-                return {
-                    "message": "Webhook event already processed",
-                    "webhook_id": existing_log.id,
-                    "payment_id": locked_payment.id,
-                    "transaction_id": locked_payment.transaction_id,
-                    "status": locked_payment.status,
-                    "idempotent": True,
-                }
-
-            if order is not None and (order.status or "").strip().lower() in ("cancelled", "canceled"):
-                raise ConflictException(
-                    f"Cannot process payment webhook for cancelled order #{order.order_number}"
-                )
-
-            cur_pay_status = (locked_payment.status or "pending").strip().lower()
-            if cur_pay_status in ("cancelled", "canceled"):
-                raise ConflictException("Cannot process webhook for cancelled payment")
-            if cur_pay_status == "refunded" and normalized_status != "refunded":
-                raise ConflictException("Cannot change status of refunded payment via webhook")
-            if cur_pay_status == "completed" and normalized_status == "failed":
-                raise ConflictException("Cannot mark completed payment as failed via webhook")
-
-            locked_payment.status = normalized_status
-            if normalized_status == "completed":
-                locked_payment.paid_at = locked_payment.paid_at or datetime.utcnow()
-                if order is not None:
-                    cur_order_status = (order.status or "").strip().lower()
-                    if cur_order_status in ("pending", "pending_payment"):
-                        claimed_order = (
-                            self.db.query(Order)
-                            .filter(
-                                Order.id == order.id,
-                                Order.tenant_id == self.tenant_id,
-                                func.lower(func.coalesce(Order.status, "")).in_(
-                                    ["pending", "pending_payment"]
-                                ),
-                            )
-                            .update(
-                                {
-                                    Order.status: "confirmed",
-                                    Order.payment_status: "paid",
-                                },
-                                synchronize_session=False,
-                            )
-                        )
-                        if claimed_order == 0:
-                            raise ConflictException(
-                                f"Order #{order.order_number} status changed concurrently during webhook"
-                            )
-                        order.status = "confirmed"
-                        order.payment_status = "paid"
-                    else:
-                        order.payment_status = "paid"
-            elif normalized_status == "failed" and order is not None:
-                if (order.payment_status or "").strip().lower() != "paid":
-                    order.payment_status = "failed"
-            elif normalized_status == "refunded" and order is not None:
-                order.payment_status = "refunded"
-
-            webhook = PaymentWebhookLog(
-                tenant_id=self.tenant_id,
-                event_type=data.event_type,
-                transaction_id=transaction_id,
-                payload=json.dumps(data.payload),
-                status=data.status,
-            )
-            self.db.add(webhook)
-            self.db.flush()
-
-            self.db.commit()
-            self.db.refresh(webhook)
-            self.db.refresh(locked_payment)
-
-            if normalized_status == "completed":
-                try:
-                    notify_order = order or getattr(locked_payment, "order", None)
-                    customer = getattr(notify_order, "customer", None) if notify_order else None
-                    if customer and customer.phone and getattr(customer, "whatsapp_opt_in", True):
-                        from app.tasks.whatsapp_tasks import send_whatsapp_message_task
-                        send_whatsapp_message_task.delay(
-                            phone=customer.phone,
-                            message=(
-                                f"Payment received for order #{notify_order.order_number}. "
-                                f"Amount: Rs. {locked_payment.amount:,.2f}. Thank you."
-                            ),
-                            tenant_id=self.tenant_id,
-                            store_id=notify_order.store_id,
-                        )
-                    if customer and customer.phone:
-                        from app.services.sms_service import SMSService
-
-                        sms_service = SMSService(self.db)
-                        if sms_service.is_automation_enabled(
-                            self.tenant_id,
-                            "auto_send_payment_confirm",
-                            store_id=notify_order.store_id,
-                        ):
-                            sms_service.send_payment_confirmation_sms(
-                                tenant_id=self.tenant_id,
-                                store_id=notify_order.store_id,
-                                customer_id=customer.id,
-                                order_id=notify_order.id,
-                                order_number=notify_order.order_number,
-                                amount=locked_payment.amount,
-                                phone=customer.phone,
-                            )
-                except Exception as exc:
-                    logger.warning(
-                        "Could not queue payment confirmation for payment %s: %s",
-                        locked_payment.id,
-                        exc,
-                    )
-
-            return {
-                "message": "Webhook processed successfully",
-                "webhook_id": webhook.id,
-                "payment_id": locked_payment.id,
-                "transaction_id": locked_payment.transaction_id,
-                "status": locked_payment.status,
-            }
-        except IntegrityError:
-            self.db.rollback()
-            existing_after = (
-                self.db.query(PaymentWebhookLog)
-                .filter(
-                    PaymentWebhookLog.tenant_id == self.tenant_id,
-                    PaymentWebhookLog.event_type == data.event_type,
-                    PaymentWebhookLog.transaction_id == transaction_id,
-                )
-                .first()
-            )
-            if existing_after is not None:
-                p_after = get_payment_by_transaction_id(self.db, self.tenant_id, transaction_id)
-                return {
-                    "message": "Webhook event already processed",
-                    "webhook_id": existing_after.id,
-                    "payment_id": p_after.id if p_after else payment_read.id,
-                    "transaction_id": p_after.transaction_id if p_after else payment_read.transaction_id,
-                    "status": p_after.status if p_after else payment_read.status,
-                    "idempotent": True,
-                }
-            raise ConflictException("Webhook conflict while processing payment event")
-        except OperationalError as exc:
-            self.db.rollback()
-            InventoryService._raise_if_mysql_lock_conflict(exc)
-            raise
-        except Exception:
-            self.db.rollback()
-            raise
+        return self._apply_webhook_transition(
+            payment_id=payment_read.id,
+            event_type=data.event_type,
+            transaction_key=transaction_id,
+            normalized_status=normalized_status,
+            raw_status=data.status,
+            payload_data=data.payload,
+        )
 
     def create_gateway(
         self,

@@ -163,29 +163,77 @@ async def payment_status_sse(
     db: Session = Depends(get_db),
 ):
     from fastapi.responses import StreamingResponse
+    from sqlalchemy import or_
+    from app.models.order import Order
+    from app.models.payment import Payment
+    from app.core.security import enforce_single_store_access
+
+    if merchant_order_id:
+        initial_check = db.query(Payment).filter(
+            Payment.tenant_id == user.tenant_id,
+            or_(
+                Payment.transaction_id == merchant_order_id,
+                Payment.gateway_transaction_id == merchant_order_id,
+            ),
+        ).first()
+        if initial_check and initial_check.order_id is not None:
+            order_row = db.query(Order).filter(
+                Order.id == initial_check.order_id,
+                Order.tenant_id == user.tenant_id,
+            ).first()
+            if order_row is not None:
+                enforce_single_store_access(
+                    db,
+                    user,
+                    order_row.store_id,
+                    cross_store_msg="Access denied: payment belongs to another store",
+                    not_found_msg="Payment not found",
+                )
+
+    def _query_payment():
+        db.expire_all()
+        return db.query(Payment).filter(
+            Payment.tenant_id == user.tenant_id,
+            or_(
+                Payment.transaction_id == merchant_order_id,
+                Payment.gateway_transaction_id == merchant_order_id,
+            ),
+        ).first()
+
+    def _format_event(payment: Payment) -> str:
+        payload = {
+            "type": "payment_status",
+            "merchant_order_id": merchant_order_id,
+            "status": payment.status,
+            "data": {
+                "payment_id": payment.id,
+                "amount": float(payment.amount),
+                "gateway_transaction_id": payment.gateway_transaction_id,
+            },
+            "timestamp": datetime.utcnow().isoformat(),
+        }
+        return f"data: {json.dumps(payload)}\n\n"
 
     async def event_generator():
         try:
-            # Initial status
+            last_state = None
             if merchant_order_id:
-                from app.models.payment import Payment
-                payment = db.query(Payment).filter(
-                    Payment.tenant_id == user.tenant_id,
-                    Payment.transaction_id == merchant_order_id,
-                ).first()
+                payment = _query_payment()
                 if payment:
-                    yield f"data: {json.dumps({'type': 'payment_status', 'merchant_order_id': merchant_order_id, 'status': payment.status, 'data': {'payment_id': payment.id, 'amount': float(payment.amount)}, 'timestamp': datetime.utcnow().isoformat()})}\n\n"
+                    last_state = (payment.status, payment.gateway_transaction_id)
+                    yield _format_event(payment)
 
             while True:
                 await asyncio.sleep(2)
                 if merchant_order_id:
-                    from app.models.payment import Payment
-                    payment = db.query(Payment).filter(
-                        Payment.tenant_id == user.tenant_id,
-                        Payment.transaction_id == merchant_order_id,
-                    ).first()
+                    payment = _query_payment()
                     if payment:
-                        yield f"data: {json.dumps({'type': 'payment_status', 'merchant_order_id': merchant_order_id, 'status': payment.status, 'data': {'payment_id': payment.id, 'amount': float(payment.amount)}, 'timestamp': datetime.utcnow().isoformat()})}\n\n"
+                        cur_state = (payment.status, payment.gateway_transaction_id)
+                        if cur_state != last_state:
+                            last_state = cur_state
+                            yield _format_event(payment)
+                            continue
+                yield ": keepalive\n\n"
         except asyncio.CancelledError:
             return
         except Exception as e:
@@ -213,23 +261,35 @@ async def get_realtime_payment_status(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from sqlalchemy import or_
+    from app.models.order import Order
     from app.models.payment import Payment
+    from app.core.security import enforce_single_store_access
 
     payment = db.query(Payment).filter(
         Payment.tenant_id == user.tenant_id,
-        Payment.transaction_id == merchant_order_id,
+        or_(
+            Payment.transaction_id == merchant_order_id,
+            Payment.gateway_transaction_id == merchant_order_id,
+        ),
     ).first()
 
     if not payment:
-        # Check by gateway_transaction_id
-        payment = db.query(Payment).filter(
-            Payment.tenant_id == user.tenant_id,
-            Payment.gateway_transaction_id == merchant_order_id,
-        ).first()
-
-    if not payment:
-        from app.core.exceptions import NotFoundException
         raise HTTPException(status_code=404, detail="Payment not found")
+
+    if payment.order_id is not None:
+        order_row = db.query(Order).filter(
+            Order.id == payment.order_id,
+            Order.tenant_id == user.tenant_id,
+        ).first()
+        if order_row is not None:
+            enforce_single_store_access(
+                db,
+                user,
+                order_row.store_id,
+                cross_store_msg="Access denied: payment belongs to another store",
+                not_found_msg="Payment not found",
+            )
 
     return {
         "merchant_order_id": merchant_order_id,

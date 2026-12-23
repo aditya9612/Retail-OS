@@ -966,7 +966,10 @@ class WhatsAppOrderingService:
         self, store_name: str, customer_name: str, setting: WhatsAppSetting
     ) -> str:
         if setting.ai_welcome_message:
-            return setting.ai_welcome_message.format(customer_name=customer_name, store_name=store_name)
+            try:
+                return setting.ai_welcome_message.format(customer_name=customer_name, store_name=store_name)
+            except Exception:
+                return setting.ai_welcome_message
 
         return (
             f"🙏 *{store_name} मध्ये आपले स्वागत आहे!*\n"
@@ -986,5 +989,5 @@ class WhatsAppOrderingService:
         order_id: Optional[int] = None,
     ) -> dict:
         service = WhatsAppService(db=self.db, tenant_id=setting.tenant_id, store_id=setting.store_id)
-        res = service.send_message(to_phone, message)
+        res = service.send_message(to_phone, message, order_id=order_id)
         return res

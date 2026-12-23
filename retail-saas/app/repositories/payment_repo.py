@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
 
+from app.core.secrets import decrypt_secret, encrypt_secret
 from app.models.payment import (
     Payment,
     PaymentGateway,
@@ -9,6 +10,32 @@ from app.schemas.payment import (
     PaymentGatewayCreate,
     PaymentGatewayUpdate,
 )
+
+
+def resolve_gateway_credentials(gateway: PaymentGateway | None) -> dict:
+    """Return decrypted gateway credentials and resolved config values."""
+    if gateway is None:
+        return {
+            "provider": None,
+            "merchant_id": "",
+            "api_key": "",
+            "api_secret": "",
+            "webhook_secret": "",
+            "environment": "PRODUCTION",
+            "config": {},
+        }
+
+    cfg = dict(gateway.config or {}) if isinstance(gateway.config, dict) else {}
+    resolved_api_key = str(cfg.get("api_key") or gateway.api_key or "").strip()
+    return {
+        "provider": (gateway.provider or "razorpay").strip().lower(),
+        "merchant_id": str(gateway.api_key or "").strip(),
+        "api_key": resolved_api_key,
+        "api_secret": (decrypt_secret(gateway.api_secret) or "").strip(),
+        "webhook_secret": (decrypt_secret(gateway.webhook_secret) or "").strip(),
+        "environment": str(cfg.get("environment") or gateway.environment or "PRODUCTION").strip().upper(),
+        "config": cfg,
+    }
 
 
 def get_payment_by_transaction_id(
@@ -113,14 +140,21 @@ def create_gateway(
     data: PaymentGatewayCreate,
     store_id: int | None = None,
 ):
+    encrypted_secret = encrypt_secret(data.secret_key) if data.secret_key else data.secret_key
+    encrypted_webhook_secret = (
+        encrypt_secret(data.webhook_secret)
+        if data.webhook_secret
+        else data.webhook_secret
+    )
     gateway = PaymentGateway(
         tenant_id=tenant_id,
         store_id=store_id if store_id is not None else getattr(data, "store_id", None),
         gateway_name=data.gateway_name,
+        provider=getattr(data, "provider", None),
         merchant_id=data.merchant_id,
         api_key=data.api_key,
-        secret_key=data.secret_key,
-        webhook_secret=data.webhook_secret,
+        secret_key=encrypted_secret,
+        webhook_secret=encrypted_webhook_secret,
         environment=data.environment,
         status=data.status,
     )
@@ -180,8 +214,37 @@ def update_gateway(
         exclude_none=True,
     )
 
+    if "secret_key" in update_data:
+        update_data["api_secret"] = encrypt_secret(update_data.pop("secret_key"))
+    elif "api_secret" in update_data:
+        update_data["api_secret"] = encrypt_secret(update_data["api_secret"])
+
+    if "webhook_secret" in update_data:
+        update_data["webhook_secret"] = encrypt_secret(update_data["webhook_secret"])
+
+    cfg = dict(gateway.config or {}) if isinstance(gateway.config, dict) else {}
+    cfg_changed = False
+
+    if "environment" in update_data:
+        cfg["environment"] = str(update_data.pop("environment")).strip().upper()
+        cfg_changed = True
+
     if "merchant_id" in update_data:
-        gateway.api_key = update_data.pop("merchant_id")
+        m_id = update_data.pop("merchant_id")
+        if "api_key" in update_data and update_data["api_key"] != m_id:
+            cfg["api_key"] = update_data.pop("api_key")
+            cfg_changed = True
+        gateway.api_key = m_id
+    elif "api_key" in update_data:
+        new_api_key = update_data.pop("api_key")
+        if gateway.api_key and new_api_key != gateway.api_key:
+            cfg["api_key"] = new_api_key
+            cfg_changed = True
+        else:
+            gateway.api_key = new_api_key
+
+    if cfg_changed:
+        gateway.config = cfg
 
     for key, value in update_data.items():
         setattr(gateway, key, value)

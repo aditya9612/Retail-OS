@@ -64,6 +64,11 @@ class SMSSettingResponse(BaseModel):
     dlt_invoice_template_id: Optional[str] = None
     dlt_otp_template_id: Optional[str] = None
     dlt_general_template_id: Optional[str] = None
+    dlt_order_template_id: Optional[str] = None
+    dlt_payment_template_id: Optional[str] = None
+    dlt_delivery_template_id: Optional[str] = None
+    dlt_return_template_id: Optional[str] = None
+    dlt_khata_template_id: Optional[str] = None
     khata_min_balance: Decimal = Decimal("100.00")
     source: str = "env_default"
     updated_at: Optional[datetime] = None
@@ -93,6 +98,11 @@ class SMSSettingUpdate(BaseModel):
     dlt_invoice_template_id: Optional[str] = Field(default=None, max_length=100)
     dlt_otp_template_id: Optional[str] = Field(default=None, max_length=100)
     dlt_general_template_id: Optional[str] = Field(default=None, max_length=100)
+    dlt_order_template_id: Optional[str] = Field(default=None, max_length=100)
+    dlt_payment_template_id: Optional[str] = Field(default=None, max_length=100)
+    dlt_delivery_template_id: Optional[str] = Field(default=None, max_length=100)
+    dlt_return_template_id: Optional[str] = Field(default=None, max_length=100)
+    dlt_khata_template_id: Optional[str] = Field(default=None, max_length=100)
     khata_min_balance: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("999999.99"))
 
     @field_validator("provider", mode="before")
@@ -147,10 +157,13 @@ class SMSKhataBroadcastRequest(BaseModel):
 
     store_id: Optional[int] = Field(default=None, gt=0)
     min_balance: Optional[Decimal] = Field(default=None, ge=0, le=Decimal("999999.99"))
+    async_mode: bool = False
 
 
 class SMSKhataBroadcastResponse(BaseModel):
     success: bool = True
+    status: str = "completed"
+    task_id: Optional[str] = None
     total_eligible: int
     queued_count: int
     skipped_count: int

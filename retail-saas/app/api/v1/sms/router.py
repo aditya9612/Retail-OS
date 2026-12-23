@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.exceptions import NotFoundException
+from app.core.secrets import decrypt_secret
 from app.core.security import (
     is_tenant_wide_authorized,
     require_operational_write,
@@ -163,6 +164,7 @@ def broadcast_khata_reminder_sms(
         store_id=effective_store_id,
         min_balance=payload.min_balance if payload else None,
         user=user,
+        async_mode=bool(payload and payload.async_mode),
     )
 
 
@@ -288,6 +290,9 @@ async def twilio_sms_status(
     message_sid = values.get("messagesid")
     signature = request.headers.get("x-twilio-signature")
     auth_token = settings.TWILIO_AUTH_TOKEN
+    if auth_token:
+        auth_token = decrypt_secret(auth_token) or auth_token
+
     if message_sid:
         existing_msg = (
             db.query(SMSMessage)
@@ -300,14 +305,28 @@ async def twilio_sms_status(
                 existing_msg.store_id,
             )
             if tenant_setting and tenant_setting.twilio_auth_token:
-                auth_token = tenant_setting.twilio_auth_token
+                decrypted = decrypt_secret(tenant_setting.twilio_auth_token)
+                if decrypted:
+                    auth_token = decrypted
 
     if auth_token and (signature is not None or settings.APP_ENV.lower() == "production"):
-        if not signature or not verify_twilio_signature(
-            str(request.url),
-            raw_params,
-            signature,
-            auth_token,
+        candidate_urls: list[str] = [str(request.url)]
+        fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+        fwd_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+        path_with_query = f"{request.url.path}?{request.url.query}" if request.url.query else request.url.path
+        if fwd_proto and fwd_host:
+            candidate_urls.append(f"{fwd_proto}://{fwd_host}{path_with_query}")
+        for configured_base in (
+            getattr(settings, "SMS_PUBLIC_API_URL", ""),
+            getattr(settings, "APP_BASE_URL", ""),
+        ):
+            if configured_base and configured_base.strip():
+                candidate_urls.append(f"{configured_base.rstrip('/')}{path_with_query}")
+
+        unique_urls = list(dict.fromkeys(candidate_urls))
+        if not signature or not any(
+            verify_twilio_signature(candidate_url, raw_params, signature, auth_token)
+            for candidate_url in unique_urls
         ):
             raise HTTPException(status_code=403, detail="Invalid Twilio signature")
 

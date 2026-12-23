@@ -1,29 +1,40 @@
-from datetime import datetime
+import json
 from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from sqlalchemy.orm import Session
+from sqlalchemy import func
 
 from app.core.database import get_db
-from app.core.exceptions import NotFoundException
+from app.core.exceptions import AppException, NotFoundException
 from app.core.security import (
-    get_current_user,
+    enforce_single_store_access,
     require_operational_write,
     require_permission,
+    resolve_authorized_store_id,
 )
+from app.models.order import Order
+from app.models.payment import Payment, PaymentGateway
+from app.models.store import Store
 from app.models.user import User
+from app.repositories.payment_repo import resolve_gateway_credentials
 from app.schemas.payment import (
-    PaymentVerify,
     UPICollectRequest,
+    UPICollectResponse,
     UPIIntentRequest,
     UPIIntentResponse,
-    UPICollectResponse,
     UPIRefundRequest,
     UPIRefundResponse,
     UPIStatusResponse,
 )
-from app.services.upi_service import get_upi_service, get_upi_status_service, UPIProvider
+from app.services.payment_service import PaymentService
+from app.services.razorpay_service import RazorpayService
+from app.services.upi_service import (
+    UPIProvider,
+    UPIService,
+    get_upi_service,
+    get_upi_status_service,
+)
 
 
 router = APIRouter(
@@ -112,7 +123,7 @@ def poll_upi_status(
     if provider and provider not in [UPIProvider.PHONEPE, UPIProvider.CASH_FREE, UPIProvider.RAZORPAY]:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
-    return service.get_payment_status(merchant_order_id, provider)
+    return service.get_payment_status(merchant_order_id, provider, user=user)
 
 
 @router.get(
@@ -126,137 +137,246 @@ def get_local_payment_status(
     user: User = Depends(require_permission("payments:read")),
     service=Depends(get_upi_status_service),
 ):
-    return service.get_payment_status_by_local_id(payment_id)
+    return service.get_payment_status_by_local_id(payment_id, user=user)
+
+
+def _resolve_callback_gateway(
+    db,
+    tenant_id: int,
+    payment: Optional[Payment],
+    provider: str,
+) -> Optional[PaymentGateway]:
+    if payment is not None and payment.gateway_id is not None:
+        gw = (
+            db.query(PaymentGateway)
+            .filter(
+                PaymentGateway.id == payment.gateway_id,
+                PaymentGateway.tenant_id == tenant_id,
+                PaymentGateway.is_active.is_(True),
+            )
+            .first()
+        )
+        if gw is not None:
+            return gw
+    if payment is not None and payment.order_id is not None:
+        order = db.query(Order).filter(Order.id == payment.order_id, Order.tenant_id == tenant_id).first()
+        if order is not None and order.store_id is not None:
+            store_gw = (
+                db.query(PaymentGateway)
+                .filter(
+                    PaymentGateway.tenant_id == tenant_id,
+                    func.lower(PaymentGateway.provider) == provider.lower(),
+                    PaymentGateway.store_id == order.store_id,
+                    PaymentGateway.is_active.is_(True),
+                )
+                .first()
+            )
+            if store_gw is not None:
+                return store_gw
+    return (
+        db.query(PaymentGateway)
+        .filter(
+            PaymentGateway.tenant_id == tenant_id,
+            func.lower(PaymentGateway.provider) == provider.lower(),
+            PaymentGateway.is_active.is_(True),
+        )
+        .order_by(PaymentGateway.id.asc())
+        .first()
+    )
 
 
 @router.post(
     "/callback/phonepe/{merchant_order_id}",
     summary="PhonePe Payment Callback",
-    description="Webhook endpoint for PhonePe payment callbacks. Updates payment status based on callback.",
+    description="Webhook endpoint for PhonePe payment callbacks. Verifies checksum and updates payment and order status atomically.",
 )
 async def phonepe_callback(
     merchant_order_id: str,
     request: Request,
+    x_verify: Optional[str] = Header(default=None, alias="X-VERIFY"),
     db=Depends(get_db),
 ):
-    from app.services.upi_service import UPIService, UPIProvider
-    from app.models.payment import PaymentGateway, Payment
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid PhonePe JSON payload")
 
-    tenant_id = 1  # Will be resolved from request context in production
+    payment = PaymentService.resolve_payment_by_transaction_global(db, [merchant_order_id])
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment transaction not found")
+
+    tenant_id = payment.tenant_id
     service = UPIService(db, tenant_id)
-
-    payload = await request.json()
-
-    gateway = db.query(PaymentGateway).filter(
-        PaymentGateway.tenant_id == tenant_id,
-        PaymentGateway.provider == UPIProvider.PHONEPE,
-        PaymentGateway.is_active == True,
-    ).first()
-
-    if not gateway:
+    gateway = _resolve_callback_gateway(db, tenant_id, payment, UPIProvider.PHONEPE)
+    if gateway is None:
         raise HTTPException(status_code=404, detail="No active PhonePe gateway")
 
     try:
-        response = service.verify_phonepe_callback(gateway, payload)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        response = service.verify_phonepe_callback(gateway, payload, x_verify=x_verify)
+    except AppException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
-    data = response.get("data", {})
-    state = data.get("state", "").upper()
+    data = response.get("data", {}) or {}
+    state = str(data.get("state") or "").upper()
     txn_id = data.get("transactionId")
 
-    payment = db.query(Payment).filter(
-        Payment.tenant_id == tenant_id,
-        Payment.transaction_id == merchant_order_id,
-    ).first()
+    if state == "COMPLETED":
+        normalized = "completed"
+    elif state in ("FAILED", "DECLINED", "CANCELLED"):
+        normalized = "failed"
+    else:
+        normalized = "pending"
 
-    if payment:
-        if state == "COMPLETED":
-            payment.status = "completed"
-            payment.paid_at = datetime.utcnow()
-            payment.gateway_transaction_id = txn_id
-            payment.gateway_response = json.dumps(response)
-        elif state == "FAILED":
-            payment.status = "failed"
-            payment.gateway_response = json.dumps(response)
-        db.commit()
-
-    return {"success": True, "status": state.lower()}
+    result = PaymentService(db, tenant_id).finalize_gateway_webhook(
+        payment_id=payment.id,
+        event_type=f"phonepe.{state.lower() or 'callback'}",
+        transaction_key=merchant_order_id,
+        normalized_status=normalized,
+        raw_status=state.lower() or "pending",
+        payload=response,
+        gateway_transaction_id=txn_id,
+    )
+    return {**result, "status": state.lower() or result.get("status")}
 
 
 @router.post(
     "/callback/cashfree",
     summary="Cashfree Payment Webhook",
-    description="Webhook endpoint for Cashfree payment notifications.",
+    description="Webhook endpoint for Cashfree payment notifications. Verifies HMAC signature and updates payment and order status atomically.",
 )
 async def cashfree_callback(
     request: Request,
+    x_webhook_signature: Optional[str] = Header(default=None, alias="x-webhook-signature"),
+    x_webhook_timestamp: Optional[str] = Header(default=None, alias="x-webhook-timestamp"),
     db=Depends(get_db),
 ):
-    from app.models.payment import Payment
+    if not x_webhook_signature or not x_webhook_timestamp:
+        raise HTTPException(status_code=401, detail="Missing Cashfree webhook signature headers")
 
-    tenant_id = 1
-    payload = await request.json()
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid Cashfree JSON payload")
 
-    order_id = payload.get("order_id")
-    order_status = payload.get("order_status", "").upper()
+    data_obj = payload.get("data") or {}
+    order_obj = data_obj.get("order") or {}
+    payment_obj = data_obj.get("payment") or {}
 
-    payment = db.query(Payment).filter(
-        Payment.tenant_id == tenant_id,
-        Payment.transaction_id == order_id,
-    ).first()
+    order_id = order_obj.get("order_id") or payload.get("order_id")
+    cf_payment_id = str(payment_obj.get("cf_payment_id") or payload.get("cf_payment_id") or "") or None
+    order_status = str(
+        payment_obj.get("payment_status") or payload.get("order_status") or ""
+    ).upper()
 
-    if payment:
-        if order_status == "PAID":
-            payment.status = "completed"
-            payment.paid_at = datetime.utcnow()
-            payment.gateway_transaction_id = payload.get("cf_payment_id")
-            payment.gateway_response = json.dumps(payload)
-        elif order_status in ("EXPIRED", "CANCELLED", "FAILED"):
-            payment.status = "failed"
-            payment.gateway_response = json.dumps(payload)
-        db.commit()
+    payment = PaymentService.resolve_payment_by_transaction_global(db, [order_id, cf_payment_id])
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment transaction not found")
 
-    return {"success": True}
+    tenant_id = payment.tenant_id
+    gateway = _resolve_callback_gateway(db, tenant_id, payment, UPIProvider.CASH_FREE)
+    if gateway is None:
+        raise HTTPException(status_code=404, detail="No active Cashfree gateway")
+
+    try:
+        UPIService(db, tenant_id).verify_cashfree_webhook(
+            gateway,
+            raw_body=raw_body,
+            signature=x_webhook_signature,
+            timestamp=x_webhook_timestamp,
+        )
+    except AppException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    if order_status in ("PAID", "SUCCESS"):
+        normalized = "completed"
+    elif order_status in ("EXPIRED", "CANCELLED", "FAILED", "USER_DROPPED"):
+        normalized = "failed"
+    else:
+        normalized = "pending"
+
+    tx_key = str(order_id or cf_payment_id or payment.transaction_id)
+    event_type = str(payload.get("type") or f"cashfree.{order_status.lower() or 'webhook'}")
+
+    return PaymentService(db, tenant_id).finalize_gateway_webhook(
+        payment_id=payment.id,
+        event_type=event_type,
+        transaction_key=tx_key,
+        normalized_status=normalized,
+        raw_status=order_status.lower() or "pending",
+        payload=payload,
+        gateway_transaction_id=cf_payment_id,
+    )
 
 
 @router.post(
     "/callback/razorpay",
     summary="Razorpay Payment Webhook",
-    description="Webhook endpoint for Razorpay payment notifications.",
+    description="Webhook endpoint for Razorpay payment notifications. Verifies X-Razorpay-Signature and updates payment and order status atomically.",
 )
 async def razorpay_callback(
     request: Request,
+    x_razorpay_signature: Optional[str] = Header(default=None, alias="X-Razorpay-Signature"),
     db=Depends(get_db),
 ):
-    from app.models.payment import Payment
+    if not x_razorpay_signature:
+        raise HTTPException(status_code=401, detail="Missing Razorpay webhook signature")
 
-    tenant_id = 1
-    payload = await request.json()
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid Razorpay JSON payload")
 
-    event = payload.get("event")
-    payment_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
-    razorpay_payment_id = payment_entity.get("id")
+    event = str(payload.get("event") or "")
+    payment_entity = (payload.get("payload") or {}).get("payment", {}).get("entity", {}) or {}
+    refund_entity = (payload.get("payload") or {}).get("refund", {}).get("entity", {}) or {}
+    razorpay_payment_id = payment_entity.get("id") or refund_entity.get("payment_id")
     razorpay_order_id = payment_entity.get("order_id")
-    status_val = payment_entity.get("status")
+    status_val = str(payment_entity.get("status") or "").lower()
 
-    payment = db.query(Payment).filter(
-        Payment.tenant_id == tenant_id,
-        Payment.transaction_id == razorpay_order_id,
-    ).first()
+    payment = PaymentService.resolve_payment_by_transaction_global(
+        db,
+        [razorpay_order_id, razorpay_payment_id],
+    )
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment transaction not found")
 
-    if payment:
-        if event == "payment.captured" and status_val == "captured":
-            payment.status = "completed"
-            payment.paid_at = datetime.utcnow()
-            payment.gateway_transaction_id = razorpay_payment_id
-            payment.gateway_response = json.dumps(payload)
-        elif event == "payment.failed":
-            payment.status = "failed"
-            payment.gateway_response = json.dumps(payload)
-        db.commit()
+    tenant_id = payment.tenant_id
+    gateway = _resolve_callback_gateway(db, tenant_id, payment, UPIProvider.RAZORPAY)
+    gateway_secret = resolve_gateway_credentials(gateway)["webhook_secret"] if gateway else None
+    store_id = None
+    if payment.order_id is not None:
+        order_row = db.query(Order).filter(Order.id == payment.order_id, Order.tenant_id == tenant_id).first()
+        store_id = order_row.store_id if order_row else None
 
-    return {"success": True}
+    RazorpayService(db, tenant_id).verify_webhook_signature(
+        signature=x_razorpay_signature,
+        raw_body=raw_body,
+        data_payload=payload,
+        store_id=store_id,
+        webhook_secret=gateway_secret,
+    )
+
+    if (event == "payment.captured" and status_val in ("captured", "")) or event == "order.paid":
+        normalized = "completed"
+    elif event == "payment.failed":
+        normalized = "failed"
+    elif event in ("refund.processed", "payment.refunded"):
+        normalized = "refunded"
+    else:
+        normalized = "pending"
+
+    tx_key = str(razorpay_order_id or razorpay_payment_id or payment.transaction_id)
+    return PaymentService(db, tenant_id).finalize_gateway_webhook(
+        payment_id=payment.id,
+        event_type=event or "razorpay.webhook",
+        transaction_key=tx_key,
+        normalized_status=normalized,
+        raw_status=status_val or normalized,
+        payload=payload,
+        gateway_transaction_id=razorpay_payment_id,
+    )
 
 
 @router.post(

@@ -28,6 +28,7 @@ class SupervisorPINVerifyRequest(BaseModel):
     """Verify a supervisor PIN against a given supervisor user."""
     supervisor_user_id: int = Field(..., gt=0, description="User ID of the supervisor to authenticate")
     pin: str = Field(..., min_length=4, max_length=6, description="PIN to verify")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional store ID context")
 
     @field_validator("pin")
     @classmethod
@@ -168,6 +169,7 @@ class CashClosingResponse(BaseModel):
     total_card_sales: Decimal
     total_upi_sales: Decimal
     total_other_sales: Decimal
+    expenses_total: Decimal = Decimal("0.00")
     total_sales_amount: Decimal
     total_transactions: int
     payment_method_breakdown: Dict[str, float]
@@ -181,13 +183,20 @@ class CashClosingResponse(BaseModel):
 
 
 class EODCloseRequest(BaseModel):
-    eod_date: date = Field(..., description="Date to close (YYYY-MM-DD). Defaults to today if omitted.")
+    eod_date: Optional[date] = Field(default=None, description="Date to close (YYYY-MM-DD). Defaults to today if omitted.")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional target store ID (defaults to user's assigned store)")
     closing_cash_counted: Decimal = Field(..., ge=0, description="Physical cash counted across all shifts")
     denominations: Optional[Dict[str, int]] = Field(
-        default=None, description="Closing cash denominations count"
+        default=None, description="Closing cash denominations count e.g. {'500': 10, '100': 5}"
     )
     supervisor_user_id: int = Field(..., gt=0, description="Supervisor user ID authorizing the EOD close")
     supervisor_pin: str = Field(..., min_length=4, max_length=6, description="Supervisor PIN for authorization")
+    safe_deposit_amount: Decimal = Field(default=Decimal("0.00"), ge=0, description="Cash moved to safe / bank deposit")
+    bank_deposit_ref: Optional[str] = Field(default=None, max_length=100, description="Optional bank deposit reference")
+    require_zero_pending: bool = Field(
+        default=False,
+        description="When true, blocks EOD closing if any pending refunds, returns, or store transfers exist",
+    )
     notes: Optional[str] = Field(default=None, max_length=500)
 
     @field_validator("closing_cash_counted", mode="before")
@@ -200,6 +209,35 @@ class EODCloseRequest(BaseModel):
         if val < Decimal("0.00"):
             raise ValueError("closing_cash_counted must be greater than or equal to 0")
         return val
+
+    @field_validator("denominations")
+    @classmethod
+    def validate_denominations(cls, v: Optional[Dict[str, int]]) -> Optional[Dict[str, int]]:
+        if v is None:
+            return None
+        for denom_key, count in v.items():
+            try:
+                denom_val = Decimal(str(denom_key))
+            except Exception:
+                raise ValueError(f"Invalid currency denomination key: {denom_key}")
+            if denom_val <= Decimal("0"):
+                raise ValueError(f"Denomination key must be positive: {denom_key}")
+            if count < 0:
+                raise ValueError(f"Denomination count cannot be negative for {denom_key}")
+        return v
+
+    @model_validator(mode="after")
+    def validate_denominations_total(self):
+        if self.denominations:
+            denom_total = sum(
+                (Decimal(str(k)) * Decimal(int(cnt)) for k, cnt in self.denominations.items()),
+                Decimal("0.00"),
+            )
+            if abs(denom_total - Decimal(str(self.closing_cash_counted))) > Decimal("0.01"):
+                raise ValueError(
+                    f"Denominations total ({denom_total:.2f}) does not match closing_cash_counted ({self.closing_cash_counted:.2f})"
+                )
+        return self
 
     @field_validator("supervisor_pin")
     @classmethod
@@ -226,6 +264,7 @@ class EODCloseResponse(BaseModel):
     total_card_sales: Decimal
     total_upi_sales: Decimal
     total_other_sales: Decimal
+    expenses_total: Decimal = Decimal("0.00")
     total_sales_amount: Decimal
     total_transactions: int
     open_shifts_count: int
@@ -234,6 +273,7 @@ class EODCloseResponse(BaseModel):
     pending_returns_count: int
     pending_transfers_count: int
     settlement_reference: Optional[str] = None
+    warnings: List[str] = []
     notes: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
@@ -260,6 +300,7 @@ class EODStatusResponse(BaseModel):
     pending_returns_count: int
     pending_transfers_count: int
     settlement_reference: Optional[str] = None
+    warnings: List[str] = []
     can_close: bool
     can_reopen: bool
 
@@ -267,8 +308,42 @@ class EODStatusResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# EOD report
+# EOD report & history
 # ---------------------------------------------------------------------------
+
+
+class EODHistoryItem(BaseModel):
+    id: int
+    store_id: int
+    store_name: Optional[str] = None
+    eod_date: date
+    status: str
+    closed_by: Optional[int] = None
+    closed_by_name: Optional[str] = None
+    closed_at: Optional[datetime] = None
+    expected_cash: Decimal
+    counted_cash: Optional[Decimal] = None
+    cash_variance: Optional[Decimal] = None
+    variance_status: Optional[str] = None
+    total_sales_amount: Decimal
+    total_transactions: int
+    open_shifts_count: int
+    closed_shifts_count: int
+    pending_refunds_count: int
+    pending_returns_count: int
+    pending_transfers_count: int
+    settlement_reference: Optional[str] = None
+    notes: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class EODHistoryResponse(BaseModel):
+    items: List[EODHistoryItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
 
 
 class EODReportResponse(BaseModel):
@@ -290,6 +365,7 @@ class EODReportResponse(BaseModel):
 
 class EODReopenRequest(BaseModel):
     eod_date: date = Field(..., description="EOD date to reopen (YYYY-MM-DD)")
+    store_id: Optional[int] = Field(default=None, gt=0, description="Optional target store ID (defaults to user's assigned store)")
     supervisor_user_id: int = Field(..., gt=0, description="Supervisor user ID authorizing the reopen")
     supervisor_pin: str = Field(..., min_length=4, max_length=6, description="Supervisor PIN for authorization")
     reason: str = Field(..., min_length=3, max_length=500, description="Reason for reopening EOD")

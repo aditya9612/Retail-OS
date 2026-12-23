@@ -152,11 +152,22 @@ Customer communication endpoints (`POST /api/v1/customers/notifications/sms`, `P
 
 5. Start Redis, the Celery worker, and Celery beat when using Docker Compose.
 
-Run this readiness check before production testing:
+Run these readiness checks before production testing:
 
 ```bash
 python scripts/check_whatsapp_setup.py
+python scripts/check_sms_setup.py
+python scripts/check_payments_setup.py
 ```
+
+## Live Payments & UPI Gateways
+
+- Configure Razorpay fallback keys in `.env` (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`), and/or add per-tenant / per-store gateways (`razorpay`, `phonepe`, `cashfree`) via `POST /api/v1/payments/payment-gateways` (secrets are encrypted at rest with `SECRET_KEY`).
+- Signed provider callbacks (no user JWT required):
+  - `POST /api/v1/payments/webhook` (`X-Webhook-Signature` / `X-Razorpay-Signature` / `X-Hub-Signature-256`)
+  - `POST /api/v1/payments/upi/callback/razorpay` (`X-Razorpay-Signature`)
+  - `POST /api/v1/payments/upi/callback/cashfree` (`x-webhook-signature` + `x-webhook-timestamp`)
+  - `POST /api/v1/payments/upi/callback/phonepe/{merchant_order_id}` (`X-VERIFY` or body `checksum`)
 
 ## Tests
 
