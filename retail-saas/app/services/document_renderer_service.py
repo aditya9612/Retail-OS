@@ -2802,16 +2802,25 @@ class DocumentRenderer:
 
 
     def _render_credit_note(self, data: Dict[str, Any], branding: BrandingContext) -> bytes:
-        """Renders an A4 credit note PDF using ReportLab."""
+        """Renders an A4 credit note PDF using ReportLab with numbered pages and clean footer."""
         buffer = io.BytesIO()
-        c = canvas.Canvas(buffer, pagesize=A4, pageCompression=0)
+        c = NumberedReportCanvas(buffer, pagesize=A4, pageCompression=0)
+        biz_name = (
+            (branding.business_name if branding and getattr(branding, "business_name", None) else None)
+            or str(data.get("branch_name") or "").strip()
+        )
+        c._footer_left = f"{biz_name[:34]} | Credit Note" if biz_name else "Credit Note"
+        if branding and getattr(branding, "footer_text", None):
+            c._footer_center = str(branding.footer_text)[:42]
+        c.printed_at = datetime.now().strftime("%d-%m-%Y %H:%M")
         self._draw_credit_note(c, data, branding)
+        c.showPage()
         c.save()
         buffer.seek(0)
         return buffer.getvalue()
 
     def _draw_credit_note(self, c: canvas.Canvas, data: Dict[str, Any], branding: BrandingContext):
-        """Draws a clean, modern GST Credit Note using the unified reference header/banner design."""
+        """Draws a clean, modern A4 GST Credit Note with actual tax base math, branch details, and pagination."""
         width, height = A4
         margin = 40
 
@@ -2828,74 +2837,119 @@ class DocumentRenderer:
         orig_inv = str(data.get("original_invoice_number") or data.get("invoice_number") or "N/A")
         created_at_val = data.get("created_at")
         date_str = created_at_val.strftime("%d-%m-%Y") if hasattr(created_at_val, "strftime") else (str(created_at_val)[:10] if created_at_val else "N/A")
-        reason = str(data.get("reason") or "Returned goods / adjustment")
+        reason = str(data.get("reason") or "").strip()
+        refund_no = str(data.get("refund_number") or "").strip()
+        subtitle_txt = f"Against {orig_inv}" + (f" | {refund_no}" if refund_no else "")
 
-        y = self._draw_transactional_header_and_banner(
-            c=c,
-            width=width,
-            height=height,
-            margin=margin,
-            branding=branding,
-            primary_color=primary_color,
-            doc_title="CREDIT NOTE",
-            doc_subtitle=f"Adjustment / Return ({reason[:34]})",
-            meta_rows=[("Credit Note", cn_number), ("Against Inv", orig_inv), ("Date", date_str)],
-            status_text=str(data.get("status") or "ISSUED").upper(),
-            qr_data=data.get("qr_data"),
-        )
+        def _draw_cn_header() -> float:
+            return self._draw_transactional_header_and_banner(
+                c=c,
+                width=width,
+                height=height,
+                margin=margin,
+                branding=branding,
+                primary_color=primary_color,
+                doc_title="CREDIT NOTE",
+                doc_subtitle=subtitle_txt,
+                meta_rows=[("Credit Note", cn_number), ("Against Inv", orig_inv), ("Date", date_str)],
+                status_text=str(data.get("status") or "ISSUED").upper(),
+                qr_data=data.get("qr_data"),
+                fallback_biz_name=str(data.get("branch_name") or "Business"),
+            )
 
-        # 4. Structured Issuer & Buyer Cards
+        y = _draw_cn_header()
+
+        # 4. Structured Seller & Buyer Cards (dynamically sized for wrapped text)
         card_w = (width - 2 * margin - 15) / 2.0
-        card_h = 58
+        card_inner_w = card_w - 20.0
 
-        # Issuer Card (Left)
+        biz_name = str(getattr(branding, "business_name", None) or data.get("branch_name") or "").strip()
+        branch_name = str(data.get("branch_name") or getattr(branding, "branch_name", "") or "").strip()
+        seller_addr = str(data.get("store_address") or getattr(branding, "address", None) or "").strip()
+
+        seller_lines: list[tuple[str, str, float, colors.Color]] = []
+        if biz_name:
+            for ln in (simpleSplit(biz_name, self._get_font(biz_name, True), 9.0, card_inner_w) or [biz_name]):
+                seller_lines.append((ln, self._get_font(ln, True), 9.0, text_dark))
+        if branch_name and branch_name.lower() != biz_name.lower():
+            b_txt = f"Branch: {branch_name}"
+            for ln in (simpleSplit(b_txt, self._get_font(b_txt, False), 8.0, card_inner_w) or [b_txt]):
+                seller_lines.append((ln, self._get_font(ln, False), 8.0, text_muted))
+        if seller_addr:
+            for ln in (simpleSplit(seller_addr, self._get_font(seller_addr, False), 7.8, card_inner_w) or [seller_addr]):
+                seller_lines.append((ln, self._get_font(ln, False), 7.8, text_subtle))
+        if branding and branding.phone:
+            seller_lines.append((f"Phone: {branding.phone}", self.default_font, 7.8, text_subtle))
+        if branding and branding.show_gstin and branding.gstin:
+            seller_lines.append((f"GSTIN: {branding.gstin}", self.default_font, 7.8, text_subtle))
+
+        customer = data.get("customer") or {}
+        cust_name = str(customer.get("name") or "Walk-in Customer").strip()
+        buyer_lines: list[tuple[str, str, float, colors.Color]] = []
+        for ln in (simpleSplit(cust_name, self._get_font(cust_name, True), 9.0, card_inner_w) or [cust_name]):
+            buyer_lines.append((ln, self._get_font(ln, True), 9.0, text_dark))
+        if customer.get("phone"):
+            buyer_lines.append((f"Mobile: {customer['phone']}", self.default_font, 7.8, text_subtle))
+        if customer.get("gstin"):
+            buyer_lines.append((f"GSTIN: {customer['gstin']}", self.default_font, 7.8, text_subtle))
+        if customer.get("address"):
+            c_addr = str(customer["address"]).strip()
+            for ln in (simpleSplit(c_addr, self._get_font(c_addr, False), 7.8, card_inner_w) or [c_addr]):
+                buyer_lines.append((ln, self._get_font(ln, False), 7.8, text_subtle))
+
+        card_h = max(58.0, 24.0 + max(len(seller_lines), len(buyer_lines)) * 10.5)
+
         c.setFillColor(colors.white)
         c.setStrokeColor(border_color)
         c.rect(margin, y - card_h, card_w, card_h, fill=1, stroke=1)
         c.setFillColor(text_muted)
         c.setFont(self.bold_font, 8.5)
         c.drawString(margin + 10, y - 14, "ISSUED BY (SELLER)")
-        c.setFillColor(text_dark)
-        c.setFont(self._get_font(branding.business_name, False), 9)
-        c.drawString(margin + 10, y - 27, (branding.business_name or "")[:35])
-        c.setFont(self.default_font, 8)
-        c.setFillColor(text_subtle)
-        if branding.phone:
-            c.drawString(margin + 10, y - 39, f"Phone: {branding.phone}")
-        if branding.show_gstin and branding.gstin:
-            c.drawString(margin + 10, y - 50, f"GSTIN: {branding.gstin}")
+        sy = y - 26
+        for txt, fnt, sz, col in seller_lines:
+            c.setFont(fnt, sz)
+            c.setFillColor(col)
+            c.drawString(margin + 10, sy, txt)
+            sy -= 10.5
 
-        # Buyer Card (Right)
-        customer = data.get("customer") or {}
+        bx = margin + card_w + 15
         c.setFillColor(colors.white)
         c.setStrokeColor(border_color)
-        c.rect(margin + card_w + 15, y - card_h, card_w, card_h, fill=1, stroke=1)
+        c.rect(bx, y - card_h, card_w, card_h, fill=1, stroke=1)
         c.setFillColor(text_muted)
         c.setFont(self.bold_font, 8.5)
-        c.drawString(margin + card_w + 25, y - 14, "CREDIT ISSUED TO (BUYER)")
-        c.setFillColor(text_dark)
-        cust_name = customer.get("name") or "Valued Customer"
-        c.setFont(self._get_font(cust_name, False), 9)
-        c.drawString(margin + card_w + 25, y - 27, cust_name[:35])
-        c.setFont(self.default_font, 8)
-        c.setFillColor(text_subtle)
-        cust_phone = customer.get("phone") or ""
-        if cust_phone:
-            c.drawString(margin + card_w + 25, y - 39, f"Mobile: {cust_phone}")
-        cust_gstin = customer.get("gstin") or ""
-        if cust_gstin:
-            c.drawString(margin + card_w + 25, y - 50, f"GSTIN: {cust_gstin}")
-        elif customer.get("address"):
-            c.drawString(margin + card_w + 25, y - 50, customer.get("address")[:35])
+        c.drawString(bx + 10, y - 14, "CREDIT ISSUED TO (BUYER)")
+        by = y - 26
+        for txt, fnt, sz, col in buyer_lines:
+            c.setFont(fnt, sz)
+            c.setFillColor(col)
+            c.drawString(bx + 10, by, txt)
+            by -= 10.5
 
         y -= (card_h + 14)
 
-        # 5. Items / Adjustments Table Header
+        # 5. Items Table Header & Financials
         items = data.get("items", [])
-        refund_amount = float(data.get("refund_amount", 0))
-        cgst_val = float(data.get("cgst_amount", 0) or 0)
-        sgst_val = float(data.get("sgst_amount", 0) or 0)
-        igst_val = float(data.get("igst_amount", 0) or 0)
+        refund_dec = Decimal(str(data.get("refund_amount", 0) or 0)).quantize(Decimal("0.01"))
+        tax_allocation_available = bool(data.get("tax_allocation_available", True))
+        raw_cgst = data.get("cgst_amount")
+        raw_sgst = data.get("sgst_amount")
+        raw_igst = data.get("igst_amount")
+        if raw_cgst is None and raw_sgst is None and raw_igst is None:
+            tax_allocation_available = False
+
+        if tax_allocation_available:
+            cgst_dec = Decimal(str(raw_cgst or 0)).quantize(Decimal("0.01"))
+            sgst_dec = Decimal(str(raw_sgst or 0)).quantize(Decimal("0.01"))
+            igst_dec = Decimal(str(raw_igst or 0)).quantize(Decimal("0.01"))
+            total_tax_dec = cgst_dec + sgst_dec + igst_dec
+            taxable_base_dec = refund_dec - total_tax_dec
+            if taxable_base_dec < Decimal("0.00"):
+                tax_allocation_available = False
+                cgst_dec = sgst_dec = igst_dec = total_tax_dec = taxable_base_dec = Decimal("0.00")
+        else:
+            cgst_dec = sgst_dec = igst_dec = total_tax_dec = taxable_base_dec = Decimal("0.00")
+        tax_note = str(data.get("tax_allocation_note") or "Item-level tax allocation unavailable").strip()
 
         def _draw_cn_table_header(curr_y: float) -> float:
             c.setFillColor(primary_color)
@@ -2904,148 +2958,252 @@ class DocumentRenderer:
             c.setFont(self.bold_font, 8.5)
             c.drawString(margin + 8, curr_y - 12, "#")
             c.drawString(margin + 28, curr_y - 12, "Description / Component")
-            c.drawString(margin + 230, curr_y - 12, "HSN / SAC")
-            c.drawString(margin + 295, curr_y - 12, "Qty / Rate")
+            c.drawString(margin + 225, curr_y - 12, "HSN / SAC")
+            c.drawString(margin + 290, curr_y - 12, "Qty / Rate")
             c.drawRightString(margin + 420, curr_y - 12, "Tax Adj")
             c.drawRightString(width - margin - 10, curr_y - 12, "Credit (INR)")
             return curr_y - 22
 
+        def _next_cn_page(with_table_header: bool = False) -> float:
+            c.showPage()
+            ny = _draw_cn_header()
+            if with_table_header:
+                ny = _draw_cn_table_header(ny)
+            return ny
+
         y = _draw_cn_table_header(y)
 
-        # 6. Items / Adjustment Rows
+        # 6. Returned Items or Clean Monetary Credit Row (no synthetic SAC 9983)
+        desc_max_w = 188.0
         if items:
             for idx, item in enumerate(items, start=1):
-                if y < 140:
-                    self._draw_footer(c, branding)
-                    c.showPage()
-                    y = height - margin
-                    y = _draw_cn_table_header(y)
+                p_name = str(item.get("product_name") or item.get("description") or "Item")
+                p_font = self._get_font(p_name, False)
+                name_lines = simpleSplit(p_name, p_font, 8.5, desc_max_w) or [p_name]
+                row_h = max(14.0, len(name_lines) * 11.0 + 3.0)
+
+                if y - row_h < 90:
+                    y = _next_cn_page(with_table_header=True)
 
                 if idx % 2 == 0:
                     c.setFillColor(box_bg)
-                    c.rect(margin, y - 11, width - 2 * margin, 14, fill=1, stroke=0)
+                    c.rect(margin, y - row_h + 3, width - 2 * margin, row_h, fill=1, stroke=0)
 
                 c.setFillColor(text_dark)
                 c.setFont(self.default_font, 8.5)
                 c.drawString(margin + 8, y - 8, str(idx))
 
-                p_name = str(item.get("product_name") or item.get("description") or "Item")
-                c.setFont(self._get_font(p_name, False), 8.5)
-                c.drawString(margin + 28, y - 8, p_name[:32])
+                c.setFont(p_font, 8.5)
+                for n_idx, n_ln in enumerate(name_lines):
+                    c.drawString(margin + 28, y - 8 - (n_idx * 11.0), n_ln)
 
                 c.setFont(self.default_font, 8.5)
-                c.drawString(margin + 230, y - 8, str(item.get("hsn_code") or ""))
-                qty = item.get("quantity") or 1
-                price = float(item.get("unit_price") or 0)
-                c.drawString(margin + 295, y - 8, f"{qty} x {price:.2f}")
+                c.drawString(margin + 225, y - 8, str(item.get("hsn_code") or "-"))
+                qty_dec = Decimal(str(item.get("quantity") or 1))
+                qty_str = f"{qty_dec:.2f}".rstrip("0").rstrip(".") or "1"
+                price = Decimal(str(item.get("unit_price") or 0))
+                c.drawString(margin + 290, y - 8, f"{qty_str} x {price:.2f}")
 
-                tax_adj = float(item.get("gst_amount") or item.get("tax") or 0)
-                line_total = float(item.get("total_amount") or item.get("total") or 0)
-                c.drawRightString(margin + 420, y - 8, f"{tax_adj:.2f}")
+                tax_adj = Decimal(str(item.get("gst_amount") or item.get("tax") or 0))
+                line_total = Decimal(str(item.get("total_amount") or item.get("total") or 0))
+                c.drawRightString(margin + 420, y - 8, f"{tax_adj:.2f}" if tax_allocation_available else "N/A")
                 c.drawRightString(width - margin - 10, y - 8, f"{line_total:.2f}")
-                y -= 14
+                y -= row_h
         else:
-            row_items = [
-                ("1", "Goods Return / Refund Value", "9983", "1", "-", refund_amount),
-            ]
-            if cgst_val > 0:
-                row_items.append(("2", "CGST Credit Adjustment", "9983", "-", f"{cgst_val:.2f}", cgst_val))
-            if sgst_val > 0:
-                row_items.append(("3", "SGST Credit Adjustment", "9983", "-", f"{sgst_val:.2f}", sgst_val))
-            if igst_val > 0:
-                row_items.append(("4", "IGST Credit Adjustment", "9983", "-", f"{igst_val:.2f}", igst_val))
-
-            for r_idx, (r_num, r_desc, r_hsn, r_rate, r_tax, r_amt) in enumerate(row_items):
-                if r_idx % 2 == 1:
-                    c.setFillColor(box_bg)
-                    c.rect(margin, y - 11, width - 2 * margin, 14, fill=1, stroke=0)
-
-                c.setFillColor(text_dark)
-                c.setFont(self.default_font, 8.5)
-                c.drawString(margin + 8, y - 8, r_num)
-                c.drawString(margin + 28, y - 8, r_desc)
-                c.drawString(margin + 230, y - 8, r_hsn)
-                c.drawString(margin + 295, y - 8, r_rate)
-                c.drawRightString(margin + 420, y - 8, r_tax)
-                c.drawRightString(width - margin - 10, y - 8, f"{r_amt:.2f}")
-                y -= 14
+            adj_desc = f"Refund / Credit Adjustment ({reason})" if reason else f"Refund / Credit Adjustment against {orig_inv}"
+            desc_font = self._get_font(adj_desc, False)
+            desc_lines = simpleSplit(adj_desc, desc_font, 8.5, desc_max_w) or [adj_desc]
+            row_h = max(14.0, len(desc_lines) * 11.0 + 3.0)
+            c.setFillColor(text_dark)
+            c.setFont(self.default_font, 8.5)
+            c.drawString(margin + 8, y - 8, "1")
+            c.setFont(desc_font, 8.5)
+            for n_idx, n_ln in enumerate(desc_lines):
+                c.drawString(margin + 28, y - 8 - (n_idx * 11.0), n_ln)
+            c.setFont(self.default_font, 8.5)
+            c.drawString(margin + 225, y - 8, "-")
+            if tax_allocation_available:
+                c.drawString(margin + 290, y - 8, f"1 x {taxable_base_dec:.2f}")
+                c.drawRightString(margin + 420, y - 8, f"{total_tax_dec:.2f}")
+            else:
+                c.drawString(margin + 290, y - 8, "-")
+                c.drawRightString(margin + 420, y - 8, "N/A")
+            c.drawRightString(width - margin - 10, y - 8, f"{refund_dec:.2f}")
+            y -= row_h
 
         c.setStrokeColor(border_color)
         c.line(margin, y, width - margin, y)
         y -= 14
 
-        # 7. Financial Summary Box (Right Aligned)
+        # 7. Prepare Left Settlement / Authorization Details & reserve full summary height
         totals_x = width - margin - 220
-        c.setFont(self.bold_font, 8.5)
-        c.setFillColor(text_muted)
+        left_meta: list[tuple[str, str]] = []
+        if refund_no:
+            left_meta.append(("Refund Ref", refund_no))
+        if data.get("refund_method"):
+            left_meta.append(("Payment Mode", str(data["refund_method"]).upper()))
+        if data.get("authorized_by"):
+            left_meta.append(("Authorized By", str(data["authorized_by"])))
+        approved_at_val = data.get("approved_at")
+        if approved_at_val is not None:
+            approved_at_str = (
+                approved_at_val.strftime("%d-%m-%Y %H:%M")
+                if hasattr(approved_at_val, "strftime")
+                else str(approved_at_val)[:16]
+            )
+            if approved_at_str.strip():
+                left_meta.append(("Approved At", approved_at_str.strip()))
+        if reason:
+            left_meta.append(("Reason", reason))
+        if not tax_allocation_available:
+            left_meta.append(("Tax Breakup", tax_note))
 
-        c.drawString(totals_x, y, "Base Refund Value:")
-        c.setFont(self.bold_font, 9)
-        c.setFillColor(text_dark)
-        c.drawRightString(width - margin - 10, y, f"{refund_amount:.2f}")
-        y -= 15
+        left_meta_wrapped: list[tuple[str, str, list[str]]] = []
+        for m_lbl, m_val in left_meta:
+            m_font = self._get_font(m_val, False)
+            m_lines = simpleSplit(m_val, m_font, 8.2, totals_x - margin - 88.0) or [m_val]
+            left_meta_wrapped.append((m_lbl, m_font, m_lines))
 
-        if cgst_val > 0:
+        left_block_h = sum(max(13.0, len(m_lines) * 10.5 + 3.0) for _, _, m_lines in left_meta_wrapped)
+        right_block_h = (57.0 if tax_allocation_available else 30.0) + 28.0
+        summary_needed = max(130.0, left_block_h, right_block_h) + 12.0
+        if y - summary_needed < 44.0:
+            y = _next_cn_page(with_table_header=False)
+
+        left_y = y
+        for m_lbl, m_font, m_lines in left_meta_wrapped:
+            c.setFont(self.bold_font, 8.2)
+            c.setFillColor(text_muted)
+            c.drawString(margin, left_y, f"{m_lbl}:")
+            c.setFont(m_font, 8.2)
+            c.setFillColor(text_dark)
+            for idx_m, m_ln in enumerate(m_lines):
+                c.drawString(margin + 78.0, left_y - (idx_m * 10.5), m_ln)
+            left_y -= max(13.0, len(m_lines) * 10.5 + 3.0)
+
+        right_y = y
+        if tax_allocation_available:
             c.setFont(self.bold_font, 8.5)
             c.setFillColor(text_muted)
-            c.drawString(totals_x, y, "CGST Credit:")
+            c.drawString(totals_x, right_y, "Taxable Base Value:")
             c.setFont(self.bold_font, 9)
             c.setFillColor(text_dark)
-            c.drawRightString(width - margin - 10, y, f"{cgst_val:.2f}")
-            y -= 14
+            c.drawRightString(width - margin - 10, right_y, f"{taxable_base_dec:.2f}")
+            right_y -= 15
 
-        if sgst_val > 0:
+            if cgst_dec > 0:
+                c.setFont(self.bold_font, 8.5)
+                c.setFillColor(text_muted)
+                c.drawString(totals_x, right_y, "CGST Credit:")
+                c.setFont(self.bold_font, 9)
+                c.setFillColor(text_dark)
+                c.drawRightString(width - margin - 10, right_y, f"{cgst_dec:.2f}")
+                right_y -= 14
+
+            if sgst_dec > 0:
+                c.setFont(self.bold_font, 8.5)
+                c.setFillColor(text_muted)
+                c.drawString(totals_x, right_y, "SGST Credit:")
+                c.setFont(self.bold_font, 9)
+                c.setFillColor(text_dark)
+                c.drawRightString(width - margin - 10, right_y, f"{sgst_dec:.2f}")
+                right_y -= 14
+
+            if igst_dec > 0:
+                c.setFont(self.bold_font, 8.5)
+                c.setFillColor(text_muted)
+                c.drawString(totals_x, right_y, "IGST Credit:")
+                c.setFont(self.bold_font, 9)
+                c.setFillColor(text_dark)
+                c.drawRightString(width - margin - 10, right_y, f"{igst_dec:.2f}")
+                right_y -= 14
+        else:
             c.setFont(self.bold_font, 8.5)
             c.setFillColor(text_muted)
-            c.drawString(totals_x, y, "SGST Credit:")
-            c.setFont(self.bold_font, 9)
-            c.setFillColor(text_dark)
-            c.drawRightString(width - margin - 10, y, f"{sgst_val:.2f}")
-            y -= 14
+            c.drawString(totals_x, right_y, "Taxable Base Value:")
+            c.setFont(self.default_font, 8.5)
+            c.setFillColor(text_subtle)
+            c.drawRightString(width - margin - 10, right_y, "Not allocated")
+            right_y -= 15
 
-        if igst_val > 0:
             c.setFont(self.bold_font, 8.5)
             c.setFillColor(text_muted)
-            c.drawString(totals_x, y, "IGST Credit:")
-            c.setFont(self.bold_font, 9)
-            c.setFillColor(text_dark)
-            c.drawRightString(width - margin - 10, y, f"{igst_val:.2f}")
-            y -= 14
+            c.drawString(totals_x, right_y, "GST / Tax Breakup:")
+            c.setFont(self.default_font, 8.5)
+            c.setFillColor(text_subtle)
+            c.drawRightString(width - margin - 10, right_y, "Unavailable")
+            right_y -= 15
 
         # Total Credited Amount Highlight Banner
         c.setFillColor(primary_color)
-        c.rect(totals_x - 8, y - 16, (width - margin) - (totals_x - 8), 20, fill=1, stroke=0)
+        c.rect(totals_x - 8, right_y - 16, (width - margin) - (totals_x - 8), 20, fill=1, stroke=0)
         c.setFillColor(colors.white)
         c.setFont(self.bold_font, 9.5)
-        c.drawString(totals_x, y - 12, "Total Credited Amount:")
-        c.drawRightString(width - margin - 10, y - 12, f"{refund_amount:.2f}")
-        y -= 28
+        c.drawString(totals_x, right_y - 12, "Total Credited Amount:")
+        c.drawRightString(width - margin - 10, right_y - 12, f"{refund_dec:.2f}")
+        right_y -= 28
 
-        # 8. Amount in Words
-        c.setFillColor(text_muted)
-        words = amount_to_indian_words(Decimal(str(refund_amount)))
+        y = min(left_y, right_y) - 6.0
+
+        # 8. Amount in Words (wrapped safely)
+        if y < 95:
+            y = _next_cn_page(with_table_header=False)
+        words = amount_to_indian_words(refund_dec)
         c.setFont(self.bold_font, 8.5)
+        c.setFillColor(text_muted)
         c.drawString(margin, y, "Amount in Words:")
+        w_font = self._get_font(words, False)
+        w_lines = simpleSplit(words, w_font, 8.5, width - 2 * margin - 92.0) or [words]
+        c.setFont(w_font, 8.5)
         c.setFillColor(text_dark)
-        c.setFont(self.default_font, 8.5)
-        c.drawString(margin + 90, y, words)
-        y -= 16
+        for idx_w, w_ln in enumerate(w_lines):
+            c.drawString(margin + 90, y - (idx_w * 11.0), w_ln)
+        y -= max(16.0, len(w_lines) * 11.0 + 6.0)
 
-        # 9. Terms and Signatory
-        cn_terms = getattr(branding, "terms_and_conditions", None) or branding.footer_text
-        if cn_terms:
-            c.setFont(self.default_font, 8)
-            c.setFillColor(text_subtle)
-            c.drawString(margin, y, f"Remarks / Terms: {str(cn_terms)[:90]}")
+        # 9. Terms and Signatory (non-overlapping, footer-safe pagination)
+        cn_terms = getattr(branding, "terms_and_conditions", None)
+        has_sig = bool(branding and branding.show_signature)
+        min_bottom_y = 44.0
+        sig_needed = 20.0 if has_sig else 0.0
+        term_min_needed = 14.0 if cn_terms else 0.0
 
-        if branding.show_signature:
+        if (has_sig or cn_terms) and y < (min_bottom_y + max(sig_needed, term_min_needed)):
+            y = _next_cn_page(with_table_header=False)
+
+        if has_sig:
             c.setFont(self.bold_font, 8.5)
             c.setFillColor(text_dark)
             c.drawRightString(width - margin, y - 10, "Authorized Signatory")
             c.setStrokeColor(border_color)
             c.line(width - margin - 120, y - 13, width - margin, y - 13)
 
-        self._draw_footer(c, branding)
+        if cn_terms:
+            t_str = f"Remarks / Terms: {str(cn_terms).strip()}"
+            t_font = self._get_font(t_str, False)
+            sig_reserve = 140.0 if has_sig else 0.0
+            first_page_w = width - 2 * margin - sig_reserve
+            full_w = width - 2 * margin
+            t_lines = simpleSplit(t_str, t_font, 8.0, first_page_w) or [t_str]
+            c.setFont(t_font, 8.0)
+            c.setFillColor(text_subtle)
+            term_y = y
+            for idx_t, t_ln in enumerate(t_lines):
+                if term_y - 10.5 < min_bottom_y:
+                    term_y = _next_cn_page(with_table_header=False)
+                    remaining_text = " ".join(t_lines[idx_t:])
+                    cont_lines = simpleSplit(remaining_text, t_font, 8.0, full_w) or [remaining_text]
+                    c.setFont(t_font, 8.0)
+                    c.setFillColor(text_subtle)
+                    for cont_ln in cont_lines:
+                        if term_y - 10.5 < min_bottom_y:
+                            term_y = _next_cn_page(with_table_header=False)
+                            c.setFont(t_font, 8.0)
+                            c.setFillColor(text_subtle)
+                        c.drawString(margin, term_y, cont_ln)
+                        term_y -= 10.5
+                    break
+                c.drawString(margin, term_y, t_ln)
+                term_y -= 10.5
 
     def _render_purchase_order(self, data: Dict[str, Any], branding: BrandingContext) -> bytes:
         """Renders an A4 purchase order PDF using ReportLab with purple indigo theme and two-pass running header/footer."""
