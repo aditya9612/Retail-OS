@@ -12,6 +12,7 @@ from app.schemas.store_operations import (
     CashClosingResponse,
     EODCloseRequest,
     EODCloseResponse,
+    EODHistoryResponse,
     EODReopenRequest,
     EODReopenResponse,
     EODReportResponse,
@@ -43,18 +44,28 @@ def _get_service(db: Session = Depends(get_db)):
     response_model=SupervisorPINVerifyResponse,
     summary="Verify Supervisor PIN",
     description="Verifies a supervisor's 4-6 digit PIN against the given supervisor user. "
-    "Used to authorize sensitive store operations such as EOD closing.",
+    "Used to authorize sensitive store operations such as EOD closing or reopening.",
 )
 def verify_supervisor_pin(
     payload: SupervisorPINVerifyRequest,
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID context"),
     user: User = Depends(get_current_user),
     service=Depends(_get_service),
 ):
+    from app.core.security import resolve_effective_store_id
+
+    effective_store_id = resolve_effective_store_id(
+        service.db,
+        user,
+        store_id if store_id is not None else payload.store_id,
+        cross_store_msg="Access denied: cannot verify supervisor PIN for another store",
+    )
     return service.verify_supervisor_pin(
         tenant_id=user.tenant_id,
         supervisor_user_id=payload.supervisor_user_id,
         pin=payload.pin,
-        store_id=user.store_id,
+        store_id=effective_store_id,
+        actor=user,
     )
 
 
@@ -201,20 +212,23 @@ def get_pending_monitoring(
     dependencies=[Depends(require_operational_write)],
     summary="Close End-of-Day (EOD)",
     description="Finalizes the End-of-Day for a store. Requires all shifts to be closed, "
-    "valid supervisor PIN verification, and performs cash reconciliation. "
+    "valid supervisor PIN verification, optional denomination count validation, and performs cash reconciliation. "
     "Cannot be called if EOD is already closed for the date.",
 )
 def close_eod(
     payload: EODCloseRequest,
+    store_id: Optional[int] = Query(
+        default=None, gt=0, description="Store ID (defaults to user's assigned store)"
+    ),
     user: User = Depends(require_permission("pos:shift_manage")),
     service=Depends(_get_service),
 ):
-    from app.core.security import resolve_effective_store_id
+    from app.core.security import resolve_authorized_store_id
 
-    effective_store_id = resolve_effective_store_id(
+    effective_store_id = resolve_authorized_store_id(
         service.db,
         user,
-        None,
+        store_id if store_id is not None else payload.store_id,
         cross_store_msg="Access denied: cannot close EOD for another store",
         allow_tenant_default=True,
     )
@@ -241,15 +255,18 @@ def close_eod(
 )
 def reopen_eod(
     payload: EODReopenRequest,
+    store_id: Optional[int] = Query(
+        default=None, gt=0, description="Store ID (defaults to user's assigned store)"
+    ),
     user: User = Depends(require_permission("pos:shift_manage")),
     service=Depends(_get_service),
 ):
-    from app.core.security import resolve_effective_store_id
+    from app.core.security import resolve_authorized_store_id
 
-    effective_store_id = resolve_effective_store_id(
+    effective_store_id = resolve_authorized_store_id(
         service.db,
         user,
-        None,
+        store_id if store_id is not None else payload.store_id,
         cross_store_msg="Access denied: cannot reopen EOD for another store",
         allow_tenant_default=True,
     )
@@ -263,8 +280,44 @@ def reopen_eod(
 
 
 # ---------------------------------------------------------------------------
-# EOD report
+# EOD history & report
 # ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/eod/history",
+    response_model=EODHistoryResponse,
+    summary="List EOD Closing History",
+    description="Lists historical End-of-Day closing records with optional store, status, and date-range filters.",
+)
+def list_eod_history(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Filter by Store ID"),
+    date_from: Optional[date] = Query(default=None, description="Start EOD date (YYYY-MM-DD)"),
+    date_to: Optional[date] = Query(default=None, description="End EOD date (YYYY-MM-DD)"),
+    status: Optional[str] = Query(default=None, description="Filter by status: open, closed, reopened"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    user: User = Depends(require_permission("pos:shift_manage")),
+    service=Depends(_get_service),
+):
+    from app.core.security import resolve_effective_store_id
+
+    effective_store_id = resolve_effective_store_id(
+        service.db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot view EOD history for another store",
+    )
+    return service.get_eod_history(
+        tenant_id=user.tenant_id,
+        store_id=effective_store_id,
+        date_from=date_from,
+        date_to=date_to,
+        status=status,
+        page=page,
+        page_size=page_size,
+        actor=user,
+    )
 
 
 @router.get(
@@ -293,6 +346,37 @@ def get_eod_report(
         cross_store_msg="Access denied: cannot view EOD report for another store",
     )
     return service.get_eod_report(
+        tenant_id=user.tenant_id,
+        store_id=effective_store_id,
+        eod_date=eod_date,
+        actor=user,
+    )
+
+
+@router.get(
+    "/eod-report/export",
+    summary="Export EOD Report CSV",
+    description="Downloads the Store End-of-Day financial report (cash reconciliation, shifts, and pending items) as a CSV file.",
+)
+def export_eod_report_csv(
+    store_id: Optional[int] = Query(
+        default=None, gt=0, description="Store ID (defaults to user's assigned store)"
+    ),
+    eod_date: Optional[date] = Query(
+        default=None, description="EOD date (YYYY-MM-DD). Defaults to today."
+    ),
+    user: User = Depends(require_permission("pos:shift_manage")),
+    service=Depends(_get_service),
+):
+    from app.core.security import resolve_effective_store_id
+
+    effective_store_id = resolve_effective_store_id(
+        service.db,
+        user,
+        store_id,
+        cross_store_msg="Access denied: cannot export EOD report for another store",
+    )
+    return service.export_eod_report_csv(
         tenant_id=user.tenant_id,
         store_id=effective_store_id,
         eod_date=eod_date,

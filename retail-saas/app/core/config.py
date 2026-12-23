@@ -85,6 +85,11 @@ class Settings(BaseSettings):
     SMS_DLT_TEMPLATE_ID: str = ""
     SMS_OTP_DLT_TEMPLATE_ID: str = ""
     SMS_GENERAL_DLT_TEMPLATE_ID: str = ""
+    SMS_ORDER_DLT_TEMPLATE_ID: str = ""
+    SMS_PAYMENT_DLT_TEMPLATE_ID: str = ""
+    SMS_DELIVERY_DLT_TEMPLATE_ID: str = ""
+    SMS_RETURN_DLT_TEMPLATE_ID: str = ""
+    SMS_KHATA_DLT_TEMPLATE_ID: str = ""
     SMS_PUBLIC_API_URL: str = ""
     SMS_STATUS_CALLBACK_TOKEN: str = ""
     SMS_AUTO_SEND_INVOICES: bool = False

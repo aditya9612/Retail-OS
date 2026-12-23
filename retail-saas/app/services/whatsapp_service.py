@@ -3,12 +3,14 @@ import re
 import base64
 import hashlib
 import hmac
+import secrets
 from typing import Optional, List, Dict, Any
 import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.logger import logger
+from app.core.secrets import decrypt_secret
 from app.models.whatsapp import WhatsAppSetting, WhatsAppLog
 from app.models.invoice import Invoice
 from app.models.order import Order
@@ -75,7 +77,7 @@ class WhatsAppService:
                     if setting.phone_number_id:
                         self.phone_id = setting.phone_number_id
                     if setting.access_token:
-                        self.token = setting.access_token
+                        self.token = decrypt_secret(setting.access_token) or setting.access_token
                     if setting.business_account_id:
                         self.waba_id = setting.business_account_id
                     if setting.webhook_verify_token:
@@ -458,7 +460,7 @@ class WhatsAppService:
         )
         return res
 
-    def send_message(self, to: str, message: str) -> dict:
+    def send_message(self, to: str, message: str, order_id: Optional[int] = None) -> dict:
         """Sends a freeform text message (for backward compatibility)."""
         payload = self.build_text_payload(to, message)
         res = self.send_raw_payload_sync(payload)
@@ -467,6 +469,7 @@ class WhatsAppService:
             message_type="custom",
             template_name=None,
             result=res,
+            order_id=order_id,
         )
         return res
 
@@ -487,11 +490,49 @@ class WhatsAppService:
     # Webhooks & Receipts
     # -------------------------------------------------------------
 
+    def _resolve_token_for_phone_number_id(self, phone_number_id: Optional[str]) -> str:
+        """Resolve decrypted Graph API token for an inbound webhook phone_number_id."""
+        if self.db and phone_number_id:
+            setting = (
+                self.db.query(WhatsAppSetting)
+                .filter(
+                    WhatsAppSetting.phone_number_id == phone_number_id,
+                    WhatsAppSetting.is_enabled.is_(True),
+                )
+                .order_by(WhatsAppSetting.id.asc())
+                .first()
+            )
+            if setting and setting.access_token:
+                return (decrypt_secret(setting.access_token) or setting.access_token or "").strip()
+        return (self.token or "").strip()
+
     def verify_webhook(self, mode: Optional[str], token: Optional[str], challenge: Optional[str]) -> Optional[str]:
-        """Validates Meta Cloud API Webhook handshake request."""
-        if mode == "subscribe" and token == self.webhook_verify_token:
+        """Validates Meta Cloud API Webhook handshake request against .env or DB verify tokens."""
+        if mode != "subscribe" or not token:
+            return None
+        if self.webhook_verify_token and secrets.compare_digest(token, self.webhook_verify_token):
             return challenge
+        if self.db:
+            db_tokens = (
+                self.db.query(WhatsAppSetting.webhook_verify_token)
+                .filter(
+                    WhatsAppSetting.is_enabled.is_(True),
+                    WhatsAppSetting.webhook_verify_token.isnot(None),
+                )
+                .all()
+            )
+            for (db_tok,) in db_tokens:
+                if db_tok and secrets.compare_digest(token, db_tok):
+                    return challenge
         return None
+
+    _STATUS_RANK = {
+        "queued": 0,
+        "sent": 1,
+        "delivered": 2,
+        "read": 3,
+        "failed": 4,
+    }
 
     def handle_webhook(self, payload: dict) -> dict:
         """Processes incoming Meta Cloud API delivery updates and inbound customer messages."""
@@ -513,7 +554,7 @@ class WhatsAppService:
                     # 1. Delivery Status Updates: sent, delivered, read, failed
                     for status_item in value.get("statuses", []):
                         meta_id = status_item.get("id")
-                        new_status = status_item.get("status")
+                        new_status = str(status_item.get("status") or "").strip().lower()
                         if meta_id and new_status:
                             log_entry = (
                                 self.db.query(WhatsAppLog)
@@ -521,10 +562,13 @@ class WhatsAppService:
                                 .first()
                             )
                             if log_entry:
-                                log_entry.status = new_status
-                                if new_status == "failed" and "errors" in status_item:
-                                    log_entry.error_message = json.dumps(status_item["errors"])
-                                updated_count += 1
+                                cur_rank = self._STATUS_RANK.get(str(log_entry.status or "").lower(), 0)
+                                new_rank = self._STATUS_RANK.get(new_status, 0)
+                                if new_rank >= cur_rank or log_entry.status != "failed" and new_status == "failed":
+                                    log_entry.status = new_status
+                                    if new_status == "failed" and "errors" in status_item:
+                                        log_entry.error_message = json.dumps(status_item["errors"])
+                                    updated_count += 1
 
                     # 2. Inbound Customer Messages (Conversational AI Ordering)
                     contacts = value.get("contacts", [])
@@ -546,9 +590,10 @@ class WhatsAppService:
                         if msg_type == "image":
                             image_id = msg.get("image", {}).get("id")
                             image_mime = msg.get("image", {}).get("mime_type", "image/jpeg")
-                            if image_id:
+                            media_token = self._resolve_token_for_phone_number_id(phone_number_id)
+                            if image_id and media_token:
                                 try:
-                                    media_headers = {"Authorization": f"Bearer {self.token}"}
+                                    media_headers = {"Authorization": f"Bearer {media_token}"}
                                     with httpx.Client(timeout=20.0) as client:
                                         media_res = client.get(
                                             f"{self.api_url}/{image_id}",

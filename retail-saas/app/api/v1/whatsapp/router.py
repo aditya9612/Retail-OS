@@ -5,8 +5,10 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Res
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.secrets import encrypt_secret
 from app.core.security import (
     enforce_single_store_access,
+    require_operational_write,
     require_permission,
     resolve_authorized_store_id,
     resolve_effective_store_id,
@@ -101,6 +103,7 @@ def get_whatsapp_settings(
 @router.put(
     "/settings",
     response_model=WhatsAppSettingResponse,
+    dependencies=[Depends(require_operational_write)],
     summary="Update Tenant WhatsApp Configuration",
     description="Configures Meta Cloud API Phone Number ID, Access Token, WABA ID, and message templates.",
 )
@@ -134,8 +137,11 @@ def update_whatsapp_settings(
 
     update_data = payload.model_dump(exclude_unset=True)
     for field, val in update_data.items():
-        if field == "access_token" and not val:
-            continue
+        if field == "access_token":
+            cleaned_tok = (val or "").strip()
+            if not cleaned_tok:
+                continue
+            val = encrypt_secret(cleaned_tok)
         setattr(setting, field, val)
 
     db.commit()
@@ -152,6 +158,7 @@ def update_whatsapp_settings(
 
 @router.post(
     "/test",
+    dependencies=[Depends(require_operational_write)],
     summary="Test Meta WhatsApp Connection",
     description="Sends a test ping or template message to verify Meta Cloud API credentials and recipient delivery.",
 )
@@ -194,6 +201,7 @@ def test_whatsapp_connection(
 
 @router.post(
     "/send-invoice/{invoice_id}",
+    dependencies=[Depends(require_operational_write)],
     summary="Dispatch Invoice via WhatsApp",
     description="Dispatches a tax invoice PDF receipt to the customer's WhatsApp number.",
 )
@@ -218,25 +226,50 @@ def send_invoice_via_whatsapp(
         not_found_msg="Invoice not found",
     )
 
+    wa_service = WhatsAppService(db=db, tenant_id=user.tenant_id, store_id=invoice.store_id)
+    if not wa_service.is_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="WhatsApp is not configured or is disabled. Configure Phone Number ID and Access Token in settings.",
+        )
+
     recipient_phone = payload.recipient_phone if payload else None
     custom_note = payload.custom_message if payload else None
 
-    task = send_whatsapp_invoice_task.delay(
-        tenant_id=user.tenant_id,
-        invoice_id=invoice.id,
-        recipient_phone=recipient_phone,
-        custom_note=custom_note,
-    )
-
-    return {
-        "message": f"Invoice {invoice.invoice_number} queued for WhatsApp delivery",
-        "task_id": task.id,
-        "invoice_id": invoice.id,
-    }
+    try:
+        task = send_whatsapp_invoice_task.delay(
+            tenant_id=user.tenant_id,
+            invoice_id=invoice.id,
+            recipient_phone=recipient_phone,
+            custom_note=custom_note,
+        )
+        return {
+            "message": f"Invoice {invoice.invoice_number} queued for WhatsApp delivery",
+            "task_id": task.id,
+            "invoice_id": invoice.id,
+        }
+    except Exception:
+        result = wa_service.send_invoice_notification(
+            invoice=invoice,
+            recipient_phone=recipient_phone,
+            custom_note=custom_note,
+        )
+        if result.get("status") == "failed":
+            raise HTTPException(
+                status_code=502,
+                detail={"message": "WhatsApp invoice delivery failed", "error": result.get("error")},
+            )
+        return {
+            "message": f"Invoice {invoice.invoice_number} dispatched inline via WhatsApp",
+            "task_id": None,
+            "invoice_id": invoice.id,
+            "result": result,
+        }
 
 
 @router.post(
     "/send",
+    dependencies=[Depends(require_operational_write)],
     summary="Send Freeform WhatsApp Text Message",
     description="Legacy/Direct messaging endpoint for custom alerts.",
 )
@@ -252,13 +285,29 @@ def send_message(
         data.store_id if data.store_id is not None else store_id,
         cross_store_msg="Access denied: cannot send WhatsApp message for another store",
     )
-    task = send_whatsapp_message_task.delay(
-        phone=data.phone,
-        message=data.message,
-        tenant_id=user.tenant_id,
-        store_id=effective_store_id,
-    )
-    return {"message": "WhatsApp message queued", "task_id": task.id}
+    wa_service = WhatsAppService(db=db, tenant_id=user.tenant_id, store_id=effective_store_id)
+    if not wa_service.is_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="WhatsApp is not configured or is disabled. Configure Phone Number ID and Access Token in settings.",
+        )
+
+    try:
+        task = send_whatsapp_message_task.delay(
+            phone=data.phone,
+            message=data.message,
+            tenant_id=user.tenant_id,
+            store_id=effective_store_id,
+        )
+        return {"message": "WhatsApp message queued", "task_id": task.id}
+    except Exception:
+        result = wa_service.send_message(data.phone, data.message)
+        if result.get("status") == "failed":
+            raise HTTPException(
+                status_code=502,
+                detail={"message": "WhatsApp message delivery failed", "error": result.get("error")},
+            )
+        return {"message": "WhatsApp message dispatched inline", "task_id": None, "result": result}
 
 
 # ==============================================================================
@@ -417,6 +466,7 @@ def list_pending_khata_customers(
 
 @router.post(
     "/khata/send-reminder/{customer_id}",
+    dependencies=[Depends(require_operational_write)],
     summary="Send AI Khata Balance Reminder",
     description="Sends a polite, personalized WhatsApp reminder with dynamic UPI link to a specific customer.",
 )
@@ -433,6 +483,12 @@ def send_khata_reminder_endpoint(
         store_id,
         cross_store_msg="Access denied: cannot send Khata reminder for another store",
     )
+    wa_service = WhatsAppService(db=db, tenant_id=user.tenant_id, store_id=effective_store_id)
+    if not wa_service.is_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="WhatsApp is not configured or is disabled. Configure Phone Number ID and Access Token in settings.",
+        )
     service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=effective_store_id)
     custom_note = payload.custom_note if payload else None
     return service.send_khata_reminder(customer_id=customer_id, custom_note=custom_note)
@@ -440,6 +496,7 @@ def send_khata_reminder_endpoint(
 
 @router.post(
     "/khata/broadcast-reminders",
+    dependencies=[Depends(require_operational_write)],
     summary="Broadcast AI Khata Reminders",
     description="Queues automated smart WhatsApp reminders to all overdue customers meeting the balance threshold.",
 )
@@ -455,17 +512,33 @@ def broadcast_khata_reminders_endpoint(
         payload.store_id if payload else None,
         cross_store_msg="Access denied: cannot broadcast Khata reminders for another store",
     )
+    wa_service = WhatsAppService(db=db, tenant_id=user.tenant_id, store_id=st_id)
+    if not wa_service.is_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="WhatsApp is not configured or is disabled. Configure Phone Number ID and Access Token in settings.",
+        )
 
-    task = broadcast_khata_reminders_task.delay(
-        tenant_id=user.tenant_id,
-        min_balance=min_bal,
-        store_id=st_id,
-    )
-    return {
-        "message": "AI Khata reminders broadcast queued",
-        "task_id": task.id,
-        "min_balance": min_bal,
-    }
+    try:
+        task = broadcast_khata_reminders_task.delay(
+            tenant_id=user.tenant_id,
+            min_balance=min_bal,
+            store_id=st_id,
+        )
+        return {
+            "message": "AI Khata reminders broadcast queued",
+            "task_id": task.id,
+            "min_balance": min_bal,
+        }
+    except Exception:
+        service = SmartKhataService(db=db, tenant_id=user.tenant_id, store_id=st_id)
+        result = service.broadcast_khata_reminders(min_balance=min_bal)
+        return {
+            "message": "AI Khata reminders broadcast executed inline",
+            "task_id": None,
+            "min_balance": min_bal,
+            "result": result,
+        }
 
 
 @router.post(
@@ -624,12 +697,13 @@ def list_whatsapp_logs(
 )
 def verify_webhook(
     request: Request,
+    db: Session = Depends(get_db),
 ):
     mode = request.query_params.get("hub.mode")
     token = request.query_params.get("hub.verify_token")
     challenge = request.query_params.get("hub.challenge")
 
-    verified_challenge = WhatsAppService().verify_webhook(mode, token, challenge)
+    verified_challenge = WhatsAppService(db=db).verify_webhook(mode, token, challenge)
     if verified_challenge is not None:
         return Response(content=str(verified_challenge), media_type="text/plain", status_code=200)
 

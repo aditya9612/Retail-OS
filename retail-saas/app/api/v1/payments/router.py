@@ -2,15 +2,18 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import (
     get_current_user,
+    has_permission,
     is_tenant_wide_authorized,
     require_operational_write,
     require_permission,
     resolve_authorized_store_id,
+    security_scheme,
 )
 from app.services.cart_service import CartService
 from app.core.exceptions import ForbiddenException
@@ -258,15 +261,36 @@ def _require_tenant_wide_payment_admin(service: PaymentService, user: User) -> N
         raise ForbiddenException("Only Store Owner or Tenant Admin can manage tenant-wide payment configuration")
 
 
+def _get_optional_webhook_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
+    db: Session = Depends(get_db),
+) -> Optional[User]:
+    token = credentials.credentials if credentials else None
+    if not token and request is not None:
+        token = request.query_params.get("token")
+    if not token:
+        return None
+    user = get_current_user(request=request, credentials=credentials, db=db)
+    perms = user.role.permissions if user.role else []
+    if not (
+        "*" in perms
+        or (user.role and user.role.name.lower() in ["admin", "owner", "superadmin"])
+        or has_permission(perms, "payments:create")
+    ):
+        raise ForbiddenException("Missing permission: payments:create")
+    return user
+
+
 @router.post("/webhook")
 async def process_webhook(
     request: Request,
     data: PaymentWebhookRequest,
-    user: User = Depends(require_permission("payments:create")),
+    user: Optional[User] = Depends(_get_optional_webhook_user),
     x_razorpay_signature: str | None = Header(default=None, alias="X-Razorpay-Signature"),
     x_webhook_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
     x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
-    service: PaymentService = Depends(get_payment_service),
+    db: Session = Depends(get_db),
 ):
     raw_body = await request.body()
     signature = (
@@ -274,6 +298,26 @@ async def process_webhook(
         or x_webhook_signature
         or x_hub_signature_256
     )
+    if user is None and not signature:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication or webhook signature required",
+        )
+    if user is not None:
+        tenant_id = user.tenant_id
+    else:
+        matched_payment = PaymentService.resolve_payment_by_transaction_global(
+            db,
+            [data.transaction_id],
+        )
+        if matched_payment is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Payment transaction not found",
+            )
+        tenant_id = matched_payment.tenant_id
+
+    service = PaymentService(db, tenant_id)
     return service.webhook_handler(
         data,
         raw_body=raw_body,

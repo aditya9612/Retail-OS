@@ -193,18 +193,29 @@ class PaymentGateway(Base, TimestampMixin):
             if "is_active" not in kwargs:
                 kwargs["is_active"] = (str(status_val).upper() == "ACTIVE")
 
+        if not kwargs.get("provider"):
+            kwargs.pop("provider", None)
+            if kwargs.get("name"):
+                lowered_name = str(kwargs["name"]).strip().lower()
+                for candidate in ("phonepe", "cashfree", "paytm", "bharatpe", "google_pay", "razorpay"):
+                    if candidate.replace("_", " ") in lowered_name or candidate in lowered_name:
+                        kwargs["provider"] = candidate
+                        break
+
+        env_val = kwargs.pop("environment", None)
+        cfg = dict(kwargs.get("config") or {}) if isinstance(kwargs.get("config"), dict) else {}
+        if env_val is not None:
+            cfg["environment"] = str(env_val).strip().upper()
+
         if "merchant_id" in kwargs:
             m_id = kwargs.pop("merchant_id")
-            cfg = kwargs.get("config") or {}
             if "api_key" in kwargs and kwargs["api_key"] != m_id:
-                if isinstance(cfg, dict):
-                    cfg["api_key"] = kwargs.pop("api_key")
-                else:
-                    kwargs.pop("api_key")
+                cfg["api_key"] = kwargs.pop("api_key")
             kwargs["api_key"] = m_id
+
+        if cfg:
             kwargs["config"] = cfg
 
-        kwargs.pop("environment", None)
         super().__init__(**kwargs)
 
     @hybrid_property
@@ -257,11 +268,16 @@ class PaymentGateway(Base, TimestampMixin):
 
     @property
     def environment(self) -> str:
+        if isinstance(self.config, dict) and self.config.get("environment"):
+            return str(self.config["environment"]).upper()
         return "PRODUCTION"
 
     @environment.setter
-    def environment(self, val: str) -> None:
-        pass
+    def environment(self, val: str | None) -> None:
+        if val is not None:
+            cfg = dict(self.config or {}) if isinstance(self.config, dict) else {}
+            cfg["environment"] = str(val).strip().upper()
+            self.config = cfg
 
 
 class PaymentSplit(Base):

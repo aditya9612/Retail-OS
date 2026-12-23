@@ -29,6 +29,15 @@ GatewayEnvironment = Literal[
     "LIVE",
 ]
 
+GatewayProvider = Literal[
+    "razorpay",
+    "phonepe",
+    "cashfree",
+    "paytm",
+    "bharatpe",
+    "google_pay",
+]
+
 GatewayStatus = Literal[
     "ACTIVE",
     "INACTIVE",
@@ -279,6 +288,11 @@ class PaymentGatewayCreate(BaseModel):
         max_length=100,
     )
 
+    provider: Optional[GatewayProvider] = Field(
+        default=None,
+        description="Optional payment gateway provider (inferred from gateway_name when omitted)",
+    )
+
     merchant_id: str = Field(
         ...,
         min_length=3,
@@ -396,6 +410,11 @@ class PaymentGatewayUpdate(BaseModel):
         max_length=100,
     )
 
+    provider: Optional[GatewayProvider] = Field(
+        default=None,
+        description="Optional payment gateway provider",
+    )
+
     merchant_id: Optional[str] = Field(
         default=None,
         min_length=3,
@@ -510,6 +529,7 @@ class PaymentGatewayResponse(BaseModel):
     tenant_id: int
     store_id: Optional[int] = None
     gateway_name: str
+    provider: Optional[str] = None
     merchant_id: str
     environment: str
     status: str
@@ -925,6 +945,9 @@ class UPIIntentResponse(BaseModel):
     provider: str
     merchant_order_id: str
     amount: float
+    payment_id: Optional[int] = None
+    razorpay_order_id: Optional[str] = None
+    payment_session_id: Optional[str] = None
     payload: Optional[dict] = None
     checksum: Optional[str] = None
     api_endpoint: Optional[str] = None
@@ -952,6 +975,9 @@ class UPICollectResponse(BaseModel):
     provider: str
     merchant_order_id: str
     amount: float
+    payment_id: Optional[int] = None
+    status: Optional[str] = None
+    payment_session_id: Optional[str] = None
     payload: Optional[dict] = None
     checksum: Optional[str] = None
     api_endpoint: Optional[str] = None
@@ -986,6 +1012,7 @@ class UPIRefundResponse(BaseModel):
 
     success: bool
     refund_id: Optional[str] = None
+    local_refund_id: Optional[int] = None
     status: Optional[str] = None
     error: Optional[str] = None
     refund: Optional[dict] = None

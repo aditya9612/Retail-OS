@@ -74,3 +74,25 @@ def process_auto_khata_sms_reminders_task(cooldown_hours: int = 24) -> dict:
         return SMSService(db).run_scheduled_khata_reminders(cooldown_hours=cooldown_hours)
     finally:
         db.close()
+
+
+@celery_app.task(name="broadcast_khata_sms_reminders")
+def broadcast_khata_sms_reminders_task(
+    *,
+    tenant_id: int,
+    store_id: Optional[int] = None,
+    min_balance: Optional[str] = None,
+) -> dict:
+    from decimal import Decimal
+
+    db = SessionLocal()
+    try:
+        parsed_balance = Decimal(min_balance) if min_balance is not None else None
+        return SMSService(db).broadcast_khata_reminders(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            min_balance=parsed_balance,
+            async_mode=False,
+        )
+    finally:
+        db.close()

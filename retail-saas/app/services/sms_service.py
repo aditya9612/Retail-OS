@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.secrets import decrypt_secret, encrypt_secret
 from app.core.security import enforce_single_store_access, resolve_effective_store_id
 from app.models.customer import Customer, CustomerCommunication
 from app.models.invoice import Invoice
@@ -74,15 +75,40 @@ class SMSService:
         ).lower()
 
         row = self._get_setting_row(tenant_id, store_id) if tenant_id is not None else None
+        event_env_map = {
+            "order_confirmation": "SMS_ORDER_DLT_TEMPLATE_ID",
+            "payment_confirmation": "SMS_PAYMENT_DLT_TEMPLATE_ID",
+            "delivery_update": "SMS_DELIVERY_DLT_TEMPLATE_ID",
+            "return_update": "SMS_RETURN_DLT_TEMPLATE_ID",
+            "khata_reminder": "SMS_KHATA_DLT_TEMPLATE_ID",
+        }
+        event_row_attr_map = {
+            "invoice": "dlt_invoice_template_id",
+            "otp": "dlt_otp_template_id",
+            "order_confirmation": "dlt_order_template_id",
+            "payment_confirmation": "dlt_payment_template_id",
+            "delivery_update": "dlt_delivery_template_id",
+            "return_update": "dlt_return_template_id",
+            "khata_reminder": "dlt_khata_template_id",
+        }
+
         if row is None:
-            return default_provider, {}
+            env_overrides: dict[str, Any] = {}
+            env_key = event_env_map.get(message_type)
+            env_tpl = getattr(settings, env_key, "") if env_key else ""
+            if env_tpl:
+                env_overrides["SMS_DLT_TEMPLATE_ID"] = env_tpl
+            elif message_type != "invoice" and getattr(settings, "SMS_GENERAL_DLT_TEMPLATE_ID", ""):
+                env_overrides["SMS_DLT_TEMPLATE_ID"] = settings.SMS_GENERAL_DLT_TEMPLATE_ID
+            return default_provider, env_overrides
 
         provider_name = (row.provider or default_provider).strip().lower()
         overrides: dict[str, Any] = {}
         if row.twilio_account_sid:
             overrides["TWILIO_ACCOUNT_SID"] = row.twilio_account_sid
-        if row.twilio_auth_token:
-            overrides["TWILIO_AUTH_TOKEN"] = row.twilio_auth_token
+        twilio_token = decrypt_secret(row.twilio_auth_token)
+        if twilio_token:
+            overrides["TWILIO_AUTH_TOKEN"] = twilio_token
         if row.twilio_messaging_service_sid:
             overrides["TWILIO_MESSAGING_SERVICE_SID"] = row.twilio_messaging_service_sid
         if row.sender_id:
@@ -90,20 +116,33 @@ class SMSService:
                 overrides["TWILIO_FROM_NUMBER"] = row.sender_id
             else:
                 overrides["SMS_SENDER_ID"] = row.sender_id
-        if row.exotel_api_key:
-            overrides["SMS_API_KEY"] = row.exotel_api_key
-        if row.exotel_api_secret:
-            overrides["SMS_API_SECRET"] = row.exotel_api_secret
+        exo_key = decrypt_secret(row.exotel_api_key)
+        if exo_key:
+            overrides["SMS_API_KEY"] = exo_key
+        exo_secret = decrypt_secret(row.exotel_api_secret)
+        if exo_secret:
+            overrides["SMS_API_SECRET"] = exo_secret
         if row.exotel_account_sid:
             overrides["SMS_ACCOUNT_SID"] = row.exotel_account_sid
         if row.exotel_base_url:
             overrides["SMS_BASE_URL"] = row.exotel_base_url
         if row.dlt_entity_id:
             overrides["SMS_DLT_ENTITY_ID"] = row.dlt_entity_id
-        if message_type == "invoice" and row.dlt_invoice_template_id:
-            overrides["SMS_DLT_TEMPLATE_ID"] = row.dlt_invoice_template_id
-        elif row.dlt_general_template_id:
-            overrides["SMS_DLT_TEMPLATE_ID"] = row.dlt_general_template_id
+
+        event_attr = event_row_attr_map.get(message_type)
+        resolved_tpl = getattr(row, event_attr, None) if event_attr else None
+        if not resolved_tpl and message_type != "otp":
+            resolved_tpl = row.dlt_general_template_id
+        if resolved_tpl:
+            overrides["SMS_DLT_TEMPLATE_ID"] = resolved_tpl
+        else:
+            env_key = event_env_map.get(message_type)
+            env_tpl = getattr(settings, env_key, "") if env_key else ""
+            if env_tpl:
+                overrides["SMS_DLT_TEMPLATE_ID"] = env_tpl
+            elif message_type != "invoice" and getattr(settings, "SMS_GENERAL_DLT_TEMPLATE_ID", ""):
+                overrides["SMS_DLT_TEMPLATE_ID"] = settings.SMS_GENERAL_DLT_TEMPLATE_ID
+
         if row.dlt_otp_template_id:
             overrides["SMS_OTP_DLT_TEMPLATE_ID"] = row.dlt_otp_template_id
 
@@ -158,6 +197,11 @@ class SMSService:
                 "dlt_invoice_template_id": getattr(settings, "SMS_DLT_TEMPLATE_ID", "") or None,
                 "dlt_otp_template_id": getattr(settings, "SMS_OTP_DLT_TEMPLATE_ID", "") or None,
                 "dlt_general_template_id": getattr(settings, "SMS_GENERAL_DLT_TEMPLATE_ID", "") or None,
+                "dlt_order_template_id": getattr(settings, "SMS_ORDER_DLT_TEMPLATE_ID", "") or None,
+                "dlt_payment_template_id": getattr(settings, "SMS_PAYMENT_DLT_TEMPLATE_ID", "") or None,
+                "dlt_delivery_template_id": getattr(settings, "SMS_DELIVERY_DLT_TEMPLATE_ID", "") or None,
+                "dlt_return_template_id": getattr(settings, "SMS_RETURN_DLT_TEMPLATE_ID", "") or None,
+                "dlt_khata_template_id": getattr(settings, "SMS_KHATA_DLT_TEMPLATE_ID", "") or None,
                 "khata_min_balance": Decimal("100.00"),
                 "source": "env_default",
                 "updated_at": None,
@@ -179,14 +223,21 @@ class SMSService:
             "sender_id": row.sender_id,
             "twilio_account_sid": row.twilio_account_sid,
             "twilio_messaging_service_sid": row.twilio_messaging_service_sid,
-            "has_twilio_auth_token": bool(row.twilio_auth_token),
+            "has_twilio_auth_token": bool(decrypt_secret(row.twilio_auth_token)),
             "exotel_account_sid": row.exotel_account_sid,
             "exotel_base_url": row.exotel_base_url,
-            "has_exotel_credentials": bool(row.exotel_api_key and row.exotel_api_secret),
+            "has_exotel_credentials": bool(
+                decrypt_secret(row.exotel_api_key) and decrypt_secret(row.exotel_api_secret)
+            ),
             "dlt_entity_id": row.dlt_entity_id,
             "dlt_invoice_template_id": row.dlt_invoice_template_id,
             "dlt_otp_template_id": row.dlt_otp_template_id,
             "dlt_general_template_id": row.dlt_general_template_id,
+            "dlt_order_template_id": getattr(row, "dlt_order_template_id", None),
+            "dlt_payment_template_id": getattr(row, "dlt_payment_template_id", None),
+            "dlt_delivery_template_id": getattr(row, "dlt_delivery_template_id", None),
+            "dlt_return_template_id": getattr(row, "dlt_return_template_id", None),
+            "dlt_khata_template_id": getattr(row, "dlt_khata_template_id", None),
             "khata_min_balance": row.khata_min_balance,
             "source": "store_override" if row.store_id is not None else "tenant_setting",
             "updated_at": row.updated_at,
@@ -223,8 +274,12 @@ class SMSService:
 
         updates = data.model_dump(exclude_unset=True)
         updates.pop("store_id", None)
+        secret_fields = {"twilio_auth_token", "exotel_api_key", "exotel_api_secret"}
         for key, value in updates.items():
-            setattr(row, key, value)
+            if key in secret_fields:
+                setattr(row, key, encrypt_secret(value))
+            else:
+                setattr(row, key, value)
 
         self.db.commit()
         self.db.refresh(row)
@@ -775,6 +830,7 @@ class SMSService:
         store_id: Optional[int] = None,
         min_balance: Optional[Decimal] = None,
         user: Optional[Any] = None,
+        async_mode: bool = False,
     ) -> dict[str, Any]:
         effective_store_id = (
             resolve_effective_store_id(
@@ -786,6 +842,30 @@ class SMSService:
             if user is not None
             else store_id
         )
+        if async_mode:
+            from app.tasks.sms_tasks import broadcast_khata_sms_reminders_task
+
+            try:
+                task = broadcast_khata_sms_reminders_task.delay(
+                    tenant_id=tenant_id,
+                    store_id=effective_store_id,
+                    min_balance=str(min_balance) if min_balance is not None else None,
+                )
+            except Exception as exc:
+                raise AppException(
+                    "Could not queue Khata SMS broadcast task",
+                    status_code=503,
+                ) from exc
+            return {
+                "success": True,
+                "status": "queued",
+                "task_id": task.id,
+                "total_eligible": 0,
+                "queued_count": 0,
+                "skipped_count": 0,
+                "failed_count": 0,
+                "message": "Khata SMS broadcast task queued for background processing",
+            }
         eff_cfg = self.get_effective_settings(tenant_id, store_id=effective_store_id)
         threshold = min_balance if min_balance is not None else Decimal(str(eff_cfg["khata_min_balance"]))
 

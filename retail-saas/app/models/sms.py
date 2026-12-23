@@ -51,6 +51,11 @@ class SMSSetting(Base, TimestampMixin):
     dlt_invoice_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     dlt_otp_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     dlt_general_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    dlt_order_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    dlt_payment_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    dlt_delivery_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    dlt_return_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    dlt_khata_template_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
     khata_min_balance: Mapped[Decimal] = mapped_column(
         Numeric(12, 2),

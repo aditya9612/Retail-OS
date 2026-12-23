@@ -181,16 +181,24 @@ class TwilioSMSProvider(SMSProvider):
         message: str,
         dlt_template_id: Optional[str] = None,
     ) -> dict[str, str]:
-        account_sid, auth_token, sender = self._required_settings()
+        account_sid, auth_token, _ = self._required_settings()
+        from_number = self._cfg("TWILIO_FROM_NUMBER")
+        messaging_service_sid = self._cfg("TWILIO_MESSAGING_SERVICE_SID")
+        if messaging_service_sid and not messaging_service_sid.startswith("MG"):
+            raise SMSProviderError(
+                "TWILIO_MESSAGING_SERVICE_SID must start with 'MG' "
+                "(SIDs starting with 'SK' are API Key SIDs, not Messaging Service SIDs)"
+            )
+
         endpoint = (
             "https://api.twilio.com/2010-04-01/Accounts/"
             f"{quote(account_sid, safe='')}/Messages.json"
         )
         payload = {"To": self._normalize_phone(phone_number), "Body": message}
-        if self._cfg("TWILIO_MESSAGING_SERVICE_SID"):
-            payload["MessagingServiceSid"] = sender
+        if messaging_service_sid:
+            payload["MessagingServiceSid"] = messaging_service_sid
         else:
-            payload["From"] = sender
+            payload["From"] = from_number
 
         callback_token = self._cfg("SMS_STATUS_CALLBACK_TOKEN")
         if callback_token:
@@ -201,14 +209,23 @@ class TwilioSMSProvider(SMSProvider):
             callback_base_url = (
                 self._cfg("SMS_PUBLIC_API_URL")
                 or self._cfg("APP_BASE_URL")
+            ).strip()
+            lower_cb = callback_base_url.lower()
+            is_local_callback = (
+                not callback_base_url
+                or lower_cb.startswith("http://127.0.0.1")
+                or lower_cb.startswith("http://localhost")
+                or lower_cb.startswith("https://127.0.0.1")
+                or lower_cb.startswith("https://localhost")
             )
-            api_prefix = self._cfg("API_V1_PREFIX", "/api/v1")
-            callback_url = (
-                f"{callback_base_url.rstrip('/')}"
-                f"{api_prefix}/sms/twilio/status"
-                f"?token={quote(callback_token, safe='')}"
-            )
-            payload["StatusCallback"] = callback_url
+            if not is_local_callback:
+                api_prefix = self._cfg("API_V1_PREFIX", "/api/v1")
+                callback_url = (
+                    f"{callback_base_url.rstrip('/')}"
+                    f"{api_prefix}/sms/twilio/status"
+                    f"?token={quote(callback_token, safe='')}"
+                )
+                payload["StatusCallback"] = callback_url
 
         try:
             response = httpx.post(

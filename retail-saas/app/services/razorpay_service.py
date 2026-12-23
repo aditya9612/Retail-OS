@@ -1,23 +1,28 @@
+from datetime import datetime
+from decimal import Decimal
 import hashlib
 import hmac
 import json
-from decimal import Decimal
 
 import httpx
-
 from fastapi import HTTPException, status
+from sqlalchemy import func
 
 from app.core.config import get_settings
+from app.core.exceptions import ConflictException
 from app.core.logger import logger
+from app.core.security import enforce_single_store_access
 from app.models.order import Order
-from app.models.payment import Payment
-from app.repositories.payment_repo import get_payment_by_transaction_id, verify_payment
+from app.models.payment import Payment, PaymentGateway
+from app.repositories.payment_repo import (
+    get_payment_by_transaction_id,
+    resolve_gateway_credentials,
+)
 from app.schemas.payment import (
     RazorpayOrderCreate,
     RazorpayOrderResponse,
     RazorpayPaymentVerify,
     RazorpayPaymentVerifyResponse,
-    PaymentVerify,
 )
 
 settings = get_settings()
@@ -34,20 +39,58 @@ class RazorpayService:
         self.key_secret = settings.RAZORPAY_KEY_SECRET
         self.webhook_secret = settings.RAZORPAY_WEBHOOK_SECRET
 
-    def _require_client(self):
-        if not self.key_id or not self.key_secret:
+    def _resolve_gateway_credentials(
+        self,
+        store_id: int | None = None,
+    ) -> tuple[PaymentGateway | None, str, str, str]:
+        """Resolve Razorpay credentials from store/tenant PaymentGateway with .env fallback."""
+        base_filters = (
+            PaymentGateway.tenant_id == self.tenant_id,
+            func.lower(PaymentGateway.provider) == "razorpay",
+            PaymentGateway.is_active.is_(True),
+        )
+        gateway = None
+        if store_id is not None:
+            gateway = (
+                self.db.query(PaymentGateway)
+                .filter(*base_filters, PaymentGateway.store_id == store_id)
+                .order_by(PaymentGateway.id.asc())
+                .first()
+            )
+        if gateway is None:
+            gateway = (
+                self.db.query(PaymentGateway)
+                .filter(*base_filters, PaymentGateway.store_id.is_(None))
+                .order_by(PaymentGateway.id.asc())
+                .first()
+            )
+        if gateway is None and store_id is not None:
+            gateway = (
+                self.db.query(PaymentGateway)
+                .filter(*base_filters)
+                .order_by(PaymentGateway.id.asc())
+                .first()
+            )
+
+        creds = resolve_gateway_credentials(gateway)
+        key_id = (creds["api_key"] or self.key_id or "").strip()
+        key_secret = (creds["api_secret"] or self.key_secret or "").strip()
+        webhook_secret = (creds["webhook_secret"] or self.webhook_secret or "").strip()
+        return gateway, key_id, key_secret, webhook_secret
+
+    def _require_client(self, store_id: int | None = None):
+        gateway, key_id, key_secret, _ = self._resolve_gateway_credentials(store_id)
+        if not key_id or not key_secret:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Razorpay gateway is not configured on the server",
             )
-        return True
+        return gateway, key_id, key_secret
 
     def _auth(self):
         return (self.key_id, self.key_secret)
 
     def create_order(self, data: RazorpayOrderCreate, user=None) -> RazorpayOrderResponse:
-        self._require_client()
-
         order_read = (
             self.db.query(Order)
             .filter(
@@ -63,22 +106,45 @@ class RazorpayService:
                 detail="Order not found",
             )
 
-        amount_paise = int(data.amount * 100)
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                order_read.store_id,
+                cross_store_msg="Access denied: order belongs to another store",
+                not_found_msg="Order not found",
+            )
 
+        if (order_read.status or "").strip().lower() in ("cancelled", "canceled"):
+            raise ConflictException(
+                f"Cannot initiate payment for cancelled order #{order_read.order_number}"
+            )
+        if (order_read.payment_status or "").strip().lower() == "paid":
+            raise ConflictException(
+                f"Order #{order_read.order_number} is already paid"
+            )
+
+        gateway, key_id, key_secret = self._require_client(order_read.store_id)
+
+        amount_paise = int(Decimal(str(data.amount)) * 100)
         receipt = (data.receipt or f"order_{order_read.id}")[:40]
 
         payload = {
             "amount": amount_paise,
             "currency": data.currency,
             "receipt": receipt,
-            "notes": data.notes or {},
+            "notes": {
+                **(data.notes or {}),
+                "tenant_id": str(self.tenant_id),
+                "order_id": str(order_read.id),
+            },
         }
 
         try:
             with httpx.Client(timeout=30.0) as client:
                 resp = client.post(
                     f"{RAZORPAY_BASE_URL}/orders",
-                    auth=self._auth(),
+                    auth=(key_id, key_secret),
                     json=payload,
                 )
         except httpx.RequestError as exc:
@@ -100,12 +166,39 @@ class RazorpayService:
             )
 
         razorpay_order = resp.json()
+        razorpay_order_id = razorpay_order["id"]
+
+        existing_pending = (
+            self.db.query(Payment)
+            .filter(
+                Payment.tenant_id == self.tenant_id,
+                Payment.transaction_id == razorpay_order_id,
+            )
+            .first()
+        )
+        if existing_pending is None:
+            pending_payment = Payment(
+                tenant_id=self.tenant_id,
+                order_id=order_read.id,
+                gateway_id=gateway.id if gateway else None,
+                payment_method="card",
+                status="pending",
+                amount=Decimal(str(data.amount)),
+                transaction_id=razorpay_order_id,
+                gateway_response=json.dumps({
+                    "razorpay_order_id": razorpay_order_id,
+                    "receipt": razorpay_order.get("receipt"),
+                    "currency": data.currency,
+                }),
+            )
+            self.db.add(pending_payment)
+            self.db.commit()
 
         return RazorpayOrderResponse(
-            razorpay_order_id=razorpay_order["id"],
+            razorpay_order_id=razorpay_order_id,
             amount=data.amount,
             currency=data.currency,
-            key_id=self.key_id,
+            key_id=key_id,
             internal_order_id=order_read.id,
             receipt=razorpay_order.get("receipt"),
         )
@@ -113,8 +206,6 @@ class RazorpayService:
     def verify_payment(
         self, data: RazorpayPaymentVerify, user=None
     ) -> RazorpayPaymentVerifyResponse:
-        self._require_client()
-
         order_read = (
             self.db.query(Order)
             .filter(
@@ -130,10 +221,26 @@ class RazorpayService:
                 detail="Order not found",
             )
 
+        if user is not None:
+            enforce_single_store_access(
+                self.db,
+                user,
+                order_read.store_id,
+                cross_store_msg="Access denied: order belongs to another store",
+                not_found_msg="Order not found",
+            )
+
+        if (order_read.status or "").strip().lower() in ("cancelled", "canceled"):
+            raise ConflictException(
+                f"Cannot verify payment for cancelled order #{order_read.order_number}"
+            )
+
+        gateway, _, key_secret = self._require_client(order_read.store_id)
+
         # Verify Razorpay signature locally using HMAC-SHA256
         # Razorpay signs: order_id|payment_id with the key_secret
         generated_signature = hmac.new(
-            self.key_secret.encode("utf-8"),
+            key_secret.encode("utf-8"),
             f"{data.razorpay_order_id}|{data.razorpay_payment_id}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
@@ -145,61 +252,103 @@ class RazorpayService:
                 detail="Invalid Razorpay payment signature",
             )
 
-        # Check if a payment already exists for this Razorpay payment ID
-        existing = get_payment_by_transaction_id(
+        existing_by_payment_id = get_payment_by_transaction_id(
             self.db,
             self.tenant_id,
             data.razorpay_payment_id,
         )
-
-        if existing is not None:
+        if existing_by_payment_id is not None and (existing_by_payment_id.status or "").lower() == "completed":
             return RazorpayPaymentVerifyResponse(
                 success=True,
                 message="Payment already recorded",
-                payment_id=existing.id,
+                payment_id=existing_by_payment_id.id,
                 razorpay_payment_id=data.razorpay_payment_id,
-                status=existing.status,
+                status=existing_by_payment_id.status,
             )
-
-        # Find or create a Payment record for this order
-        payment = (
-            self.db.query(Payment)
-            .filter(
-                Payment.order_id == order_read.id,
-                Payment.tenant_id == self.tenant_id,
-                Payment.payment_method.in_(["card", "upi", "wallet"]),
-            )
-            .order_by(Payment.id.desc())
-            .first()
-        )
-
-        if payment is None:
-            payment = Payment(
-                tenant_id=self.tenant_id,
-                order_id=order_read.id,
-                payment_method="card",
-                status="pending",
-                amount=Decimal(str(order_read.total_amount)),
-                transaction_id=data.razorpay_payment_id,
-                gateway_transaction_id=data.razorpay_order_id,
-            )
-            self.db.add(payment)
-            self.db.flush()
-
-        verify_data = PaymentVerify(
-            transaction_id=data.razorpay_payment_id,
-            status="completed",
-            gateway_response=data.razorpay_signature,
-        )
 
         try:
-            result = verify_payment(
+            # Strict global lock order: Order -> Payment
+            order = (
+                self.db.query(Order)
+                .populate_existing()
+                .filter(
+                    Order.id == order_read.id,
+                    Order.tenant_id == self.tenant_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if order is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Order not found",
+                )
+
+            payment = get_payment_by_transaction_id(
                 self.db,
                 self.tenant_id,
-                payment.id,
-                verify_data,
-                commit=True,
+                data.razorpay_order_id,
+                for_update=True,
             )
+            if payment is None:
+                payment = (
+                    self.db.query(Payment)
+                    .filter(
+                        Payment.order_id == order.id,
+                        Payment.tenant_id == self.tenant_id,
+                        Payment.status == "pending",
+                        Payment.payment_method.in_(["card", "upi", "wallet"]),
+                    )
+                    .order_by(Payment.id.desc())
+                    .with_for_update()
+                    .first()
+                )
+
+            if payment is None:
+                payment = Payment(
+                    tenant_id=self.tenant_id,
+                    order_id=order.id,
+                    gateway_id=gateway.id if gateway else None,
+                    payment_method="card",
+                    status="pending",
+                    amount=Decimal(str(order.total_amount)),
+                    transaction_id=data.razorpay_order_id,
+                    gateway_transaction_id=data.razorpay_payment_id,
+                )
+                self.db.add(payment)
+                self.db.flush()
+            else:
+                if payment.gateway_id is None and gateway is not None:
+                    payment.gateway_id = gateway.id
+                if not payment.transaction_id:
+                    payment.transaction_id = data.razorpay_order_id
+                payment.gateway_transaction_id = data.razorpay_payment_id
+
+            if (payment.status or "").lower() == "completed":
+                self.db.commit()
+                return RazorpayPaymentVerifyResponse(
+                    success=True,
+                    message="Payment already recorded",
+                    payment_id=payment.id,
+                    razorpay_payment_id=data.razorpay_payment_id,
+                    status=payment.status,
+                )
+
+            payment.status = "completed"
+            payment.paid_at = payment.paid_at or datetime.utcnow()
+            payment.gateway_response = data.razorpay_signature
+
+            cur_order_status = (order.status or "").strip().lower()
+            if cur_order_status in ("pending", "pending_payment"):
+                order.status = "confirmed"
+            order.payment_status = "paid"
+
+            self.db.commit()
+            self.db.refresh(payment)
+            self.db.refresh(order)
+        except HTTPException:
+            self.db.rollback()
+            raise
         except Exception as exc:
             self.db.rollback()
             logger.error("Razorpay payment record failed: %s", exc)
@@ -208,12 +357,16 @@ class RazorpayService:
                 detail="Failed to record Razorpay payment",
             )
 
+        from app.services.payment_service import PaymentService
+
+        PaymentService(self.db, self.tenant_id)._dispatch_payment_notifications(payment, order)
+
         return RazorpayPaymentVerifyResponse(
             success=True,
             message="Payment verified and recorded",
-            payment_id=result.id,
+            payment_id=payment.id,
             razorpay_payment_id=data.razorpay_payment_id,
-            status=result.status,
+            status=payment.status,
         )
 
     def verify_webhook_signature(
@@ -222,8 +375,13 @@ class RazorpayService:
         signature: str | None,
         raw_body: bytes | None,
         data_payload: dict | None = None,
+        store_id: int | None = None,
+        webhook_secret: str | None = None,
     ) -> None:
-        if not self.webhook_secret:
+        resolved_secret = (webhook_secret or "").strip()
+        if not resolved_secret:
+            _, _, _, resolved_secret = self._resolve_gateway_credentials(store_id)
+        if not resolved_secret:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Razorpay webhook secret is not configured",
@@ -245,7 +403,7 @@ class RazorpayService:
         )
 
         expected = hmac.new(
-            self.webhook_secret.encode("utf-8"),
+            resolved_secret.encode("utf-8"),
             body_bytes,
             hashlib.sha256,
         ).hexdigest()
