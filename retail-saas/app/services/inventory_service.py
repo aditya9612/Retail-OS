@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.exceptions import AppException, ConflictException, NotFoundException
+from app.core.logger import logger
 from app.models.category import Category
 from app.models.document_sequence import DocumentSequence
 from app.models.inventory import Inventory, InventoryIdempotencyRecord, StockMovement
@@ -735,12 +736,22 @@ class InventoryService:
 
         is_batch_tracked = bool(getattr(product, "track_batch", False))
         is_expiry_tracked = bool(getattr(product, "track_expiry", False))
-        effective_expiry_date = data.expiry_date if is_expiry_tracked else None
         cleaned_batch_number = (
             data.batch_number.strip()
             if isinstance(data.batch_number, str) and data.batch_number.strip()
             else None
         )
+        if not is_batch_tracked and cleaned_batch_number is not None:
+            raise AppException(
+                f"Batch number cannot be provided for non-batch-tracked product '{product.name}' (track_batch=false).",
+                status_code=422,
+            )
+        if not is_expiry_tracked and data.expiry_date is not None:
+            raise AppException(
+                f"Expiry date cannot be provided for product '{product.name}' because expiry tracking is disabled (track_expiry=false).",
+                status_code=422,
+            )
+        effective_expiry_date = data.expiry_date if is_expiry_tracked else None
         if is_batch_tracked and not cleaned_batch_number:
             if allow_historical_unbatched_return:
                 raise ConflictException(
@@ -1929,41 +1940,164 @@ class InventoryService:
         self.db.flush()
         return created_batches
 
+    @staticmethod
+    def _resolve_positive_decimal(value: Any) -> Decimal:
+        dec = Decimal(str(value)) if value is not None else Decimal("0.00")
+        return dec if dec > Decimal("0.00") else Decimal("0.00")
+
+    @staticmethod
+    def _resolve_product_cost_value(product: Optional[Product]) -> Decimal:
+        if product is None:
+            return Decimal("0.00")
+        return InventoryService._resolve_positive_decimal(getattr(product, "cost_price", None))
+
+    @staticmethod
+    def _resolve_product_retail_value(product: Optional[Product]) -> Decimal:
+        if product is None:
+            return Decimal("0.00")
+        mrp = InventoryService._resolve_positive_decimal(getattr(product, "mrp", None))
+        if mrp > Decimal("0.00"):
+            return mrp
+        return InventoryService._resolve_positive_decimal(getattr(product, "selling_price", None))
+
+    def _compute_valuation_rows(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Compute per-(store, product) cost and retail valuation without mirror double-counting.
+
+        - Batch-tracked products (track_batch=True): use ProductBatch.remaining_quantity * ProductBatch.unit_cost
+          (including expired/inactive on-hand batches), plus any unbatched canonical residual
+          (max(0, canonical_qty - batch_qty_sum)) valued at Product.cost_price.
+        - Non-batch products (track_batch=False): use canonical Inventory(batch_id IS NULL).quantity * Product.cost_price.
+        - Cost falls back to 0.00 (never MRP/selling_price). Retail follows MRP -> selling_price -> 0.00.
+        """
+        from app.models.product_batch import ProductBatch
+
+        if store_id is not None:
+            self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
+
+        inv_query = (
+            self.db.query(Inventory, Product, Store)
+            .join(Product, Inventory.product_id == Product.id)
+            .join(Store, Inventory.store_id == Store.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Store.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+            )
+            .order_by(Inventory.id.asc())
+        )
+        if store_id is not None:
+            inv_query = inv_query.filter(Inventory.store_id == store_id)
+
+        batch_query = (
+            self.db.query(ProductBatch, Product, Store)
+            .join(Product, ProductBatch.product_id == Product.id)
+            .join(Store, ProductBatch.store_id == Store.id)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Store.tenant_id == tenant_id,
+                Product.track_batch.is_(True),
+                ProductBatch.remaining_quantity > 0,
+            )
+            .order_by(ProductBatch.id.asc())
+        )
+        if store_id is not None:
+            batch_query = batch_query.filter(ProductBatch.store_id == store_id)
+
+        entries: dict[tuple[int, int], dict[str, Any]] = {}
+
+        def _ensure_entry(s_id: int, p_id: int, prod_obj: Product, store_obj: Store) -> dict[str, Any]:
+            key = (s_id, p_id)
+            if key not in entries:
+                entries[key] = {
+                    "store_id": s_id,
+                    "store_name": store_obj.name,
+                    "product": prod_obj,
+                    "canonical_qty": Decimal("0"),
+                    "batches": [],
+                }
+            return entries[key]
+
+        for inv, prod_obj, store_obj in inv_query.all():
+            entry = _ensure_entry(inv.store_id, inv.product_id, prod_obj, store_obj)
+            entry["canonical_qty"] += Decimal(str(inv.quantity or 0))
+
+        for batch, prod_obj, store_obj in batch_query.all():
+            entry = _ensure_entry(batch.store_id, batch.product_id, prod_obj, store_obj)
+            entry["batches"].append(batch)
+
+        rows: list[dict[str, Any]] = []
+        for entry in entries.values():
+            prod_obj = entry["product"]
+            product_cost = self._resolve_product_cost_value(prod_obj)
+            retail_unit = self._resolve_product_retail_value(prod_obj)
+            canonical_qty = entry["canonical_qty"]
+
+            if bool(getattr(prod_obj, "track_batch", False)):
+                batch_qty_sum = Decimal("0")
+                batch_cost_sum = Decimal("0.00")
+                for batch in entry["batches"]:
+                    b_qty = Decimal(str(batch.remaining_quantity or 0))
+                    b_cost = self._resolve_positive_decimal(getattr(batch, "unit_cost", None))
+                    batch_qty_sum += b_qty
+                    batch_cost_sum += b_qty * b_cost
+
+                drift = batch_qty_sum - canonical_qty
+                if drift != Decimal("0"):
+                    logger.warning(
+                        "Inventory batch quantity drift detected: tenant_id=%s store_id=%s product_id=%s "
+                        "canonical_qty=%s batch_qty_sum=%s drift=%s",
+                        tenant_id,
+                        entry["store_id"],
+                        prod_obj.id,
+                        canonical_qty,
+                        batch_qty_sum,
+                        drift,
+                        extra={
+                            "tenant_id": tenant_id,
+                            "store_id": entry["store_id"],
+                            "product_id": prod_obj.id,
+                            "canonical_qty": str(canonical_qty),
+                            "batch_qty_sum": str(batch_qty_sum),
+                            "drift": str(drift),
+                        },
+                    )
+
+                residual_qty = canonical_qty - batch_qty_sum
+                if residual_qty < Decimal("0"):
+                    residual_qty = Decimal("0")
+
+                total_qty = batch_qty_sum + residual_qty
+                cost_val = batch_cost_sum + (residual_qty * product_cost)
+                retail_val = total_qty * retail_unit
+            else:
+                total_qty = canonical_qty
+                cost_val = total_qty * product_cost
+                retail_val = total_qty * retail_unit
+
+            rows.append({
+                "store_id": entry["store_id"],
+                "store_name": entry["store_name"],
+                "category_id": prod_obj.category_id,
+                "quantity": total_qty,
+                "cost_value": cost_val,
+                "retail_value": retail_val,
+            })
+
+        return rows
+
     def inventory_valuation(
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
     ):
-        if store_id is not None:
-            self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
-
-        query = (
-            self.db.query(Inventory)
-            .join(Product, Inventory.product_id == Product.id)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Inventory.batch_id.is_(None),
-            )
-        )
-        if store_id is not None:
-            query = query.filter(Inventory.store_id == store_id)
-
-        inventories = query.all()
-
-        total_value = Decimal("0.00")
-
-        for inventory in inventories:
-            unit_val = (
-                inventory.product.cost_price
-                if inventory.product.cost_price > Decimal("0.00")
-                else (
-                    inventory.product.mrp
-                    if inventory.product.mrp > Decimal("0.00")
-                    else inventory.product.selling_price
-                )
-            )
-            total_value += inventory.quantity * unit_val
-
+        rows = self._compute_valuation_rows(tenant_id, store_id=store_id)
+        total_value = sum((row["cost_value"] for row in rows), Decimal("0.00"))
         return {"total_inventory_value": total_value}
 
     @staticmethod
@@ -1978,18 +2112,6 @@ class InventoryService:
             except (ValueError, TypeError):
                 return None
         return None
-
-    @staticmethod
-    def _resolve_product_unit_value(product: Optional[Product]) -> Decimal:
-        if product is None:
-            return Decimal("0.00")
-        cost = Decimal(str(getattr(product, "cost_price", None) or 0))
-        if cost > Decimal("0.00"):
-            return cost
-        mrp = Decimal(str(getattr(product, "mrp", None) or 0))
-        if mrp > Decimal("0.00"):
-            return mrp
-        return Decimal(str(getattr(product, "selling_price", None) or 0))
 
     def _build_batch_inventory_maps(
         self,
@@ -2444,7 +2566,7 @@ class InventoryService:
                     expired_product_ids.add(inv.product_id)
                     continue
 
-            unit_val = self._resolve_product_unit_value(inv.product)
+            unit_val = self._resolve_product_cost_value(inv.product)
             inventory_value += Decimal(str(inv.quantity)) * unit_val
 
         # Batch-tracked products: active ProductBatch records with remaining_quantity > 0 & batch unit_cost
@@ -2470,8 +2592,7 @@ class InventoryService:
                 expired_product_ids.add(batch.product_id)
                 continue
 
-            batch_cost = Decimal(str(batch.unit_cost)) if batch.unit_cost is not None else Decimal("0.00")
-            unit_val = batch_cost if batch_cost > Decimal("0.00") else self._resolve_product_unit_value(prod)
+            unit_val = self._resolve_positive_decimal(getattr(batch, "unit_cost", None))
             inventory_value += Decimal(str(batch.remaining_quantity)) * unit_val
 
         expired_products = len(expired_product_ids)
@@ -2719,24 +2840,9 @@ class InventoryService:
         tenant_id: int,
         store_id: Optional[int] = None,
     ) -> dict:
-        if store_id is not None:
-            self._get_store(tenant_id, store_id, f"Store with ID {store_id} not found")
+        rows = self._compute_valuation_rows(tenant_id, store_id=store_id)
 
-        query = (
-            self.db.query(Inventory)
-            .join(Product, Inventory.product_id == Product.id)
-            .join(Store, Inventory.store_id == Store.id)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Inventory.batch_id.is_(None),
-            )
-        )
-        if store_id is not None:
-            query = query.filter(Inventory.store_id == store_id)
-
-        inventories = query.all()
-
-        total_items = len(inventories)
+        total_items = len(rows)
         total_quantity_dec = Decimal("0")
         total_cost_val = Decimal("0.00")
         total_retail_val = Decimal("0.00")
@@ -2746,23 +2852,18 @@ class InventoryService:
 
         categories = {c.id: c.name for c in self.db.query(Category).filter(Category.tenant_id == tenant_id).all()}
 
-        for inv in inventories:
-            prod = inv.product
-            qty_dec = Decimal(str(inv.quantity or 0))
+        for row in rows:
+            qty_dec = row["quantity"]
+            item_cost = row["cost_value"]
+            item_retail = row["retail_value"]
+
             total_quantity_dec += qty_dec
-
-            cost = prod.cost_price if prod.cost_price and prod.cost_price > Decimal("0.00") else Decimal("0.00")
-            retail = prod.mrp if prod.mrp and prod.mrp > Decimal("0.00") else (prod.selling_price if prod.selling_price and prod.selling_price > Decimal("0.00") else cost)
-
-            item_cost = qty_dec * cost
-            item_retail = qty_dec * retail
-
             total_cost_val += item_cost
             total_retail_val += item_retail
 
             # Store stats
-            s_id = inv.store_id
-            s_name = inv.store.name
+            s_id = row["store_id"]
+            s_name = row["store_name"]
             if s_id not in store_stats:
                 store_stats[s_id] = {
                     "store_id": s_id,
@@ -2778,7 +2879,7 @@ class InventoryService:
             store_stats[s_id]["total_retail_value"] += item_retail
 
             # Category stats
-            c_id = prod.category_id
+            c_id = row["category_id"]
             c_name = categories.get(c_id, "Uncategorized") if c_id else "Uncategorized"
             if c_id not in cat_stats:
                 cat_stats[c_id] = {

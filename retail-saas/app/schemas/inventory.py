@@ -141,6 +141,8 @@ FORBIDDEN_BATCH_PLACEHOLDERS = {
     "n/a",
     "na",
     "abc",
+    "batch",
+    "default",
     "----",
     "---",
     "--",
@@ -179,40 +181,7 @@ class StockInRequest(BaseModel):
     @field_validator("batch_number")
     @classmethod
     def validate_batch_number(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
-            raise ValueError("batch_number cannot be null")
-        if not isinstance(v, str):
-            raise ValueError("batch_number must be a string")
-        if v != v.strip():
-            raise ValueError("batch_number cannot have leading or trailing whitespace")
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("batch_number cannot be empty or whitespace")
-        if len(cleaned) < 2:
-            raise ValueError("batch_number must be at least 2 characters")
-
-        lower = cleaned.lower()
-        if lower in FORBIDDEN_BATCH_PLACEHOLDERS:
-            raise ValueError("batch_number contains an invalid placeholder value")
-
-        norm = re.sub(r"[-_\s/.]", "", lower)
-        if norm in FORBIDDEN_BATCH_PLACEHOLDERS or (norm and norm in {"na", "none", "null", "undefined", "dummy", "test", "string", "abc"}):
-            raise ValueError("batch_number contains an invalid placeholder value")
-
-        if not re.search(r"[a-zA-Z0-9]", cleaned):
-            raise ValueError("batch_number must contain alphanumeric characters")
-
-        if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9\-_/. ]*$", cleaned) or "@" in cleaned or "*" in cleaned:
-            raise ValueError("batch_number contains invalid special characters")
-
-        alnum_only = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
-        if alnum_only and len(set(alnum_only.lower())) == 1 and len(alnum_only) > 1:
-            raise ValueError("batch_number cannot be repeated dummy characters")
-
-        if alnum_only in {"123", "1234", "12345", "123456", "1234567", "12345678", "987654321", "012345"}:
-            raise ValueError("batch_number cannot be a sequential dummy value")
-
-        return cleaned
+        return _validate_optional_batch_number(v, reject_sequential_dummy=True)
 
     @field_validator("expiry_date", mode="before")
     @classmethod
@@ -270,7 +239,7 @@ class StockInRequest(BaseModel):
         return _validate_semantic_text(cleaned, "notes", min_len=3)
 
 
-def _validate_optional_batch_number(v: Optional[str]) -> Optional[str]:
+def _validate_optional_batch_number(v: Optional[str], *, reject_sequential_dummy: bool = False) -> Optional[str]:
     if v is None:
         return None
     if not isinstance(v, str):
@@ -297,6 +266,10 @@ def _validate_optional_batch_number(v: Optional[str]) -> Optional[str]:
     alnum_only = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
     if alnum_only and len(set(alnum_only.lower())) == 1 and len(alnum_only) > 1:
         raise ValueError("batch_number cannot be repeated dummy characters")
+    if reject_sequential_dummy and alnum_only in {
+        "123", "1234", "12345", "123456", "1234567", "12345678", "987654321", "012345"
+    }:
+        raise ValueError("batch_number cannot be a sequential dummy value")
     return cleaned
 
 
