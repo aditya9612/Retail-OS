@@ -69,8 +69,10 @@ def validate_name_value(value: Optional[str]) -> str:
     return trimmed
 
 
-def validate_contact_person_value(value: Optional[str]) -> Optional[str]:
+def validate_contact_person_value(value: Optional[str], *, allow_null: bool = False) -> Optional[str]:
     if value is None:
+        if allow_null:
+            return None
         raise ValueError("Contact person cannot be null")
     if not isinstance(value, str):
         raise ValueError("Contact person must be a string")
@@ -100,8 +102,10 @@ def validate_contact_person_value(value: Optional[str]) -> Optional[str]:
     return trimmed
 
 
-def validate_address_value(value: Optional[str]) -> Optional[str]:
+def validate_address_value(value: Optional[str], *, allow_null: bool = False) -> Optional[str]:
     if value is None:
+        if allow_null:
+            return None
         raise ValueError("Address cannot be null")
     if not isinstance(value, str):
         raise ValueError("Address must be a string")
@@ -128,7 +132,7 @@ def validate_address_value(value: Optional[str]) -> Optional[str]:
     return trimmed
 
 
-def validate_email_value(value: Optional[Any]) -> Optional[Any]:
+def validate_email_value(value: Optional[Any], *, normalize_lowercase: bool = False) -> Optional[Any]:
     if value is None:
         return None
     val_str = str(value).strip().lower()
@@ -164,7 +168,7 @@ def validate_email_value(value: Optional[Any]) -> Optional[Any]:
     if local_part in DISALLOWED_PLACEHOLDERS:
         raise ValueError("Email username cannot be a placeholder")
     validate_email_address(str(value), field_name="Supplier email", required=True)
-    return value
+    return val_str if normalize_lowercase else value
 
 
 def validate_phone_value(value: Optional[str]) -> Optional[str]:
@@ -231,6 +235,15 @@ def validate_gstin_value(value: Optional[str]) -> Optional[str]:
     return trimmed
 
 
+def _trim_optional_str_before(value: Any, field_label: str, *, lowercase: bool = False) -> Any:
+    if value is None or not isinstance(value, str):
+        return value
+    trimmed = value.strip()
+    if not trimmed:
+        raise ValueError(f"{field_label} cannot be empty or whitespace")
+    return trimmed.lower() if lowercase else trimmed
+
+
 class SupplierBase(BaseModel):
 
     name: str = Field(
@@ -254,7 +267,7 @@ class SupplierBase(BaseModel):
     phone: Optional[str] = Field(
         default=None,
         min_length=10,
-        max_length=15,
+        max_length=13,
         pattern=r"^(?:\+91)?[6-9]\d{9}$",
         description="Indian phone number: 10 digits or +91 followed by 10 digits"
     )
@@ -274,6 +287,21 @@ class SupplierBase(BaseModel):
         description="GSTIN must be exactly 15 characters"
     )
 
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email_before(cls, value: Any) -> Any:
+        return _trim_optional_str_before(value, "Supplier email", lowercase=True)
+
+    @field_validator("phone", mode="before")
+    @classmethod
+    def trim_phone_before(cls, value: Any) -> Any:
+        return _trim_optional_str_before(value, "Phone number")
+
+    @field_validator("gstin", mode="before")
+    @classmethod
+    def trim_gstin_before(cls, value: Any) -> Any:
+        return _trim_optional_str_before(value, "GSTIN")
+
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
@@ -282,17 +310,17 @@ class SupplierBase(BaseModel):
     @field_validator("contact_person")
     @classmethod
     def validate_contact_person(cls, value: Optional[str]) -> Optional[str]:
-        return validate_contact_person_value(value)
+        return validate_contact_person_value(value, allow_null=True)
 
     @field_validator("address")
     @classmethod
     def validate_address(cls, value: Optional[str]) -> Optional[str]:
-        return validate_address_value(value)
+        return validate_address_value(value, allow_null=True)
 
     @field_validator("email")
     @classmethod
     def validate_supplier_email(cls, value: Optional[EmailStr]) -> Optional[str]:
-        return validate_email_value(value)
+        return validate_email_value(value, normalize_lowercase=True)
 
     @field_validator("phone")
     @classmethod
@@ -306,11 +334,7 @@ class SupplierBase(BaseModel):
 
 
 class SupplierCreate(SupplierBase):
-    store_id: Optional[int] = Field(
-        default=None,
-        gt=0,
-        description="Optional store ID to assign this supplier to a branch",
-    )
+    pass
 
 
 class SupplierUpdate(BaseModel):

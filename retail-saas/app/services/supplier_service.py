@@ -36,7 +36,7 @@ class SupplierService:
         user: Optional[Any] = None,
         store_id: Optional[int] = None,
     ) -> Supplier:
-        requested_store_id = store_id if store_id is not None else getattr(data, "store_id", None)
+        requested_store_id = store_id
         if user is not None:
             effective_store_id = resolve_authorized_store_id(
                 self.db,
