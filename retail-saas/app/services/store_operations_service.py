@@ -47,6 +47,7 @@ from app.schemas.store_operations import (
     SupervisorPINVerifyResponse,
 )
 from app.services.audit_service import AuditService
+from app.services.pos_shift_service import POSShiftService
 from app.utils.pagination import compute_total_pages
 
 
@@ -205,133 +206,24 @@ class StoreOperationsService:
 
     def _shift_financials(self, shift: POSShift, end_time: datetime) -> Dict[str, Decimal]:
         """Reuse the same cash-reconciliation math as POSShiftService."""
-        shift_payments = (
-            self.db.query(Payment)
-            .join(Order, Payment.order_id == Order.id)
-            .filter(
-                Payment.tenant_id == shift.tenant_id,
-                Payment.shift_id == shift.id,
-                Order.store_id == shift.store_id,
-                Payment.status.in_(["completed", "success"]),
-            )
-            .all()
-        )
-
-        if shift_payments:
-            payments = shift_payments
-        else:
-            payments = (
-                self.db.query(Payment)
-                .join(Order, Payment.order_id == Order.id)
-                .filter(
-                    Payment.tenant_id == shift.tenant_id,
-                    Order.store_id == shift.store_id,
-                    Order.user_id == shift.cashier_id,
-                    Payment.status.in_(["completed", "success"]),
-                    Payment.created_at >= shift.opened_at,
-                    Payment.created_at <= end_time,
-                    Order.status != "cancelled",
-                )
-                .all()
-            )
-
-        cash_sales = Decimal("0.00")
-        total_sales_amount = Decimal("0.00")
-        payment_method_breakdown: Dict[str, Decimal] = {}
-        distinct_order_ids = set()
-
-        for p in payments:
-            method = (p.payment_method or "other").strip().lower()
-            amt = Decimal(str(p.amount or 0))
-            total_sales_amount += amt
-            payment_method_breakdown[method] = payment_method_breakdown.get(method, Decimal("0")) + amt
-            distinct_order_ids.add(p.order_id)
-            if method == "cash":
-                cash_sales += amt
-
-        movements = (
-            self.db.query(POSCashMovement)
-            .filter(POSCashMovement.shift_id == shift.id)
-            .all()
-        )
-
-        cash_drops = Decimal("0.00")
-        cash_payouts = Decimal("0.00")
-        cash_additions = Decimal("0.00")
-        movement_cash_sales = Decimal("0.00")
-        movement_cash_refunds = Decimal("0.00")
-
-        for m in movements:
-            amt = Decimal(str(m.amount or 0))
-            m_type = (m.movement_type or "").strip().upper()
-            if m_type in ("CASH_DROP", "CASH_DROPS"):
-                cash_drops += amt
-            elif m_type in ("CASH_PAYOUT", "CASH_PAYOUTS"):
-                cash_payouts += amt
-            elif m_type in ("CASH_IN", "CASH_ADDITION", "CASH_ADDITIONS"):
-                cash_additions += amt
-            elif m_type in ("CASH_SALE", "CASH_SALES"):
-                movement_cash_sales += amt
-            elif m_type in ("CASH_REFUND", "CASH_REFUNDS"):
-                movement_cash_refunds += amt
-
-        if not payments and movement_cash_sales > Decimal("0.00"):
-            cash_sales = movement_cash_sales
-            total_sales_amount += movement_cash_sales
-            payment_method_breakdown["cash"] = movement_cash_sales
-
-        shift_refunds = (
-            self.db.query(Refund)
-            .filter(
-                Refund.tenant_id == shift.tenant_id,
-                Refund.shift_id == shift.id,
-                func.lower(Refund.refund_method) == "cash",
-                Refund.status.in_(["approved", "completed"]),
-            )
-            .all()
-        )
-
-        if shift_refunds:
-            refunds = shift_refunds
-        else:
-            refunds = (
-                self.db.query(Refund)
-                .join(Invoice, Refund.invoice_id == Invoice.id)
-                .join(Order, Invoice.order_id == Order.id)
-                .filter(
-                    Refund.tenant_id == shift.tenant_id,
-                    Order.store_id == shift.store_id,
-                    Order.user_id == shift.cashier_id,
-                    func.lower(Refund.refund_method) == "cash",
-                    Refund.status.in_(["approved", "completed"]),
-                    Refund.created_at >= shift.opened_at,
-                    Refund.created_at <= end_time,
-                )
-                .all()
-            )
-
-        cash_refunds = sum((Decimal(str(r.refund_amount or 0)) for r in refunds), Decimal("0.00"))
-        if not refunds and movement_cash_refunds > Decimal("0.00"):
-            cash_refunds = movement_cash_refunds
-
+        financials = POSShiftService(self.db)._calculate_shift_financials(shift, end_time)
         expected_cash = (
             shift.opening_cash_float
-            + cash_sales
-            + cash_additions
-            - cash_drops
-            - cash_payouts
-            - cash_refunds
+            + financials["cash_sales"]
+            + financials["cash_additions"]
+            - financials["cash_drops"]
+            - financials["cash_payouts"]
+            - financials["cash_refunds"]
         )
-
         return {
-            "cash_sales": cash_sales,
-            "total_sales_amount": total_sales_amount,
-            "total_transactions": len(distinct_order_ids),
-            "payment_method_breakdown": payment_method_breakdown,
-            "cash_drops": cash_drops,
-            "cash_payouts": cash_payouts,
-            "cash_additions": cash_additions,
-            "cash_refunds": cash_refunds,
+            "cash_sales": financials["cash_sales"],
+            "total_sales_amount": financials["total_sales_amount"],
+            "total_transactions": financials["total_transactions"],
+            "payment_method_breakdown": financials["payment_method_breakdown"],
+            "cash_drops": financials["cash_drops"],
+            "cash_payouts": financials["cash_payouts"],
+            "cash_additions": financials["cash_additions"],
+            "cash_refunds": financials["cash_refunds"],
             "expected_cash": expected_cash,
         }
 
