@@ -2334,8 +2334,8 @@ class OrderService:
             disc_d = Decimal(str(it.discount_amount or 0))
             tax_amt_d = Decimal(str(it.tax_amount or 0))
             item_gst_rate = getattr(it, "tax_rate", None)
-            if item_gst_rate is None and prod is not None:
-                item_gst_rate = getattr(prod, "tax_rate", None)
+            if item_gst_rate is None and it.product is not None:
+                item_gst_rate = getattr(it.product, "tax_rate", None)
             items_receipt.append({
                 "name": p_name,
                 "quantity": it.quantity,

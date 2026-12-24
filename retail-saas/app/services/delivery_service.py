@@ -1226,6 +1226,7 @@ class DeliveryService:
                 not_found_msg=f"Store with ID {store_id} not found for this tenant" if store_id is not None else None,
             )
         elif store_id is not None:
+            from app.models.store import Store
             store_exists = (
                 self.db.query(Store.id)
                 .filter(Store.id == store_id, Store.tenant_id == tenant_id)

@@ -5,7 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from fastapi.exceptions import RequestValidationError
-from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
+from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
 from app.utils.location_verifier import verify_address_city_match
 from app.utils.india_districts import validate_state_district_match
 from app.models.coupon import Coupon

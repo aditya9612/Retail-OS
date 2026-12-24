@@ -53,21 +53,7 @@ class GRNRepository:
         if warehouse_id is not None:
             query = query.filter(GRN.warehouse_id == warehouse_id)
         if store_id is not None:
-            warehouse_store_subq = self.db.query(Warehouse.id).filter(
-                Warehouse.tenant_id == tenant_id,
-                Warehouse.store_id == store_id,
-            )
-            po_store_subq = self.db.query(PurchaseOrder.id).filter(
-                PurchaseOrder.tenant_id == tenant_id,
-                PurchaseOrder.store_id == store_id,
-            )
-            query = query.filter(
-                or_(
-                    GRN.store_id == store_id,
-                    and_(GRN.store_id.is_(None), GRN.warehouse_id.in_(warehouse_store_subq)),
-                    and_(GRN.store_id.is_(None), GRN.purchase_order_id.in_(po_store_subq)),
-                )
-            )
+            query = query.filter(self._build_store_filter(tenant_id, store_id))
         if status:
             query = query.filter(GRN.status == status)
 
@@ -105,11 +91,27 @@ class GRNRepository:
 
         return query.all()
 
+    def _build_store_filter(self, tenant_id: int, store_id: int):
+        """Match GRNs directly assigned to store_id or linked via warehouse/PO."""
+        warehouse_store_subq = self.db.query(Warehouse.id).filter(
+            Warehouse.tenant_id == tenant_id,
+            Warehouse.store_id == store_id,
+        )
+        po_store_subq = self.db.query(PurchaseOrder.id).filter(
+            PurchaseOrder.tenant_id == tenant_id,
+            PurchaseOrder.store_id == store_id,
+        )
+        return or_(
+            GRN.store_id == store_id,
+            and_(GRN.store_id.is_(None), GRN.warehouse_id.in_(warehouse_store_subq)),
+            and_(GRN.store_id.is_(None), GRN.purchase_order_id.in_(po_store_subq)),
+        )
+
     def get_counts(self, tenant_id: int, store_id: Optional[int] = None) -> dict[str, int]:
         """Return GRN counts grouped by status in a single query."""
         q = self.db.query(GRN.status, func.count(GRN.id)).filter(GRN.tenant_id == tenant_id)
         if store_id is not None:
-            q = q.filter(GRN.store_id == store_id)
+            q = q.filter(self._build_store_filter(tenant_id, store_id))
         rows = q.group_by(GRN.status).all()
         by_status = {str(s).lower(): int(c) for s, c in rows if s is not None}
         return {
@@ -174,19 +176,7 @@ class GRNRepository:
         base_q = self.db.query(func.count(GRN.id)).filter(GRN.tenant_id == tenant_id)
         store_filter = None
         if store_id is not None:
-            warehouse_store_subq = self.db.query(Warehouse.id).filter(
-                Warehouse.tenant_id == tenant_id,
-                Warehouse.store_id == store_id,
-            )
-            po_store_subq = self.db.query(PurchaseOrder.id).filter(
-                PurchaseOrder.tenant_id == tenant_id,
-                PurchaseOrder.store_id == store_id,
-            )
-            store_filter = or_(
-                GRN.store_id == store_id,
-                and_(GRN.store_id.is_(None), GRN.warehouse_id.in_(warehouse_store_subq)),
-                and_(GRN.store_id.is_(None), GRN.purchase_order_id.in_(po_store_subq)),
-            )
+            store_filter = self._build_store_filter(tenant_id, store_id)
             base_q = base_q.filter(store_filter)
 
         total_grns = base_q.scalar() or 0
