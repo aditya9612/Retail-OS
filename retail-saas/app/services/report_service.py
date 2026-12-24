@@ -210,12 +210,13 @@ class ReportService:
         tax_amount = Decimal(str(res[3] or "0.00"))
         total_sales = Decimal(str(res[4] or "0.00"))
 
-        # Refunds aggregation
+        # Refunds aggregation (only settled payouts / completed store credit)
         refund_query = self.db.query(
             func.coalesce(func.sum(Refund.refund_amount), Decimal("0.00"))
         ).filter(
             Refund.tenant_id == tenant_id,
             Refund.status == RefundStatus.APPROVED.value,
+            func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             Refund.created_at >= start,
             Refund.created_at <= end,
         )
@@ -307,12 +308,13 @@ class ReportService:
         tax_amount = Decimal(str(res[3] or "0.00"))
         total_sales = Decimal(str(res[4] or "0.00"))
 
-        # Refunds aggregation
+        # Refunds aggregation (only settled payouts / completed store credit)
         refund_query = self.db.query(
             func.coalesce(func.sum(Refund.refund_amount), Decimal("0.00"))
         ).filter(
             Refund.tenant_id == tenant_id,
             Refund.status == RefundStatus.APPROVED.value,
+            func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             Refund.created_at >= start,
             Refund.created_at <= end,
         )
@@ -449,6 +451,7 @@ class ReportService:
             ).filter(
                 Refund.tenant_id == tenant_id,
                 Refund.status == RefundStatus.APPROVED.value,
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
                 Refund.created_at >= m_start,
                 Refund.created_at <= m_end,
             )
@@ -1631,12 +1634,13 @@ class ReportService:
         invoiced_revenue = Decimal(str(res[3] or "0.00"))
         net_revenue_tax_exclusive = gross_sales - discounts
 
-        # Refunds
+        # Refunds (settled payouts / completed store credit only)
         refund_q = self.db.query(
             func.coalesce(func.sum(Refund.refund_amount), Decimal("0.00"))
         ).filter(
             Refund.tenant_id == tenant_id,
             Refund.status == RefundStatus.APPROVED.value,
+            func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             Refund.created_at >= start,
             Refund.created_at <= end,
         )
@@ -2461,8 +2465,32 @@ class ReportService:
                 .join(Order, Invoice.order_id == Order.id)
                 .filter(Order.store_id == resolved_store_id)
             )
-        refunds = refund_query.all()
-        refund_amount = sum((r.refund_amount for r in refunds), Decimal("0"))
+        all_approved_refunds = refund_query.all()
+        settled_refunds = [
+            r
+            for r in all_approved_refunds
+            if (getattr(r, "refund_status", None) or "completed").strip().lower() == "completed"
+        ]
+        pending_upi_refunds = [
+            r
+            for r in all_approved_refunds
+            if (r.refund_method or "").strip().lower() == "upi"
+            and (getattr(r, "refund_status", None) or "").strip().lower() in ("awaiting_transfer", "initiated")
+        ]
+        refund_amount = sum((r.refund_amount for r in settled_refunds), Decimal("0"))
+        cash_refund_amount = sum(
+            (r.refund_amount for r in settled_refunds if (r.refund_method or "").strip().lower() == "cash"),
+            Decimal("0"),
+        )
+        upi_refund_amount = sum(
+            (r.refund_amount for r in settled_refunds if (r.refund_method or "").strip().lower() == "upi"),
+            Decimal("0"),
+        )
+        store_credit_issued_amount = sum(
+            (r.refund_amount for r in settled_refunds if (r.refund_method or "").strip().lower() == "store_credit"),
+            Decimal("0"),
+        )
+        pending_upi_refund_amount = sum((r.refund_amount for r in pending_upi_refunds), Decimal("0"))
         net_collection = total_sales - refund_amount
 
         return {
@@ -2475,6 +2503,10 @@ class ReportService:
             "wallet_sales": float(wallet_sales),
             "discount_amount": float(discount_total),
             "refund_amount": float(refund_amount),
+            "cash_refund_amount": float(cash_refund_amount),
+            "upi_refund_amount": float(upi_refund_amount),
+            "store_credit_issued_amount": float(store_credit_issued_amount),
+            "pending_upi_refund_amount": float(pending_upi_refund_amount),
             "net_collection": float(net_collection),
             "store_id": resolved_store_id,
         }
@@ -3268,6 +3300,7 @@ class ReportService:
                 Refund.tenant_id == tenant_id,
                 Refund.shift_id.in_(shift_ids),
                 Refund.status.in_(["approved", "completed"]),
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             )
             .all()
         )

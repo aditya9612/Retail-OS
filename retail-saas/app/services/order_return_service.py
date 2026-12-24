@@ -899,40 +899,18 @@ class OrderReturnService:
                         )
                         db.add(movement)
 
-            # 2. Wallet credit for store_credit returns: lock Customer -> CustomerWallet
+            # 2. Wallet credit for store_credit returns: lock Customer -> CustomerWallet via unified CustomerService
             if order_return.return_type == "store_credit" and order_return.refund_amount > Decimal("0.00"):
-                (
-                    db.query(Customer)
-                    .filter(
-                        Customer.id == order_return.customer_id,
-                        Customer.tenant_id == tenant_id,
-                    )
-                    .with_for_update()
-                    .first()
-                )
-                wallet = (
-                    db.query(CustomerWallet)
-                    .filter(CustomerWallet.customer_id == order_return.customer_id)
-                    .with_for_update()
-                    .first()
-                )
-                if not wallet:
-                    wallet = CustomerWallet(
-                        customer_id=order_return.customer_id,
-                        current_balance=Decimal("0.00"),
-                    )
-                    db.add(wallet)
-                    db.flush()
-
-                wallet.current_balance = Decimal(str(wallet.current_balance or 0)) + order_return.refund_amount
-                tx = WalletTransaction(
-                    wallet_id=wallet.id,
-                    transaction_type="CREDIT",
+                from app.services.customer_service import CustomerService
+                CustomerService(db).apply_wallet_credit(
+                    tenant_id=tenant_id,
+                    customer_id=order_return.customer_id,
                     amount=order_return.refund_amount,
                     reference_no=f"RET-{order_return.return_number}",
                     remarks=f"Store credit for return {order_return.return_number}",
+                    order_id=order_return.order_id,
+                    commit=False,
                 )
-                db.add(tx)
 
             # 3. Synchronize Order Status (returned or partially_returned) under Order lock
             target_order = locked_order or order_return.order

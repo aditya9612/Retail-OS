@@ -154,6 +154,12 @@ class CustomerWallet(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
 
+    tenant_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tenants.id"),
+        nullable=True,
+        index=True,
+    )
+
     customer_id: Mapped[int] = mapped_column(
         ForeignKey("customers.id"),
         nullable=False,
@@ -178,12 +184,40 @@ class CustomerWallet(Base, TimestampMixin):
     
 class WalletTransaction(Base, TimestampMixin):
     __tablename__ = "wallet_transactions"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "refund_id", name="uq_wallet_tx_tenant_refund"),
+        UniqueConstraint("tenant_id", "transaction_type", "reference_no", name="uq_wallet_tx_tenant_type_ref"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+
+    tenant_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tenants.id"),
+        nullable=True,
+        index=True,
+    )
 
     wallet_id: Mapped[int] = mapped_column(
         ForeignKey("customer_wallets.id"),
         nullable=False
+    )
+
+    refund_id: Mapped[int | None] = mapped_column(
+        ForeignKey("refunds.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    invoice_id: Mapped[int | None] = mapped_column(
+        ForeignKey("invoices.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    order_id: Mapped[int | None] = mapped_column(
+        ForeignKey("orders.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
     )
 
     transaction_type: Mapped[str] = mapped_column(
@@ -200,6 +234,11 @@ class WalletTransaction(Base, TimestampMixin):
 
     remarks: Mapped[str | None] = mapped_column(
         String(255)
+    )
+
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
     )
 
     wallet: Mapped["CustomerWallet"] = relationship(

@@ -67,6 +67,18 @@ class Inventory(Base, TimestampMixin):
         return self.product.sku if getattr(self, "product", None) else None
 
     @property
+    def category_id(self) -> int | None:
+        return getattr(self.product, "category_id", None) if getattr(self, "product", None) else None
+
+    @property
+    def category_name(self) -> str | None:
+        product = getattr(self, "product", None)
+        if product is None:
+            return None
+        category = getattr(product, "category", None)
+        return category.name if category is not None else None
+
+    @property
     def store_name(self) -> str | None:
         return self.store.name if getattr(self, "store", None) else None
 

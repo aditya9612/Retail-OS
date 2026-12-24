@@ -158,6 +158,12 @@ def get_order_stats(
 @router.get(
     "/export",
     summary="Export orders to Excel or CSV",
+    description=(
+        "Exports tenant order records as a styled Excel workbook (.xlsx with highlighted bold headings, "
+        "auto-adjusted widths, frozen header row, and auto-filters) or structured UTF-8 BOM CSV report "
+        "(with report title, real Business/Store metadata, clear headings, sanitized cells, and payment totals). "
+        "Requires 'orders:read' permission."
+    ),
     responses={
         200: {
             "content": {

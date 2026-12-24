@@ -2,6 +2,7 @@ import csv
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO, StringIO
+import re
 import secrets
 from typing import Any, Union, Optional
 from xml.sax.saxutils import escape
@@ -36,6 +37,7 @@ from app.schemas.coupon import (
     CouponRedemptionEmptyResponse,
     CouponResponse,
     CouponUpdate,
+    validate_discount_type_value,
 )
 from app.schemas.customer import validate_phone_number
 from app.services.excel_export_service import ExcelExportService
@@ -204,6 +206,18 @@ class CouponService:
             coupon.end_date,
         )
 
+        if "discount_type" in update_data:
+            try:
+                update_data["discount_type"] = validate_discount_type_value(
+                    update_data["discount_type"],
+                    required=True,
+                )
+            except ValueError as exc:
+                raise AppException(
+                    str(exc),
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                ) from exc
+
         final_discount_type = update_data.get(
             "discount_type",
             coupon.discount_type,
@@ -234,7 +248,8 @@ class CouponService:
             "fixed",
         ):
             raise AppException(
-               "discount_type must be either 'percentage' or 'fixed'"
+                "discount_type must be either 'percentage' or 'fixed'",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
         if final_discount_type == "percentage":
@@ -268,6 +283,13 @@ class CouponService:
                  "Maximum discount must be greater than 0"
             )
 
+        switching_to_fixed = (
+            "discount_type" in update_data
+            and final_discount_type == "fixed"
+            and coupon.discount_type != "fixed"
+            and "maximum_discount" not in update_data
+        )
+
         for key, value in update_data.items():
             if key == "description" and isinstance(value, str):
                 value = value.strip()
@@ -278,6 +300,9 @@ class CouponService:
                key,
                value,
             )
+
+        if switching_to_fixed:
+            coupon.maximum_discount = None
 
         return self.repo.update(coupon)
 
@@ -946,6 +971,7 @@ class CouponService:
         "Status",
     ]
     _IST = timezone(timedelta(hours=5, minutes=30))
+    _GENERATED_DESC_SUFFIX_RE = re.compile(r"\s+\(#\d+\)$")
 
     @classmethod
     def _ist_now(cls) -> datetime:
@@ -1003,10 +1029,22 @@ class CouponService:
 
         return f_clean, normalized_status
 
+    @classmethod
+    def _clean_excel_description(cls, description: Optional[str]) -> str:
+        """Strip only the trailing bulk-generated ' (#number)' suffix for Excel."""
+        if not description:
+            return ""
+        cleaned = str(description).replace("\x00", "").rstrip()
+        cleaned = cls._GENERATED_DESC_SUFFIX_RE.sub("", cleaned).rstrip()
+        return cleaned
+
     def _build_export_rows(
         self,
         coupons: list[Coupon],
         today: date,
+        *,
+        clean_description_suffix: bool = False,
+        empty_desc: str = "-",
     ) -> list[list[Any]]:
         rows: list[list[Any]] = []
         for c in coupons:
@@ -1020,9 +1058,16 @@ class CouponService:
             per_customer_val: Any = (
                 c.usage_limit_per_customer if c.usage_limit_per_customer is not None else "Unlimited"
             )
+            raw_desc = str(c.description).replace("\x00", "") if c.description is not None else ""
+            if clean_description_suffix:
+                desc_val = self._clean_excel_description(raw_desc) or empty_desc
+            else:
+                desc_val = raw_desc or empty_desc
+
+            code_val = str(c.code).replace("\x00", "") if c.code is not None else ""
             rows.append([
-                c.code,
-                c.description or "-",
+                code_val,
+                desc_val,
                 c.discount_type.title(),
                 float(c.discount_value),
                 float(c.minimum_order_amount),
@@ -1059,7 +1104,6 @@ class CouponService:
         from app.services.document_renderer_service import DocumentRenderer
 
         coupons = self.repo.get_for_export(tenant_id, status=normalized_status, store_id=store_id)
-        rows = self._build_export_rows(coupons, today)
         branding = DocumentSettingsService(self.db).resolve_branding(
             tenant_id=tenant_id,
             store_id=store_id,
@@ -1080,10 +1124,16 @@ class CouponService:
         }
 
         if f_clean == "excel":
+            excel_rows = self._build_export_rows(
+                coupons,
+                today,
+                clean_description_suffix=True,
+                empty_desc="",
+            )
             output = ExcelExportService().export_to_stream(
                 sheet_title="Coupons",
                 headers=self._EXPORT_HEADERS,
-                rows=rows,
+                rows=excel_rows,
                 branding=branding,
                 metadata=export_meta,
             )
@@ -1096,12 +1146,18 @@ class CouponService:
         if f_clean == "csv":
             from app.core.export_utils import build_csv_bytes
 
+            csv_rows = self._build_export_rows(
+                coupons,
+                today,
+                clean_description_suffix=False,
+                empty_desc="",
+            )
             csv_bytes = build_csv_bytes(
                 headers=self._EXPORT_HEADERS,
-                rows=rows,
-                branding=branding,
-                title="Coupons & Promotional Vouchers Report",
-                metadata=export_meta,
+                rows=csv_rows,
+                branding=None,
+                title=None,
+                metadata=None,
             )
             bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
@@ -1111,7 +1167,13 @@ class CouponService:
                 "coupons.csv",
             )
 
-        # Unified A4 Branded PDF export via DocumentRenderer
+        # Isolated A4 Landscape PDF export for Coupons via DocumentRenderer
+        pdf_rows = self._build_export_rows(
+            coupons,
+            today,
+            clean_description_suffix=False,
+            empty_desc="-",
+        )
         status_labels = [self._resolve_coupon_status_label(c, today) for c in coupons]
         act_cnt = status_labels.count("Active")
         sch_cnt = status_labels.count("Scheduled")
@@ -1123,41 +1185,29 @@ class CouponService:
             {"label": "Scheduled", "value": sch_cnt, "icon": "alert", "tint": "orange"},
             {"label": "Expired / Inactive", "value": exp_cnt + inact_cnt, "icon": "chart", "tint": "purple"},
         ]
-        chart_data = {
-            "title": "Coupon Status Distribution",
-            "type": "donut",
-            "center_label": "Coupons",
-            "labels": ["Active", "Scheduled", "Expired", "Inactive"],
-            "values": [act_cnt, sch_cnt, exp_cnt, inact_cnt],
-        }
-        top_used = sorted(coupons, key=lambda c: int(getattr(c, "used_count", 0) or 0), reverse=True)[:5]
-        secondary_chart_data = (
-            {
-                "title": "Top Redemptions by Code",
-                "type": "col",
-                "labels": [str(c.code)[:12] for c in top_used],
-                "values": [int(getattr(c, "used_count", 0) or 0) for c in top_used],
-            }
-            if top_used
-            else None
-        )
         key_takeaways = [
             f"{act_cnt} active and {sch_cnt} scheduled promotional coupons out of {len(coupons)} total.",
             f"{exp_cnt + inact_cnt} coupons are currently expired or inactive.",
         ]
-        pdf_bytes = DocumentRenderer().render_report_pdf(
+        generated_by = (
+            getattr(user, "full_name", None)
+            or getattr(user, "email", None)
+            or "Administrator"
+        )
+        pdf_bytes = DocumentRenderer().render_coupons_report_pdf(
             report_title="Coupons & Promotional Vouchers Report",
             subtitle="Discount Campaigns, Validity Windows & Redemption Tracking",
-            metadata=export_meta,
-            kpis=kpis,
             headers=self._EXPORT_HEADERS,
-            rows=rows,
+            rows=pdf_rows,
+            kpis=kpis,
+            status_filter=export_meta["Status Filter"],
+            store_name=store_name,
+            total_coupons=len(coupons),
+            exported_at=export_meta["Exported At"],
             branding=branding,
-            chart_data=chart_data,
-            secondary_chart_data=secondary_chart_data,
-            notes=["Includes store-specific and tenant-wide promo codes."] if rows else ["No coupon records found matching the selected filters."],
+            notes=["Includes store-specific and tenant-wide promo codes."] if pdf_rows else ["No coupon records found matching the selected filters."],
             key_takeaways=key_takeaways,
-            report_type="coupons_export",
+            generated_by=str(generated_by),
         )
         buffer = BytesIO(pdf_bytes)
         buffer.seek(0)

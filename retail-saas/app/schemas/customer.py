@@ -972,6 +972,8 @@ class CustomerBase(BaseModel):
         min_length=15,
         max_length=15,
         pattern=r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$",
+        description="Optional 15-character Indian GSTIN (e.g., 27ABCDE1234A1Z1 for Maharashtra)",
+        examples=["27ABCDE1234A1Z1"],
     )
 
     birthday: Optional[date] = None
@@ -1047,6 +1049,20 @@ class CustomerBase(BaseModel):
         v: Optional[date]
     ) -> Optional[date]:
         return validate_birthday(v)
+
+    @field_validator("gstin", mode="before")
+    @classmethod
+    def normalize_gstin_before(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("GSTIN must be a string")
+        cleaned = v.strip().upper()
+        if not cleaned:
+            return None
+        if cleaned.lower() in {"string", "null", "none", "undefined", "-----", "@#$%%"}:
+            raise ValueError(f"GSTIN cannot be placeholder '{v}'")
+        return cleaned
 
     @field_validator("gstin")
     @classmethod
@@ -1265,12 +1281,26 @@ class CustomerUpdate(BaseModel):
         min_length=15,
         max_length=15,
         pattern=r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$",
+        description="Optional 15-character Indian GSTIN (e.g., 27ABCDE1234A1Z1 for Maharashtra)",
+        examples=["27ABCDE1234A1Z1"],
     )
 
     birthday: Optional[date] = None
 
     whatsapp_opt_in: Optional[StrictBool] = None
     sms_opt_in: Optional[StrictBool] = None
+    segment: Optional[
+        Literal[
+            "new",
+            "regular",
+            "vip",
+            "whatsapp",
+        ]
+    ] = Field(
+        default=None,
+        description="Customer segment: new, regular, vip, or whatsapp",
+        examples=["regular"],
+    )
 
     @field_validator("whatsapp_opt_in", "sms_opt_in", mode="before")
     @classmethod
@@ -1488,7 +1518,7 @@ class CustomerUpdate(BaseModel):
                 "GSTIN must be a string"
             )
 
-        v = v.strip()
+        v = v.strip().upper()
 
         if not v:
             raise ValueError(
@@ -1553,6 +1583,34 @@ class CustomerUpdate(BaseModel):
             raise ValueError("Credit limit cannot exceed 9999999.99")
 
         return dec.quantize(Decimal("0.01"))
+
+    @field_validator("segment", mode="before")
+    @classmethod
+    def check_update_segment_before(cls, v: Any) -> str:
+        if v is None:
+            raise ValueError("Segment cannot be null")
+        if not isinstance(v, str):
+            raise ValueError("Segment must be a string")
+        cleaned = v.strip().lower()
+        if not cleaned:
+            raise ValueError("Segment cannot be empty or whitespace")
+        return cleaned
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_readonly_fields_in_update(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "outstanding_balance" in data:
+                raise ValueError(
+                    "outstanding_balance cannot be supplied in customer update request; "
+                    "it is read-only and managed through ledger transactions"
+                )
+            if "status" in data:
+                raise ValueError(
+                    "status cannot be modified via PUT /api/v1/customers/{customer_id}; "
+                    "use PATCH /api/v1/customers/{customer_id}/status"
+                )
+        return data
 
 
 class CustomerResponse(BaseModel):
@@ -1623,7 +1681,7 @@ class CustomerResponse(BaseModel):
             return "new"
 
         s = str(v).strip().lower()
-        if s in ("new", "regular", "vip", "inactive"):
+        if s in ("new", "regular", "vip", "inactive", "whatsapp"):
             return s
 
         return "new"
@@ -1982,8 +2040,11 @@ class WalletDebitRequest(WalletOperationBase):
 class WalletResponse(BaseModel):
 
     id: Optional[int] = None
+    tenant_id: Optional[int] = None
     customer_id: int
     current_balance: Optional[float] = None
+    available_balance: Optional[Decimal] = None
+    expired_balance: Optional[Decimal] = None
     balance: Optional[Decimal] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -1996,6 +2057,11 @@ class WalletResponse(BaseModel):
     def sync_balance(self):
 
         if (
+            self.balance is None
+            and self.available_balance is not None
+        ):
+            self.balance = Decimal(str(self.available_balance))
+        elif (
             self.balance is None
             and self.current_balance is not None
         ):
@@ -2011,6 +2077,11 @@ class WalletResponse(BaseModel):
                 self.balance
             )
 
+        if self.available_balance is None and self.balance is not None:
+            self.available_balance = Decimal(str(self.balance))
+        if self.expired_balance is None:
+            self.expired_balance = Decimal("0.00")
+
         return self
 
 
@@ -2021,14 +2092,19 @@ class WalletTransactionResponse(BaseModel):
     )
 
     id: int
+    tenant_id: Optional[int] = None
     wallet_id: Optional[int] = None
     customer_id: Optional[int] = None
+    refund_id: Optional[int] = None
+    invoice_id: Optional[int] = None
+    order_id: Optional[int] = None
     transaction_type: str
     amount: float
     reference_no: Optional[str] = None
     remarks: Optional[str] = None
     balance_after: Optional[Decimal] = None
     reason: Optional[str] = None
+    expires_at: Optional[datetime] = None
     created_at: datetime
 
 

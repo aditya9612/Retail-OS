@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.exceptions import NotFoundException
 from app.core.pdf_utils import render_pdf_or_preview
-from app.core.security import require_permission, resolve_effective_store_id
+from app.core.security import require_operational_write, require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.models.customer import Customer
 from app.utils.public_links import verify_public_document_token
@@ -84,7 +84,7 @@ def list_customers(
     mobile: Optional[str] = Query(None, pattern=r"^[6-9]\d{9}$"),
     segment: Optional[str] = Query(
         None,
-        pattern=r"^(new|regular|vip|inactive)$"
+        pattern=r"^(new|regular|vip|whatsapp|inactive)$"
     ),
     status: Optional[str] = Query(
         None,
@@ -133,7 +133,7 @@ def list_customers(
         segment_clean = segment.strip()
         if not segment_clean:
             raise HTTPException(status_code=422, detail="Segment filter cannot be empty or whitespace")
-        if segment_clean not in ("new", "regular", "vip", "inactive"):
+        if segment_clean not in ("new", "regular", "vip", "whatsapp", "inactive"):
             raise HTTPException(status_code=422, detail="Invalid segment filter")
         segment = segment_clean
 
@@ -221,6 +221,7 @@ def get_wallet(
 @router.post(
     "/wallet/credit",
     response_model=WalletOperationResponse,
+    dependencies=[Depends(require_operational_write)],
 )
 def credit_wallet(
     data: WalletCreditRequest,
@@ -237,6 +238,7 @@ def credit_wallet(
 @router.post(
     "/wallet/debit",
     response_model=WalletOperationResponse,
+    dependencies=[Depends(require_operational_write)],
 )
 def debit_wallet(
     data: WalletDebitRequest,

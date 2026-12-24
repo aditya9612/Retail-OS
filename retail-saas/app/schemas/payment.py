@@ -708,10 +708,12 @@ class PaymentWebhookRequest(BaseModel):
             "payment.completed",
             "payment.failed",
             "payment.refunded",
+            "refund.processed",
+            "refund.failed",
         }:
             raise ValueError(
                 "Unsupported payment event type. Allowed values: "
-                "payment.completed, payment.failed, payment.refunded"
+                "payment.completed, payment.failed, payment.refunded, refund.processed, refund.failed"
             )
 
         return value
@@ -1003,6 +1005,7 @@ class UPIRefundRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     payment_id: int = Field(..., gt=0)
+    refund_id: Optional[int] = Field(default=None, gt=0)
     amount: Optional[Decimal] = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     reason: str = Field(default="Customer request", max_length=200)
 

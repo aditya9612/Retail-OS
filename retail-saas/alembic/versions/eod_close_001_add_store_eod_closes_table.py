@@ -17,6 +17,9 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if "store_eod_closes" in set(sa.inspect(bind).get_table_names()):
+        return
     op.create_table(
         "store_eod_closes",
         sa.Column("id", sa.Integer(), nullable=False),
@@ -71,7 +74,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index(op.f("ix_store_eod_closes_eod_date"), table_name="store_eod_closes")
-    op.drop_index(op.f("ix_store_eod_closes_store_status"), table_name="store_eod_closes")
-    op.drop_index(op.f("ix_store_eod_closes_tenant_store_date"), table_name="store_eod_closes")
-    op.drop_table("store_eod_closes")
+    bind = op.get_bind()
+    if "store_eod_closes" in set(sa.inspect(bind).get_table_names()):
+        op.drop_table("store_eod_closes")

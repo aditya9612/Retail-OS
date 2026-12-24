@@ -1177,34 +1177,378 @@ class DeliveryService:
         return value
 
     @staticmethod
+    def _format_store_address(store: Optional[Store]) -> str:
+        """Assemble an honest, deduplicated store address from real DB Store columns."""
+        if store is None:
+            return ""
+        base_addr = (getattr(store, "address", None) or "").strip()
+        parts: list[str] = [base_addr] if base_addr else []
+        lower_base = base_addr.lower()
+        for attr in ("city", "district", "state", "pincode"):
+            val = (getattr(store, attr, None) or "").strip()
+            if val and val.lower() not in lower_base:
+                parts.append(val)
+        return ", ".join(parts)
+
+    def _resolve_real_export_context(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        deliveries: list[Delivery],
+    ) -> dict[str, Any]:
+        """Resolve real Tenant, Store, and DocumentSetting details without mock Storefront fallbacks."""
+        from app.models.document_setting import DocumentSetting
+        from app.models.tenant import Tenant
+        from app.schemas.document_setting import BrandingContext
+
+        tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        tenant_settings = tenant.settings if (tenant and isinstance(tenant.settings, dict)) else {}
+
+        tenant_ds = (
+            self.db.query(DocumentSetting)
+            .filter(
+                DocumentSetting.tenant_id == tenant_id,
+                DocumentSetting.store_id.is_(None),
+            )
+            .first()
+        )
+        store_ds = None
+        store_obj = None
+        if store_id is not None:
+            store_obj = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            store_ds = (
+                self.db.query(DocumentSetting)
+                .filter(
+                    DocumentSetting.tenant_id == tenant_id,
+                    DocumentSetting.store_id == store_id,
+                )
+                .first()
+            )
+
+        def _clean(val: Optional[str]) -> str:
+            return str(val).strip() if val is not None and str(val).strip() else ""
+
+        business_name = (
+            _clean(getattr(store_ds, "business_name", None))
+            or _clean(getattr(tenant_ds, "business_name", None))
+            or _clean(getattr(tenant, "name", None))
+        )
+
+        # Respect explicit DocumentSetting.show_gstin=False when configured
+        show_gstin = True
+        if store_ds is not None:
+            show_gstin = bool(getattr(store_ds, "show_gstin", True))
+        elif tenant_ds is not None:
+            show_gstin = bool(getattr(tenant_ds, "show_gstin", True))
+
+        if store_id is not None:
+            store_name = _clean(getattr(store_obj, "name", None))
+            store_code = _clean(getattr(store_obj, "code", None))
+            address = (
+                self._format_store_address(store_obj)
+                or _clean(getattr(store_ds, "address", None))
+                or _clean(getattr(tenant_ds, "address", None))
+                or _clean(tenant_settings.get("address"))
+            )
+            phone = (
+                _clean(getattr(store_obj, "phone", None))
+                or _clean(getattr(store_ds, "phone", None))
+                or _clean(getattr(tenant_ds, "phone", None))
+                or _clean(tenant_settings.get("phone"))
+            )
+            email = (
+                _clean(getattr(store_obj, "email", None))
+                or _clean(getattr(store_ds, "email", None))
+                or _clean(getattr(tenant_ds, "email", None))
+                or _clean(tenant_settings.get("email"))
+            )
+            raw_gstin = (
+                _clean(getattr(store_ds, "gstin", None))
+                or _clean(getattr(store_obj, "gstin", None))
+                or _clean(getattr(tenant_ds, "gstin", None))
+                or _clean(tenant_settings.get("gstin"))
+            )
+            gstin = raw_gstin if show_gstin else ""
+            logo_path = _clean(getattr(store_ds, "logo_path", None)) or _clean(getattr(tenant_ds, "logo_path", None))
+            footer_text = _clean(getattr(store_ds, "footer_text", None)) or _clean(getattr(tenant_ds, "footer_text", None))
+            store_label = f"{store_name} ({store_code})" if (store_name and store_code) else (store_name or f"Store #{store_id}")
+        else:
+            store_name = "All Stores"
+            store_code = ""
+            address = _clean(getattr(tenant_ds, "address", None)) or _clean(tenant_settings.get("address"))
+            phone = _clean(getattr(tenant_ds, "phone", None)) or _clean(tenant_settings.get("phone"))
+            email = _clean(getattr(tenant_ds, "email", None)) or _clean(tenant_settings.get("email"))
+            raw_gstin = _clean(getattr(tenant_ds, "gstin", None)) or _clean(tenant_settings.get("gstin"))
+            gstin = raw_gstin if show_gstin else ""
+            logo_path = _clean(getattr(tenant_ds, "logo_path", None))
+            footer_text = _clean(getattr(tenant_ds, "footer_text", None))
+            store_label = "All Stores"
+
+        # Multi-store breakdown from the actual exported deliveries (no cross-store contamination)
+        store_map: dict[int, dict[str, Any]] = {}
+        store_ds_by_id: dict[int, DocumentSetting] = {}
+        if store_id is None and deliveries:
+            ds_rows = (
+                self.db.query(DocumentSetting)
+                .filter(
+                    DocumentSetting.tenant_id == tenant_id,
+                    DocumentSetting.store_id.isnot(None),
+                )
+                .all()
+            )
+            for ds in ds_rows:
+                if ds.store_id is not None:
+                    store_ds_by_id[ds.store_id] = ds
+
+        for d in deliveries:
+            order = getattr(d, "order", None)
+            st = getattr(order, "store", None) if order else None
+            sid = getattr(order, "store_id", None) if order else None
+            if sid is None or st is None:
+                continue
+            entry = store_map.get(sid)
+            if entry is None:
+                st_ds = store_ds_by_id.get(sid)
+                st_show_gstin = bool(getattr(st_ds, "show_gstin", show_gstin)) if st_ds is not None else show_gstin
+                st_gstin = (
+                    _clean(getattr(st_ds, "gstin", None))
+                    or _clean(getattr(st, "gstin", None))
+                )
+                entry = {
+                    "store_id": sid,
+                    "store_name": _clean(getattr(st, "name", None)) or f"Store #{sid}",
+                    "store_code": _clean(getattr(st, "code", None)),
+                    "address": self._format_store_address(st) or _clean(getattr(st_ds, "address", None)),
+                    "phone": _clean(getattr(st, "phone", None)) or _clean(getattr(st_ds, "phone", None)),
+                    "email": _clean(getattr(st, "email", None)) or _clean(getattr(st_ds, "email", None)),
+                    "gstin": st_gstin if st_show_gstin else "",
+                    "delivery_count": 0,
+                    "delivered_count": 0,
+                }
+                store_map[sid] = entry
+            entry["delivery_count"] += 1
+            if (d.status or "").strip().lower() == "delivered":
+                entry["delivered_count"] += 1
+
+        store_breakdown = sorted(store_map.values(), key=lambda x: (x["store_name"].lower(), x["store_id"]))
+
+        branding = BrandingContext(
+            business_name=business_name,
+            branch_name="" if store_id is None else store_name,
+            branch_code=store_code,
+            address=address,
+            phone=phone,
+            email=email,
+            gstin=gstin,
+            show_gstin=show_gstin,
+            footer_text=footer_text,
+            logo_url=logo_path or None,
+        )
+
+        return {
+            "business_name": business_name,
+            "store_id": store_id,
+            "store_name": store_name,
+            "store_code": store_code,
+            "store_label": store_label,
+            "address": address,
+            "phone": phone,
+            "email": email,
+            "gstin": gstin,
+            "show_gstin": show_gstin,
+            "logo_path": logo_path,
+            "footer_text": footer_text,
+            "is_multi_store": store_id is None,
+            "store_breakdown": store_breakdown,
+            "branding": branding,
+        }
+
+    @staticmethod
+    def _build_delivery_export_records(
+        deliveries: list[Delivery],
+        tracking_by_order: Optional[dict[int, list[Any]]] = None,
+    ) -> list[dict[str, Any]]:
+        """Build structured, fact-checked export records from Delivery and eager-loaded relations."""
+        tracking_map = tracking_by_order or {}
+        records: list[dict[str, Any]] = []
+
+        for d in deliveries:
+            order = getattr(d, "order", None)
+            store = getattr(order, "store", None) if order else None
+            customer = getattr(order, "customer", None) if order else None
+            partner = getattr(d, "partner", None)
+            method = getattr(d, "delivery_method", None)
+            zone = getattr(d, "zone", None)
+
+            tracking_events = tracking_map.get(d.order_id, []) if d.order_id is not None else []
+            assigned_at = None
+            out_for_delivery_at = None
+            latest_tracking_remark = ""
+            for ev in tracking_events:
+                ev_status = (getattr(ev, "status", None) or "").strip().lower()
+                if ev_status == "assigned" and assigned_at is None:
+                    assigned_at = getattr(ev, "created_at", None)
+                if ev_status == "out_for_delivery" and out_for_delivery_at is None:
+                    out_for_delivery_at = getattr(ev, "created_at", None)
+                ev_rem = (getattr(ev, "remarks", None) or "").strip()
+                if ev_rem:
+                    latest_tracking_remark = ev_rem
+
+            pickup_at = d.dispatched_at or out_for_delivery_at
+
+            charges_val: Optional[Decimal] = None
+            if method is not None and getattr(method, "cost", None) is not None:
+                charges_val = Decimal(str(method.cost))
+
+            cod_val: Optional[Decimal] = None
+            if getattr(d, "is_cod", False) and getattr(d, "cod_amount", None) is not None:
+                cod_val = Decimal(str(d.cod_amount))
+
+            if getattr(d, "is_cod", False):
+                payment_status = "COD - Collected" if getattr(d, "cod_collected", False) else "COD - Pending"
+            else:
+                raw_ps = (getattr(order, "payment_status", None) or "").strip() if order else ""
+                payment_status = raw_ps.replace("_", " ").title() if raw_ps else ""
+
+            remark_parts: list[str] = []
+            for candidate in (
+                getattr(d, "failure_reason", None),
+                getattr(order, "notes", None) if order else None,
+                latest_tracking_remark,
+            ):
+                clean_rem = str(candidate).strip() if candidate is not None else ""
+                if clean_rem and clean_rem not in remark_parts:
+                    remark_parts.append(clean_rem)
+
+            records.append({
+                "delivery_id": d.id,
+                "order_id": d.order_id,
+                "order_number": (order.order_number.strip() if (order and order.order_number) else ""),
+                "store_name": (store.name.strip() if (store and store.name) else ""),
+                "customer_name": (customer.name.strip() if (customer and customer.name) else ""),
+                "customer_phone": (customer.phone.strip() if (customer and customer.phone) else ""),
+                "delivery_address": (order.delivery_address.strip() if (order and order.delivery_address) else ""),
+                "delivery_person": (d.delivery_person.strip() if d.delivery_person else ""),
+                "partner_name": (partner.name.strip() if (partner and partner.name) else ""),
+                "delivery_method": (method.name.strip() if (method and method.name) else ""),
+                "zone_name": (zone.name.strip() if (zone and zone.name) else ""),
+                "tracking_number": (d.tracking_number.strip() if d.tracking_number else ""),
+                "status": (d.status.strip() if d.status else ""),
+                "assigned_at": assigned_at,
+                "pickup_at": pickup_at,
+                "delivered_at": d.delivered_at,
+                "created_at": d.created_at,
+                "delivery_charges": charges_val,
+                "payment_status": payment_status,
+                "cod_amount": cod_val,
+                "is_cod": bool(getattr(d, "is_cod", False)),
+                "remarks": " | ".join(remark_parts),
+            })
+
+        return records
+
+    @staticmethod
     def _build_export_table(
         deliveries: list[Delivery],
         empty_placeholder: str = "",
+        tracking_by_order: Optional[dict[int, list[Any]]] = None,
     ) -> tuple[list[str], list[list[Any]]]:
-        """Builds unified headers and tabular rows for Excel, CSV, and PDF delivery exports."""
+        """Builds unified headers and tabular rows for Excel and CSV delivery exports."""
         headers = [
-            "ID",
+            "Delivery ID",
+            "Order ID",
             "Order Number",
-            "Status",
-            "Delivery Person",
-            "Tracking Number",
+            "Store Name",
+            "Customer Name",
+            "Customer Phone",
             "Delivery Address",
-            "Delivered At",
-            "Created At",
+            "Delivery Person",
+            "Courier Partner",
+            "Delivery Method",
+            "Delivery Zone",
+            "Tracking Number",
+            "Delivery Status",
+            "Assigned Date",
+            "Pickup Date",
+            "Delivered Date",
+            "Created Date",
+            "Delivery Charges (INR)",
+            "Payment Status",
+            "COD Amount (INR)",
+            "Remarks",
         ]
+        records = DeliveryService._build_delivery_export_records(
+            deliveries,
+            tracking_by_order=tracking_by_order,
+        )
         rows: list[list[Any]] = []
-        for d in deliveries:
+        for rec in records:
             rows.append([
-                d.id,
-                (d.order.order_number if d.order and d.order.order_number else None) or empty_placeholder,
-                d.status or empty_placeholder,
-                d.delivery_person or empty_placeholder,
-                d.tracking_number or empty_placeholder,
-                (d.order.delivery_address if d.order and d.order.delivery_address else None) or empty_placeholder,
-                d.delivered_at.strftime("%Y-%m-%d %H:%M:%S") if d.delivered_at else empty_placeholder,
-                d.created_at.strftime("%Y-%m-%d %H:%M:%S") if d.created_at else empty_placeholder,
+                rec["delivery_id"],
+                rec["order_id"] if rec["order_id"] is not None else empty_placeholder,
+                rec["order_number"] or empty_placeholder,
+                rec["store_name"] or empty_placeholder,
+                rec["customer_name"] or empty_placeholder,
+                rec["customer_phone"] or empty_placeholder,
+                rec["delivery_address"] or empty_placeholder,
+                rec["delivery_person"] or empty_placeholder,
+                rec["partner_name"] or empty_placeholder,
+                rec["delivery_method"] or empty_placeholder,
+                rec["zone_name"] or empty_placeholder,
+                rec["tracking_number"] or empty_placeholder,
+                rec["status"] or empty_placeholder,
+                rec["assigned_at"].strftime("%Y-%m-%d %H:%M:%S") if rec["assigned_at"] else empty_placeholder,
+                rec["pickup_at"].strftime("%Y-%m-%d %H:%M:%S") if rec["pickup_at"] else empty_placeholder,
+                rec["delivered_at"].strftime("%Y-%m-%d %H:%M:%S") if rec["delivered_at"] else empty_placeholder,
+                rec["created_at"].strftime("%Y-%m-%d %H:%M:%S") if rec["created_at"] else empty_placeholder,
+                f"{rec['delivery_charges']:.2f}" if rec["delivery_charges"] is not None else empty_placeholder,
+                rec["payment_status"] or empty_placeholder,
+                f"{rec['cod_amount']:.2f}" if rec["cod_amount"] is not None else empty_placeholder,
+                rec["remarks"] or empty_placeholder,
             ])
         return headers, rows
+
+    @staticmethod
+    def _build_delivery_csv_bytes(
+        headers: list[str],
+        rows: list[list[Any]],
+        *,
+        store_context: dict[str, Any],
+        generated_at_str: str,
+        date_filter_str: str,
+        status_filter_str: str,
+        total_records: int,
+    ) -> bytes:
+        """Build structured UTF-8 BOM CSV with clean title, metadata rows, headings, and formula sanitization."""
+        buf = StringIO()
+        writer = csv.writer(buf)
+
+        writer.writerow(["DELIVERY MANAGEMENT REPORT"])
+        writer.writerow(["Business Name", sanitize_csv_cell(store_context.get("business_name") or "N/A")])
+        writer.writerow(["Store", sanitize_csv_cell(store_context.get("store_label") or "All Stores")])
+        if not store_context.get("is_multi_store"):
+            if store_context.get("address"):
+                writer.writerow(["Store Address", sanitize_csv_cell(store_context["address"])])
+            if store_context.get("phone"):
+                writer.writerow(["Store Phone", sanitize_csv_cell(store_context["phone"])])
+            if store_context.get("email"):
+                writer.writerow(["Store Email", sanitize_csv_cell(store_context["email"])])
+            if store_context.get("gstin"):
+                writer.writerow(["Store GSTIN", sanitize_csv_cell(store_context["gstin"])])
+        writer.writerow(["Generated At", generated_at_str])
+        writer.writerow(["Date Filter", date_filter_str])
+        writer.writerow(["Delivery Status Filter", status_filter_str])
+        writer.writerow(["Total Records", str(total_records)])
+        writer.writerow([])
+        writer.writerow([sanitize_csv_cell(h) for h in headers])
+        for row in rows:
+            writer.writerow([sanitize_csv_cell(cell) for cell in row])
+
+        return buf.getvalue().encode("utf-8-sig")
 
     def export_deliveries(
         self,
@@ -1212,8 +1556,13 @@ class DeliveryService:
         status: str | None = None,
         format: str = "excel",
         store_id: Optional[int] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
         user=None,
     ) -> tuple[BytesIO, str, str]:
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise AppException("date_from cannot be later than date_to", status_code=422)
+
         if store_id is not None:
             if not isinstance(store_id, int) or store_id <= 0:
                 raise AppException("Store ID must be a positive integer", status_code=422)
@@ -1234,33 +1583,49 @@ class DeliveryService:
             if not store_exists:
                 raise NotFoundException(f"Store with ID {store_id} not found for this tenant")
 
-        deliveries = self.repo.get_for_export(tenant_id, status=status, store_id=store_id)
-        branding = None
-        try:
-            branding = DocumentSettingsService(self.db).resolve_branding(
-                tenant_id=tenant_id,
-                store_id=store_id,
-            )
-        except Exception:
-            branding = None
+        deliveries = self.repo.get_for_export(
+            tenant_id,
+            status=status,
+            store_id=store_id,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        order_ids = [d.order_id for d in deliveries if d.order_id is not None]
+        tracking_by_order = self.repo.get_order_tracking_for_orders(order_ids)
 
-        store_name = "All Stores"
-        if store_id is not None:
-            from app.models.store import Store
-            st_obj = self.db.query(Store.name).filter(Store.id == store_id, Store.tenant_id == tenant_id).first()
-            if st_obj and st_obj[0]:
-                store_name = st_obj[0]
+        store_context = self._resolve_real_export_context(
+            tenant_id=tenant_id,
+            store_id=store_id,
+            deliveries=deliveries,
+        )
+        branding = store_context["branding"]
+
+        generated_at_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        status_filter_str = status.replace("_", " ").title() if status else "All"
+        if date_from and date_to:
+            date_filter_str = f"{date_from.strftime('%Y-%m-%d %H:%M:%S')} to {date_to.strftime('%Y-%m-%d %H:%M:%S')}"
+        elif date_from:
+            date_filter_str = f"From {date_from.strftime('%Y-%m-%d %H:%M:%S')}"
+        elif date_to:
+            date_filter_str = f"Up to {date_to.strftime('%Y-%m-%d %H:%M:%S')}"
+        else:
+            date_filter_str = "All Dates"
 
         export_meta = {
-            "Status Filter": status.capitalize() if status else "All",
-            "Store": store_name,
+            "Status Filter": status_filter_str,
+            "Date Filter": date_filter_str,
+            "Store": store_context["store_label"],
             "Store ID": str(store_id) if store_id is not None else "All Stores",
             "Total Records": str(len(deliveries)),
-            "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "Exported At": generated_at_str,
         }
 
         if format == "excel":
-            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
+            headers, rows = self._build_export_table(
+                deliveries,
+                empty_placeholder="",
+                tracking_by_order=tracking_by_order,
+            )
             output = ExcelExportService().export_to_stream(
                 sheet_title="Deliveries",
                 headers=headers,
@@ -1276,15 +1641,19 @@ class DeliveryService:
             )
 
         elif format == "csv":
-            from app.core.export_utils import build_csv_bytes
-
-            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
-            csv_bytes = build_csv_bytes(
+            headers, rows = self._build_export_table(
+                deliveries,
+                empty_placeholder="",
+                tracking_by_order=tracking_by_order,
+            )
+            csv_bytes = self._build_delivery_csv_bytes(
                 headers=headers,
                 rows=rows,
-                branding=branding,
-                title="Deliveries Export",
-                metadata=export_meta,
+                store_context=store_context,
+                generated_at_str=generated_at_str,
+                date_filter_str=date_filter_str,
+                status_filter_str=status_filter_str,
+                total_records=len(deliveries),
             )
             bytes_output = BytesIO(csv_bytes)
             bytes_output.seek(0)
@@ -1297,68 +1666,35 @@ class DeliveryService:
         elif format == "pdf":
             from app.services.document_renderer_service import DocumentRenderer
 
-            headers, rows = self._build_export_table(deliveries, empty_placeholder="")
-
-            metadata = {
-                "Tenant ID": str(tenant_id),
-                "Status Filter": (status.capitalize() if status else "All"),
-                "Store": store_name,
-                "Store ID": (str(store_id) if store_id is not None else "All Stores"),
-                "Total Records": str(len(deliveries)),
-                "Exported At": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
-            }
-
+            records = self._build_delivery_export_records(
+                deliveries,
+                tracking_by_order=tracking_by_order,
+            )
             st_counts = {
-                k: sum(1 for d in deliveries if (d.status or "").lower() == k)
+                k: sum(1 for d in deliveries if (d.status or "").strip().lower() == k)
                 for k in ("pending", "assigned", "out_for_delivery", "delivered", "cancelled")
             }
             in_prog_cnt = st_counts["assigned"] + st_counts["out_for_delivery"]
             kpis = [
-                {"label": "Total Deliveries", "value": len(deliveries), "icon": "box", "tint": "blue"},
-                {"label": "Delivered", "value": st_counts["delivered"], "icon": "layers", "tint": "green"},
-                {"label": "Pending / Assigned", "value": st_counts["pending"] + in_prog_cnt, "icon": "alert", "tint": "orange"},
-                {"label": "Cancelled", "value": st_counts["cancelled"], "icon": "chart", "tint": "purple"},
-            ]
-            chart_data = {
-                "title": "Delivery Fulfillment Status",
-                "type": "donut",
-                "center_label": "Deliveries",
-                "labels": ["Delivered", "In Transit", "Pending", "Cancelled"],
-                "values": [st_counts["delivered"], in_prog_cnt, st_counts["pending"], st_counts["cancelled"]],
-            }
-            secondary_chart_data = {
-                "title": "Shipments by Stage",
-                "type": "col",
-                "labels": ["Pending", "Assigned", "Out/Transit", "Delivered", "Cancelled"],
-                "values": [
-                    st_counts["pending"],
-                    st_counts["assigned"],
-                    st_counts["out_for_delivery"],
-                    st_counts["delivered"],
-                    st_counts["cancelled"],
-                ],
-            }
-            key_takeaways = [
-                f"{st_counts['delivered']} of {len(deliveries)} deliveries completed successfully.",
-                f"{st_counts['pending'] + in_prog_cnt} shipments are pending or actively in transit.",
+                {"label": "Total Deliveries", "value": len(deliveries), "tint": "blue"},
+                {"label": "Delivered", "value": st_counts["delivered"], "tint": "green"},
+                {"label": "Pending / In Transit", "value": st_counts["pending"] + in_prog_cnt, "tint": "orange"},
+                {"label": "Cancelled", "value": st_counts["cancelled"], "tint": "purple"},
             ]
 
-            notes = ["Delivery dispatch records synchronized with store orders."] if rows else ["No delivery records found."]
-
-            pdf_bytes = DocumentRenderer().render_report_pdf(
-                report_title="Deliveries Export",
-                subtitle="Dispatch Fulfillment Pipeline, Tracking & Courier Status",
-                metadata=metadata,
-                kpis=kpis,
-                headers=headers,
-                rows=rows,
-                branding=branding,
-                chart_data=chart_data,
-                secondary_chart_data=secondary_chart_data,
-                notes=notes,
-                key_takeaways=key_takeaways,
-                report_type="deliveries_export",
-            )
+            pdf_payload = {
+                "report_title": "Delivery Management Report",
+                "subtitle": "Order Fulfillment, Dispatch & Delivery Tracking Summary",
+                "generated_at": generated_at_str,
+                "status_filter": status_filter_str,
+                "date_filter": date_filter_str,
+                "total_records": len(deliveries),
+                "store_context": store_context,
+                "store_breakdown": store_context["store_breakdown"],
+                "kpis": kpis,
+                "records": records,
+            }
+            pdf_bytes = DocumentRenderer().render_delivery_report_pdf(pdf_payload)
             bytes_output = BytesIO(pdf_bytes)
             bytes_output.seek(0)
             return (

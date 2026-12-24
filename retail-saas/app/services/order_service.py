@@ -1,9 +1,10 @@
+import csv
 import html
 import uuid
 from typing import Any, Dict, List, Optional, Union
 from datetime import date, datetime
 from decimal import Decimal
-from io import BytesIO
+from io import BytesIO, StringIO
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from sqlalchemy import extract, func
@@ -1372,6 +1373,22 @@ class OrderService:
                 self.db.expire_all()
                 return self.get_order(tenant_id, order_id, user=user)
 
+            from app.models.invoice import Invoice
+            from app.models.payment import Payment
+            active_inv = (
+                self.db.query(Invoice)
+                .filter(
+                    Invoice.tenant_id == tenant_id,
+                    Invoice.order_id == order.id,
+                    Invoice.status.notin_(["cancelled", "void"]),
+                )
+                .first()
+            )
+            if active_inv is not None and (order.payment_status or "").strip().lower() == "paid":
+                raise ConflictException(
+                    f"Order #{order.order_number} has paid invoice #{active_inv.invoice_number}; process cancellation via Billing refunds"
+                )
+
             claimed = (
                 self.db.query(Order)
                 .filter(
@@ -1489,6 +1506,25 @@ class OrderService:
             )
 
             self.db.add(tracking)
+
+            if (
+                active_inv is None
+                and order.customer_id is not None
+                and str(getattr(order, "payment_method", "") or "").strip().lower() == "wallet"
+                and str(getattr(order, "payment_status", "") or "").strip().lower() == "paid"
+                and Decimal(str(order.total_amount or 0)) > Decimal("0.00")
+            ):
+                from app.services.customer_service import CustomerService
+                CustomerService(self.db).apply_wallet_credit(
+                    tenant_id=tenant_id,
+                    customer_id=order.customer_id,
+                    amount=Decimal(str(order.total_amount)).quantize(Decimal("0.01")),
+                    reference_no=f"REFUND-{order.order_number}",
+                    remarks=f"Refund for cancelled order #{order.order_number}",
+                    order_id=order.id,
+                    commit=False,
+                )
+                order.payment_status = "refunded"
 
             return self.repo.update(order)
         except OperationalError as exc:
@@ -2635,6 +2671,143 @@ class OrderService:
             value = value.replace("\x00", "")
         return sanitize_csv_cell(value)
 
+    def _resolve_real_export_context(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+    ) -> dict[str, Any]:
+        """Resolve actual Tenant, Store, and DocumentSetting details without mock Storefront fallbacks."""
+        from app.models.document_setting import DocumentSetting
+        from app.models.tenant import Tenant
+        from app.schemas.document_setting import BrandingContext
+
+        tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+        tenant_settings = tenant.settings if (tenant and isinstance(tenant.settings, dict)) else {}
+
+        tenant_ds = (
+            self.db.query(DocumentSetting)
+            .filter(
+                DocumentSetting.tenant_id == tenant_id,
+                DocumentSetting.store_id.is_(None),
+            )
+            .first()
+        )
+        store_ds = None
+        store_obj = None
+        if store_id is not None:
+            store_obj = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            store_ds = (
+                self.db.query(DocumentSetting)
+                .filter(
+                    DocumentSetting.tenant_id == tenant_id,
+                    DocumentSetting.store_id == store_id,
+                )
+                .first()
+            )
+
+        def _clean(val: Optional[str]) -> str:
+            return str(val).strip() if val is not None and str(val).strip() else ""
+
+        business_name = (
+            _clean(getattr(store_ds, "business_name", None))
+            or _clean(getattr(tenant_ds, "business_name", None))
+            or _clean(getattr(tenant, "name", None))
+        )
+        if store_id is not None:
+            s_name = _clean(getattr(store_obj, "name", None))
+            s_code = _clean(getattr(store_obj, "code", None))
+            store_label = f"{s_name} ({s_code})" if (s_name and s_code) else (s_name or f"Store #{store_id}")
+        else:
+            s_name = "All Stores"
+            s_code = ""
+            store_label = "All Stores"
+
+        address = (
+            _clean(getattr(store_obj, "address", None))
+            or _clean(getattr(store_ds, "address", None))
+            or _clean(getattr(tenant_ds, "address", None))
+            or _clean(tenant_settings.get("address"))
+        )
+        phone = (
+            _clean(getattr(store_obj, "phone", None))
+            or _clean(getattr(store_ds, "phone", None))
+            or _clean(getattr(tenant_ds, "phone", None))
+            or _clean(tenant_settings.get("phone"))
+        )
+        email = (
+            _clean(getattr(store_obj, "email", None))
+            or _clean(getattr(store_ds, "email", None))
+            or _clean(getattr(tenant_ds, "email", None))
+            or _clean(tenant_settings.get("email"))
+        )
+        raw_gstin = (
+            _clean(getattr(store_ds, "gstin", None))
+            or _clean(getattr(store_obj, "gstin", None))
+            or _clean(getattr(tenant_ds, "gstin", None))
+            or _clean(tenant_settings.get("gstin"))
+        )
+        show_gstin = (
+            bool(getattr(store_ds, "show_gstin", True))
+            if store_ds is not None
+            else (bool(getattr(tenant_ds, "show_gstin", True)) if tenant_ds is not None else True)
+        )
+        gstin = raw_gstin if show_gstin else ""
+        footer_text = _clean(getattr(store_ds, "footer_text", None)) or _clean(getattr(tenant_ds, "footer_text", None))
+
+        branding = BrandingContext(
+            business_name=business_name,
+            branch_name="" if store_id is None else s_name,
+            branch_code=s_code,
+            address=address,
+            phone=phone,
+            email=email,
+            gstin=gstin,
+            show_gstin=show_gstin,
+            footer_text=footer_text,
+        )
+
+        return {
+            "business_name": business_name,
+            "store_label": store_label,
+            "branding": branding,
+        }
+
+    @staticmethod
+    def _build_orders_csv_bytes(
+        headers: list[str],
+        rows: list[list[Any]],
+        *,
+        business_name: str,
+        store_label: str,
+        generated_at_str: str,
+        date_filter_str: str,
+        status_filter_str: str,
+        order_type_filter_str: str,
+        total_records: int,
+    ) -> bytes:
+        """Build structured UTF-8 BOM CSV with title, metadata rows, blank separator, headings, and sanitized rows."""
+        buf = StringIO()
+        writer = csv.writer(buf)
+
+        writer.writerow(["ORDERS MANAGEMENT REPORT"])
+        writer.writerow(["Business Name", OrderService._sanitize_csv_cell(business_name or "N/A")])
+        writer.writerow(["Store Name", OrderService._sanitize_csv_cell(store_label or "All Stores")])
+        writer.writerow(["Generated Date/Time", generated_at_str])
+        writer.writerow(["Applied Date Filters", date_filter_str])
+        writer.writerow(["Applied Status Filter", status_filter_str])
+        writer.writerow(["Order Type Filter", order_type_filter_str])
+        writer.writerow(["Total Records", str(total_records)])
+        writer.writerow([])
+        writer.writerow([OrderService._sanitize_csv_cell(h) for h in headers])
+        for row in rows:
+            writer.writerow([OrderService._sanitize_csv_cell(cell) for cell in row])
+
+        return buf.getvalue().encode("utf-8-sig")
+
     def export_orders(
         self,
         tenant_id: int,
@@ -2665,96 +2838,149 @@ class OrderService:
             date_to=date_to,
         )
 
-        orders = self.repo.list_orders(
+        orders = self.repo.list_orders_for_export(
             tenant_id=tenant_id,
             store_id=store_id,
             status=status,
             order_type=order_type,
             date_from=date_from,
             date_to=date_to,
-            skip=0,
             limit=10000,
         )
-
-        store_ids = {o.store_id for o in orders if o.store_id is not None}
-        store_names: dict[int, str] = {}
-        if store_ids:
-            store_rows = (
-                self.db.query(Store.id, Store.name)
-                .filter(Store.tenant_id == tenant_id, Store.id.in_(store_ids))
-                .all()
-            )
-            store_names = {sid: sname for sid, sname in store_rows if sname}
+        order_ids = [o.id for o in orders]
+        paid_by_order = self.repo.get_paid_amounts_for_orders(tenant_id, order_ids)
 
         headers = [
             "Order ID",
             "Order Number",
             "Store Name",
             "Order Type",
-            "Status",
+            "Customer Name",
+            "Customer Phone",
+            "Order Date",
+            "Order Status",
             "Payment Status",
             "Payment Method",
             "Items Count",
             "Subtotal",
-            "Discount Amount",
             "Tax Amount",
+            "Discount Amount",
             "Total Amount",
-            "Created At",
+            "Paid Amount",
+            "Balance Amount",
         ]
 
-        rows = []
+        excel_rows: list[list[Any]] = []
+        csv_rows: list[list[Any]] = []
         for o in orders:
-            rows.append([
+            store_name = o.store.name.strip() if (getattr(o, "store", None) and o.store.name) else ""
+            customer_name = o.customer.name.strip() if (getattr(o, "customer", None) and o.customer.name) else ""
+            customer_phone = o.customer.phone.strip() if (getattr(o, "customer", None) and o.customer.phone) else ""
+            order_date_str = o.created_at.strftime("%Y-%m-%d %H:%M:%S") if o.created_at else ""
+
+            subtotal_dec = Decimal(str(o.subtotal or 0)).quantize(Decimal("0.01"))
+            tax_dec = Decimal(str(o.tax_amount or 0)).quantize(Decimal("0.01"))
+            discount_dec = Decimal(str(o.discount_amount or 0)).quantize(Decimal("0.01"))
+            total_dec = Decimal(str(o.total_amount or 0)).quantize(Decimal("0.01"))
+            paid_dec = paid_by_order.get(o.id, Decimal("0.00")).quantize(Decimal("0.01"))
+            balance_dec = max(Decimal("0.00"), total_dec - paid_dec).quantize(Decimal("0.01"))
+
+            excel_rows.append([
                 o.id,
                 o.order_number,
-                store_names.get(o.store_id) or "-",
-                o.order_type,
-                o.status,
-                o.payment_status,
-                o.payment_method or "-",
+                store_name,
+                o.order_type or "",
+                customer_name,
+                customer_phone,
+                order_date_str,
+                o.status or "",
+                o.payment_status or "",
+                o.payment_method or "",
                 len(o.items),
-                float(o.subtotal),
-                float(o.discount_amount),
-                float(o.tax_amount),
-                float(o.total_amount),
-                o.created_at.strftime("%Y-%m-%d %H:%M:%S") if o.created_at else "-",
+                float(subtotal_dec),
+                float(tax_dec),
+                float(discount_dec),
+                float(total_dec),
+                float(paid_dec),
+                float(balance_dec),
+            ])
+            csv_rows.append([
+                o.id,
+                o.order_number,
+                store_name,
+                o.order_type or "",
+                customer_name,
+                customer_phone,
+                order_date_str,
+                o.status or "",
+                o.payment_status or "",
+                o.payment_method or "",
+                len(o.items),
+                f"{subtotal_dec:.2f}",
+                f"{tax_dec:.2f}",
+                f"{discount_dec:.2f}",
+                f"{total_dec:.2f}",
+                f"{paid_dec:.2f}",
+                f"{balance_dec:.2f}",
             ])
 
-        branding = DocumentSettingsService(self.db).resolve_branding(
-            tenant_id=tenant_id,
-            store_id=store_id,
-        )
+        ctx = self._resolve_real_export_context(tenant_id=tenant_id, store_id=store_id)
+        branding = ctx["branding"]
+        generated_at_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        if date_from and date_to:
+            date_filter_str = f"{date_from.strftime('%Y-%m-%d %H:%M:%S')} to {date_to.strftime('%Y-%m-%d %H:%M:%S')}"
+        elif date_from:
+            date_filter_str = f"From {date_from.strftime('%Y-%m-%d %H:%M:%S')}"
+        elif date_to:
+            date_filter_str = f"Up to {date_to.strftime('%Y-%m-%d %H:%M:%S')}"
+        else:
+            date_filter_str = "All Dates"
+        status_filter_str = status.replace("_", " ").title() if status else "All"
+        order_type_filter_str = order_type.replace("_", " ").title() if order_type else "All"
+
         export_meta = {
-            "Store": store_names.get(store_id) if store_id else "All Stores",
-            "Status": status or "All",
-            "Order Type": order_type or "All",
-            "Total Records": len(rows),
+            "Business Name": ctx["business_name"] or "N/A",
+            "Store Name": ctx["store_label"],
+            "Generated Date/Time": generated_at_str,
+            "Applied Date Filters": date_filter_str,
+            "Applied Status Filter": status_filter_str,
+            "Order Type Filter": order_type_filter_str,
+            "Total Records": len(orders),
         }
 
         if f_clean == "excel":
-            output = ExcelExportService().export_to_stream(
+            from openpyxl.utils import get_column_letter
+
+            wb = ExcelExportService().create_workbook(
                 sheet_title="Orders",
                 headers=headers,
-                rows=rows,
+                rows=excel_rows,
                 branding=branding,
                 metadata=export_meta,
             )
+            ws = wb.active
+            if headers and not excel_rows:
+                ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
+            ws.freeze_panes = "A2"
+            output = BytesIO()
+            wb.save(output)
+            output.seek(0)
             return (
                 output,
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 "orders.xlsx",
             )
 
-        clean_rows = [
-            [c.replace("\x00", "") if isinstance(c, str) else c for c in r]
-            for r in rows
-        ]
-        csv_bytes = build_csv_bytes(
+        csv_bytes = self._build_orders_csv_bytes(
             headers=headers,
-            rows=clean_rows,
-            branding=branding,
-            title="Orders Export",
-            metadata=export_meta,
+            rows=csv_rows,
+            business_name=ctx["business_name"],
+            store_label=ctx["store_label"],
+            generated_at_str=generated_at_str,
+            date_filter_str=date_filter_str,
+            status_filter_str=status_filter_str,
+            order_type_filter_str=order_type_filter_str,
+            total_records=len(orders),
         )
         bytes_output = BytesIO(csv_bytes)
         bytes_output.seek(0)

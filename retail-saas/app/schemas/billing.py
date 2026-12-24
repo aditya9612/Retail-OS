@@ -237,6 +237,62 @@ def _validate_meaningful_billing_text(
     return v
 
 
+def validate_credit_note_notes(v: Any) -> Optional[str]:
+    """Validate optional Credit Note notes: allows English + Marathi/Devanagari Unicode and ordinary punctuation, rejects control/placeholder/numeric/symbol-only inputs."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Notes must be a string")
+
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+        raise ValueError("Notes cannot contain control characters")
+
+    v = v.strip()
+    if not v:
+        raise ValueError("Notes cannot be empty or whitespace")
+
+    if len(v) < 3 or len(v) > 500:
+        raise ValueError("Notes must be between 3 and 500 characters")
+
+    clean_norm = re.sub(r"[^a-zA-Z]", "", v.lower())
+    extra_placeholders = DISALLOWED_REFUND_PLACEHOLDERS | {"notes", "note", "reason", "invalid", "fake"}
+    if v.lower() in extra_placeholders or (clean_norm and clean_norm in extra_placeholders):
+        raise ValueError("Please provide a valid notes")
+
+    if v.isdigit():
+        raise ValueError("Notes cannot contain only numbers")
+
+    if not re.fullmatch(r"[A-Za-z0-9\u0900-\u097F\s,./#&'()\-:!?%₹]+", v):
+        raise ValueError("Notes contains invalid special characters")
+
+    if re.search(r"[-+*/=_./\\|@#$%^&*!~`?;:]{2,}", v):
+        raise ValueError("Notes cannot contain consecutive special characters")
+
+    meaningful_letters = [
+        ch.lower()
+        for ch in v
+        if ("A" <= ch <= "Z")
+        or ("a" <= ch <= "z")
+        or ("\u0904" <= ch <= "\u0939")
+        or ("\u0958" <= ch <= "\u0961")
+        or ("\u0972" <= ch <= "\u097F")
+    ]
+    if len(meaningful_letters) < 3:
+        raise ValueError("Notes must contain at least 3 alphabetic letters")
+
+    if len(set(meaningful_letters)) < 2:
+        raise ValueError("Notes cannot consist of repetitive characters")
+
+    for token in re.findall(r"[A-Za-z]+", v):
+        tok_low = token.lower()
+        if (len(tok_low) >= 6 and not any(ch in "aeiouy" for ch in tok_low)) or re.search(
+            r"[bcdfghjklmnpqrstvwxz]{6,}", tok_low
+        ):
+            raise ValueError("Notes contains unrecognizable random characters")
+
+    return v
+
+
 class RefundCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -248,6 +304,25 @@ class RefundCreate(BaseModel):
     )
     refund_method: str = Field(description="Must be cash, upi or store_credit")
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
+    customer_consent: bool = Field(
+        default=False,
+        description="Customer consent confirmation for Store Credit or alternative refund method",
+    )
+    idempotency_key: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional idempotency key to prevent duplicate refund requests",
+    )
+    transaction_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional original Payment ID against which this refund is issued",
+    )
+    shift_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional active POS Shift ID for cash refund drawer attribution",
+    )
 
     @field_validator("refund_method")
     @classmethod
@@ -257,6 +332,18 @@ class RefundCreate(BaseModel):
                 f"refund_method must be one of {VALID_REFUND_METHODS}"
             )
         return v
+
+    @field_validator("idempotency_key", mode="before")
+    @classmethod
+    def validate_idempotency_key(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("idempotency_key must be a string")
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() in {"string", "null", "none", "undefined"} or any(c.isspace() for c in cleaned):
+            raise ValueError("idempotency_key must be a non-empty token without spaces")
+        return cleaned
 
     @field_validator("reason", mode="before")
     @classmethod
@@ -274,13 +361,103 @@ class RefundRejectRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=500, description="Reason for rejecting the refund request")
 
 
+class RefundTransferConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    refund_reference: str = Field(
+        min_length=6,
+        max_length=100,
+        description="Bank UTR / UPI payout transaction reference confirming settlement",
+    )
+    gateway_provider: Optional[str] = Field(
+        default="manual_utr",
+        max_length=50,
+        description="Transfer settlement channel or provider (default 'manual_utr')",
+    )
+    settled_at: Optional[datetime] = Field(
+        default=None,
+        description="Optional settlement timestamp; defaults to current UTC time",
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        min_length=3,
+        max_length=500,
+        description="Optional transfer confirmation notes",
+    )
+
+    @field_validator("refund_reference", mode="before")
+    @classmethod
+    def validate_utr(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("refund_reference must be a string")
+        cleaned = value.strip()
+        if len(cleaned) < 6 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", cleaned):
+            raise ValueError("Invalid UTR / bank refund reference format")
+        if cleaned.lower() in DISALLOWED_REFUND_PLACEHOLDERS | {"utr", "sample123", "verified"}:
+            raise ValueError("Placeholder refund_reference is not accepted; provide an authentic UTR/RRN")
+        return cleaned
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def validate_confirm_notes(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Notes",
+            min_length=3,
+            max_length=500,
+            empty_as_none=True,
+        )
+
+
+class RefundTransferFailRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=3, max_length=500, description="Reason the UPI/bank refund transfer failed")
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def validate_fail_reason(cls, v):
+        return _validate_meaningful_billing_text(
+            v,
+            field_name="Reason",
+            min_length=3,
+            max_length=500,
+            empty_as_none=False,
+        )
+
+
+class RefundRetryTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    use_gateway: bool = Field(
+        default=False,
+        description="Whether to re-initiate refund via payment gateway if supported",
+    )
+    payment_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional original payment ID if initiating gateway refund on retry",
+    )
+
+
 class RefundResponse(BaseModel):
     id: int
     tenant_id: int
     invoice_id: int
+    transaction_id: Optional[int] = None
+    shift_id: Optional[int] = None
     refund_amount: Decimal
     refund_method: str
     status: str
+    refund_status: Optional[str] = None
+    refund_reference: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    gateway_provider: Optional[str] = None
+    gateway_refund_id: Optional[str] = None
+    initiated_at: Optional[datetime] = None
+    settled_at: Optional[datetime] = None
+    failure_reason: Optional[str] = None
+    customer_consent: bool = False
     reason: Optional[str] = None
     approved_by: Optional[int] = None
     created_at: datetime
@@ -293,6 +470,15 @@ class RefundResponse(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("customer_consent", mode="before")
+    @classmethod
+    def sanitize_customer_consent(cls, v):
+        if v is None:
+            return False
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
 
 class RefundThermalResponse(BaseModel):
     success: bool = True
@@ -304,6 +490,8 @@ class RefundThermalResponse(BaseModel):
     refund_amount: Decimal
     refund_method: str
     status: str
+    refund_status: Optional[str] = None
+    refund_reference: Optional[str] = None
     reason: Optional[str] = None
     customer_name: str
     customer_phone: str
@@ -328,6 +516,8 @@ class CreditNoteResponse(BaseModel):
     refund_amount: Decimal
     balance_amount: Optional[Decimal] = Decimal("0.00")
     status: Optional[str] = "issued"
+    document_type: str = "gst_credit_note"
+    is_redeemable: bool = False
     customer_id: Optional[int] = None
     customer_name: Optional[str] = None
     customer_phone: Optional[str] = None
@@ -344,6 +534,23 @@ class CreditNoteResponse(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("document_type", mode="before")
+    @classmethod
+    def sanitize_document_type(cls, v):
+        if v is None:
+            return "gst_credit_note"
+        s = str(v).strip().lower()
+        return s or "gst_credit_note"
+
+    @field_validator("is_redeemable", mode="before")
+    @classmethod
+    def sanitize_is_redeemable(cls, v):
+        if v is None:
+            return False
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
 
 class CreditNoteCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -355,8 +562,15 @@ class CreditNoteCreate(BaseModel):
         description="Refund amount must be greater than 0",
     )
     reason: Optional[str] = Field(default=None, min_length=3, max_length=500)
-    refund_method: Optional[str] = Field(default=None, description="Refund method: store_credit, cash, upi")
-    valid_days: Optional[int] = Field(default=90, ge=1, le=365, description="Validity period in days (default: 90)")
+    refund_method: Optional[str] = Field(
+        default=None,
+        description="Refund method for GST Credit Note / settlement: cash, upi, or store_credit (defaults to store_credit)",
+    )
+    customer_consent: bool = Field(
+        default=False,
+        description="Customer consent confirmation when settling via Store Credit or alternative refund method",
+    )
+    valid_days: Optional[int] = Field(default=90, ge=1, le=365, description="Validity period in days when issuing Store Credit")
     notes: Optional[str] = Field(default=None, min_length=3, max_length=500)
 
     @field_validator("refund_method", mode="before")
@@ -388,14 +602,7 @@ class CreditNoteCreate(BaseModel):
     @field_validator("notes", mode="before")
     @classmethod
     def validate_notes(cls, v):
-        return _validate_meaningful_billing_text(
-            v,
-            field_name="Notes",
-            min_length=3,
-            max_length=500,
-            empty_as_none=False,
-            strict_whitespace=True,
-        )
+        return validate_credit_note_notes(v)
 
 
 class CreditNoteValidateRequest(BaseModel):
@@ -865,7 +1072,16 @@ class ReturnItemRequest(BaseModel):
     )
     refund_method: str = Field(
         default="cash",
-        description="Refund method if issuing credit note",
+        description="Refund method if issuing refund/GST credit note",
+    )
+    customer_consent: bool = Field(
+        default=False,
+        description="Customer consent confirmation for Store Credit or alternative refund method",
+    )
+    shift_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional active POS Shift ID for cash refund drawer attribution",
     )
 
     @field_validator("condition", mode="before")
