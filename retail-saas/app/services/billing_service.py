@@ -2711,14 +2711,7 @@ class BillingService:
         from app.core.exceptions import ConflictException
 
         self.get_invoice(tenant_id, invoice_id, user=user)
-        invoice = (
-            self.db.query(Invoice)
-            .filter(Invoice.id == invoice_id, Invoice.tenant_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
-        if not invoice:
-            raise NotFoundException("Invoice not found")
+        order, invoice = self._lock_order_then_invoice(tenant_id, invoice_id)
 
         inv_st = (invoice.status or "").strip().lower()
         if inv_st in {"void", "cancelled", "refunded"}:
@@ -2726,12 +2719,6 @@ class BillingService:
         if inv_st == "paid":
             raise ConflictException("Invoice is already fully paid")
 
-        order = (
-            self.db.query(Order)
-            .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
         from app.models.credit_note_redemption import CreditNoteRedemption
 
         existing_payments = sum(
@@ -4632,17 +4619,7 @@ class BillingService:
 
         _return_mutex.acquire()
         try:
-            invoice = (
-                self.db.query(Invoice)
-                .filter(
-                    Invoice.id == invoice_id,
-                    Invoice.tenant_id == tenant_id,
-                )
-                .with_for_update()
-                .first()
-            )
-            if not invoice:
-                raise NotFoundException("Invoice not found")
+            order, invoice = self._lock_order_then_invoice(tenant_id, invoice_id)
 
             invoice_item = (
                 self.db.query(InvoiceItem)
@@ -4681,12 +4658,6 @@ class BillingService:
                     f"Return quantity ({return_quantity}) exceeds remaining returnable quantity ({remaining_returnable})"
                 )
 
-            order = (
-                self.db.query(Order)
-                .filter(Order.id == invoice.order_id)
-                .with_for_update()
-                .first()
-            )
             order_item = None
             if order:
                 order_item = (
@@ -4963,8 +4934,35 @@ class BillingService:
             if target_order is not None:
                 target_order.status = OrderStatus.REFUNDED.value
 
+    def _lock_order_then_invoice(self, tenant_id: int, invoice_id: int) -> tuple[Optional[Order], Invoice]:
+        """Acquire database row locks strictly in Order -> Invoice order."""
+        ord_id = (
+            self.db.query(Invoice.order_id)
+            .filter(Invoice.id == invoice_id, Invoice.tenant_id == tenant_id)
+            .scalar()
+        )
+        order = None
+        if ord_id is not None:
+            order = (
+                self.db.query(Order)
+                .populate_existing()
+                .filter(Order.id == ord_id, Order.tenant_id == tenant_id)
+                .with_for_update()
+                .first()
+            )
+        invoice = (
+            self.db.query(Invoice)
+            .populate_existing()
+            .filter(Invoice.id == invoice_id, Invoice.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not invoice:
+            raise NotFoundException("Invoice not found")
+        return order, invoice
+
     def _lock_invoice_and_refund(self, tenant_id: int, refund_id: int) -> tuple[Invoice, Refund]:
-        """Acquire database row locks strictly in Invoice -> Refund order to prevent AB-BA deadlocks."""
+        """Acquire database row locks strictly in Order -> Invoice -> Refund order to prevent AB-BA deadlocks."""
         inv_id = (
             self.db.query(Refund.invoice_id)
             .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
@@ -4972,16 +4970,10 @@ class BillingService:
         )
         if inv_id is None:
             raise NotFoundException("Refund not found")
-        invoice = (
-            self.db.query(Invoice)
-            .filter(Invoice.id == inv_id, Invoice.tenant_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
-        if not invoice:
-            raise NotFoundException("Invoice not found")
+        _, invoice = self._lock_order_then_invoice(tenant_id, inv_id)
         refund = (
             self.db.query(Refund)
+            .populate_existing()
             .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
             .with_for_update()
             .first()
@@ -5028,18 +5020,7 @@ class BillingService:
 
         _refund_mutex.acquire()
         try:
-            invoice = (
-                self.db.query(Invoice)
-                .populate_existing()
-                .filter(
-                    Invoice.id == invoice_id,
-                    Invoice.tenant_id == tenant_id,
-                )
-                .with_for_update()
-                .first()
-            )
-            if not invoice:
-                raise NotFoundException("Invoice not found")
+            order, invoice = self._lock_order_then_invoice(tenant_id, invoice_id)
 
             if idempotency_key:
                 existing_idemp = (
@@ -5065,13 +5046,6 @@ class BillingService:
                 raise AppException("Refund method must be one of: cash, upi, store_credit", status_code=422)
             refund_method = method_norm
 
-            order = (
-                self.db.query(Order)
-                .filter(Order.id == invoice.order_id, Order.tenant_id == tenant_id)
-                .first()
-                if invoice.order_id
-                else None
-            )
             customer_id = (order.customer_id if order else None) or getattr(invoice, "customer_id", None)
 
             policy = RefundPolicyService(self.db).validate_refund_against_policy(
@@ -7360,11 +7334,10 @@ class BillingService:
         target_invoice = None
         target_order = None
 
-        # Consistent lock ordering for standalone bill settlement: Invoice -> Order -> CreditNote
+        # Consistent global lock ordering for standalone bill settlement: Order -> Invoice -> CreditNote
         if is_standalone_bill:
             lock_invoice_id = invoice_id
             if lock_invoice_id is None and order_id is not None:
-                # Resolve linked invoice ID without locking Order so Invoice is always locked before Order.
                 lock_invoice_id = (
                     self.db.query(Invoice.id)
                     .filter(Invoice.order_id == order_id, Invoice.tenant_id == tenant_id)
@@ -7373,20 +7346,20 @@ class BillingService:
 
             if lock_invoice_id is not None:
                 self.get_invoice(tenant_id, lock_invoice_id, user=user)
-                target_invoice = (
-                    self.db.query(Invoice)
-                    .filter(Invoice.id == lock_invoice_id, Invoice.tenant_id == tenant_id)
-                    .with_for_update()
-                    .first()
-                )
-                if not target_invoice:
-                    raise NotFoundException("Invoice not found")
-
-            target_order_id = order_id if order_id is not None else (target_invoice.order_id if target_invoice else None)
-            if target_order_id is not None:
+                target_order, target_invoice = self._lock_order_then_invoice(tenant_id, lock_invoice_id)
+                if target_order is not None:
+                    enforce_single_store_access(
+                        self.db,
+                        user,
+                        target_order.store_id,
+                        cross_store_msg="Access denied: order belongs to another store",
+                        not_found_msg="Order not found",
+                    )
+            elif order_id is not None:
                 target_order = (
                     self.db.query(Order)
-                    .filter(Order.id == target_order_id, Order.tenant_id == tenant_id)
+                    .populate_existing()
+                    .filter(Order.id == order_id, Order.tenant_id == tenant_id)
                     .with_for_update()
                     .first()
                 )
@@ -8701,17 +8674,7 @@ class BillingService:
         from app.schemas.inventory import StockInRequest
 
         try:
-            invoice = (
-                self.db.query(Invoice)
-                .filter(
-                    Invoice.id == invoice_id,
-                    Invoice.tenant_id == tenant_id,
-                )
-                .with_for_update()
-                .first()
-            )
-            if not invoice:
-                raise NotFoundException("Invoice not found")
+            order, invoice = self._lock_order_then_invoice(tenant_id, invoice_id)
 
             if invoice.status in ["void", "cancelled"]:
                 raise ConflictException(f"Invoice {invoice.invoice_number} is already {invoice.status}")
@@ -8772,18 +8735,6 @@ class BillingService:
             if claimed == 0:
                 raise ConflictException(f"Invoice {invoice.invoice_number} is already cancelled")
 
-            order = None
-            if invoice.order_id is not None:
-                order = (
-                    self.db.query(Order)
-                    .filter(
-                        Order.id == invoice.order_id,
-                        Order.tenant_id == tenant_id,
-                    )
-                    .with_for_update()
-                    .first()
-                )
-
             store_id = invoice.store_id or (order.store_id if order else None)
             if not store_id:
                 raise AppException("Invoice has no associated store")
@@ -8791,7 +8742,7 @@ class BillingService:
             sorted_product_ids = sorted({int(it.product_id) for it in invoice.items})
             prod_map: dict[int, Product] = {}
             if sorted_product_ids:
-                # Global lock order: Invoice -> Order -> Product -> Canonical Inventory -> Allocations/Batches
+                # Global lock order: Order -> Invoice -> Product -> Canonical Inventory -> Allocations/Batches
                 locked_products = (
                     self.db.query(Product)
                     .filter(

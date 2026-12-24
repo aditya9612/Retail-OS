@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.exceptions import NotFoundException
 from app.core.pdf_utils import render_pdf_or_preview
-from app.core.security import require_permission, resolve_effective_store_id
+from app.core.security import require_operational_write, require_permission, resolve_effective_store_id
 from app.models.user import User
 from app.models.customer import Customer
 from app.utils.public_links import verify_public_document_token
@@ -221,6 +221,7 @@ def get_wallet(
 @router.post(
     "/wallet/credit",
     response_model=WalletOperationResponse,
+    dependencies=[Depends(require_operational_write)],
 )
 def credit_wallet(
     data: WalletCreditRequest,
@@ -237,6 +238,7 @@ def credit_wallet(
 @router.post(
     "/wallet/debit",
     response_model=WalletOperationResponse,
+    dependencies=[Depends(require_operational_write)],
 )
 def debit_wallet(
     data: WalletDebitRequest,

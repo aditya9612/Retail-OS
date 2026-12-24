@@ -116,7 +116,8 @@ def downgrade() -> None:
         from app.models.credit_note import CreditNote
         from app.models.customer import CustomerWallet, WalletTransaction
 
-        # Reverse only balances explicitly created by MIG-CN-* backfill
+        # Reverse only balances explicitly created by MIG-CN-* backfill, blocking unsafe rollback
+        # if post-migration wallet debits have already consumed migrated funds.
         mig_txs = (
             session.query(WalletTransaction)
             .filter(
@@ -125,6 +126,20 @@ def downgrade() -> None:
             )
             .all()
         )
+        wallet_totals: dict[int, Decimal] = {}
+        for tx in mig_txs:
+            amt = Decimal(str(tx.amount or "0.00")).quantize(Decimal("0.01"))
+            wallet_totals[tx.wallet_id] = wallet_totals.get(tx.wallet_id, Decimal("0.00")) + amt
+
+        for w_id, total_mig in wallet_totals.items():
+            wallet = session.query(CustomerWallet).filter(CustomerWallet.id == w_id).first()
+            cur_bal = Decimal(str(wallet.current_balance or "0.00")).quantize(Decimal("0.01")) if wallet is not None else Decimal("0.00")
+            if wallet is None or cur_bal + Decimal("0.01") < total_mig:
+                raise RuntimeError(
+                    f"Cannot automatically downgrade l6f7a8b9c0d1: wallet #{w_id} balance ({cur_bal}) is below "
+                    f"migrated store credit ({total_mig}) because post-migration debits already occurred"
+                )
+
         for tx in mig_txs:
             cn_no = (tx.reference_no or "").replace("MIG-CN-", "", 1)
             amt = Decimal(str(tx.amount or "0.00")).quantize(Decimal("0.01"))

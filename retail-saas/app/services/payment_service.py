@@ -1581,7 +1581,20 @@ class PaymentService:
             normalized_status = "completed" if data.status in ("processed", "success") else data.status
 
         try:
-            # Strict global lock order: Order -> Payment
+            payload_dict = data.payload or {}
+            gw_ref_id = (
+                payload_dict.get("gateway_refund_id")
+                or payload_dict.get("refund_id")
+                or payload_dict.get("id")
+            )
+            is_refund_event = data.event_type in ("refund.processed", "refund.failed", "payment.refunded")
+            webhook_tx_key = (
+                f"{transaction_id}:{gw_ref_id}"[:100]
+                if (is_refund_event and gw_ref_id)
+                else transaction_id
+            )
+
+            # Strict global lock order: Order -> Invoice -> Payment -> PaymentWebhookLog -> Refund
             order = None
             if order_id is not None:
                 order = (
@@ -1594,6 +1607,50 @@ class PaymentService:
                     .with_for_update()
                     .first()
                 )
+
+            locked_inv = None
+            if is_refund_event:
+                from app.models.invoice import Invoice
+                from app.models.refund import Refund
+
+                pre_inv_id = payment_read.invoice_id
+                if pre_inv_id is None and gw_ref_id:
+                    pre_inv_id = (
+                        self.db.query(Refund.invoice_id)
+                        .filter(
+                            Refund.tenant_id == self.tenant_id,
+                            Refund.gateway_refund_id == str(gw_ref_id),
+                        )
+                        .scalar()
+                    )
+                if pre_inv_id is None:
+                    pre_inv_id = (
+                        self.db.query(Refund.invoice_id)
+                        .filter(
+                            Refund.tenant_id == self.tenant_id,
+                            Refund.transaction_id == payment_read.id,
+                            Refund.refund_method == "upi",
+                            Refund.refund_status.in_(["awaiting_transfer", "initiated"]),
+                        )
+                        .order_by(Refund.id.asc())
+                        .limit(1)
+                        .scalar()
+                    )
+                if pre_inv_id is None and order_id is not None:
+                    pre_inv_id = (
+                        self.db.query(Invoice.id)
+                        .filter(Invoice.order_id == order_id, Invoice.tenant_id == self.tenant_id)
+                        .limit(1)
+                        .scalar()
+                    )
+                if pre_inv_id is not None:
+                    locked_inv = (
+                        self.db.query(Invoice)
+                        .populate_existing()
+                        .filter(Invoice.id == pre_inv_id, Invoice.tenant_id == self.tenant_id)
+                        .with_for_update()
+                        .first()
+                    )
 
             locked_payment = (
                 self.db.query(Payment)
@@ -1610,18 +1667,6 @@ class PaymentService:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Payment transaction not found",
                 )
-
-            payload_dict = data.payload or {}
-            gw_ref_id = (
-                payload_dict.get("gateway_refund_id")
-                or payload_dict.get("refund_id")
-                or payload_dict.get("id")
-            )
-            webhook_tx_key = (
-                f"{transaction_id}:{gw_ref_id}"[:100]
-                if (data.event_type in ("refund.processed", "refund.failed", "payment.refunded") and gw_ref_id)
-                else transaction_id
-            )
 
             existing_log = (
                 self.db.query(PaymentWebhookLog)
@@ -1729,10 +1774,17 @@ class PaymentService:
                     else:
                         if matched_refund.refund_status != "completed":
                             inv_obj = (
-                                self.db.query(Invoice)
-                                .filter(Invoice.id == matched_refund.invoice_id, Invoice.tenant_id == self.tenant_id)
-                                .with_for_update()
-                                .first()
+                                locked_inv
+                                if (locked_inv is not None and locked_inv.id == matched_refund.invoice_id)
+                                else (
+                                    self.db.query(Invoice)
+                                    .populate_existing()
+                                    .filter(Invoice.id == matched_refund.invoice_id, Invoice.tenant_id == self.tenant_id)
+                                    .with_for_update()
+                                    .first()
+                                    if locked_inv is None
+                                    else None
+                                )
                             )
                             if matched_refund.refund_status == "failed" and inv_obj is not None:
                                 eligible = BillingService(self.db)._eligible_paid_amount(inv_obj)

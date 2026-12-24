@@ -684,6 +684,7 @@ class UPIService:
         user=None,
     ):
         from app.models.invoice import Invoice
+        from app.models.order import Order
         from app.models.refund import Refund
         from app.services.billing_service import BillingService
 
@@ -699,20 +700,36 @@ class UPIService:
             if dup is not None and (refund_id is None or dup.id != refund_id):
                 return dup
 
+        # Strict global lock order: Order -> Invoice -> Refund
+        inv_id = payment.invoice_id
+        if inv_id is None and payment.order_id is not None:
+            inv_id = (
+                self.db.query(Invoice.id)
+                .filter(Invoice.order_id == payment.order_id, Invoice.tenant_id == self.tenant_id)
+                .scalar()
+            )
+        if inv_id is None:
+            raise AppException("Cannot record UPI refund: original payment has no linked invoice", status_code=422)
+
+        inv_order_id = (
+            payment.order_id
+            if payment.order_id is not None
+            else self.db.query(Invoice.order_id)
+            .filter(Invoice.id == inv_id, Invoice.tenant_id == self.tenant_id)
+            .scalar()
+        )
+        if inv_order_id is not None:
+            self.db.query(Order).filter(
+                Order.id == inv_order_id,
+                Order.tenant_id == self.tenant_id,
+            ).with_for_update().first()
+
         invoice = (
             self.db.query(Invoice)
-            .filter(Invoice.id == payment.invoice_id, Invoice.tenant_id == self.tenant_id)
+            .populate_existing()
+            .filter(Invoice.id == inv_id, Invoice.tenant_id == self.tenant_id)
             .with_for_update()
             .first()
-            if payment.invoice_id
-            else (
-                self.db.query(Invoice)
-                .filter(Invoice.order_id == payment.order_id, Invoice.tenant_id == self.tenant_id)
-                .with_for_update()
-                .first()
-                if payment.order_id
-                else None
-            )
         )
         if not invoice:
             raise AppException("Cannot record UPI refund: original payment has no linked invoice", status_code=422)
