@@ -470,6 +470,15 @@ class RefundResponse(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("customer_consent", mode="before")
+    @classmethod
+    def sanitize_customer_consent(cls, v):
+        if v is None:
+            return False
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
 
 class RefundThermalResponse(BaseModel):
     success: bool = True

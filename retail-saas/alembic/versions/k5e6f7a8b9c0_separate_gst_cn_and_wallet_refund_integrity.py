@@ -39,7 +39,8 @@ def upgrade() -> None:
     tables = set(inspector.get_table_names())
 
     if "refunds" in tables:
-        cols = _col_names(inspector, "refunds")
+        refund_col_meta = {c["name"]: c for c in inspector.get_columns("refunds")}
+        cols = set(refund_col_meta.keys())
         idxs = _idx_names(inspector, "refunds")
         uqs = _uq_names(inspector, "refunds")
 
@@ -77,6 +78,19 @@ def upgrade() -> None:
             if "uq_refunds_tenant_refund_reference" not in uqs:
                 batch_op.create_unique_constraint(
                     "uq_refunds_tenant_refund_reference", ["tenant_id", "refund_reference"]
+                )
+
+        # Backfill NULL customer_consent (unrecorded consent -> False, never True) before enforcing NOT NULL
+        bind.execute(
+            sa.text("UPDATE refunds SET customer_consent = 0 WHERE customer_consent IS NULL")
+        )
+        if "customer_consent" in cols and refund_col_meta["customer_consent"].get("nullable", True):
+            with op.batch_alter_table("refunds") as batch_op:
+                batch_op.alter_column(
+                    "customer_consent",
+                    existing_type=sa.Boolean(),
+                    nullable=False,
+                    server_default=sa.false(),
                 )
 
     if "credit_notes" in tables:
