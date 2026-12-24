@@ -80,7 +80,8 @@ def upgrade() -> None:
                 )
 
     if "credit_notes" in tables:
-        cols = _col_names(inspector, "credit_notes")
+        cn_col_meta = {c["name"]: c for c in inspector.get_columns("credit_notes")}
+        cols = set(cn_col_meta.keys())
         with op.batch_alter_table("credit_notes") as batch_op:
             if "document_type" not in cols:
                 batch_op.add_column(
@@ -94,6 +95,31 @@ def upgrade() -> None:
             if "is_redeemable" not in cols:
                 batch_op.add_column(
                     sa.Column("is_redeemable", sa.Boolean(), nullable=False, server_default=sa.false())
+                )
+        # Backfill any NULLs from pre-existing out-of-band nullable columns, then enforce NOT NULL + defaults
+        bind.execute(
+            sa.text(
+                "UPDATE credit_notes SET document_type = 'gst_credit_note' "
+                "WHERE document_type IS NULL OR document_type = ''"
+            )
+        )
+        bind.execute(
+            sa.text("UPDATE credit_notes SET is_redeemable = 0 WHERE is_redeemable IS NULL")
+        )
+        with op.batch_alter_table("credit_notes") as batch_op:
+            if "document_type" in cols and cn_col_meta["document_type"].get("nullable", True):
+                batch_op.alter_column(
+                    "document_type",
+                    existing_type=sa.String(length=30),
+                    nullable=False,
+                    server_default="gst_credit_note",
+                )
+            if "is_redeemable" in cols and cn_col_meta["is_redeemable"].get("nullable", True):
+                batch_op.alter_column(
+                    "is_redeemable",
+                    existing_type=sa.Boolean(),
+                    nullable=False,
+                    server_default=sa.false(),
                 )
 
     if "customer_wallets" in tables:

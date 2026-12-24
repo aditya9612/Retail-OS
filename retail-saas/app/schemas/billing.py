@@ -525,6 +525,23 @@ class CreditNoteResponse(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("document_type", mode="before")
+    @classmethod
+    def sanitize_document_type(cls, v):
+        if v is None:
+            return "gst_credit_note"
+        s = str(v).strip().lower()
+        return s or "gst_credit_note"
+
+    @field_validator("is_redeemable", mode="before")
+    @classmethod
+    def sanitize_is_redeemable(cls, v):
+        if v is None:
+            return False
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
 
 class CreditNoteCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")

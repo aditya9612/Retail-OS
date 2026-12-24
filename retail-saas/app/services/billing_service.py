@@ -4428,7 +4428,7 @@ class BillingService:
 
         data = {
             "credit_note_no": credit_note.credit_note_no,
-            "document_type": getattr(credit_note, "document_type", "gst_credit_note"),
+            "document_type": getattr(credit_note, "document_type", None) or "gst_credit_note",
             "is_redeemable": bool(getattr(credit_note, "is_redeemable", False)),
             "refund_id": refund.id if refund else None,
             "refund_number": f"REF-{refund.id}" if refund else None,
@@ -7799,7 +7799,7 @@ class BillingService:
         return {
             "credit_note_id": credit_note.id,
             "credit_note_no": credit_note.credit_note_no,
-            "document_type": getattr(credit_note, "document_type", "gst_credit_note"),
+            "document_type": getattr(credit_note, "document_type", None) or "gst_credit_note",
             "is_redeemable": is_redeemable_cn,
             "invoice_id": invoice.id,
             "invoice_number": invoice.invoice_number,
