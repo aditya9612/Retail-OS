@@ -1,5 +1,6 @@
 import html
 import io
+import json
 import re
 from datetime import date, datetime
 from decimal import Decimal
@@ -509,9 +510,12 @@ class BillingService:
                 .filter(CreditNote.tenant_id == tenant_id, CreditNote.credit_note_no == cn_clean)
                 .first()
             )
-            if cn_obj is not None and not bool(getattr(cn_obj, "is_redeemable", False)):
+            if cn_obj is not None and (
+                not bool(getattr(cn_obj, "is_redeemable", False))
+                or getattr(cn_obj, "document_type", None) in ("gst_credit_note", "non_gst_credit_note")
+            ):
                 raise AppException(
-                    "Credit Notes are non-redeemable GST tax documents; use Customer Wallet store credit payment instead",
+                    "Credit Notes are non-redeemable tax/refund documents; use Customer Wallet store credit payment instead",
                     status_code=422,
                 )
             cn_info = self.validate_credit_note(
@@ -4789,6 +4793,15 @@ class BillingService:
             else:
                 line_tax = (invoice_item.gst_amount * item_ratio).quantize(Decimal("0.01"))
             line_total = (invoice_item.total_amount * item_ratio).quantize(Decimal("0.01"))
+            items_gross_sum = sum(
+                (Decimal(str(getattr(it, "total_amount", None) or 0)) for it in (invoice.items or [])),
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01"))
+            inv_net_total = Decimal(str(getattr(invoice, "total_amount", None) or 0)).quantize(Decimal("0.01"))
+            if items_gross_sum > inv_net_total + Decimal("0.01") and inv_net_total >= Decimal("0.00"):
+                disc_scale = inv_net_total / items_gross_sum
+                line_total = (line_total * disc_scale).quantize(Decimal("0.01"))
+                line_tax = (line_tax * disc_scale).quantize(Decimal("0.01"))
 
             canonical_return = InvoiceItemReturn(
                 tenant_id=tenant_id,
@@ -4905,6 +4918,7 @@ class BillingService:
                 Payment.tenant_id == invoice.tenant_id,
                 Payment.status.in_([PaymentStatus.COMPLETED.value, "success", "paid"]),
             )
+            .with_for_update()
             .scalar()
         )
         paid_amount = Decimal(str(completed_payments or 0)).quantize(Decimal("0.01"))
@@ -4949,6 +4963,33 @@ class BillingService:
             if target_order is not None:
                 target_order.status = OrderStatus.REFUNDED.value
 
+    def _lock_invoice_and_refund(self, tenant_id: int, refund_id: int) -> tuple[Invoice, Refund]:
+        """Acquire database row locks strictly in Invoice -> Refund order to prevent AB-BA deadlocks."""
+        inv_id = (
+            self.db.query(Refund.invoice_id)
+            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
+            .scalar()
+        )
+        if inv_id is None:
+            raise NotFoundException("Refund not found")
+        invoice = (
+            self.db.query(Invoice)
+            .filter(Invoice.id == inv_id, Invoice.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not invoice:
+            raise NotFoundException("Invoice not found")
+        refund = (
+            self.db.query(Refund)
+            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
+            .with_for_update()
+            .first()
+        )
+        if not refund:
+            raise NotFoundException("Refund not found")
+        return invoice, refund
+
     def create_refund(
         self,
         tenant_id: int,
@@ -4964,6 +5005,7 @@ class BillingService:
         shift_id: Optional[int] = None,
         transaction_id: Optional[int] = None,
     ) -> Refund:
+        from sqlalchemy.exc import IntegrityError
         from app.services.refund_policy_service import RefundPolicyService
 
         self.get_invoice(
@@ -4983,30 +5025,12 @@ class BillingService:
 
         if idempotency_key:
             idempotency_key = idempotency_key.strip()
-            existing_idemp = (
-                self.db.query(Refund)
-                .filter(
-                    Refund.tenant_id == tenant_id,
-                    or_(
-                        Refund.idempotency_key == idempotency_key,
-                        Refund.refund_reference == idempotency_key,
-                    ),
-                )
-                .first()
-            )
-            if existing_idemp:
-                if (
-                    existing_idemp.invoice_id != invoice_id
-                    or Decimal(str(existing_idemp.refund_amount)).quantize(Decimal("0.01")) != refund_amount
-                    or (existing_idemp.refund_method or "").strip().lower() != (refund_method or "").strip().lower()
-                ):
-                    raise AppException("Idempotency key collision: refund request payload does not match existing refund")
-                return existing_idemp
 
         _refund_mutex.acquire()
         try:
             invoice = (
                 self.db.query(Invoice)
+                .populate_existing()
                 .filter(
                     Invoice.id == invoice_id,
                     Invoice.tenant_id == tenant_id,
@@ -5016,6 +5040,25 @@ class BillingService:
             )
             if not invoice:
                 raise NotFoundException("Invoice not found")
+
+            if idempotency_key:
+                existing_idemp = (
+                    self.db.query(Refund)
+                    .filter(
+                        Refund.tenant_id == tenant_id,
+                        Refund.idempotency_key == idempotency_key,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if existing_idemp:
+                    if (
+                        existing_idemp.invoice_id != invoice_id
+                        or Decimal(str(existing_idemp.refund_amount)).quantize(Decimal("0.01")) != refund_amount
+                        or (existing_idemp.refund_method or "").strip().lower() != (refund_method or "").strip().lower()
+                    ):
+                        raise AppException("Idempotency key collision: refund request payload does not match existing refund")
+                    return existing_idemp
 
             method_norm = (refund_method or "").strip().lower()
             if method_norm not in ("cash", "upi", "store_credit"):
@@ -5055,6 +5098,7 @@ class BillingService:
                         if invoice.order_id is not None
                         else (Payment.invoice_id == invoice_id),
                     )
+                    .with_for_update()
                     .first()
                 )
                 if not linked_pmt:
@@ -5076,6 +5120,7 @@ class BillingService:
                                 ),
                             ),
                         )
+                        .with_for_update()
                         .scalar()
                         or 0
                     )
@@ -5152,13 +5197,38 @@ class BillingService:
                 refund_status=RefundSettlementStatus.AWAITING_APPROVAL.value,
                 reason=reason,
                 idempotency_key=idempotency_key,
-                refund_reference=idempotency_key,
+                refund_reference=None,
                 customer_consent=bool(customer_consent),
                 approved_by=approver_user_id,
             )
 
-            self.db.add(refund)
-            self.db.flush()
+            try:
+                if idempotency_key:
+                    with self.db.begin_nested():
+                        self.db.add(refund)
+                        self.db.flush()
+                else:
+                    self.db.add(refund)
+                    self.db.flush()
+            except IntegrityError as exc:
+                if idempotency_key:
+                    existing_concurrent = (
+                        self.db.query(Refund)
+                        .filter(
+                            Refund.tenant_id == tenant_id,
+                            Refund.idempotency_key == idempotency_key,
+                        )
+                        .first()
+                    )
+                    if existing_concurrent:
+                        if (
+                            existing_concurrent.invoice_id != invoice_id
+                            or Decimal(str(existing_concurrent.refund_amount)).quantize(Decimal("0.01")) != refund_amount
+                            or (existing_concurrent.refund_method or "").strip().lower() != method_norm
+                        ):
+                            raise AppException("Idempotency key collision: refund request payload does not match existing refund") from exc
+                        return existing_concurrent
+                raise
 
             auto_threshold = policy.get("auto_approve_below_amount")
             should_auto_approve = bool(
@@ -5198,18 +5268,7 @@ class BillingService:
         approved_by_user_id: int,
         user: Optional[User] = None,
     ) -> Refund:
-        refund = (
-            self.db.query(Refund)
-            .filter(
-                Refund.id == refund_id,
-                Refund.tenant_id == tenant_id,
-            )
-            .with_for_update()
-            .first()
-        )
-
-        if not refund:
-            raise NotFoundException("Refund not found")
+        _, refund = self._lock_invoice_and_refund(tenant_id, refund_id)
 
         self._approve_refund_internal(
             tenant_id=tenant_id,
@@ -5400,7 +5459,8 @@ class BillingService:
             commit=commit,
         )
 
-        # Statutory GST Credit Note is always issued as a non-redeemable tax document irrespective of refund method.
+        # Statutory GST Credit Note applies when invoice had GST or seller is GST-registered;
+        # non-GST/unregistered supplies issue a non-redeemable non_gst_credit_note memo.
         # Redeemable Store Credit is maintained solely in CustomerWallet.
         credit_note = (
             self.db.query(CreditNote)
@@ -5408,12 +5468,46 @@ class BillingService:
             .first()
         )
         if credit_note is None:
+            from app.services.document_settings_service import DocumentSettingsService
+            seller_store = (
+                self.db.query(Store)
+                .filter(Store.id == invoice.store_id, Store.tenant_id == tenant_id)
+                .first()
+                if invoice.store_id
+                else None
+            )
+            seller_tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
+            branding_gstin = ""
+            try:
+                branding_gstin = (
+                    DocumentSettingsService(self.db)
+                    .resolve_branding(tenant_id=tenant_id, store_id=invoice.store_id)
+                    .gstin
+                    or ""
+                ).strip()
+            except Exception:
+                branding_gstin = ""
+            seller_gstin = (
+                (seller_store.gstin.strip() if seller_store and getattr(seller_store, "gstin", None) else "")
+                or branding_gstin
+                or (seller_tenant.gstin.strip() if seller_tenant and getattr(seller_tenant, "gstin", None) else "")
+            )
+            inv_tax_amt = (
+                Decimal(str(getattr(invoice, "tax_amount", None) or 0))
+                + Decimal(str(getattr(invoice, "cgst_amount", None) or 0))
+                + Decimal(str(getattr(invoice, "sgst_amount", None) or 0))
+                + Decimal(str(getattr(invoice, "igst_amount", None) or 0))
+            )
+            cn_tax_amt = gst["cgst_amount"] + gst["sgst_amount"] + gst["igst_amount"]
+            is_gst_applicable = bool(seller_gstin) or inv_tax_amt > Decimal("0.00") or cn_tax_amt > Decimal("0.00")
+            doc_type = "gst_credit_note" if is_gst_applicable else "non_gst_credit_note"
+
             credit_note = CreditNote(
                 tenant_id=tenant_id,
                 credit_note_no=self._generate_credit_note_number(
                     tenant_id, store_id=invoice.store_id
                 ),
-                document_type="gst_credit_note",
+                document_type=doc_type,
                 is_redeemable=False,
                 invoice_id=refund.invoice_id,
                 refund_id=refund.id,
@@ -5476,16 +5570,9 @@ class BillingService:
         notes: Optional[str] = None,
         user: Optional[User] = None,
     ) -> Refund:
-        refund = (
-            self.db.query(Refund)
-            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
-        if not refund:
-            raise NotFoundException("Refund not found")
+        inv_locked, refund = self._lock_invoice_and_refund(tenant_id, refund_id)
 
-        invoice = self.get_invoice(tenant_id, refund.invoice_id, user=user)
+        self.get_invoice(tenant_id, refund.invoice_id, user=user)
         if (refund.refund_method or "").strip().lower() != "upi":
             raise AppException("Transfer confirmation only applies to UPI/Bank refunds", status_code=422)
         if refund.status != RefundStatus.APPROVED.value:
@@ -5525,14 +5612,7 @@ class BillingService:
 
         self.db.flush()
 
-        inv_locked = (
-            self.db.query(Invoice)
-            .filter(Invoice.id == refund.invoice_id, Invoice.tenant_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
-        if inv_locked:
-            self._sync_invoice_refunded_status(inv_locked)
+        self._sync_invoice_refunded_status(inv_locked)
 
         AuditService(self.db).log(
             tenant_id,
@@ -5559,14 +5639,7 @@ class BillingService:
         failure_reason: str,
         user: Optional[User] = None,
     ) -> Refund:
-        refund = (
-            self.db.query(Refund)
-            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
-        if not refund:
-            raise NotFoundException("Refund not found")
+        _, refund = self._lock_invoice_and_refund(tenant_id, refund_id)
 
         self.get_invoice(tenant_id, refund.invoice_id, user=user)
         if (refund.refund_method or "").strip().lower() != "upi":
@@ -5604,14 +5677,9 @@ class BillingService:
         initiate_gateway: bool = False,
         user: Optional[User] = None,
     ) -> Refund:
-        refund = (
-            self.db.query(Refund)
-            .filter(Refund.id == refund_id, Refund.tenant_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
-        if not refund:
-            raise NotFoundException("Refund not found")
+        from app.models.payment import PaymentWebhookLog
+
+        invoice_locked, refund = self._lock_invoice_and_refund(tenant_id, refund_id)
 
         invoice = self.get_invoice(tenant_id, refund.invoice_id, user=user)
         if (refund.refund_method or "").strip().lower() != "upi":
@@ -5621,22 +5689,88 @@ class BillingService:
         if refund.refund_status == RefundSettlementStatus.COMPLETED.value:
             raise ConflictException("UPI refund transfer has already settled; duplicate retry blocked")
 
-        # Reconciliation guard: verify if gateway webhook/settled_at already recorded settlement before retrying
-        if refund.settled_at is not None or (
-            refund.gateway_refund_id and refund.refund_reference == refund.gateway_refund_id
+        # Reconciliation guard: verify settled_at, matching gateway ref, or processed PaymentWebhookLog before retrying
+        processed_wh = None
+        processed_payload: dict[str, Any] = {}
+        tx_candidates: list[str] = []
+        if refund.transaction_id is not None:
+            linked_pmt = (
+                self.db.query(Payment)
+                .filter(
+                    Payment.id == refund.transaction_id,
+                    Payment.tenant_id == tenant_id,
+                )
+                .first()
+            )
+            if linked_pmt is not None:
+                base_refs = [
+                    str(c).strip()
+                    for c in (linked_pmt.transaction_id, linked_pmt.gateway_transaction_id)
+                    if c and str(c).strip()
+                ]
+                tx_candidates = list(base_refs)
+                if refund.gateway_refund_id:
+                    for b in base_refs:
+                        tx_candidates.append(f"{b}:{refund.gateway_refund_id}"[:100])
+        if tx_candidates or refund.gateway_refund_id:
+            wh_q = (
+                self.db.query(PaymentWebhookLog)
+                .filter(
+                    PaymentWebhookLog.tenant_id == tenant_id,
+                    PaymentWebhookLog.event_type.in_(["refund.processed", "payment.refunded"]),
+                    PaymentWebhookLog.status == "processed",
+                )
+            )
+            if tx_candidates:
+                wh_q = wh_q.filter(PaymentWebhookLog.transaction_id.in_(tx_candidates))
+            wh_logs = wh_q.order_by(PaymentWebhookLog.id.desc()).all()
+            other_upi_count = (
+                self.db.query(func.count(Refund.id))
+                .filter(
+                    Refund.tenant_id == tenant_id,
+                    Refund.transaction_id == refund.transaction_id,
+                    Refund.id != refund.id,
+                    Refund.refund_method == "upi",
+                )
+                .scalar()
+                or 0
+            ) if refund.transaction_id is not None else 0
+            processed_payload: dict[str, Any] = {}
+            for wh in wh_logs:
+                p_dict: dict[str, Any] = {}
+                if isinstance(wh.payload, dict):
+                    p_dict = wh.payload
+                elif isinstance(wh.payload, str) and wh.payload.strip():
+                    try:
+                        parsed = json.loads(wh.payload)
+                        if isinstance(parsed, dict):
+                            p_dict = parsed
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        p_dict = {}
+                wh_gw_id = p_dict.get("gateway_refund_id") or p_dict.get("refund_id") or p_dict.get("id")
+                if refund.gateway_refund_id and wh_gw_id and str(wh_gw_id) == str(refund.gateway_refund_id):
+                    processed_wh = wh
+                    processed_payload = p_dict
+                    break
+                if not wh_gw_id and not refund.gateway_refund_id and int(other_upi_count) == 0:
+                    processed_wh = wh
+                    processed_payload = p_dict
+                    break
+
+        if (
+            refund.settled_at is not None
+            or (refund.gateway_refund_id and refund.refund_reference == refund.gateway_refund_id)
+            or processed_wh is not None
         ):
             refund.refund_status = RefundSettlementStatus.COMPLETED.value
             refund.settled_at = refund.settled_at or datetime.utcnow()
             refund.failure_reason = None
+            if processed_wh and processed_payload:
+                utr = processed_payload.get("refund_reference") or processed_payload.get("utr")
+                if utr and not refund.refund_reference:
+                    refund.refund_reference = str(utr).strip()
             self.db.flush()
-            inv_locked = (
-                self.db.query(Invoice)
-                .filter(Invoice.id == refund.invoice_id, Invoice.tenant_id == tenant_id)
-                .with_for_update()
-                .first()
-            )
-            if inv_locked:
-                self._sync_invoice_refunded_status(inv_locked)
+            self._sync_invoice_refunded_status(invoice_locked)
             self.db.commit()
             self.db.refresh(refund)
             return refund
@@ -5708,17 +5842,7 @@ class BillingService:
         reason: Optional[str] = None,
         user: Optional[User] = None,
     ) -> Refund:
-        refund = (
-            self.db.query(Refund)
-            .filter(
-                Refund.id == refund_id,
-                Refund.tenant_id == tenant_id,
-            )
-            .first()
-        )
-
-        if not refund:
-            raise NotFoundException("Refund not found")
+        _, refund = self._lock_invoice_and_refund(tenant_id, refund_id)
 
         self.get_invoice(tenant_id, refund.invoice_id, user=user)
 
@@ -7169,9 +7293,9 @@ class BillingService:
         is_valid = True
         msg = "Credit note is valid and available for redemption"
 
-        if not bool(getattr(cn, "is_redeemable", False)) or getattr(cn, "document_type", None) == "gst_credit_note":
+        if not bool(getattr(cn, "is_redeemable", False)) or getattr(cn, "document_type", None) in ("gst_credit_note", "non_gst_credit_note"):
             is_valid = False
-            msg = "GST Credit Note is a non-redeemable tax document; store credit balance is maintained in Customer Wallet"
+            msg = "Credit Note is a non-redeemable document; store credit balance is maintained in Customer Wallet"
         elif status not in ("issued", "partially_redeemed"):
             is_valid = False
             msg = f"Credit note cannot be redeemed: current status is '{status}'"
@@ -7289,9 +7413,9 @@ class BillingService:
         if not cn:
             raise NotFoundException(f"Credit note '{credit_note_no}' not found")
 
-        if not bool(getattr(cn, "is_redeemable", False)) or getattr(cn, "document_type", None) == "gst_credit_note":
+        if not bool(getattr(cn, "is_redeemable", False)) or getattr(cn, "document_type", None) in ("gst_credit_note", "non_gst_credit_note"):
             raise AppException(
-                "GST Credit Notes are non-redeemable tax documents; use Customer Wallet balance ('wallet' payment mode) at checkout",
+                "Credit Notes are non-redeemable tax/refund documents; use Customer Wallet balance ('wallet' payment mode) at checkout",
                 status_code=422,
             )
 
@@ -7649,12 +7773,21 @@ class BillingService:
         sep = "=" * 32
         dashes = "-" * 32
 
-        is_redeemable_cn = bool(getattr(credit_note, "is_redeemable", False)) and getattr(credit_note, "document_type", None) != "gst_credit_note"
-        doc_title_label = "CREDIT NOTE VOUCHER" if is_redeemable_cn else "GST CREDIT NOTE"
+        cn_doc_type = str(getattr(credit_note, "document_type", "gst_credit_note") or "gst_credit_note").strip().lower()
+        is_redeemable_cn = bool(getattr(credit_note, "is_redeemable", False)) and cn_doc_type not in ("gst_credit_note", "non_gst_credit_note")
+        doc_title_label = (
+            "CREDIT NOTE VOUCHER"
+            if is_redeemable_cn
+            else ("CREDIT NOTE (NON-GST)" if cn_doc_type == "non_gst_credit_note" else "GST CREDIT NOTE")
+        )
         bal_or_type_line = (
             f"REMAINING BAL : Rs. {bal:.2f}"
             if is_redeemable_cn
-            else "DOC TYPE      : NON-REDEEMABLE TAX DOC"
+            else (
+                "DOC TYPE      : NON-GST REFUND MEMO"
+                if cn_doc_type == "non_gst_credit_note"
+                else "DOC TYPE      : NON-REDEEMABLE TAX DOC"
+            )
         )
 
         thermal_lines = [
@@ -7838,7 +7971,12 @@ class BillingService:
             draw_centered_wrapped(f"GSTIN: {ctx['gstin']}", font_small, fill_rgb=(20, 20, 20), pad_y=5)
 
         y += 4
-        cn_title_txt = "CREDIT NOTE VOUCHER" if ctx.get("is_redeemable") else "GST CREDIT NOTE"
+        cn_doc_t = str(ctx.get("document_type") or "gst_credit_note").strip().lower()
+        cn_title_txt = (
+            "CREDIT NOTE VOUCHER"
+            if ctx.get("is_redeemable")
+            else ("CREDIT NOTE (NON-GST)" if cn_doc_t == "non_gst_credit_note" else "GST CREDIT NOTE")
+        )
         draw_centered_wrapped(cn_title_txt, font_head, fill_rgb=(30, 64, 175), pad_y=6)
 
         def draw_dashed_line(draw_ctx, cur_y, w):
@@ -7942,7 +8080,12 @@ class BillingService:
             bal_str = f"Rs. {Decimal(str(ctx.get('balance_amount', ctx.get('refund_amount', 0)))):.2f}"
             draw_kv("REMAINING BALANCE", bal_str, font_l=font_bold, font_r=font_bold, fill_l=(0, 0, 0), fill_r=(22, 101, 52))
         else:
-            draw_kv("DOCUMENT TYPE", "Non-Redeemable GST Tax Doc", font_l=font_small, font_r=font_small, fill_l=(25, 25, 25), fill_r=(30, 64, 175))
+            doc_type_lbl = (
+                "Non-Redeemable Refund Memo"
+                if str(ctx.get("document_type") or "").lower() == "non_gst_credit_note"
+                else "Non-Redeemable GST Tax Doc"
+            )
+            draw_kv("DOCUMENT TYPE", doc_type_lbl, font_l=font_small, font_r=font_small, fill_l=(25, 25, 25), fill_r=(30, 64, 175))
 
         if ctx.get("reason") or ctx.get("notes"):
             y += 4
@@ -8138,7 +8281,7 @@ class BillingService:
     {store_addr_html}
     {store_phone_html}
     {gstin_html}
-    <div class="doc-title">{'CREDIT NOTE VOUCHER' if ctx.get('is_redeemable') else 'GST CREDIT NOTE'}</div>
+    <div class="doc-title">{'CREDIT NOTE VOUCHER' if ctx.get('is_redeemable') else ('CREDIT NOTE (NON-GST)' if str(ctx.get('document_type') or '').lower() == 'non_gst_credit_note' else 'GST CREDIT NOTE')}</div>
   </div>
 
   <div class="divider"></div>
@@ -8277,7 +8420,14 @@ class BillingService:
                 draw_center(f"GSTIN: {ctx['gstin']}", reg_font, 6.5, step=8.2)
 
             y -= 2.0
-            draw_center("CREDIT NOTE VOUCHER" if ctx.get("is_redeemable") else "GST CREDIT NOTE", bold_font, 8.2, step=10.5)
+            draw_center(
+                "CREDIT NOTE VOUCHER"
+                if ctx.get("is_redeemable")
+                else ("CREDIT NOTE (NON-GST)" if str(ctx.get("document_type") or "").lower() == "non_gst_credit_note" else "GST CREDIT NOTE"),
+                bold_font,
+                8.2,
+                step=10.5,
+            )
             draw_dashed(8.0)
 
             draw_kv("Credit Note No", str(ctx.get("credit_note_no") or ""))
@@ -8345,7 +8495,12 @@ class BillingService:
                 bal_d = Decimal(str(ctx.get("balance_amount", ctx.get("refund_amount", 0))))
                 draw_kv("REMAINING BALANCE", f"{curr}{bal_d:.2f}", fl=bold_font, fr=bold_font, sz=7.2, step=9.5)
             else:
-                draw_kv("DOCUMENT TYPE", "Non-Redeemable GST Tax Doc", fl=reg_font, fr=bold_font, sz=6.8, step=8.8)
+                doc_lbl = (
+                    "Non-Redeemable Refund Memo"
+                    if str(ctx.get("document_type") or "").lower() == "non_gst_credit_note"
+                    else "Non-Redeemable GST Tax Doc"
+                )
+                draw_kv("DOCUMENT TYPE", doc_lbl, fl=reg_font, fr=bold_font, sz=6.8, step=8.8)
 
             if ctx.get("reason") or ctx.get("notes"):
                 draw_dashed(8.0)
@@ -8564,17 +8719,37 @@ class BillingService:
             if invoice.credit_notes or invoice.refunds:
                 raise ConflictException("Cannot void invoice with existing refunds or credit notes; process via refunds")
 
+            from app.models.customer import WalletTransaction
+            pmt_cond = (
+                or_(Payment.invoice_id == invoice.id, Payment.order_id == invoice.order_id)
+                if invoice.order_id is not None
+                else (Payment.invoice_id == invoice.id)
+            )
             has_wallet_payment = (
                 self.db.query(Payment.id)
                 .filter(
                     Payment.tenant_id == tenant_id,
-                    Payment.invoice_id == invoice.id,
+                    pmt_cond,
                     func.lower(Payment.payment_method) == "wallet",
                     Payment.status.in_(["completed", "success", "paid"]),
                 )
                 .first()
             )
-            if has_wallet_payment:
+            wtx_cond = (
+                or_(WalletTransaction.invoice_id == invoice.id, WalletTransaction.order_id == invoice.order_id)
+                if invoice.order_id is not None
+                else (WalletTransaction.invoice_id == invoice.id)
+            )
+            has_wallet_tx = (
+                self.db.query(WalletTransaction.id)
+                .filter(
+                    WalletTransaction.tenant_id == tenant_id,
+                    wtx_cond,
+                    WalletTransaction.transaction_type == "DEBIT",
+                )
+                .first()
+            )
+            if has_wallet_payment or has_wallet_tx:
                 raise ConflictException("Cannot void invoice with completed wallet payments; process via refunds")
 
             existing_returns = (

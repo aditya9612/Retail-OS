@@ -2841,11 +2841,16 @@ class DocumentRenderer:
         refund_no = str(data.get("refund_number") or "").strip()
         doc_type = str(data.get("document_type") or "gst_credit_note").strip().lower()
         is_redeemable = bool(data.get("is_redeemable", False))
-        doc_title = "CREDIT NOTE VOUCHER" if is_redeemable else "GST CREDIT NOTE"
+        if is_redeemable:
+            doc_title = "CREDIT NOTE VOUCHER"
+        elif doc_type == "non_gst_credit_note":
+            doc_title = "CREDIT NOTE (NON-GST)"
+        else:
+            doc_title = "GST CREDIT NOTE"
         subtitle_txt = (
             f"Against {orig_inv}"
             + (f" | {refund_no}" if refund_no else "")
-            + (" | Non-Redeemable Tax Document" if not is_redeemable else "")
+            + (" | Non-Redeemable Tax Document" if (not is_redeemable and doc_type != "non_gst_credit_note") else (" | Non-Redeemable Refund Memo" if doc_type == "non_gst_credit_note" else ""))
         )
 
         def _draw_cn_header() -> float:
@@ -3056,7 +3061,14 @@ class DocumentRenderer:
         if data.get("refund_reference"):
             left_meta.append(("UTR / Ref", str(data["refund_reference"])))
         if not is_redeemable:
-            left_meta.append(("Document Type", "GST Credit Note (Non-Redeemable Tax Document)"))
+            left_meta.append(
+                (
+                    "Document Type",
+                    "Commercial Credit Memo (Non-GST, Non-Redeemable)"
+                    if doc_type == "non_gst_credit_note"
+                    else "GST Credit Note (Non-Redeemable Tax Document)",
+                )
+            )
         if data.get("authorized_by"):
             left_meta.append(("Authorized By", str(data["authorized_by"])))
         approved_at_val = data.get("approved_at")

@@ -504,6 +504,13 @@ class PaymentService:
         }
 
     def refund_payment(self, payment_id: int, user=None):
+        if user is not None:
+            from app.core.security import user_has_permission
+            if not (user_has_permission(user, "payments:refund", self.db) or user_has_permission(user, "billing:refund", self.db)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Permission denied: payments:refund or billing:refund required",
+                )
         payment = self.get_payment(payment_id, user=user)
 
         if payment is None:
@@ -1604,12 +1611,24 @@ class PaymentService:
                     detail="Payment transaction not found",
                 )
 
+            payload_dict = data.payload or {}
+            gw_ref_id = (
+                payload_dict.get("gateway_refund_id")
+                or payload_dict.get("refund_id")
+                or payload_dict.get("id")
+            )
+            webhook_tx_key = (
+                f"{transaction_id}:{gw_ref_id}"[:100]
+                if (data.event_type in ("refund.processed", "refund.failed", "payment.refunded") and gw_ref_id)
+                else transaction_id
+            )
+
             existing_log = (
                 self.db.query(PaymentWebhookLog)
                 .filter(
                     PaymentWebhookLog.tenant_id == self.tenant_id,
                     PaymentWebhookLog.event_type == data.event_type,
-                    PaymentWebhookLog.transaction_id == transaction_id,
+                    PaymentWebhookLog.transaction_id == webhook_tx_key,
                 )
                 .with_for_update()
                 .first()
@@ -1637,18 +1656,20 @@ class PaymentService:
             if cur_pay_status == "completed" and normalized_status == "failed" and data.event_type != "refund.failed":
                 raise ConflictException("Cannot mark completed payment as failed via webhook")
 
+            matched_refund = None
             if data.event_type in ("refund.processed", "refund.failed", "payment.refunded"):
                 from app.models.invoice import Invoice
                 from app.models.refund import Refund
                 from app.services.billing_service import BillingService
 
-                gw_ref_id = (
-                    (data.payload or {}).get("gateway_refund_id")
-                    or (data.payload or {}).get("refund_id")
-                    or (data.payload or {}).get("id")
-                )
-                utr_ref = (data.payload or {}).get("refund_reference") or (data.payload or {}).get("utr")
-                matched_refund = None
+                wh_currency = payload_dict.get("currency")
+                if wh_currency is not None and str(wh_currency).strip().upper() != "INR":
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=f"Unsupported refund webhook currency '{wh_currency}'; expected INR",
+                    )
+
+                utr_ref = payload_dict.get("refund_reference") or payload_dict.get("utr")
                 if gw_ref_id:
                     matched_refund = (
                         self.db.query(Refund)
@@ -1660,7 +1681,7 @@ class PaymentService:
                         .first()
                     )
                 if matched_refund is None:
-                    matched_refund = (
+                    unsettled_candidates = (
                         self.db.query(Refund)
                         .filter(
                             Refund.tenant_id == self.tenant_id,
@@ -1670,19 +1691,74 @@ class PaymentService:
                         )
                         .order_by(Refund.id.asc())
                         .with_for_update()
-                        .first()
+                        .all()
                     )
+                    if len(unsettled_candidates) > 1 and not gw_ref_id:
+                        raise ConflictException(
+                            "Ambiguous refund webhook: multiple unsettled UPI refunds exist for this payment without gateway_refund_id"
+                        )
+                    matched_refund = unsettled_candidates[0] if unsettled_candidates else None
+
                 if matched_refund is not None:
+                    wh_amt_raw = payload_dict.get("amount") if payload_dict.get("amount") is not None else payload_dict.get("refund_amount")
+                    wh_paise_raw = payload_dict.get("amount_paise")
+                    expected_amt = Decimal(str(matched_refund.refund_amount)).quantize(Decimal("0.01"))
+                    if wh_paise_raw is not None:
+                        wh_amt = (Decimal(str(wh_paise_raw)) / Decimal("100")).quantize(Decimal("0.01"))
+                        if abs(wh_amt - expected_amt) > Decimal("0.01"):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail=f"Refund webhook amount ({wh_amt}) does not match expected refund ({expected_amt})",
+                            )
+                    elif wh_amt_raw is not None:
+                        wh_amt = Decimal(str(wh_amt_raw)).quantize(Decimal("0.01"))
+                        if abs(wh_amt - expected_amt) > Decimal("0.01"):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail=f"Refund webhook amount ({wh_amt}) does not match expected refund ({expected_amt})",
+                            )
+
                     if data.event_type == "refund.failed" or normalized_status == "failed":
                         if matched_refund.refund_status != "completed":
                             matched_refund.refund_status = "failed"
                             matched_refund.failure_reason = str(
-                                (data.payload or {}).get("failure_reason")
-                                or (data.payload or {}).get("reason")
+                                payload_dict.get("failure_reason")
+                                or payload_dict.get("reason")
                                 or "Gateway refund failed"
                             )
                     else:
                         if matched_refund.refund_status != "completed":
+                            inv_obj = (
+                                self.db.query(Invoice)
+                                .filter(Invoice.id == matched_refund.invoice_id, Invoice.tenant_id == self.tenant_id)
+                                .with_for_update()
+                                .first()
+                            )
+                            if matched_refund.refund_status == "failed" and inv_obj is not None:
+                                eligible = BillingService(self.db)._eligible_paid_amount(inv_obj)
+                                other_active = Decimal(
+                                    str(
+                                        self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0))
+                                        .filter(
+                                            Refund.invoice_id == inv_obj.id,
+                                            Refund.tenant_id == self.tenant_id,
+                                            Refund.id != matched_refund.id,
+                                            or_(
+                                                Refund.status == "pending",
+                                                and_(
+                                                    Refund.status == "approved",
+                                                    func.coalesce(Refund.refund_status, "completed") != "failed",
+                                                ),
+                                            ),
+                                        )
+                                        .scalar()
+                                        or 0
+                                    )
+                                )
+                                if other_active + expected_amt > eligible:
+                                    raise ConflictException(
+                                        "Delayed refund.processed webhook exceeds remaining eligible paid invoice amount"
+                                    )
                             matched_refund.refund_status = "completed"
                             matched_refund.settled_at = datetime.utcnow()
                             matched_refund.failure_reason = None
@@ -1691,16 +1767,10 @@ class PaymentService:
                             elif gw_ref_id and not matched_refund.refund_reference:
                                 matched_refund.refund_reference = str(gw_ref_id).strip()
                             self.db.flush()
-                            inv_obj = (
-                                self.db.query(Invoice)
-                                .filter(Invoice.id == matched_refund.invoice_id, Invoice.tenant_id == self.tenant_id)
-                                .with_for_update()
-                                .first()
-                            )
                             if inv_obj is not None:
                                 BillingService(self.db)._sync_invoice_refunded_status(inv_obj, order)
 
-            if data.event_type not in ("refund.processed", "refund.failed"):
+            if data.event_type not in ("refund.processed", "refund.failed", "payment.refunded"):
                 locked_payment.status = normalized_status
             if normalized_status == "completed":
                 locked_payment.paid_at = locked_payment.paid_at or datetime.utcnow()
@@ -1735,13 +1805,13 @@ class PaymentService:
             elif normalized_status == "failed" and order is not None:
                 if (order.payment_status or "").strip().lower() != "paid":
                     order.payment_status = "failed"
-            elif normalized_status == "refunded" and order is not None:
+            elif normalized_status == "refunded" and order is not None and matched_refund is None:
                 order.payment_status = "refunded"
 
             webhook = PaymentWebhookLog(
                 tenant_id=self.tenant_id,
                 event_type=data.event_type,
-                transaction_id=transaction_id,
+                transaction_id=webhook_tx_key,
                 payload=json.dumps(data.payload),
                 status=data.status,
             )

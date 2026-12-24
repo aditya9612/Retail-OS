@@ -2043,6 +2043,8 @@ class WalletResponse(BaseModel):
     tenant_id: Optional[int] = None
     customer_id: int
     current_balance: Optional[float] = None
+    available_balance: Optional[Decimal] = None
+    expired_balance: Optional[Decimal] = None
     balance: Optional[Decimal] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -2055,6 +2057,11 @@ class WalletResponse(BaseModel):
     def sync_balance(self):
 
         if (
+            self.balance is None
+            and self.available_balance is not None
+        ):
+            self.balance = Decimal(str(self.available_balance))
+        elif (
             self.balance is None
             and self.current_balance is not None
         ):
@@ -2069,6 +2076,11 @@ class WalletResponse(BaseModel):
             self.current_balance = float(
                 self.balance
             )
+
+        if self.available_balance is None and self.balance is not None:
+            self.available_balance = Decimal(str(self.balance))
+        if self.expired_balance is None:
+            self.expired_balance = Decimal("0.00")
 
         return self
 

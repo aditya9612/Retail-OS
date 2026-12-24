@@ -23,7 +23,8 @@ def upgrade() -> None:
     bind = op.get_bind()
 
     # 1. Legacy BillingService.create_refund stored idempotency_key inside refunds.refund_reference.
-    #    Move those tokens into refunds.idempotency_key so refund_reference stays reserved for bank/UTR confirmation.
+    #    Move ONLY non-UTR / non-gateway idempotency tokens into refunds.idempotency_key so existing
+    #    UPI/bank UTRs and gateway refund references are NEVER overwritten or cleared.
     bind.execute(
         sa.text(
             """
@@ -33,6 +34,14 @@ def upgrade() -> None:
             WHERE refund_reference IS NOT NULL
               AND refund_reference <> ''
               AND idempotency_key IS NULL
+              AND gateway_refund_id IS NULL
+              AND settled_at IS NULL
+              AND LOWER(COALESCE(refund_method, '')) <> 'upi'
+              AND UPPER(refund_reference) NOT LIKE 'UTR%'
+              AND UPPER(refund_reference) NOT LIKE 'RRN%'
+              AND LOWER(refund_reference) NOT LIKE 'rfnd_%'
+              AND LOWER(refund_reference) NOT LIKE 'pay_%'
+              AND UPPER(refund_reference) NOT LIKE 'REF_%'
             """
         )
     )

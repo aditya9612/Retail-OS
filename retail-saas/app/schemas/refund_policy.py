@@ -31,6 +31,14 @@ class RefundPolicyBase(BaseModel):
         default=False,
         description="Allow cash refunds when original order was paid via card",
     )
+    allow_cash_for_store_credit_orders: bool = Field(
+        default=False,
+        description="Allow cashing out purchases originally paid via Store Credit / Customer Wallet",
+    )
+    allow_upi_for_store_credit_orders: bool = Field(
+        default=False,
+        description="Allow UPI/bank payout for purchases originally paid via Store Credit / Customer Wallet",
+    )
     allow_store_credit_for_upi_orders: bool = Field(
         default=True,
         description="Allow store credit when original order was paid via UPI/bank",

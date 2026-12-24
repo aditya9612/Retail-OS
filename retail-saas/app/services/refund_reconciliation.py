@@ -34,7 +34,7 @@ def _has_prior_matching_wallet_credit(
     *,
     wallet_id: int,
     cn: CreditNote,
-    invoice: Optional[Invoice],
+    invoice_number: Optional[str],
 ) -> Optional[WalletTransaction]:
     """Check multiple signals (refund_id, credit_note_no, timestamp+amount+invoice_number) to detect pre-fix double credits."""
     txs = (
@@ -45,7 +45,7 @@ def _has_prior_matching_wallet_credit(
         )
         .all()
     )
-    inv_no = invoice.invoice_number if invoice else None
+    inv_no = invoice_number
     cn_created = cn.created_at
     cn_refund_amt = _dec(cn.refund_amount)
     cn_bal_amt = _dec(cn.balance_amount)
@@ -111,16 +111,30 @@ def reconcile_historical_credit_notes(
     summary["total_credit_notes"] = len(credit_notes)
 
     for cn in credit_notes:
-        refund = db.query(Refund).filter(Refund.id == cn.refund_id).first() if cn.refund_id else None
-        invoice = db.query(Invoice).filter(Invoice.id == cn.invoice_id).first() if cn.invoice_id else None
-        order = (
-            db.query(Order).filter(Order.id == invoice.order_id).first()
-            if invoice and invoice.order_id
+        refund_row = (
+            db.query(Refund.id, Refund.refund_method)
+            .filter(Refund.id == cn.refund_id)
+            .first()
+            if cn.refund_id
+            else None
+        )
+        invoice_row = (
+            db.query(Invoice.id, Invoice.order_id, Invoice.invoice_number)
+            .filter(Invoice.id == cn.invoice_id)
+            .first()
+            if cn.invoice_id
+            else None
+        )
+        order_row = (
+            db.query(Order.id, Order.customer_id)
+            .filter(Order.id == invoice_row.order_id)
+            .first()
+            if invoice_row and invoice_row.order_id
             else None
         )
 
         # Backfill wallet tenant_id integrity whenever present
-        refund_method = (refund.refund_method or "").strip().lower() if refund and refund.refund_method else "store_credit"
+        refund_method = (refund_row.refund_method or "").strip().lower() if refund_row and refund_row.refund_method else "store_credit"
         redemp_sum = _dec(
             db.query(func.coalesce(func.sum(CreditNoteRedemption.amount_redeemed), Decimal("0.00")))
             .filter(CreditNoteRedemption.credit_note_id == cn.id)
@@ -235,7 +249,7 @@ def reconcile_historical_credit_notes(
             continue
 
         # 5. Walk-in / unassigned customer balance: preserve liability & flag for manual customer assignment
-        resolved_cust_id = cn.customer_id or (order.customer_id if order else None)
+        resolved_cust_id = cn.customer_id or (order_row.customer_id if order_row else None)
         if not resolved_cust_id:
             item = {
                 "credit_note_id": cn.id,
@@ -256,8 +270,12 @@ def reconcile_historical_credit_notes(
             continue
 
         # 6. Registered customer with verified active store_credit balance > 0
-        cust = db.query(Customer).filter(Customer.id == resolved_cust_id, Customer.tenant_id == cn.tenant_id).first()
-        if not cust:
+        cust_row = (
+            db.query(Customer.id)
+            .filter(Customer.id == resolved_cust_id, Customer.tenant_id == cn.tenant_id)
+            .first()
+        )
+        if not cust_row:
             item = {
                 "credit_note_id": cn.id,
                 "credit_note_no": cn.credit_note_no,
@@ -277,15 +295,25 @@ def reconcile_historical_credit_notes(
                 )
             continue
 
-        wallet = db.query(CustomerWallet).filter(CustomerWallet.customer_id == cust.id).first()
-        prior_credit = _has_prior_matching_wallet_credit(db, wallet_id=wallet.id, cn=cn, invoice=invoice) if wallet else None
+        cust_id = cust_row.id
+        wallet = db.query(CustomerWallet).filter(CustomerWallet.customer_id == cust_id).first()
+        prior_credit = (
+            _has_prior_matching_wallet_credit(
+                db,
+                wallet_id=wallet.id,
+                cn=cn,
+                invoice_number=(invoice_row.invoice_number if invoice_row else None),
+            )
+            if wallet
+            else None
+        )
 
         if prior_credit is not None:
             summary["deduped_existing_wallet"].append(
                 {
                     "credit_note_id": cn.id,
                     "credit_note_no": cn.credit_note_no,
-                    "customer_id": cust.id,
+                    "customer_id": cust_id,
                     "existing_wallet_tx_id": prior_credit.id,
                     "balance_deduped": str(stored_bal),
                 }
@@ -306,7 +334,7 @@ def reconcile_historical_credit_notes(
                     action="legacy_cn_reconciled_existing_wallet",
                     cn=cn,
                     details={
-                        "customer_id": cust.id,
+                        "customer_id": cust_id,
                         "wallet_tx_id": prior_credit.id,
                         "deduped_balance": str(stored_bal),
                     },
@@ -316,7 +344,7 @@ def reconcile_historical_credit_notes(
                 {
                     "credit_note_id": cn.id,
                     "credit_note_no": cn.credit_note_no,
-                    "customer_id": cust.id,
+                    "customer_id": cust_id,
                     "migrated_amount": str(stored_bal),
                     "expires_at": cn.valid_until.isoformat() if cn.valid_until else None,
                 }
@@ -325,7 +353,7 @@ def reconcile_historical_credit_notes(
                 if not wallet:
                     wallet = CustomerWallet(
                         tenant_id=cn.tenant_id,
-                        customer_id=cust.id,
+                        customer_id=cust_id,
                         current_balance=Decimal("0.00"),
                     )
                     db.add(wallet)
@@ -342,7 +370,7 @@ def reconcile_historical_credit_notes(
                         WalletTransaction.refund_id == cn.refund_id,
                     ).first() else None,
                     invoice_id=cn.invoice_id,
-                    order_id=order.id if order else None,
+                    order_id=order_row.id if order_row else None,
                     transaction_type="CREDIT",
                     amount=stored_bal,
                     reference_no=f"MIG-CN-{cn.credit_note_no}",
@@ -359,7 +387,7 @@ def reconcile_historical_credit_notes(
                     action="legacy_cn_migrated_to_wallet",
                     cn=cn,
                     details={
-                        "customer_id": cust.id,
+                        "customer_id": cust_id,
                         "migrated_amount": str(stored_bal),
                         "expires_at": cn.valid_until.isoformat() if cn.valid_until else None,
                     },

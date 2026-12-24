@@ -702,11 +702,13 @@ class UPIService:
         invoice = (
             self.db.query(Invoice)
             .filter(Invoice.id == payment.invoice_id, Invoice.tenant_id == self.tenant_id)
+            .with_for_update()
             .first()
             if payment.invoice_id
             else (
                 self.db.query(Invoice)
                 .filter(Invoice.order_id == payment.order_id, Invoice.tenant_id == self.tenant_id)
+                .with_for_update()
                 .first()
                 if payment.order_id
                 else None

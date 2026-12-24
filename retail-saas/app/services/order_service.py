@@ -1373,6 +1373,22 @@ class OrderService:
                 self.db.expire_all()
                 return self.get_order(tenant_id, order_id, user=user)
 
+            from app.models.invoice import Invoice
+            from app.models.payment import Payment
+            active_inv = (
+                self.db.query(Invoice)
+                .filter(
+                    Invoice.tenant_id == tenant_id,
+                    Invoice.order_id == order.id,
+                    Invoice.status.notin_(["cancelled", "void"]),
+                )
+                .first()
+            )
+            if active_inv is not None and (order.payment_status or "").strip().lower() == "paid":
+                raise ConflictException(
+                    f"Order #{order.order_number} has paid invoice #{active_inv.invoice_number}; process cancellation via Billing refunds"
+                )
+
             claimed = (
                 self.db.query(Order)
                 .filter(
@@ -1490,6 +1506,25 @@ class OrderService:
             )
 
             self.db.add(tracking)
+
+            if (
+                active_inv is None
+                and order.customer_id is not None
+                and str(getattr(order, "payment_method", "") or "").strip().lower() == "wallet"
+                and str(getattr(order, "payment_status", "") or "").strip().lower() == "paid"
+                and Decimal(str(order.total_amount or 0)) > Decimal("0.00")
+            ):
+                from app.services.customer_service import CustomerService
+                CustomerService(self.db).apply_wallet_credit(
+                    tenant_id=tenant_id,
+                    customer_id=order.customer_id,
+                    amount=Decimal(str(order.total_amount)).quantize(Decimal("0.01")),
+                    reference_no=f"REFUND-{order.order_number}",
+                    remarks=f"Refund for cancelled order #{order.order_number}",
+                    order_id=order.id,
+                    commit=False,
+                )
+                order.payment_status = "refunded"
 
             return self.repo.update(order)
         except OperationalError as exc:

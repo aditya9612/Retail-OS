@@ -165,6 +165,16 @@ def downgrade() -> None:
         idxs = _idx_names(inspector, "wallet_transactions")
         uqs = _uq_names(inspector, "wallet_transactions")
         fks = _fk_names(inspector, "wallet_transactions")
+        if fks:
+            with op.batch_alter_table("wallet_transactions") as batch_op:
+                for fk_name in (
+                    "fk_wallet_tx_order_id",
+                    "fk_wallet_tx_invoice_id",
+                    "fk_wallet_tx_refund_id",
+                    "fk_wallet_tx_tenant_id",
+                ):
+                    if fk_name in fks:
+                        batch_op.drop_constraint(fk_name, type_="foreignkey")
         with op.batch_alter_table("wallet_transactions") as batch_op:
             if "uq_wallet_tx_tenant_type_ref" in uqs:
                 batch_op.drop_constraint("uq_wallet_tx_tenant_type_ref", type_="unique")
@@ -178,14 +188,6 @@ def downgrade() -> None:
             ):
                 if idx_name in idxs:
                     batch_op.drop_index(idx_name)
-            for fk_name in (
-                "fk_wallet_tx_order_id",
-                "fk_wallet_tx_invoice_id",
-                "fk_wallet_tx_refund_id",
-                "fk_wallet_tx_tenant_id",
-            ):
-                if fk_name in fks:
-                    batch_op.drop_constraint(fk_name, type_="foreignkey")
             for col_name in ("expires_at", "order_id", "invoice_id", "refund_id", "tenant_id"):
                 if col_name in cols:
                     batch_op.drop_column(col_name)
@@ -194,11 +196,12 @@ def downgrade() -> None:
         cols = _col_names(inspector, "customer_wallets")
         idxs = _idx_names(inspector, "customer_wallets")
         fks = _fk_names(inspector, "customer_wallets")
+        if "fk_customer_wallets_tenant_id" in fks:
+            with op.batch_alter_table("customer_wallets") as batch_op:
+                batch_op.drop_constraint("fk_customer_wallets_tenant_id", type_="foreignkey")
         with op.batch_alter_table("customer_wallets") as batch_op:
             if "ix_customer_wallets_tenant_id" in idxs:
                 batch_op.drop_index("ix_customer_wallets_tenant_id")
-            if "fk_customer_wallets_tenant_id" in fks:
-                batch_op.drop_constraint("fk_customer_wallets_tenant_id", type_="foreignkey")
             if "tenant_id" in cols:
                 batch_op.drop_column("tenant_id")
 

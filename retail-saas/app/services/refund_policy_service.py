@@ -19,6 +19,8 @@ DEFAULT_REFUND_POLICY: dict[str, Any] = {
     "allow_alternative_methods": True,
     "allow_cash_for_upi_orders": False,
     "allow_cash_for_card_orders": False,
+    "allow_cash_for_store_credit_orders": False,
+    "allow_upi_for_store_credit_orders": False,
     "allow_store_credit_for_upi_orders": True,
     "allow_upi_for_cash_orders": False,
     "max_cash_refund_amount": None,
@@ -97,6 +99,8 @@ class RefundPolicyService:
             "allow_alternative_methods": bool(cfg.get("allow_alternative_methods", True)),
             "allow_cash_for_upi_orders": bool(cfg.get("allow_cash_for_upi_orders", False)),
             "allow_cash_for_card_orders": bool(cfg.get("allow_cash_for_card_orders", False)),
+            "allow_cash_for_store_credit_orders": bool(cfg.get("allow_cash_for_store_credit_orders", False)),
+            "allow_upi_for_store_credit_orders": bool(cfg.get("allow_upi_for_store_credit_orders", False)),
             "allow_store_credit_for_upi_orders": bool(cfg.get("allow_store_credit_for_upi_orders", True)),
             "allow_upi_for_cash_orders": bool(cfg.get("allow_upi_for_cash_orders", False)),
             "max_cash_refund_amount": Decimal(str(max_cash)) if max_cash is not None else None,
@@ -267,10 +271,74 @@ class RefundPolicyService:
                         status_code=422,
                     )
 
+                if "store_credit" in orig_groups:
+                    if method_norm == "cash" and not policy["allow_cash_for_store_credit_orders"]:
+                        raise AppException(
+                            "Store refund policy does not allow cashing out Store Credit / wallet-funded purchases",
+                            status_code=422,
+                        )
+                    if method_norm == "upi" and not policy["allow_upi_for_store_credit_orders"]:
+                        raise AppException(
+                            "Store refund policy does not allow UPI/bank payouts for Store Credit / wallet-funded purchases",
+                            status_code=422,
+                        )
+
                 if policy["require_customer_consent_for_alternative_method"] and not customer_consent:
                     raise AppException(
                         "Customer consent is required when using an alternative refund method different from original payment",
                         status_code=422,
                     )
+
+        # Prevent cashing out Store Credit / wallet funds on split payments beyond actual monetary tender collected
+        if method_norm in ("cash", "upi"):
+            payments_q = self.db.query(Payment).filter(
+                Payment.tenant_id == tenant_id,
+                Payment.status.in_(["completed", "success", "paid"]),
+            )
+            if order is not None:
+                pmt_rows = payments_q.filter((Payment.invoice_id == invoice.id) | (Payment.order_id == order.id)).all()
+            else:
+                pmt_rows = payments_q.filter(Payment.invoice_id == invoice.id).all()
+            if pmt_rows:
+                wallet_paid = sum(
+                    (Decimal(str(p.amount or 0)) for p in pmt_rows if _normalize_payment_group(p.payment_method) == "store_credit"),
+                    Decimal("0.00"),
+                )
+                monetary_paid = sum(
+                    (Decimal(str(p.amount or 0)) for p in pmt_rows if _normalize_payment_group(p.payment_method) != "store_credit"),
+                    Decimal("0.00"),
+                )
+                allow_wallet_cashout = (
+                    policy["allow_cash_for_store_credit_orders"]
+                    if method_norm == "cash"
+                    else policy["allow_upi_for_store_credit_orders"]
+                )
+                if wallet_paid > Decimal("0.00") and not allow_wallet_cashout:
+                    from sqlalchemy import and_, func, or_
+                    from app.models.refund import Refund
+                    prior_monetary_refunded = Decimal(
+                        str(
+                            self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0))
+                            .filter(
+                                Refund.tenant_id == tenant_id,
+                                Refund.invoice_id == invoice.id,
+                                func.lower(Refund.refund_method).in_(["cash", "upi"]),
+                                or_(
+                                    func.lower(Refund.status) == "pending",
+                                    and_(
+                                        func.lower(Refund.status) == "approved",
+                                        func.coalesce(func.lower(Refund.refund_status), "completed") != "failed",
+                                    ),
+                                ),
+                            )
+                            .scalar()
+                            or 0
+                        )
+                    )
+                    if prior_monetary_refunded + refund_amount > monetary_paid:
+                        raise AppException(
+                            f"Monetary refund ({prior_monetary_refunded + refund_amount:.2f}) exceeds non-wallet paid amount ({monetary_paid:.2f}); refund wallet portion to Store Credit",
+                            status_code=422,
+                        )
 
         return policy

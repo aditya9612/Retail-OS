@@ -770,7 +770,115 @@ class CustomerService:
             wallet.tenant_id = tenant_id
             self.db.flush()
 
+        avail, exp = self.compute_wallet_expiry_balances(wallet)
+        wallet.available_balance = avail
+        wallet.expired_balance = exp
         return wallet
+
+    def compute_wallet_expiry_balances(
+        self,
+        wallet: CustomerWallet,
+        *,
+        now_ts: Optional[datetime] = None,
+        lock_transactions: bool = False,
+    ) -> tuple[Decimal, Decimal]:
+        """Compute FIFO expiry-aware spendable balance vs expired unspent credit balance."""
+        now_ref = now_ts or datetime.utcnow()
+        raw_current = Decimal(str(wallet.current_balance or 0)).quantize(Decimal("0.01"))
+        tx_q = (
+            self.db.query(WalletTransaction)
+            .filter(WalletTransaction.wallet_id == wallet.id)
+            .order_by(WalletTransaction.created_at.asc(), WalletTransaction.id.asc())
+        )
+        if lock_transactions:
+            tx_q = tx_q.with_for_update()
+        txs = tx_q.all()
+        if not txs:
+            return max(Decimal("0.00"), raw_current), Decimal("0.00")
+
+        net_tx = Decimal("0.00")
+        for tx in txs:
+            amt = Decimal(str(tx.amount or 0)).quantize(Decimal("0.01"))
+            if str(tx.transaction_type or "").upper() == "CREDIT":
+                net_tx += amt
+            else:
+                net_tx -= amt
+
+        # Preserve pre-existing legacy/direct wallet balances seeded without CREDIT tx rows as non-expiring base lots.
+        lots: list[dict[str, Any]] = []
+        untracked_base = (raw_current - net_tx).quantize(Decimal("0.01"))
+        if untracked_base > Decimal("0.00"):
+            lots.append({"remaining": untracked_base, "expires_at": None, "seq": -1})
+
+        for idx, tx in enumerate(txs):
+            amt = Decimal(str(tx.amount or 0)).quantize(Decimal("0.01"))
+            if amt <= Decimal("0.00"):
+                continue
+            tx_type = str(tx.transaction_type or "").upper()
+            if tx_type == "CREDIT":
+                lots.append(
+                    {
+                        "remaining": amt,
+                        "expires_at": getattr(tx, "expires_at", None),
+                        "seq": idx,
+                    }
+                )
+            elif tx_type == "DEBIT":
+                debit_ts = getattr(tx, "created_at", None) or now_ref
+                rem_to_consume = amt
+                # Allocate debits chronologically against active (unexpired at debit time) credits, earliest-expiring first.
+                active_lots = [
+                    lot
+                    for lot in lots
+                    if lot["remaining"] > Decimal("0.00")
+                    and (lot["expires_at"] is None or lot["expires_at"] >= debit_ts)
+                ]
+                active_lots.sort(
+                    key=lambda lot: (
+                        lot["expires_at"] is None,
+                        lot["expires_at"] or datetime.max,
+                        lot["seq"],
+                    )
+                )
+                for lot in active_lots:
+                    if rem_to_consume <= Decimal("0.00"):
+                        break
+                    take = min(lot["remaining"], rem_to_consume)
+                    lot["remaining"] = (lot["remaining"] - take).quantize(Decimal("0.01"))
+                    rem_to_consume = (rem_to_consume - take).quantize(Decimal("0.01"))
+
+                # Legacy debits created prior to expiry enforcement fall back cleanly so historical totals reconcile.
+                if rem_to_consume > Decimal("0.00"):
+                    for lot in lots:
+                        if lot["remaining"] <= Decimal("0.00"):
+                            continue
+                        take = min(lot["remaining"], rem_to_consume)
+                        lot["remaining"] = (lot["remaining"] - take).quantize(Decimal("0.01"))
+                        rem_to_consume = (rem_to_consume - take).quantize(Decimal("0.01"))
+                        if rem_to_consume <= Decimal("0.00"):
+                            break
+
+        available = sum(
+            (
+                lot["remaining"]
+                for lot in lots
+                if lot["remaining"] > Decimal("0.00")
+                and (lot["expires_at"] is None or lot["expires_at"] >= now_ref)
+            ),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        available = min(max(Decimal("0.00"), raw_current), available)
+        expired = sum(
+            (
+                lot["remaining"]
+                for lot in lots
+                if lot["remaining"] > Decimal("0.00")
+                and lot["expires_at"] is not None
+                and lot["expires_at"] < now_ref
+            ),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        return available, expired
 
     def apply_wallet_credit(
         self,
@@ -807,34 +915,9 @@ class CustomerService:
         if user is not None:
             self.get_customer(tenant_id, customer_id, user=user, store_id=store_id)
 
-        if refund_id is not None:
-            dup_refund_tx = (
-                self.db.query(WalletTransaction)
-                .filter(
-                    WalletTransaction.tenant_id == tenant_id,
-                    WalletTransaction.refund_id == refund_id,
-                )
-                .first()
-            )
-            if dup_refund_tx:
-                raise ConflictException("Store credit has already been issued to customer wallet for this refund")
-
-        dup_ref = (
-            self.db.query(WalletTransaction)
-            .join(CustomerWallet, CustomerWallet.id == WalletTransaction.wallet_id)
-            .join(Customer, Customer.id == CustomerWallet.customer_id)
-            .filter(
-                Customer.tenant_id == tenant_id,
-                WalletTransaction.transaction_type == "CREDIT",
-                WalletTransaction.reference_no == ref_clean,
-            )
-            .first()
-        )
-        if dup_ref:
-            raise ConflictException("Reference number already exists")
-
         wallet = (
             self.db.query(CustomerWallet)
+            .populate_existing()
             .filter(CustomerWallet.customer_id == customer.id)
             .with_for_update()
             .first()
@@ -852,12 +935,41 @@ class CustomerService:
             except IntegrityError:
                 wallet = (
                     self.db.query(CustomerWallet)
+                    .populate_existing()
                     .filter(CustomerWallet.customer_id == customer.id)
                     .with_for_update()
                     .first()
                 )
         elif wallet.tenant_id is None:
             wallet.tenant_id = tenant_id
+
+        if refund_id is not None:
+            dup_refund_tx = (
+                self.db.query(WalletTransaction)
+                .filter(
+                    WalletTransaction.tenant_id == tenant_id,
+                    WalletTransaction.refund_id == refund_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if dup_refund_tx:
+                raise ConflictException("Store credit has already been issued to customer wallet for this refund")
+
+        dup_ref = (
+            self.db.query(WalletTransaction)
+            .join(CustomerWallet, CustomerWallet.id == WalletTransaction.wallet_id)
+            .join(Customer, Customer.id == CustomerWallet.customer_id)
+            .filter(
+                Customer.tenant_id == tenant_id,
+                WalletTransaction.transaction_type == "CREDIT",
+                WalletTransaction.reference_no == ref_clean,
+            )
+            .with_for_update()
+            .first()
+        )
+        if dup_ref:
+            raise ConflictException("Reference number already exists")
 
         wallet.current_balance = Decimal(str(wallet.current_balance or 0)).quantize(Decimal("0.01")) + amt_dec
         tx = WalletTransaction(
@@ -920,6 +1032,7 @@ class CustomerService:
 
         wallet = (
             self.db.query(CustomerWallet)
+            .populate_existing()
             .join(Customer, Customer.id == CustomerWallet.customer_id)
             .filter(
                 CustomerWallet.customer_id == customer_id,
@@ -951,15 +1064,22 @@ class CustomerService:
                 WalletTransaction.transaction_type == "DEBIT",
                 WalletTransaction.reference_no == ref_clean,
             )
+            .with_for_update()
             .first()
         )
         if dup_ref:
             raise ConflictException("Reference number already exists")
 
         current_balance = Decimal(str(wallet.current_balance or 0)).quantize(Decimal("0.01"))
-        if current_balance < amt_dec:
+        available_balance, expired_balance = self.compute_wallet_expiry_balances(wallet, lock_transactions=True)
+        if current_balance < amt_dec or available_balance < amt_dec:
+            if expired_balance > Decimal("0.00"):
+                raise AppException(
+                    f"Insufficient spendable wallet balance (Available: Rs.{available_balance:.2f}, Expired: Rs.{expired_balance:.2f}, Required: Rs.{amt_dec:.2f})",
+                    status_code=422,
+                )
             raise AppException(
-                f"Insufficient wallet balance (Available: Rs.{current_balance:.2f}, Required: Rs.{amt_dec:.2f})",
+                f"Insufficient wallet balance (Available: Rs.{min(max(Decimal('0.00'), current_balance), available_balance):.2f}, Required: Rs.{amt_dec:.2f})",
                 status_code=422,
             )
 
