@@ -23,6 +23,7 @@ from app.core.security import (
     create_refresh_token,
     decode_token,
     get_password_hash,
+    get_user_assigned_store_ids,
     has_permission,
     is_token_blacklisted,
     verify_password,
@@ -287,6 +288,7 @@ class AuthService:
                 else ""
             ),
             "store_id": user.store_id,
+            "store_ids": get_user_assigned_store_ids(user, self.db),
         }
 
         tokens = TokenResponse(
@@ -398,6 +400,7 @@ class AuthService:
                 else ""
             ),
             "store_id": user.store_id,
+            "store_ids": get_user_assigned_store_ids(user, self.db),
         }
 
         new_tokens = TokenResponse(
@@ -1179,20 +1182,25 @@ class AuthService:
 
     def _validate_user_store(self, user: User) -> None:
         """
-        If the user is assigned to a store, ensure that store belongs to the
-        same tenant and is active. Raises UnauthorizedException otherwise.
-        Users with store_id = NULL are allowed (tenant-level users).
+        If the user is assigned to one or more stores, ensure at least one assigned
+        store belongs to the same tenant and is active. Raises UnauthorizedException otherwise.
+        Users with no store assignments are allowed (tenant-level users).
         """
-        if user.store_id is None:
+        assigned_ids = get_user_assigned_store_ids(user, self.db)
+        if not assigned_ids:
             return
 
-        store = (
+        active_store = (
             self.db.query(Store)
-            .filter(Store.id == user.store_id)
+            .filter(
+                Store.id.in_(assigned_ids),
+                Store.tenant_id == user.tenant_id,
+                Store.is_active.is_(True),
+            )
             .first()
         )
 
-        if not store or store.tenant_id != user.tenant_id or not store.is_active:
+        if not active_store:
             raise UnauthorizedException("Account access is restricted")
 
     def mobile_otp_request(
@@ -1366,6 +1374,7 @@ class AuthService:
                         else ""
                     ),
                     "store_id": user.store_id,
+                    "store_ids": get_user_assigned_store_ids(user, self.db),
                 }
         else:
             # 7. Issue JWT for Customer
@@ -1483,13 +1492,18 @@ class AuthService:
 
         if user:
             # 5. Validate store if assigned
-            if user.store_id is not None:
-                store = (
+            assigned_ids = get_user_assigned_store_ids(user, self.db)
+            if assigned_ids:
+                active_store = (
                     self.db.query(Store)
-                    .filter(Store.id == user.store_id)
+                    .filter(
+                        Store.id.in_(assigned_ids),
+                        Store.tenant_id == user.tenant_id,
+                        Store.is_active.is_(True),
+                    )
                     .first()
                 )
-                if not store or store.tenant_id != user.tenant_id or not store.is_active:
+                if not active_store:
                     self._record_failed_pin_attempt(tenant.id, canonical_phone)
                     raise UnauthorizedException("Authentication failed")
 
@@ -1521,6 +1535,7 @@ class AuthService:
                     else ""
                 ),
                 "store_id": user.store_id,
+                "store_ids": get_user_assigned_store_ids(user, self.db),
             }
 
             self._record_activity(
@@ -1754,10 +1769,12 @@ class AuthService:
             role_name = (candidate.role.name.lower() if candidate.role and candidate.role.name else "")
             perms = (candidate.role.permissions if candidate.role and candidate.role.permissions else []) or []
 
-            # Tenant-wide admin/owner (store_id=None) or supervisor locked to the SAME store
-            is_tenant_admin = role_name in {"admin", "owner", "superadmin"} and candidate.store_id is None
+            # Tenant-wide admin/owner (store_id=None) or supervisor sharing an assigned store
+            cand_store_ids = set(get_user_assigned_store_ids(candidate, self.db))
+            req_store_ids = set(get_user_assigned_store_ids(requester, self.db))
+            is_tenant_admin = role_name in {"admin", "owner", "superadmin"} and not cand_store_ids
             if not is_tenant_admin:
-                if requester.store_id is None or candidate.store_id != requester.store_id:
+                if not req_store_ids or not (cand_store_ids & req_store_ids):
                     continue
 
             has_required_perm = (
@@ -1863,7 +1880,8 @@ class AuthService:
         if payload.get("tenant_id") != requester.tenant_id:
             raise ForbiddenException("Supervisor override token belongs to a different tenant")
 
-        if payload.get("store_id") != requester.store_id:
+        req_store_ids = set(get_user_assigned_store_ids(requester, self.db))
+        if payload.get("store_id") is not None and payload.get("store_id") not in req_store_ids:
             raise ForbiddenException("Supervisor override token belongs to a different store")
 
         if payload.get("action") not in expected_actions:

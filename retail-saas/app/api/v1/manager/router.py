@@ -8,7 +8,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, require_permission
+from app.core.security import get_current_user, require_permission, resolve_authorized_store_id
 from app.models.invoice import Invoice
 from app.models.order import Order
 from app.models.order_return import OrderReturn
@@ -554,10 +554,19 @@ def manager_overview(
     user: User = Depends(require_permission("dashboard:read", "dashboard:view")),
     db: Session = Depends(get_db),
 ):
+    resolved_store_id = resolve_authorized_store_id(
+        db,
+        user,
+        None,
+        allow_tenant_default=False,
+        require_active=True,
+        missing_store_msg="Assigned store is unavailable or inactive",
+        cross_store_msg="Access denied: cannot view overview for another store",
+    )
     store = (
         db.query(Store)
         .filter(
-            Store.id == user.store_id,
+            Store.id == resolved_store_id,
             Store.tenant_id == user.tenant_id,
             Store.is_active.is_(True),
         )

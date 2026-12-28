@@ -14,6 +14,7 @@ from app.core.exceptions import (
 )
 from app.core.security import (
     enforce_single_store_access,
+    get_user_assigned_store_ids,
     is_tenant_wide_authorized,
     resolve_authorized_store_id,
     resolve_effective_store_id,
@@ -275,7 +276,7 @@ class NotificationService:
                 and effective_store_id is not None
             ):
                 for u in user_map.values():
-                    if u.store_id != effective_store_id:
+                    if effective_store_id not in get_user_assigned_store_ids(u, self.db):
                         raise ForbiddenException(
                             "Store-scoped users cannot target staff outside their assigned store"
                         )
@@ -409,8 +410,9 @@ class NotificationService:
             is_admin_role = rname in ("owner", "admin", "superadmin") or ("*" in rperms)
 
             if scope == NotificationScope.STORE.value and effective_store_id is not None:
-                in_target_store = u.store_id == effective_store_id
-                tenant_wide_admin = (u.store_id is None) and is_admin_role and include_tenant_admins
+                u_store_ids = get_user_assigned_store_ids(u, self.db)
+                in_target_store = effective_store_id in u_store_ids
+                tenant_wide_admin = (not u_store_ids) and is_admin_role and include_tenant_admins
                 if not (in_target_store or tenant_wide_admin):
                     continue
 

@@ -43,6 +43,7 @@ from app.models.store_target import StoreTarget
 from app.models.store_expense import StoreExpense
 from app.models.tenant import Tenant
 from app.models.user import User
+from app.models.user_store import UserStore
 from app.models.warehouse import Warehouse
 from app.models.grn import GRN, GRNItem
 from app.models.coupon import Coupon, CouponRedemption
@@ -126,6 +127,7 @@ __all__ = [
     "StoreTransferBatchAllocation",
     "Tenant",
     "User",
+    "UserStore",
     "Warehouse",
     "GRN",
     "GRNItem",

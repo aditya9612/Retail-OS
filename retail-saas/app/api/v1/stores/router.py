@@ -8,6 +8,7 @@ from app.core.database import get_db
 from app.core.exceptions import ForbiddenException
 from app.core.security import (
     enforce_single_store_access,
+    get_user_assigned_store_ids,
     is_tenant_wide_authorized,
     require_operational_write,
     require_permission,
@@ -115,12 +116,14 @@ def list_stores(
     ),
 ):
     tenant_wide = is_tenant_wide_authorized(user, service.db)
-    if not tenant_wide and user.store_id is None:
+    assigned_store_ids = None if tenant_wide else get_user_assigned_store_ids(user, service.db)
+    if not tenant_wide and not assigned_store_ids:
         raise ForbiddenException("Access denied: user has no assigned store")
 
     return service.list_stores_with_counts(
         tenant_id=user.tenant_id,
-        store_id=None if tenant_wide else user.store_id,
+        store_id=None,
+        store_ids=assigned_store_ids,
         include_inactive=include_inactive,
         is_active=is_active,
         search=search,

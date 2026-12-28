@@ -1,27 +1,26 @@
 
 from typing import Optional
 
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session
 
 from app.core.exceptions import (
+    AppException,
     ConflictException,
     ForbiddenException,
     NotFoundException,
 )
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, get_user_assigned_store_ids
 from app.models.role import Role
 from app.models.saas_plan_entitlement import EntitlementDimension
 from app.models.store import Store
 from app.models.user import User
+from app.models.user_store import UserStore
 from app.repositories.user_repo import UserRepository
 from app.schemas.user import (
-    StoreUserItem,
-    StoreUsersSummary,
     UserCreate,
     UserUpdate,
-    UsersByStoreResponse,
 )
 from app.services.saas_entitlement_service import SaaSEntitlementService
 from app.utils.phone import normalize_phone_number
@@ -58,7 +57,72 @@ class UserService:
         return False
 
     @staticmethod
+    def _dedupe_store_ids(*collections: Optional[list[int] | int]) -> list[int]:
+        ids: list[int] = []
+        for col in collections:
+            if col is None:
+                continue
+            items = [col] if isinstance(col, int) else col
+            for sid in items:
+                if sid is not None:
+                    val = int(sid)
+                    if val not in ids:
+                        ids.append(val)
+        return ids
+
+    def _validate_and_sync_user_stores(
+        self,
+        user: User,
+        tenant_id: int,
+        target_store_ids: list[int],
+        primary_store_id: Optional[int] = None,
+    ) -> list[Store]:
+        deduped = self._dedupe_store_ids(target_store_ids)
+        if not deduped:
+            user.store_assignments.clear()
+            self.db.flush()
+            user.store_id = None
+            return []
+
+        stores = (
+            self.db.query(Store)
+            .filter(
+                Store.id.in_(deduped),
+                Store.tenant_id == tenant_id,
+                Store.is_active.is_(True),
+            )
+            .all()
+        )
+        store_map = {s.id: s for s in stores}
+        if len(store_map) != len(deduped):
+            raise NotFoundException("Store not found or inactive")
+
+        if primary_store_id is not None:
+            if int(primary_store_id) not in deduped:
+                raise AppException(
+                    "primary_store_id must be one of the assigned store_ids",
+                    status_code=422,
+                )
+            eff_primary = int(primary_store_id)
+        else:
+            eff_primary = deduped[0]
+
+        user.store_assignments.clear()
+        self.db.flush()
+        for sid in deduped:
+            user.store_assignments.append(
+                UserStore(
+                    tenant_id=tenant_id,
+                    user_id=user.id,
+                    store_id=sid,
+                    is_primary=(sid == eff_primary),
+                )
+            )
+        user.store_id = eff_primary
+        return [store_map[sid] for sid in deduped]
+
     def _ensure_store_scope(
+        self,
         user: User,
         current_user_store_id: Optional[int],
     ) -> None:
@@ -66,7 +130,8 @@ class UserService:
         if current_user_store_id is None:
             return
 
-        if user.store_id != current_user_store_id:
+        assigned_ids = get_user_assigned_store_ids(user, self.db)
+        if int(current_user_store_id) not in assigned_ids:
             raise ForbiddenException(
                 "Access denied: cannot manage users outside your assigned store"
             )
@@ -148,31 +213,35 @@ class UserService:
             )
 
         # A store-scoped user can create staff only in their own store.
-        effective_store_id = data.store_id
+        requested_store_ids = self._dedupe_store_ids(
+            data.store_id,
+            getattr(data, "store_ids", None),
+        )
 
         if current_user_store_id is not None:
-            if (
-                effective_store_id is not None
-                and effective_store_id != current_user_store_id
-            ):
+            if any(sid != int(current_user_store_id) for sid in requested_store_ids):
                 raise ForbiddenException(
                     "Cannot create a user for another store"
                 )
+            requested_store_ids = [int(current_user_store_id)]
 
-            effective_store_id = current_user_store_id
+        effective_store_id = (
+            int(data.store_id)
+            if data.store_id is not None
+            else (requested_store_ids[0] if requested_store_ids else None)
+        )
 
-        if effective_store_id is not None:
-            store = (
-                self.db.query(Store)
+        if requested_store_ids:
+            active_count = (
+                self.db.query(Store.id)
                 .filter(
-                    Store.id == effective_store_id,
+                    Store.id.in_(requested_store_ids),
                     Store.tenant_id == tenant_id,
                     Store.is_active.is_(True),
                 )
-                .first()
+                .count()
             )
-
-            if not store:
+            if active_count != len(requested_store_ids):
                 raise NotFoundException("Store not found or inactive")
 
         # Atomic tenant lock and quota check.
@@ -217,6 +286,13 @@ class UserService:
 
         try:
             user = self.repo.create(user)
+            if requested_store_ids:
+                self._validate_and_sync_user_stores(
+                    user,
+                    tenant_id,
+                    requested_store_ids,
+                    primary_store_id=effective_store_id,
+                )
             self.db.commit()
             self.db.refresh(user)
             return user
@@ -276,6 +352,8 @@ class UserService:
         limit: int = 20,
         include_inactive: bool = False,
         store_id: int | None = None,
+        role: str | None = None,
+        role_id: int | None = None,
     ) -> list[User]:
         if skip < 0:
             skip = 0
@@ -292,6 +370,8 @@ class UserService:
             limit=limit,
             include_inactive=include_inactive,
             store_id=store_id,
+            role=role,
+            role_id=role_id,
         )
 
     def list_users_with_counts(
@@ -301,6 +381,8 @@ class UserService:
         page_size: int = 20,
         include_inactive: bool = False,
         store_id: int | None = None,
+        role: str | None = None,
+        role_id: int | None = None,
     ) -> dict:
         from app.utils.pagination import compute_total_pages
 
@@ -312,17 +394,23 @@ class UserService:
             limit=page_size,
             include_inactive=include_inactive,
             store_id=store_id,
+            role=role,
+            role_id=role_id,
         )
 
         total = self.repo.count_filtered(
             tenant_id=tenant_id,
             include_inactive=include_inactive,
             store_id=store_id,
+            role=role,
+            role_id=role_id,
         )
 
         counts = self.repo.get_counts(
             tenant_id=tenant_id,
             store_id=store_id,
+            role=role,
+            role_id=role_id,
         )
 
         return {
@@ -407,7 +495,28 @@ class UserService:
                     "owner, superadmin, or manager roles"
                 )
 
-        if "store_id" in update_data:
+        sync_stores_requested = False
+        target_store_ids: list[int] = []
+        target_primary_store_id: Optional[int] = None
+
+        if "store_ids" in update_data:
+            raw_sids = update_data.pop("store_ids")
+            if current_user_store_id is not None:
+                raise ForbiddenException(
+                    "Cannot remove or reassign a user's store assignment"
+                )
+            sync_stores_requested = True
+            target_store_ids = self._dedupe_store_ids(
+                update_data.get("store_id"),
+                raw_sids,
+            )
+            target_primary_store_id = (
+                update_data.get("store_id")
+                if update_data.get("store_id") is not None
+                else (target_store_ids[0] if target_store_ids else None)
+            )
+            update_data.pop("store_id", None)
+        elif "store_id" in update_data:
             store_id = update_data["store_id"]
 
             # Explicit null is not allowed for store-scoped actors.
@@ -430,6 +539,17 @@ class UserService:
 
                 if not store:
                     raise NotFoundException("Store not found or inactive")
+                existing_ids = get_user_assigned_store_ids(user, self.db)
+                sync_stores_requested = True
+                if len(existing_ids) > 1:
+                    target_store_ids = self._dedupe_store_ids(store_id, existing_ids)
+                else:
+                    target_store_ids = [int(store_id)]
+                target_primary_store_id = int(store_id)
+            else:
+                sync_stores_requested = True
+                target_store_ids = []
+                target_primary_store_id = None
 
         if "full_name" in update_data:
             full_name = update_data["full_name"].strip()
@@ -499,6 +619,14 @@ class UserService:
             for key, value in update_data.items():
                 setattr(user, key, value)
 
+            if sync_stores_requested:
+                self._validate_and_sync_user_stores(
+                    user,
+                    tenant_id,
+                    target_store_ids,
+                    primary_store_id=target_primary_store_id,
+                )
+
             user = self.repo.update(user)
             self.db.commit()
             self.db.refresh(user)
@@ -560,7 +688,10 @@ class UserService:
         self,
         tenant_id: int,
         user_id: int,
-        store_id: int,
+        store_id: Optional[int] = None,
+        store_ids: Optional[list[int]] = None,
+        primary_store_id: Optional[int] = None,
+        replace: Optional[bool] = None,
         current_user_store_id: Optional[int] = None,
     ) -> User:
         if current_user_store_id is not None:
@@ -569,21 +700,39 @@ class UserService:
             )
 
         user = self.get_user(tenant_id, user_id)
+        requested_ids = self._dedupe_store_ids(store_ids, store_id)
+        if not requested_ids:
+            raise AppException("Either store_id or store_ids must be provided", status_code=422)
 
-        store = (
-            self.db.query(Store)
-            .filter(
-                Store.id == store_id,
-                Store.tenant_id == tenant_id,
-                Store.is_active.is_(True),
+        existing_ids = get_user_assigned_store_ids(user, self.db)
+        eff_replace = True if replace is None else bool(replace)
+
+        if eff_replace:
+            final_ids = requested_ids
+        else:
+            final_ids = self._dedupe_store_ids(existing_ids, requested_ids)
+
+        if primary_store_id is not None:
+            eff_primary = int(primary_store_id)
+        elif store_ids is not None:
+            eff_primary = (
+                int(user.store_id)
+                if (not eff_replace and user.store_id is not None and int(user.store_id) in final_ids)
+                else final_ids[0]
             )
-            .first()
+        else:
+            eff_primary = (
+                int(user.store_id)
+                if (not eff_replace and user.store_id is not None and int(user.store_id) in final_ids)
+                else int(store_id)
+            )
+
+        self._validate_and_sync_user_stores(
+            user,
+            tenant_id,
+            final_ids,
+            primary_store_id=eff_primary,
         )
-
-        if not store:
-            raise NotFoundException("Store not found or inactive")
-
-        user.store_id = store.id
         user = self.repo.update(user)
         self.db.commit()
         self.db.refresh(user)
@@ -594,188 +743,57 @@ class UserService:
         tenant_id: int,
         user_id: int,
         store_id: Optional[int] = None,
+        store_ids: Optional[list[int]] = None,
         current_user_store_id: Optional[int] = None,
-    ) -> tuple[User, int]:
+    ) -> tuple[User, int, list[int]]:
         if current_user_store_id is not None:
             raise ForbiddenException(
                 "Store-scoped users cannot remove store assignments"
             )
 
         user = self.get_user(tenant_id, user_id)
+        existing_ids = get_user_assigned_store_ids(user, self.db)
 
-        if user.store_id is None:
+        if not existing_ids:
             raise ConflictException(
                 "User is not currently assigned to any store"
             )
 
-        if store_id is not None and user.store_id != store_id:
-            raise ConflictException(
-                f"User is assigned to store {user.store_id}, not store {store_id}"
-            )
+        to_remove = self._dedupe_store_ids(store_ids, store_id)
+        if not to_remove:
+            to_remove = list(existing_ids)
+        else:
+            for sid in to_remove:
+                if sid not in existing_ids:
+                    if len(existing_ids) == 1 and len(to_remove) == 1:
+                        raise ConflictException(
+                            f"User is assigned to store {existing_ids[0]}, not store {sid}"
+                        )
+                    raise ConflictException(
+                        f"User is not assigned to store {sid} (assigned stores: {existing_ids})"
+                    )
 
-        previous_store_id = user.store_id
-        user.store_id = None
+        previous_store_id = (
+            int(user.store_id)
+            if (user.store_id is not None and int(user.store_id) in to_remove)
+            else (int(user.store_id) if user.store_id is not None else existing_ids[0])
+        )
+        remaining_ids = [sid for sid in existing_ids if sid not in to_remove]
+        next_primary = (
+            int(user.store_id)
+            if (user.store_id is not None and int(user.store_id) in remaining_ids)
+            else (remaining_ids[0] if remaining_ids else None)
+        )
+
+        self._validate_and_sync_user_stores(
+            user,
+            tenant_id,
+            remaining_ids,
+            primary_store_id=next_primary,
+        )
 
         user = self.repo.update(user)
         self.db.commit()
         self.db.refresh(user)
 
-        return user, previous_store_id
-
-    def get_users_by_store(
-        self,
-        tenant_id: int,
-        current_user_store_id: Optional[int] = None,
-        store_id: Optional[int] = None,
-        role: Optional[str] = None,
-        role_id: Optional[int] = None,
-        is_active: Optional[bool] = None,
-        search: Optional[str] = None,
-        include_unassigned: bool = True,
-    ):
-        # Determine effective store filter.
-        effective_store_id = store_id
-
-        if current_user_store_id is not None:
-            if (
-                store_id is not None
-                and store_id != current_user_store_id
-            ):
-                raise ForbiddenException(
-                    "Access denied to another store"
-                )
-
-            effective_store_id = current_user_store_id
-            include_unassigned = False
-
-        # Fetch active stores belonging to the tenant.
-        store_query = self.db.query(Store).filter(
-            Store.tenant_id == tenant_id,
-            Store.is_active.is_(True),
-        )
-
-        if effective_store_id is not None:
-            store_query = store_query.filter(
-                Store.id == effective_store_id
-            )
-
-        stores = store_query.order_by(Store.id.asc()).all()
-
-        if effective_store_id is not None and not stores:
-            raise NotFoundException("Store not found or inactive")
-
-        # Fetch non-deleted users belonging to the tenant.
-        user_query = (
-            self.db.query(User)
-            .options(joinedload(User.role))
-            .filter(
-                User.tenant_id == tenant_id,
-                User.is_deleted.is_(False),
-            )
-        )
-
-        if effective_store_id is not None:
-            user_query = user_query.filter(
-                User.store_id == effective_store_id
-            )
-
-        if role_id is not None:
-            user_query = user_query.filter(
-                User.role_id == role_id
-            )
-
-        if role is not None and role.strip():
-            role_clean = role.strip().lower()
-
-            user_query = (
-                user_query.join(User.role)
-                .filter(func.lower(Role.name) == role_clean)
-            )
-
-        if is_active is not None:
-            user_query = user_query.filter(
-                User.is_active.is_(is_active)
-            )
-
-        if search and search.strip():
-            term = f"%{search.strip().lower()}%"
-
-            user_query = user_query.filter(
-                or_(
-                    func.lower(User.full_name).like(term),
-                    func.lower(User.email).like(term),
-                    User.phone.like(term),
-                )
-            )
-
-        users = user_query.order_by(User.id.asc()).all()
-
-        # Group users by store_id.
-        from collections import defaultdict
-
-        users_by_store: dict[Optional[int], list[StoreUserItem]] = (
-            defaultdict(list)
-        )
-
-        for user in users:
-            role_name = user.role.name if user.role else "unknown"
-
-            item = StoreUserItem(
-                id=user.id,
-                full_name=user.full_name,
-                email=user.email,
-                phone=user.phone,
-                role_id=user.role_id,
-                role_name=role_name,
-                is_active=user.is_active,
-                created_at=user.created_at,
-            )
-
-            users_by_store[user.store_id].append(item)
-
-        # Build store summaries.
-        store_summaries: list[StoreUsersSummary] = []
-        total_assigned_count = 0
-
-        for store in stores:
-            store_users = users_by_store.get(store.id, [])
-            total_assigned_count += len(store_users)
-
-            store_summaries.append(
-                StoreUsersSummary(
-                    store_id=store.id,
-                    store_name=store.name,
-                    store_code=store.code,
-                    is_main=store.is_main,
-                    total_users=len(store_users),
-                    users=store_users,
-                )
-            )
-
-    
-        if (
-            include_unassigned
-            and effective_store_id is None
-            and current_user_store_id is None
-        ):
-            unassigned_users = users_by_store.get(None, [])
-
-            if unassigned_users or not stores:
-                total_assigned_count += len(unassigned_users)
-
-                store_summaries.append(
-                    StoreUsersSummary(
-                        store_id=None,
-                        store_name="Unassigned / Head Office",
-                        store_code=None,
-                        is_main=False,
-                        total_users=len(unassigned_users),
-                        users=unassigned_users,
-                    )
-                )
-
-        return UsersByStoreResponse(
-            total_stores=len(stores),
-            total_users=total_assigned_count,
-            stores=store_summaries,
-        )
+        return user, previous_store_id, to_remove

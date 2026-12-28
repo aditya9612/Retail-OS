@@ -177,3 +177,67 @@ class User(Base, TimestampMixin):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+
+    store_assignments: Mapped[list["UserStore"]] = relationship(
+        "UserStore",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        order_by="UserStore.id.asc()",
+        lazy="selectin",
+    )
+
+    @property
+    def store_ids(self) -> list[int]:
+        """Return deduplicated list of assigned store IDs, with primary store_id first."""
+        ids: list[int] = []
+        if self.store_id is not None:
+            ids.append(int(self.store_id))
+        assignments = sorted(
+            list(self.store_assignments or []),
+            key=lambda ua: (not bool(ua.is_primary), ua.id or 0),
+        )
+        for ua in assignments:
+            sid = int(ua.store_id)
+            if sid not in ids:
+                ids.append(sid)
+        return ids
+
+    @property
+    def stores(self) -> list[dict]:
+        """Return lightweight summaries of all stores assigned to this user."""
+        result: list[dict] = []
+        seen: set[int] = set()
+        assignments = sorted(
+            list(self.store_assignments or []),
+            key=lambda ua: (
+                int(ua.store_id) != (int(self.store_id) if self.store_id is not None else -1),
+                not bool(ua.is_primary),
+                ua.id or 0,
+            ),
+        )
+        for ua in assignments:
+            sid = int(ua.store_id)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            st = getattr(ua, "store", None)
+            result.append(
+                {
+                    "id": sid,
+                    "name": st.name if st else None,
+                    "code": st.code if st else None,
+                    "is_primary": (sid == int(self.store_id)) if self.store_id is not None else bool(ua.is_primary),
+                }
+            )
+        if self.store_id is not None and int(self.store_id) not in seen:
+            st = getattr(self, "store", None)
+            result.insert(
+                0,
+                {
+                    "id": int(self.store_id),
+                    "name": st.name if st else None,
+                    "code": st.code if st else None,
+                    "is_primary": True,
+                },
+            )
+        return result

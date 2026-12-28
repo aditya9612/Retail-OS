@@ -13,6 +13,7 @@ from app.core.exceptions import (
     ForbiddenException,
     NotFoundException,
 )
+from app.core.security import get_user_assigned_store_ids, resolve_authorized_store_id
 from app.models.audit_log import AuditLog
 from app.models.invoice import Invoice
 from app.models.order import Order
@@ -71,14 +72,29 @@ class ManagerService:
         if not user.role or user.role.name.lower() != "manager":
             raise ForbiddenException("Only Store Managers can perform this action")
 
-    def _get_manager_store(self, db, user: User) -> Store:
+    def _get_manager_store(
+        self,
+        db,
+        user: User,
+        requested_store_id: Optional[int] = None,
+    ) -> Store:
         self._require_manager(user)
-        if not user.tenant_id or not user.store_id:
+        assigned_ids = get_user_assigned_store_ids(user, db)
+        if not user.tenant_id or not assigned_ids:
             raise ForbiddenException("Manager does not have an assigned store")
+        eff_store_id = resolve_authorized_store_id(
+            db,
+            user,
+            requested_store_id,
+            allow_tenant_default=False,
+            require_active=True,
+            missing_store_msg="Manager does not have an assigned store",
+            cross_store_msg="Access denied: manager is not assigned to this store",
+        )
         store = (
             db.query(Store)
             .filter(
-                Store.id == user.store_id,
+                Store.id == eff_store_id,
                 Store.tenant_id == user.tenant_id,
                 Store.is_active.is_(True),
             )
