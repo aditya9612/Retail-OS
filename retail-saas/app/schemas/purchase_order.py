@@ -438,7 +438,7 @@ class PurchaseOrderUpdate(BaseModel):
         default=None,
         description=(
             "Optional target status ('draft' only, to reopen an unreceived approved PO for editing). "
-            "Use PATCH /status, POST /approve, POST /receive, or POST /cancel for workflow transitions."
+            "Use PATCH /status or POST /receive for workflow transitions."
         ),
     )
 
@@ -456,7 +456,7 @@ class PurchaseOrderUpdate(BaseModel):
 
         if cleaned == "approved":
             raise ValueError(
-                "Duplicate status transition blocked: use PATCH /purchase-orders/{id}/status or POST /purchase-orders/{id}/approve to approve a purchase order"
+                "Duplicate status transition blocked: use PATCH /purchase-orders/{id}/status to approve a purchase order"
             )
         if cleaned in ("partially_received", "received"):
             raise ValueError(
@@ -464,11 +464,11 @@ class PurchaseOrderUpdate(BaseModel):
             )
         if cleaned == "cancelled":
             raise ValueError(
-                "Duplicate status transition blocked: use PATCH /purchase-orders/{id}/status or POST /purchase-orders/{id}/cancel to cancel a purchase order with a reason"
+                "Duplicate status transition blocked: use PATCH /purchase-orders/{id}/status to cancel a purchase order with a reason"
             )
         if cleaned != "draft":
             raise ValueError(
-                "Status must be 'draft'. Use /status, /approve, /receive, or /cancel for other transitions"
+                "Status must be 'draft'. Use PATCH /status or POST /receive for other transitions"
             )
 
         return cleaned
