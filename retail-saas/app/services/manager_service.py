@@ -1,6 +1,7 @@
+import calendar
 import csv
 import io
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import List, Optional
 
@@ -25,6 +26,7 @@ from app.models.store import Store
 from app.models.store_target import StoreTarget
 from app.models.store_transfer import StoreTransfer
 from app.models.user import User
+from app.schemas.dashboard import ManagerOverviewMetrics
 from app.schemas.manager import (
     CashVarianceReport,
     CashVarianceItem,
@@ -42,7 +44,9 @@ from app.schemas.manager import (
     TransferActionRequest,
     TransferApprovalResponse,
 )
+from app.repositories.dashboard_repo import DashboardRepository
 from app.services.audit_service import AuditService
+from app.services.dashboard_service import DashboardService
 
 
 def _as_date(value) -> date:
@@ -1137,90 +1141,137 @@ class ManagerService:
         self, db, user: User, start_date: date, end_date: date
     ) -> DailySalesReport:
         store = self._get_manager_store(db, user)
-        start_dt = datetime.combine(start_date, time.min)
-        end_dt = datetime.combine(end_date, time.max)
+        dashboard_repo = DashboardRepository(db)
+        end_exclusive = end_date + timedelta(days=1)
+        start_dt, end_dt_exclusive = dashboard_repo._datetime_bounds(
+            start_date, end_exclusive
+        )
 
-        rows = (
+        # 1. Active sales aggregated from Order (no Payment/Invoice join -> no duplicate order sums)
+        order_rows = (
             db.query(
-                func.date(Invoice.created_at).label("sales_date"),
-                func.count(Invoice.id).label("txn_count"),
-                func.coalesce(func.sum(Invoice.total_amount), 0).label("total_sales"),
-                func.coalesce(func.sum(Invoice.tax_amount), 0).label("tax_amount"),
+                Order.created_at,
+                Order.total_amount,
             )
             .filter(
-                Invoice.tenant_id == user.tenant_id,
-                Invoice.store_id == store.id,
-                Invoice.created_at >= start_dt,
-                Invoice.created_at <= end_dt,
-                Invoice.status == "issued",
+                Order.tenant_id == user.tenant_id,
+                Order.store_id == store.id,
+                func.lower(Order.status).notin_(DashboardRepository.EXCLUDED_SALES_STATUSES),
+                Order.created_at >= start_dt,
+                Order.created_at < end_dt_exclusive,
             )
-            .group_by(func.date(Invoice.created_at))
-            .order_by(func.date(Invoice.created_at))
             .all()
         )
 
+        sales_by_date: dict[date, Decimal] = {}
+        txns_by_date: dict[date, int] = {}
+        for created_at, total_amount in order_rows:
+            if created_at is None:
+                continue
+            d = created_at.date() if isinstance(created_at, datetime) else _as_date(created_at)
+            sales_by_date[d] = sales_by_date.get(d, Decimal("0.00")) + Decimal(
+                str(total_amount or 0)
+            )
+            txns_by_date[d] = txns_by_date.get(d, 0) + 1
+
+        # 2. Successful payment breakdown on active store orders
         pay_rows = (
             db.query(
-                func.date(Payment.created_at).label("sales_date"),
-                Payment.payment_method.label("payment_method"),
-                func.coalesce(func.sum(Payment.amount), 0).label("amount"),
+                Payment.created_at,
+                Payment.payment_method,
+                Payment.amount,
             )
             .join(Order, Order.id == Payment.order_id)
             .filter(
                 Payment.tenant_id == user.tenant_id,
+                Order.tenant_id == user.tenant_id,
                 Order.store_id == store.id,
+                func.lower(Order.status).notin_(DashboardRepository.EXCLUDED_SALES_STATUSES),
+                func.lower(Payment.status).in_(("completed", "success", "paid")),
                 Payment.created_at >= start_dt,
-                Payment.created_at <= end_dt,
-                Payment.status == "ACTIVE",
+                Payment.created_at < end_dt_exclusive,
             )
-            .group_by(func.date(Payment.created_at), Payment.payment_method)
             .all()
         )
 
-        pay_by_date = {}
-        for d, method, amount in pay_rows:
-            key = d.isoformat() if hasattr(d, "isoformat") else str(d)
-            pay_by_date.setdefault(key, {})[str(method).lower()] = float(amount or 0)
+        pay_by_date: dict[date, dict[str, Decimal]] = {}
+        for created_at, method, amount in pay_rows:
+            if created_at is None:
+                continue
+            d = created_at.date() if isinstance(created_at, datetime) else _as_date(created_at)
+            m = (method or "").strip().lower()
+            if m == "cash":
+                bucket = "cash"
+            elif m in ("card", "credit_card", "debit_card"):
+                bucket = "card"
+            elif m in ("upi", "qr"):
+                bucket = "upi"
+            else:
+                bucket = "other"
+            day_buckets = pay_by_date.setdefault(d, {})
+            day_buckets[bucket] = day_buckets.get(bucket, Decimal("0.00")) + Decimal(
+                str(amount or 0)
+            )
 
-        refund_rows = (
-            db.query(
-                func.date(Refund.initiated_at).label("sales_date"),
-                func.coalesce(func.sum(Refund.refund_amount), 0).label("refund_amount"),
+        # 3. Settled approved refunds by Refund.created_at, avoiding double deduction for excluded orders
+        settled_refund_rows = (
+            dashboard_repo._base_settled_refunds_query(
+                user.tenant_id,
+                store.id,
+                start_date,
+                end_exclusive,
+                exclude_excluded_orders=False,
             )
-            .join(Invoice, Invoice.id == Refund.invoice_id)
-            .filter(
-                Refund.tenant_id == user.tenant_id,
-                Invoice.store_id == store.id,
-                Refund.initiated_at >= start_dt,
-                Refund.initiated_at <= end_dt,
-                Refund.status == "approved",
+            .with_entities(
+                Refund.created_at,
+                Refund.refund_amount,
+                Order.status,
             )
-            .group_by(func.date(Refund.initiated_at))
             .all()
         )
-        refund_by_date = {}
-        for d, amt in refund_rows:
-            key = d.isoformat() if hasattr(d, "isoformat") else str(d)
-            refund_by_date[key] = float(amt or 0)
+
+        display_refund_by_date: dict[date, Decimal] = {}
+        deductible_refund_by_date: dict[date, Decimal] = {}
+        for created_at, refund_amount, order_status in settled_refund_rows:
+            if created_at is None:
+                continue
+            d = created_at.date() if isinstance(created_at, datetime) else _as_date(created_at)
+            amt_dec = Decimal(str(refund_amount or 0))
+            display_refund_by_date[d] = display_refund_by_date.get(
+                d, Decimal("0.00")
+            ) + amt_dec
+            if (order_status or "").strip().lower() not in DashboardRepository.EXCLUDED_SALES_STATUSES:
+                deductible_refund_by_date[d] = deductible_refund_by_date.get(
+                    d, Decimal("0.00")
+                ) + amt_dec
+
+        all_dates = sorted(set(sales_by_date) | set(display_refund_by_date))
 
         items = []
         total_sales = Decimal("0.00")
         total_txns = 0
         total_refund = Decimal("0.00")
-        for sales_date, txn_count, ts, tax in rows:
-            key = sales_date.isoformat() if hasattr(sales_date, "isoformat") else str(sales_date)
-            p = pay_by_date.get(key, {})
-            cash_sales = Decimal(str(p.get("cash", 0)))
-            card_sales = Decimal(str(p.get("card", 0)))
-            upi_sales = Decimal(str(p.get("upi", 0)))
-            other_sales = Decimal(str(p.get("other", 0)))
-            refund_amt = Decimal(str(refund_by_date.get(key, 0)))
-            net = (ts or Decimal("0.00")) - refund_amt
+        total_deductible_refund = Decimal("0.00")
+        for sales_date in all_dates:
+            ts = sales_by_date.get(sales_date, Decimal("0.00")).quantize(Decimal("0.01"))
+            txn_count = txns_by_date.get(sales_date, 0)
+            p = pay_by_date.get(sales_date, {})
+            cash_sales = p.get("cash", Decimal("0.00")).quantize(Decimal("0.01"))
+            card_sales = p.get("card", Decimal("0.00")).quantize(Decimal("0.01"))
+            upi_sales = p.get("upi", Decimal("0.00")).quantize(Decimal("0.01"))
+            other_sales = p.get("other", Decimal("0.00")).quantize(Decimal("0.01"))
+            refund_amt = display_refund_by_date.get(sales_date, Decimal("0.00")).quantize(
+                Decimal("0.01")
+            )
+            deduct_amt = deductible_refund_by_date.get(
+                sales_date, Decimal("0.00")
+            ).quantize(Decimal("0.01"))
+            net = (ts - deduct_amt).quantize(Decimal("0.01"))
             items.append(
                 DailySalesItem(
                     sales_date=sales_date,
-                    total_sales=ts or Decimal("0.00"),
-                    total_transactions=int(txn_count or 0),
+                    total_sales=ts,
+                    total_transactions=txn_count,
                     cash_sales=cash_sales,
                     card_sales=card_sales,
                     upi_sales=upi_sales,
@@ -1229,19 +1280,20 @@ class ManagerService:
                     net_sales=net,
                 )
             )
-            total_sales += ts or Decimal("0.00")
-            total_txns += int(txn_count or 0)
+            total_sales += ts
+            total_txns += txn_count
             total_refund += refund_amt
+            total_deductible_refund += deduct_amt
 
         return DailySalesReport(
             store_id=store.id,
             store_name=store.name,
             start_date=start_date,
             end_date=end_date,
-            total_sales=total_sales,
+            total_sales=total_sales.quantize(Decimal("0.01")),
             total_transactions=total_txns,
-            total_refund_amount=total_refund,
-            net_sales=total_sales - total_refund,
+            total_refund_amount=total_refund.quantize(Decimal("0.01")),
+            net_sales=(total_sales - total_deductible_refund).quantize(Decimal("0.01")),
             items=items,
         )
 
@@ -1298,3 +1350,130 @@ class ManagerService:
                 "Content-Disposition": f'attachment; filename="daily_sales_{start_date.isoformat()}_to_{end_date.isoformat()}.csv"'
             },
         )
+
+    def get_overview(
+        self,
+        user: User,
+        period: str = "this_month",
+        overview_period: str = "this_year",
+        top_products_limit: int = 10,
+    ) -> dict:
+        """Build manager overview KPIs and summary metrics for the user's active assigned store."""
+        db = self.db
+        store = (
+            db.query(Store)
+            .filter(
+                Store.id == user.store_id,
+                Store.tenant_id == user.tenant_id,
+                Store.is_active.is_(True),
+            )
+            .first()
+        )
+        if not store:
+            raise ForbiddenException("Assigned store is unavailable or inactive")
+
+        dashboard_data = DashboardService(db).get_dashboard(
+            tenant_id=user.tenant_id,
+            store_id=store.id,
+            period=period,
+            overview_period=overview_period,
+            top_products_limit=top_products_limit,
+        )
+
+        open_shifts = (
+            db.query(POSShift)
+            .filter(
+                POSShift.tenant_id == user.tenant_id,
+                POSShift.store_id == store.id,
+                POSShift.status == "open",
+            )
+            .all()
+        )
+        open_drawer_cash = sum(
+            float(getattr(s, "opening_cash_float", 0) or 0) for s in open_shifts
+        )
+
+        pending_refunds_count = (
+            db.query(func.count(Refund.id))
+            .join(Invoice, Invoice.id == Refund.invoice_id)
+            .filter(
+                Refund.tenant_id == user.tenant_id,
+                Invoice.store_id == store.id,
+                Refund.status == "pending",
+            )
+            .scalar()
+            or 0
+        )
+
+        pending_returns_count = (
+            db.query(func.count(OrderReturn.id))
+            .join(Order, Order.id == OrderReturn.order_id)
+            .filter(
+                OrderReturn.tenant_id == user.tenant_id,
+                Order.store_id == store.id,
+                OrderReturn.status == "requested",
+            )
+            .scalar()
+            or 0
+        )
+
+        pending_transfers_count = (
+            db.query(func.count(StoreTransfer.id))
+            .filter(
+                or_(
+                    StoreTransfer.source_store_id == store.id,
+                    StoreTransfer.destination_store_id == store.id,
+                ),
+                StoreTransfer.status.in_(["Draft", "Pending", "Approved", "In Transit"]),
+            )
+            .scalar()
+            or 0
+        )
+
+        today = date.today()
+        today_end = today + timedelta(days=1)
+        dashboard_repo = DashboardRepository(db)
+        today_start_dt, today_end_dt = dashboard_repo._datetime_bounds(today, today_end)
+        month_days = calendar.monthrange(today.year, today.month)[1]
+
+        active_targets = dashboard_repo._load_active_targets(
+            tenant_id=user.tenant_id,
+            store_id=store.id,
+            start_date=today,
+            end_date=today_end,
+        )
+        daily_target_val = round(
+            float(
+                dashboard_repo._resolve_store_target_for_window(
+                    active_targets,
+                    "sales",
+                    "day",
+                    month_days,
+                    today_start_dt,
+                    today_end_dt,
+                )
+                or 0.0
+            ),
+            2,
+        )
+
+        today_sales_val = float(dashboard_data.get("today_sales") or 0)
+        target_pct = (
+            round((today_sales_val / daily_target_val) * 100.0, 2)
+            if daily_target_val > 0
+            else float(dashboard_data.get("sales_achievement_percentage") or 0)
+        )
+
+        dashboard_data["manager_summary"] = ManagerOverviewMetrics(
+            today_sales=today_sales_val,
+            daily_target=daily_target_val,
+            target_achievement_pct=target_pct,
+            open_shifts_count=len(open_shifts),
+            open_drawer_cash=round(open_drawer_cash, 2),
+            pending_refunds_count=int(pending_refunds_count),
+            pending_returns_count=int(pending_returns_count),
+            pending_transfers_count=int(pending_transfers_count),
+            low_stock_count=int(dashboard_data.get("low_stock_products") or 0),
+            expiring_soon_count=int(dashboard_data.get("near_expiry_products") or 0),
+        )
+        return dashboard_data

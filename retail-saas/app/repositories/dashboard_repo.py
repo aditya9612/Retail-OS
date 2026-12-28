@@ -1,11 +1,13 @@
+import calendar
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
-from sqlalchemy import case, func
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import NotFoundException
+from app.models.credit_note import CreditNote
 from app.models.customer import Customer
 from app.models.inventory import Inventory
 from app.models.invoice import Invoice
@@ -14,12 +16,12 @@ from app.models.order_item import OrderItem
 from app.models.order_return import OrderReturn
 from app.models.payment import Payment
 from app.models.product import Product
-from app.models.product_batch import ProductBatch
-from app.models.purchase_order import PurchaseOrder
 from app.models.refund import Refund
 from app.models.store import Store
 from app.models.store_expense import StoreExpense
 from app.models.store_target import StoreTarget
+from app.repositories.purchase_order_repo import PurchaseOrderRepository
+from app.services.inventory_service import InventoryService
 
 
 class DashboardRepository:
@@ -290,18 +292,18 @@ class DashboardRepository:
             return 0.0
         return round((actual / target) * 100, 2)
 
-    def _get_approved_refund_map_by_store(
+    def _base_settled_refunds_query(
         self,
         tenant_id: int,
+        store_id: Optional[int],
         start_date: date,
         end_date: date,
-    ) -> Dict[int, float]:
+        *,
+        exclude_excluded_orders: bool = False,
+    ):
         start_dt, end_dt = self._datetime_bounds(start_date, end_date)
-        rows = (
-            self.db.query(
-                Order.store_id,
-                func.coalesce(func.sum(Refund.refund_amount), 0),
-            )
+        query = (
+            self.db.query(Refund)
             .join(Invoice, Refund.invoice_id == Invoice.id)
             .join(Order, Invoice.order_id == Order.id)
             .filter(
@@ -311,6 +313,106 @@ class DashboardRepository:
                 func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
                 Refund.created_at >= start_dt,
                 Refund.created_at < end_dt,
+            )
+        )
+        if store_id is not None:
+            query = query.filter(Order.store_id == store_id)
+        if exclude_excluded_orders:
+            query = query.filter(
+                func.lower(Order.status).notin_(self.EXCLUDED_SALES_STATUSES)
+            )
+        return query
+
+    @staticmethod
+    def _extract_verified_refund_gst(
+        refund_amt: Decimal,
+        credit_note_id: Optional[int],
+        credit_note_notes: Optional[str],
+        cgst: Optional[Decimal],
+        sgst: Optional[Decimal],
+        igst: Optional[Decimal],
+    ) -> Decimal:
+        """Return verified Credit Note GST reversal, or 0.00 when allocation is unavailable."""
+        if credit_note_id is None:
+            return Decimal("0.00")
+        notes_clean = (credit_note_notes or "").strip()
+        if notes_clean.startswith("GST allocation unavailable:"):
+            return Decimal("0.00")
+        tax_sum = (
+            Decimal(str(cgst or 0))
+            + Decimal(str(sgst or 0))
+            + Decimal(str(igst or 0))
+        )
+        if tax_sum <= Decimal("0.00"):
+            return Decimal("0.00")
+        return min(refund_amt, tax_sum)
+
+    def _get_deductible_refund_totals(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        start_date: date,
+        end_date: date,
+    ) -> Tuple[Decimal, Decimal, Decimal]:
+        """Return (gross_deduct, net_deduct, gst_deduct) only for refunds on active orders."""
+        rows = (
+            self._base_settled_refunds_query(
+                tenant_id,
+                store_id,
+                start_date,
+                end_date,
+                exclude_excluded_orders=True,
+            )
+            .outerjoin(
+                CreditNote,
+                and_(
+                    CreditNote.refund_id == Refund.id,
+                    CreditNote.tenant_id == tenant_id,
+                    func.coalesce(func.lower(CreditNote.status), "issued") != "cancelled",
+                ),
+            )
+            .with_entities(
+                Refund.refund_amount,
+                CreditNote.id,
+                CreditNote.notes,
+                CreditNote.cgst_amount,
+                CreditNote.sgst_amount,
+                CreditNote.igst_amount,
+            )
+            .all()
+        )
+        gross_deduct = Decimal("0.00")
+        net_deduct = Decimal("0.00")
+        gst_deduct = Decimal("0.00")
+        for r_amt, cn_id, cn_notes, cgst, sgst, igst in rows:
+            r_dec = Decimal(str(r_amt or 0))
+            if r_dec <= Decimal("0.00"):
+                continue
+            gst_rev = self._extract_verified_refund_gst(
+                r_dec, cn_id, cn_notes, cgst, sgst, igst
+            )
+            gross_deduct += r_dec
+            gst_deduct += gst_rev
+            net_deduct += max(Decimal("0.00"), r_dec - gst_rev)
+        return gross_deduct, net_deduct, gst_deduct
+
+    def _get_approved_refund_map_by_store(
+        self,
+        tenant_id: int,
+        start_date: date,
+        end_date: date,
+    ) -> Dict[int, float]:
+        rows = (
+            self._base_settled_refunds_query(
+                tenant_id,
+                None,
+                start_date,
+                end_date,
+                exclude_excluded_orders=True,
+            )
+            .with_entities(
+                Order.store_id,
+                func.coalesce(func.sum(Refund.refund_amount), 0),
             )
             .group_by(Order.store_id)
             .all()
@@ -323,26 +425,53 @@ class DashboardRepository:
         store_id: Optional[int],
         start_date: date,
         end_date: date,
+        *,
+        net_of_verified_gst: bool = False,
     ) -> Dict[date, float]:
-        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
-        q = self.db.query(Refund.created_at, Refund.refund_amount).filter(
-            Refund.tenant_id == tenant_id,
-            func.lower(Refund.status) == "approved",
-            func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
-            Refund.created_at >= start_dt,
-            Refund.created_at < end_dt,
+        base_q = self._base_settled_refunds_query(
+            tenant_id,
+            store_id,
+            start_date,
+            end_date,
+            exclude_excluded_orders=True,
         )
-        if store_id is not None:
-            q = (
-                q.join(Invoice, Refund.invoice_id == Invoice.id)
-                .join(Order, Invoice.order_id == Order.id)
-                .filter(Order.store_id == store_id)
+        by_date: Dict[date, Decimal] = {}
+        if net_of_verified_gst:
+            rows = (
+                base_q.outerjoin(
+                    CreditNote,
+                    and_(
+                        CreditNote.refund_id == Refund.id,
+                        CreditNote.tenant_id == tenant_id,
+                        func.coalesce(func.lower(CreditNote.status), "issued") != "cancelled",
+                    ),
+                )
+                .with_entities(
+                    Refund.created_at,
+                    Refund.refund_amount,
+                    CreditNote.id,
+                    CreditNote.notes,
+                    CreditNote.cgst_amount,
+                    CreditNote.sgst_amount,
+                    CreditNote.igst_amount,
+                )
+                .all()
             )
-        by_date: Dict[date, float] = {}
-        for created_at, amt in q.all():
-            d = created_at.date()
-            by_date[d] = by_date.get(d, 0.0) + float(amt or 0)
-        return by_date
+            for created_at, r_amt, cn_id, cn_notes, cgst, sgst, igst in rows:
+                r_dec = Decimal(str(r_amt or 0))
+                if r_dec <= Decimal("0.00"):
+                    continue
+                gst_rev = self._extract_verified_refund_gst(
+                    r_dec, cn_id, cn_notes, cgst, sgst, igst
+                )
+                d = created_at.date()
+                by_date[d] = by_date.get(d, Decimal("0.00")) + max(Decimal("0.00"), r_dec - gst_rev)
+        else:
+            rows = base_q.with_entities(Refund.created_at, Refund.refund_amount).all()
+            for created_at, amt in rows:
+                d = created_at.date()
+                by_date[d] = by_date.get(d, Decimal("0.00")) + Decimal(str(amt or 0))
+        return {d: float(val) for d, val in by_date.items()}
 
     def _get_approved_refund_total(
         self,
@@ -351,21 +480,18 @@ class DashboardRepository:
         start_date: date,
         end_date: date,
     ) -> float:
-        start_dt, end_dt = self._datetime_bounds(start_date, end_date)
-        q = self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0)).filter(
-            Refund.tenant_id == tenant_id,
-            func.lower(Refund.status) == "approved",
-            func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
-            Refund.created_at >= start_dt,
-            Refund.created_at < end_dt,
-        )
-        if store_id is not None:
-            q = (
-                q.join(Invoice, Refund.invoice_id == Invoice.id)
-                .join(Order, Invoice.order_id == Order.id)
-                .filter(Order.store_id == store_id)
+        scalar_val = (
+            self._base_settled_refunds_query(
+                tenant_id,
+                store_id,
+                start_date,
+                end_date,
+                exclude_excluded_orders=False,
             )
-        return float(q.scalar() or 0)
+            .with_entities(func.coalesce(func.sum(Refund.refund_amount), 0))
+            .scalar()
+        )
+        return float(scalar_val or 0)
 
     def _get_sales_breakdown(
         self,
@@ -393,18 +519,22 @@ class DashboardRepository:
         if store_id is not None:
             q = q.filter(Order.store_id == store_id)
         row = q.first()
-        gross_total = float(row[0] or 0)
-        tax_total = float(row[1] or 0)
-        net_before_refunds = float(row[2] or 0)
-        refund_total = self._get_approved_refund_total(tenant_id, store_id, start_date, end_date)
+        gross_total = Decimal(str(row[0] or 0))
+        tax_total = Decimal(str(row[1] or 0))
+        net_before_refunds = Decimal(str(row[2] or 0))
+        display_refund_total = self._get_approved_refund_total(tenant_id, store_id, start_date, end_date)
+        deduct_gross, deduct_net, deduct_gst = self._get_deductible_refund_totals(
+            tenant_id, store_id, start_date, end_date
+        )
 
-        total_sales = round(max(0.0, gross_total - refund_total), 2)
-        net_revenue = round(max(0.0, net_before_refunds - refund_total), 2)
+        total_sales = round(float(max(Decimal("0.00"), gross_total - deduct_gross)), 2)
+        net_revenue = round(float(max(Decimal("0.00"), net_before_refunds - deduct_net)), 2)
+        tax_amount = round(float(max(Decimal("0.00"), tax_total - deduct_gst)), 2)
         return {
             "total_sales": total_sales,
             "net_revenue": net_revenue,
-            "tax_amount": round(tax_total, 2),
-            "refund_amount": round(refund_total, 2),
+            "tax_amount": tax_amount,
+            "refund_amount": round(float(display_refund_total), 2),
         }
 
     def _get_sales_total(
@@ -469,15 +599,29 @@ class DashboardRepository:
             query = query.filter(Order.store_id == store_id)
         return int(query.scalar() or 0)
 
+    @staticmethod
+    def _active_non_expired_product_filter(tenant_id: int, today: date):
+        return (
+            (Product.tenant_id == tenant_id)
+            & Product.is_active.is_(True)
+            & or_(
+                Product.track_expiry.is_(False),
+                Product.track_batch.is_(True),
+                Product.expiry_date.is_(None),
+                Product.expiry_date >= today,
+            )
+        )
+
     def _get_low_stock_map(
         self,
         tenant_id: int,
         store_id: Optional[int] = None,
     ) -> Dict[int, int]:
         """
-        Count distinct low-stock products per store by summing multi-batch Inventory rows
-        and falling back to Product.min_stock_alert when Inventory.min_stock_level == 0.
+        Count distinct low-stock products per store using canonical Inventory
+        (`batch_id IS NULL`) rows and active, non-expired product rules.
         """
+        today = date.today()
         threshold_expr = case(
             (Inventory.min_stock_level > 0, Inventory.min_stock_level),
             (Inventory.reorder_point > 0, Inventory.reorder_point),
@@ -493,8 +637,8 @@ class DashboardRepository:
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
+                Inventory.batch_id.is_(None),
+                self._active_non_expired_product_filter(tenant_id, today),
             )
         )
         if store_id is not None:
@@ -593,25 +737,21 @@ class DashboardRepository:
             order_q = order_q.filter(Order.store_id == store_id)
         order_rows = order_q.group_by(func.lower(Order.order_type)).all()
 
-        refund_q = (
-            self.db.query(
+        refund_rows = (
+            self._base_settled_refunds_query(
+                tenant_id,
+                store_id,
+                start_date,
+                end_date,
+                exclude_excluded_orders=True,
+            )
+            .with_entities(
                 func.lower(Order.order_type),
                 func.coalesce(func.sum(Refund.refund_amount), 0),
             )
-            .join(Invoice, Refund.invoice_id == Invoice.id)
-            .join(Order, Invoice.order_id == Order.id)
-            .filter(
-                Refund.tenant_id == tenant_id,
-                Order.tenant_id == tenant_id,
-                func.lower(Refund.status) == "approved",
-                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
-                Refund.created_at >= start_dt,
-                Refund.created_at < end_dt,
-            )
+            .group_by(func.lower(Order.order_type))
+            .all()
         )
-        if store_id is not None:
-            refund_q = refund_q.filter(Order.store_id == store_id)
-        refund_rows = refund_q.group_by(func.lower(Order.order_type)).all()
 
         pos_gross = 0.0
         online_gross = 0.0
@@ -648,13 +788,14 @@ class DashboardRepository:
         tenant_id: int,
         store_id: Optional[int],
     ) -> Tuple[int, int, float]:
+        today = date.today()
         oos_q = (
             self.db.query(Inventory.store_id, Inventory.product_id)
             .join(Product, Product.id == Inventory.product_id)
             .filter(
                 Inventory.tenant_id == tenant_id,
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
+                Inventory.batch_id.is_(None),
+                self._active_non_expired_product_filter(tenant_id, today),
             )
         )
         if store_id is not None:
@@ -665,45 +806,20 @@ class DashboardRepository:
             .all()
         )
 
-        today = date.today()
-        horizon = today + timedelta(days=30)
-        eff_expiry = func.coalesce(Inventory.expiry_date, ProductBatch.expiry_date)
-        exp_q = (
-            self.db.query(func.count(Inventory.id))
-            .join(Product, Product.id == Inventory.product_id)
-            .outerjoin(ProductBatch, Inventory.batch_id == ProductBatch.id)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
-                Inventory.quantity > 0,
-                eff_expiry.isnot(None),
-                eff_expiry >= today,
-                eff_expiry <= horizon,
-            )
+        inv_service = InventoryService(self.db)
+        near_expiry_products = int(
+            inv_service.get_near_expiry_inventory(
+                tenant_id=tenant_id,
+                days=30,
+                store_id=store_id,
+            ).get("count")
+            or 0
         )
-        if store_id is not None:
-            exp_q = exp_q.filter(Inventory.store_id == store_id)
-        near_expiry_products = int(exp_q.scalar() or 0)
-
-        val_q = (
-            self.db.query(
-                func.coalesce(
-                    func.sum(Inventory.quantity * func.coalesce(Product.cost_price, 0)),
-                    0,
-                )
-            )
-            .join(Product, Product.id == Inventory.product_id)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
-                Inventory.quantity > 0,
-            )
+        operational_stock_value, _ = inv_service.get_operational_stock_valuation(
+            tenant_id=tenant_id,
+            store_id=store_id,
         )
-        if store_id is not None:
-            val_q = val_q.filter(Inventory.store_id == store_id)
-        total_inventory_value = round(float(val_q.scalar() or 0), 2)
+        total_inventory_value = round(float(operational_stock_value), 2)
 
         return out_of_stock_products, near_expiry_products, total_inventory_value
 
@@ -880,19 +996,20 @@ class DashboardRepository:
         if store_id is not None:
             returns_q = returns_q.filter(Order.store_id == store_id)
 
-        po_q = self.db.query(func.count(PurchaseOrder.id)).filter(
-            PurchaseOrder.tenant_id == tenant_id,
-            func.lower(PurchaseOrder.status).in_(
-                ("draft", "approved", "partially_received")
-            ),
+        po_counts = PurchaseOrderRepository(self.db).get_counts(
+            tenant_id=tenant_id,
+            store_id=store_id,
         )
-        if store_id is not None:
-            po_q = po_q.filter(PurchaseOrder.store_id == store_id)
+        pending_purchase_orders = (
+            po_counts["draft"]
+            + po_counts["approved"]
+            + po_counts["partially_received"]
+        )
 
         return {
             "unpaid_orders": int(unpaid_q.scalar() or 0),
             "pending_returns": int(returns_q.scalar() or 0),
-            "pending_purchase_orders": int(po_q.scalar() or 0),
+            "pending_purchase_orders": pending_purchase_orders,
         }
 
     def get_recent_transactions(
@@ -1198,7 +1315,9 @@ class DashboardRepository:
         for row in rows:
             order_date = row.created_at.date()
             sales_by_date[order_date] = sales_by_date.get(order_date, 0.0) + float(row.total_amount or 0)
-        refund_by_date = self._get_approved_refund_map_by_date(tenant_id, store_id, start_date, end_date)
+        refund_by_date = self._get_approved_refund_map_by_date(
+            tenant_id, store_id, start_date, end_date
+        )
         for ref_date, ref_amt in refund_by_date.items():
             sales_by_date[ref_date] = max(0.0, sales_by_date.get(ref_date, 0.0) - ref_amt)
 
@@ -1208,11 +1327,11 @@ class DashboardRepository:
 
         if period in ("this_month", "last_month"):
             current_day = start_date
-            total_days = max(1, (end_date - start_date).days)
+            month_days = calendar.monthrange(start_date.year, start_date.month)[1]
             while current_day < end_date:
                 d_start, d_end = self._datetime_bounds(current_day, current_day + timedelta(days=1))
                 daily_target = self._resolve_store_target_for_window(
-                    targets, "sales", "day", total_days, d_start, d_end
+                    targets, "sales", "day", month_days, d_start, d_end
                 )
                 overview.append(
                     {
@@ -1310,7 +1429,9 @@ class DashboardRepository:
         for created_at, val in rev_q.all():
             d = created_at.date()
             rev_by_date[d] = rev_by_date.get(d, 0.0) + float(val or 0)
-        refund_by_date = self._get_approved_refund_map_by_date(tenant_id, store_id, start_date, end_date)
+        refund_by_date = self._get_approved_refund_map_by_date(
+            tenant_id, store_id, start_date, end_date, net_of_verified_gst=True
+        )
         for ref_d, ref_amt in refund_by_date.items():
             rev_by_date[ref_d] = max(0.0, rev_by_date.get(ref_d, 0.0) - ref_amt)
 
