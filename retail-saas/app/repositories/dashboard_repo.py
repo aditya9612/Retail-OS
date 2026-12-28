@@ -308,6 +308,7 @@ class DashboardRepository:
                 Refund.tenant_id == tenant_id,
                 Order.tenant_id == tenant_id,
                 func.lower(Refund.status) == "approved",
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
                 Refund.created_at >= start_dt,
                 Refund.created_at < end_dt,
             )
@@ -327,6 +328,7 @@ class DashboardRepository:
         q = self.db.query(Refund.created_at, Refund.refund_amount).filter(
             Refund.tenant_id == tenant_id,
             func.lower(Refund.status) == "approved",
+            func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             Refund.created_at >= start_dt,
             Refund.created_at < end_dt,
         )
@@ -353,6 +355,7 @@ class DashboardRepository:
         q = self.db.query(func.coalesce(func.sum(Refund.refund_amount), 0)).filter(
             Refund.tenant_id == tenant_id,
             func.lower(Refund.status) == "approved",
+            func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             Refund.created_at >= start_dt,
             Refund.created_at < end_dt,
         )
@@ -601,6 +604,7 @@ class DashboardRepository:
                 Refund.tenant_id == tenant_id,
                 Order.tenant_id == tenant_id,
                 func.lower(Refund.status) == "approved",
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
                 Refund.created_at >= start_dt,
                 Refund.created_at < end_dt,
             )
@@ -772,6 +776,7 @@ class DashboardRepository:
                 Order.created_at >= start_dt,
                 Order.created_at < end_dt,
                 func.lower(Refund.status) == "approved",
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             )
         )
         if store_id is not None:

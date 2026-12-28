@@ -152,7 +152,6 @@ def _resolve_required_inventory_write_store_id(
 @router.post("/stock-in", response_model=StockInResponse, status_code=201, dependencies=[Depends(require_operational_write)])
 def stock_in(
     data: StockInRequest,
-    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(require_permission("inventory:create")),
     db: Session = Depends(get_db),
 ):
@@ -162,17 +161,7 @@ def stock_in(
         data.store_id,
         cross_store_msg="Access denied: cannot perform stock-in for another store",
     )
-    svc = InventoryService(db)
-    return svc.execute_idempotent_write(
-        tenant_id=user.tenant_id,
-        store_id=data.store_id,
-        endpoint="POST:/api/v1/inventory/stock-in",
-        idempotency_key=idempotency_key,
-        payload_obj=data,
-        response_model=StockInResponse,
-        created_by=user.id,
-        operation_fn=lambda commit: svc.stock_in(user.tenant_id, data, commit=commit, created_by=user.id),
-    )
+    return InventoryService(db).stock_in(user.tenant_id, data, commit=True, created_by=user.id)
 
 
 @router.post("/stock-out", response_model=StockMovementResponse, status_code=201, dependencies=[Depends(require_operational_write)])

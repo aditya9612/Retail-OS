@@ -211,6 +211,7 @@ class MultiStoreAnalyticsService:
                 Refund.tenant_id == user.tenant_id,
                 Order.store_id.in_(target_sids),
                 Refund.status == RefundStatus.APPROVED.value,
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
                 Refund.created_at >= start_dt,
                 Refund.created_at <= end_dt,
             )
@@ -382,6 +383,7 @@ class MultiStoreAnalyticsService:
                 Refund.tenant_id == user.tenant_id,
                 Order.store_id.in_(target_sids),
                 Refund.status == RefundStatus.APPROVED.value,
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
                 Refund.created_at >= start_dt,
                 Refund.created_at <= end_dt,
             )

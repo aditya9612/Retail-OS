@@ -191,17 +191,17 @@ def get_purchase_order_return_pdf(
     filename_base = f"DebitNote-{safe_ret_no}"
 
     if format == "excel":
-        content_bytes = service.generate_excel(tenant_id=user.tenant_id, return_id=return_id, user=user)
+        content_bytes = service.generate_excel(tenant_id=user.tenant_id, return_id=return_id, user=user, por=por)
         media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         filename = f"{filename_base}.xlsx"
         disposition = "attachment"
     elif format == "csv":
-        content_bytes = service.generate_csv(tenant_id=user.tenant_id, return_id=return_id, user=user)
+        content_bytes = service.generate_csv(tenant_id=user.tenant_id, return_id=return_id, user=user, por=por)
         media_type = "text/csv; charset=utf-8"
         filename = f"{filename_base}.csv"
         disposition = "inline" if mode == "preview" else "attachment"
     else:
-        content_bytes = service.generate_pdf(tenant_id=user.tenant_id, return_id=return_id, user=user)
+        content_bytes = service.generate_pdf(tenant_id=user.tenant_id, return_id=return_id, user=user, por=por)
         return render_pdf_or_preview(
             pdf_content=content_bytes,
             filename_base=filename_base,

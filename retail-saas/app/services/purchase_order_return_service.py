@@ -45,6 +45,50 @@ class PurchaseOrderReturnService:
         self.db = db
         self.repo = PurchaseOrderReturnRepository(db)
 
+    def _enforce_return_store_access(
+        self,
+        purchase_order_return: PurchaseOrderReturn,
+        user=None,
+    ) -> None:
+        if user is None:
+            return
+        from app.core.security import enforce_single_store_access
+
+        por_store_id = (
+            purchase_order_return.store_id
+            or (
+                purchase_order_return.purchase_order.store_id
+                if getattr(purchase_order_return, "purchase_order", None)
+                else None
+            )
+            or (
+                purchase_order_return.warehouse.store_id
+                if getattr(purchase_order_return, "warehouse", None)
+                else None
+            )
+        )
+        enforce_single_store_access(
+            self.db,
+            user,
+            por_store_id,
+            cross_store_msg="Access denied: purchase order return belongs to another store",
+            not_found_msg="Purchase Order Return not found",
+        )
+
+    def _resolve_authorized_return(
+        self,
+        tenant_id: int,
+        return_id: int,
+        user=None,
+        por: Optional[PurchaseOrderReturn] = None,
+    ) -> PurchaseOrderReturn:
+        if user is not None and user.tenant_id is not None and int(user.tenant_id) != int(tenant_id):
+            raise NotFoundException("Purchase Order Return not found")
+        if por is None or por.id != return_id or por.tenant_id != tenant_id:
+            return self.get_return(tenant_id, return_id, user=user)
+        self._enforce_return_store_access(por, user=user)
+        return por
+
     def _get_return(
         self,
         tenant_id: int,
@@ -62,21 +106,7 @@ class PurchaseOrderReturnService:
         if not purchase_order_return:
             raise NotFoundException("Purchase Order Return not found")
 
-        if user is not None:
-            from app.core.security import enforce_single_store_access
-
-            por_store_id = (
-                purchase_order_return.store_id
-                or (purchase_order_return.purchase_order.store_id if getattr(purchase_order_return, "purchase_order", None) else None)
-                or (purchase_order_return.warehouse.store_id if getattr(purchase_order_return, "warehouse", None) else None)
-            )
-            enforce_single_store_access(
-                self.db,
-                user,
-                por_store_id,
-                cross_store_msg="Access denied: purchase order return belongs to another store",
-                not_found_msg="Purchase Order Return not found",
-            )
+        self._enforce_return_store_access(purchase_order_return, user=user)
 
         return purchase_order_return
 
@@ -1062,11 +1092,35 @@ class PurchaseOrderReturnService:
             return cleaned
         return value
 
-    def _validate_exportable_return(self, tenant_id: int, return_id: int, user=None) -> PurchaseOrderReturn:
+    @staticmethod
+    def _resolve_item_uom(item: PurchaseOrderReturnItem) -> str:
+        po_item = getattr(item, "purchase_order_item", None)
+        prod = getattr(item, "product", None)
+        uom = (
+            (getattr(po_item, "unit_of_measure", None) if po_item else None)
+            or (getattr(prod, "unit", None) if prod else None)
+            or "pcs"
+        )
+        return str(uom).strip() or "pcs"
+
+    @staticmethod
+    def _resolve_user_name(user_obj: Any) -> Optional[str]:
+        if not user_obj:
+            return None
+        name = getattr(user_obj, "full_name", None) or getattr(user_obj, "name", None)
+        return str(name).strip() if name and str(name).strip() else None
+
+    def _validate_exportable_return(
+        self,
+        tenant_id: int,
+        return_id: int,
+        user=None,
+        por: Optional[PurchaseOrderReturn] = None,
+    ) -> PurchaseOrderReturn:
         if not isinstance(return_id, int) or return_id <= 0:
             raise BadRequestException("Purchase order return ID must be a positive integer")
 
-        por = self.get_return(tenant_id, return_id, user=user)
+        por = self._resolve_authorized_return(tenant_id, return_id, user=user, por=por)
 
         if not por.return_number or not str(por.return_number).strip():
             raise BadRequestException("Purchase order return is missing a return number and cannot be exported")
@@ -1086,89 +1140,118 @@ class PurchaseOrderReturnService:
 
         return por
 
-    def generate_csv(self, tenant_id: int, return_id: int, user=None) -> bytes:
-        """Exports a single Debit Note / Return Slip to unified CSV format."""
-        from app.core.export_utils import build_csv_bytes
-        from app.services.document_settings_service import DocumentSettingsService
+    def generate_csv(
+        self,
+        tenant_id: int,
+        return_id: int,
+        user=None,
+        por: Optional[PurchaseOrderReturn] = None,
+    ) -> bytes:
+        """Exports a single Debit Note / Return Slip to UTF-8 BOM CSV with Row-1 column headers."""
+        from app.core.export_utils import sanitize_csv_cell
 
-        por = self._validate_exportable_return(tenant_id, return_id, user=user)
+        por = self._validate_exportable_return(tenant_id, return_id, user=user, por=por)
         po = por.purchase_order
-        store_id = (
-            por.store_id
-            or (po.store_id if po else None)
-            or (por.warehouse.store_id if getattr(por, "warehouse", None) else None)
-            or (po.warehouse.store_id if po and getattr(po, "warehouse", None) else None)
-        )
-        branding = DocumentSettingsService(self.db).resolve_branding(
-            tenant_id=tenant_id,
-            store_id=store_id,
-        )
-        supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
-        origin = por.store_name or por.warehouse_name or "N/A"
+        supplier = por.supplier or (po.supplier if po else None)
+        supplier_name = por.supplier_name or (supplier.name if supplier else "") or ""
+        store_name = por.store_name or ""
+        warehouse_name = por.warehouse_name or ""
         dn_ref = por.debit_note_number or por.return_number
         po_ref = por.purchase_order_number or (po.order_number if po else f"PO #{por.purchase_order_id}")
+        created_str = por.created_at.strftime("%Y-%m-%d %H:%M:%S") if por.created_at else ""
+        approved_by_name = self._resolve_user_name(getattr(por, "approved_by", None)) or ""
+        approved_str = por.approved_at.strftime("%Y-%m-%d %H:%M:%S") if getattr(por, "approved_at", None) else ""
+        completed_str = por.completed_at.strftime("%Y-%m-%d %H:%M:%S") if getattr(por, "completed_at", None) else ""
+        rejection_reason = (getattr(por, "rejection_reason", None) or "").strip()
+        remarks_str = (por.remarks or "").strip()
+        status_str = (por.status or "requested").upper()
+        total_ret_amt = f"{self._to_decimal(por.total_amount):.2f}"
 
         headers = [
+            "Return Number",
+            "Debit Note Ref",
+            "Original PO",
+            "Return Date",
+            "Status",
+            "Store",
+            "Warehouse",
+            "Supplier",
+            "Return Reason",
+            "Approved By",
+            "Approved At",
+            "Completed At",
+            "Rejection Reason",
+            "Remarks",
             "S.No",
             "Product Name",
             "SKU",
             "Batch Number",
-            "Reason",
+            "Item Reason",
             "Quantity",
+            "Unit of Measure",
             "Unit Price (INR)",
-            "Total Amount (INR)",
+            "Line Total (INR)",
+            "Return Total Amount (INR)",
         ]
-        rows = []
-        total_qty = Decimal("0")
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([sanitize_csv_cell(h) for h in headers])
+
         for idx, item in enumerate(por.items, 1):
             p_name = item.product_name or f"Product #{item.product_id}"
-            sku = item.product_sku or "-"
-            batch = item.batch_number or "-"
-            reason = item.item_reason or por.reason or "Return"
+            sku = item.product_sku or ""
+            batch = item.batch_number or ""
+            reason = item.item_reason or por.reason or ""
             qty = Decimal(str(item.quantity or 0))
-            total_qty += qty
+            uom = self._resolve_item_uom(item)
             unit_price = self._to_decimal(item.unit_price)
             total = self._to_decimal(item.total)
-            rows.append([
+            row = [
+                por.return_number,
+                dn_ref,
+                po_ref,
+                created_str,
+                status_str,
+                store_name,
+                warehouse_name,
+                supplier_name,
+                por.reason or "",
+                approved_by_name,
+                approved_str,
+                completed_str,
+                rejection_reason,
+                remarks_str,
                 idx,
                 p_name,
                 sku,
                 batch,
                 reason,
                 qty,
+                uom,
                 f"{unit_price:.2f}",
                 f"{total:.2f}",
-            ])
+                total_ret_amt,
+            ]
+            writer.writerow([sanitize_csv_cell(cell) for cell in row])
 
-        metadata = {
-            "Return Number": por.return_number,
-            "Debit Note Ref": dn_ref,
-            "Original PO": po_ref,
-            "Origin": origin,
-            "Supplier": supplier_name,
-            "Status": (por.status or "requested").upper(),
-            "Date": por.created_at.strftime("%Y-%m-%d %H:%M:%S") if por.created_at else "N/A",
-            "Reason": por.reason or "N/A",
-            "Total Return Lines": len(por.items),
-            "Total Quantity": total_qty,
-            "Total Debit Amount (INR)": f"{self._to_decimal(por.total_amount):.2f}",
-        }
-        return build_csv_bytes(
-            headers=headers,
-            rows=rows,
-            branding=branding,
-            title=f"DEBIT NOTE / VENDOR RETURN SLIP - {dn_ref}",
-            metadata=metadata,
-        )
+        return buf.getvalue().encode("utf-8-sig")
 
-    def generate_excel(self, tenant_id: int, return_id: int, user=None) -> bytes:
+    def generate_excel(
+        self,
+        tenant_id: int,
+        return_id: int,
+        user=None,
+        por: Optional[PurchaseOrderReturn] = None,
+    ) -> bytes:
         """Exports a single Debit Note / Return Slip to a single-sheet styled Excel (.xlsx) workbook."""
+        import math
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         from openpyxl.utils import get_column_letter
         from app.services.document_settings_service import DocumentSettingsService
 
-        por = self._validate_exportable_return(tenant_id, return_id, user=user)
+        por = self._validate_exportable_return(tenant_id, return_id, user=user, por=por)
         po = por.purchase_order
         store_id = (
             por.store_id
@@ -1181,12 +1264,32 @@ class PurchaseOrderReturnService:
             store_id=store_id,
         )
         supplier_name = por.supplier_name or (po.supplier.name if po and getattr(po, "supplier", None) else "N/A")
-        origin = por.store_name or por.warehouse_name or "N/A"
+        store_name = por.store_name or "N/A"
+        warehouse_name = por.warehouse_name or "N/A"
         dn_ref = por.debit_note_number or por.return_number
         po_ref = por.purchase_order_number or (po.order_number if po else f"PO #{por.purchase_order_id}")
         status_text = (por.status or "requested").upper()
-        date_str = por.created_at.strftime("%Y-%m-%d %H:%M") if por.created_at else "N/A"
+        created_dt_val = (
+            por.created_at.replace(tzinfo=None)
+            if getattr(por.created_at, "tzinfo", None)
+            else por.created_at
+        )
+        approved_by_name = self._resolve_user_name(getattr(por, "approved_by", None)) or "N/A"
+        approved_dt_raw = getattr(por, "approved_at", None)
+        approved_dt_val = (
+            approved_dt_raw.replace(tzinfo=None)
+            if getattr(approved_dt_raw, "tzinfo", None)
+            else approved_dt_raw
+        )
+        completed_dt_raw = getattr(por, "completed_at", None)
+        completed_dt_val = (
+            completed_dt_raw.replace(tzinfo=None)
+            if getattr(completed_dt_raw, "tzinfo", None)
+            else completed_dt_raw
+        )
         reason_str = por.reason or "N/A"
+        remarks_str = (por.remarks or "").strip() or "N/A"
+        rejection_reason_str = (getattr(por, "rejection_reason", None) or "").strip()
 
         wb = openpyxl.Workbook()
         ws = wb.active
@@ -1218,20 +1321,25 @@ class PurchaseOrderReturnService:
         cell_border = Border(left=thin_gray, right=thin_gray, top=thin_gray, bottom=thin_gray)
         grand_border = Border(left=thin_gray, right=thin_gray, top=med_amber, bottom=med_amber)
 
+        num_cols = 9
         merged_full_rows: set[int] = set()
 
         # 1. Title & Sub-banner
-        ws.merge_cells("A1:H1")
-        dn_title = f"{branding.business_name} - DEBIT NOTE / VENDOR RETURN SLIP" if getattr(branding, "business_name", None) else "DEBIT NOTE / VENDOR RETURN SLIP"
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
+        dn_title = (
+            f"{branding.business_name} - DEBIT NOTE / VENDOR RETURN SLIP"
+            if getattr(branding, "business_name", None)
+            else "DEBIT NOTE / VENDOR RETURN SLIP"
+        )
         c_title = ws.cell(row=1, column=1, value=dn_title)
         c_title.font = title_font
-        c_title.alignment = Alignment(horizontal="center", vertical="center")
+        c_title.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         ws.row_dimensions[1].height = 28
-        for col_i in range(1, 9):
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=1, column=col_i).fill = primary_fill
         merged_full_rows.add(1)
 
-        ws.merge_cells("A2:H2")
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=num_cols)
         sub_parts = [f"Debit Note Ref: {dn_ref}", f"Return No: {por.return_number}", f"Status: {status_text}"]
         if getattr(branding, "address", None):
             sub_parts.append(str(branding.address))
@@ -1241,42 +1349,58 @@ class PurchaseOrderReturnService:
             sub_parts.append(f"Email: {branding.email}")
         if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
             sub_parts.append(f"GSTIN: {branding.gstin}")
-        c_sub = ws.cell(
-            row=2,
-            column=1,
-            value="   |   ".join(sub_parts),
-        )
+        sub_text = "   |   ".join(sub_parts)
+        c_sub = ws.cell(row=2, column=1, value=sub_text)
         c_sub.font = sub_banner_font
-        c_sub.alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[2].height = 20
-        for col_i in range(1, 9):
+        c_sub.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws.row_dimensions[2].height = max(20, 14 * math.ceil(len(sub_text) / 110))
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=2, column=col_i).fill = secondary_fill
         merged_full_rows.add(2)
 
         # 2. Return Metadata Block
         curr_row = 4
-        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=8)
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=num_cols)
         c_meta_hdr = ws.cell(row=curr_row, column=1, value="RETURN DETAILS")
         c_meta_hdr.font = section_font
         c_meta_hdr.alignment = Alignment(horizontal="left", vertical="center", indent=1)
         ws.row_dimensions[curr_row].height = 22
-        for col_i in range(1, 9):
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=curr_row, column=col_i).fill = secondary_fill
         merged_full_rows.add(curr_row)
         curr_row += 1
 
         meta_pairs = [
-            ("Return Number", por.return_number, "Date", date_str),
-            ("Debit Note Ref", dn_ref, "Status", status_text),
-            ("Original PO", po_ref, "Origin", origin),
-            ("Supplier", supplier_name, "Reason", reason_str),
+            ("Return Number", por.return_number, None, "Date", created_dt_val if created_dt_val else "N/A", "yyyy-mm-dd hh:mm" if created_dt_val else None),
+            ("Debit Note Ref", dn_ref, None, "Status", status_text, None),
+            ("Original PO", po_ref, None, "Store", store_name, None),
+            ("Supplier", supplier_name, None, "Warehouse", warehouse_name, None),
+            ("Return Reason", reason_str, None, "Remarks", remarks_str, None),
+            ("Approved By", approved_by_name, None, "Approved At", approved_dt_val if approved_dt_val else "N/A", "yyyy-mm-dd hh:mm" if approved_dt_val else None),
         ]
-        for lbl_l, val_l, lbl_r, val_r in meta_pairs:
-            ws.row_dimensions[curr_row].height = 20
+        if completed_dt_val or rejection_reason_str:
+            meta_pairs.append(
+                (
+                    "Completed At",
+                    completed_dt_val if completed_dt_val else "N/A",
+                    "yyyy-mm-dd hh:mm" if completed_dt_val else None,
+                    "Rejection Reason",
+                    rejection_reason_str or "N/A",
+                    None,
+                )
+            )
+
+        for lbl_l, val_l, fmt_l, lbl_r, val_r, fmt_r in meta_pairs:
+            max_meta_lines = max(
+                1,
+                math.ceil(len(str(val_l or "")) / 28),
+                math.ceil(len(str(val_r or "")) / 34),
+            )
+            ws.row_dimensions[curr_row].height = max(20, 15 * max_meta_lines + 4)
             ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=2)
             ws.merge_cells(start_row=curr_row, start_column=3, end_row=curr_row, end_column=4)
             ws.merge_cells(start_row=curr_row, start_column=5, end_row=curr_row, end_column=6)
-            ws.merge_cells(start_row=curr_row, start_column=7, end_row=curr_row, end_column=8)
+            ws.merge_cells(start_row=curr_row, start_column=7, end_row=curr_row, end_column=num_cols)
 
             c1 = ws.cell(row=curr_row, column=1, value=lbl_l)
             c1.font = meta_lbl_font
@@ -1284,7 +1408,9 @@ class PurchaseOrderReturnService:
 
             c2 = ws.cell(row=curr_row, column=3, value=val_l)
             c2.font = meta_val_font
-            c2.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+            c2.alignment = Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True)
+            if fmt_l:
+                c2.number_format = fmt_l
 
             c3 = ws.cell(row=curr_row, column=5, value=lbl_r)
             c3.font = meta_lbl_font
@@ -1292,9 +1418,11 @@ class PurchaseOrderReturnService:
 
             c4 = ws.cell(row=curr_row, column=7, value=val_r)
             c4.font = meta_val_font
-            c4.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+            c4.alignment = Alignment(horizontal="left", vertical="center", indent=1, wrap_text=True)
+            if fmt_r:
+                c4.number_format = fmt_r
 
-            for col_i in range(1, 9):
+            for col_i in range(1, num_cols + 1):
                 ws.cell(row=curr_row, column=col_i).border = cell_border
                 if col_i in (1, 2, 5, 6):
                     ws.cell(row=curr_row, column=col_i).fill = meta_lbl_fill
@@ -1304,12 +1432,14 @@ class PurchaseOrderReturnService:
         curr_row += 1  # Blank spacer
 
         # 3. Line Items Section + Highlighted Column Headings
-        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=8)
+        # NOTE: Columns B (row[1]=Product Name), F (row[5]=Quantity), H (row[7]=Total Amount / Summary Total Qty)
+        # must stay at exact zero-based positions 1, 5, 7 for existing regression expectations.
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=num_cols)
         c_items_sec = ws.cell(row=curr_row, column=1, value="RETURN LINE ITEMS")
         c_items_sec.font = section_font
         c_items_sec.alignment = Alignment(horizontal="left", vertical="center", indent=1)
         ws.row_dimensions[curr_row].height = 22
-        for col_i in range(1, 9):
+        for col_i in range(1, num_cols + 1):
             ws.cell(row=curr_row, column=col_i).fill = secondary_fill
         merged_full_rows.add(curr_row)
         curr_row += 1
@@ -1323,6 +1453,7 @@ class PurchaseOrderReturnService:
             "Quantity",
             "Unit Price (INR)",
             "Total Amount (INR)",
+            "Unit of Measure",
         ]
         header_row = curr_row
         ws.row_dimensions[header_row].height = 25
@@ -1331,12 +1462,12 @@ class PurchaseOrderReturnService:
             cell.font = header_font
             cell.fill = primary_fill
             cell.border = cell_border
-            if col_idx == 1:
-                cell.alignment = Alignment(horizontal="center", vertical="center")
+            if col_idx in (1, 9):
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             elif col_idx in (6, 7, 8):
-                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
             else:
-                cell.alignment = Alignment(horizontal="left", vertical="center")
+                cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
         curr_row += 1
         ws.freeze_panes = f"A{curr_row}"
@@ -1349,11 +1480,18 @@ class PurchaseOrderReturnService:
             reason = item.item_reason or por.reason or "Return"
             qty_dec = Decimal(str(item.quantity or 0))
             total_qty += qty_dec
+            uom = self._resolve_item_uom(item)
             unit_price = float(self._to_decimal(item.unit_price))
             total_amt = float(self._to_decimal(item.total))
 
-            row_vals = [idx, p_name, sku, batch, reason, qty_dec, unit_price, total_amt]
-            ws.row_dimensions[curr_row].height = 20
+            row_vals = [idx, p_name, sku, batch, reason, qty_dec, unit_price, total_amt, uom]
+            est_lines = max(
+                1,
+                math.ceil(len(str(p_name)) / 26),
+                math.ceil(len(str(batch)) / 22),
+                math.ceil(len(str(reason)) / 30),
+            )
+            ws.row_dimensions[curr_row].height = max(20, 15 * est_lines + 5)
             use_zebra = (idx % 2 == 0)
 
             for col_idx, val in enumerate(row_vals, start=1):
@@ -1372,13 +1510,15 @@ class PurchaseOrderReturnService:
                 elif col_idx in (7, 8):
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                     cell.number_format = "₹#,##0.00"
+                elif col_idx == 9:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
                 else:
-                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
             curr_row += 1
 
         curr_row += 1  # Blank spacer
 
-        # 4. Summary Section
+        # 4. Summary Section (label at col 6..7 -> row[5], value at col 8 -> row[7])
         summary_rows = [
             ("Total Return Lines", len(por.items), "#,##0", False),
             ("Total Quantity", total_qty, "#,##0.###", False),
@@ -1403,9 +1543,9 @@ class PurchaseOrderReturnService:
             merged_full_rows.add(curr_row)
             curr_row += 1
 
-        # 5. Auto-fit column widths
-        min_widths = {1: 8, 2: 26, 3: 18, 4: 22, 5: 32, 6: 12, 7: 18, 8: 20}
-        for col_idx in range(1, 9):
+        # 5. Auto-fit column widths (considering table rows, totals, and metadata values)
+        min_widths = {1: 8, 2: 28, 3: 18, 4: 22, 5: 30, 6: 14, 7: 18, 8: 20, 9: 16}
+        for col_idx in range(1, num_cols + 1):
             max_len = 0
             for row_idx in range(header_row, curr_row):
                 if row_idx in merged_full_rows and col_idx < 6:
@@ -1425,12 +1565,13 @@ class PurchaseOrderReturnService:
         tenant_id: int,
         return_id: int,
         user=None,
+        por: Optional[PurchaseOrderReturn] = None,
     ) -> bytes:
         """Generates formal A4 Debit Note / Vendor Return Slip PDF."""
         from app.services.document_settings_service import DocumentSettingsService
         from app.services.document_renderer_service import DocumentRenderer
 
-        por = self._validate_exportable_return(tenant_id, return_id, user=user)
+        por = self._validate_exportable_return(tenant_id, return_id, user=user, por=por)
         po = por.purchase_order
         supplier = por.supplier or (po.supplier if po else None)
         store_id = (
@@ -1453,9 +1594,10 @@ class PurchaseOrderReturnService:
                 "product_id": it.product_id,
                 "product_name": p_name,
                 "product_sku": sku,
-                "batch_number": it.batch_number or "-",
+                "batch_number": it.batch_number or None,
                 "item_reason": it.item_reason or por.reason,
                 "quantity": it.quantity,
+                "unit_of_measure": self._resolve_item_uom(it),
                 "unit_price": float(self._to_decimal(it.unit_price)),
                 "total": float(self._to_decimal(it.total)),
             })
@@ -1465,21 +1607,27 @@ class PurchaseOrderReturnService:
             "return_number": por.return_number,
             "debit_note_number": por.debit_note_number or por.return_number,
             "purchase_order_id": por.purchase_order_id,
-            "purchase_order_number": por.purchase_order_number or (po.order_number if po else ""),
+            "purchase_order_number": por.purchase_order_number or (po.order_number if po else None),
             "created_at": por.created_at,
+            "approved_at": getattr(por, "approved_at", None),
+            "completed_at": getattr(por, "completed_at", None),
+            "rejected_at": getattr(por, "rejected_at", None),
+            "rejection_reason": getattr(por, "rejection_reason", None),
+            "created_by_name": self._resolve_user_name(getattr(por, "created_by", None)),
+            "approved_by_name": self._resolve_user_name(getattr(por, "approved_by", None)),
             "status": por.status or "requested",
             "reason": por.reason,
             "remarks": por.remarks,
             "total_amount": float(self._to_decimal(por.total_amount)),
             "store_name": por.store_name,
             "warehouse_name": por.warehouse_name,
-            "supplier_name": por.supplier_name or (supplier.name if supplier else ""),
+            "supplier_name": por.supplier_name or (supplier.name if supplier else None),
             "supplier": {
-                "name": supplier.name if supplier else "Vendor",
-                "phone": supplier.phone if supplier else "",
-                "email": supplier.email if supplier else "",
-                "address": supplier.address if supplier else "",
-                "gstin": getattr(supplier, "gstin", "") if supplier else "",
+                "name": supplier.name if supplier else None,
+                "phone": supplier.phone if supplier else None,
+                "email": supplier.email if supplier else None,
+                "address": supplier.address if supplier else None,
+                "gstin": getattr(supplier, "gstin", None) if supplier else None,
             } if supplier else None,
             "items": items_data,
         }

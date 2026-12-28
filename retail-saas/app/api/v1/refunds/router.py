@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.pdf_utils import render_pdf_or_preview
 from app.core.exceptions import AppException, NotFoundException
-from app.core.security import require_permission
+from app.core.security import require_operational_write, require_permission
 from app.models.credit_note import CreditNote
 from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
@@ -18,15 +18,47 @@ from app.schemas.billing import (
     RefundReceiptResponse,
     RefundRejectRequest,
     RefundResponse,
+    RefundRetryTransferRequest,
     RefundThermalMode,
     RefundThermalResponse,
+    RefundTransferConfirmRequest,
+    RefundTransferFailRequest,
 )
+from app.schemas.refund_policy import RefundPolicyResponse, RefundPolicyUpdate
 from app.services.billing_service import BillingService
+from app.services.refund_policy_service import RefundPolicyService
 
 router = APIRouter(prefix="/refunds", tags=["refunds"])
 
 
-@router.post("", response_model=RefundResponse, status_code=201)
+@router.get("/policy", response_model=RefundPolicyResponse)
+def get_refund_policy(
+    store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID override"),
+    user: User = Depends(require_permission("billing:read")),
+    db: Session = Depends(get_db),
+):
+    return RefundPolicyService(db).get_policy(user.tenant_id, store_id=store_id, user=user)
+
+
+@router.put(
+    "/policy",
+    response_model=RefundPolicyResponse,
+    dependencies=[Depends(require_operational_write)],
+)
+def update_refund_policy(
+    payload: RefundPolicyUpdate,
+    user: User = Depends(require_permission("billing:refund")),
+    db: Session = Depends(get_db),
+):
+    return RefundPolicyService(db).update_policy(user.tenant_id, payload, user=user)
+
+
+@router.post(
+    "",
+    response_model=RefundResponse,
+    status_code=201,
+    dependencies=[Depends(require_operational_write)],
+)
 def create_refund(
     payload: RefundCreate,
     user: User = Depends(require_permission("billing:refund")),
@@ -39,6 +71,10 @@ def create_refund(
         payload.refund_method,
         payload.reason,
         user=user,
+        idempotency_key=payload.idempotency_key,
+        customer_consent=payload.customer_consent,
+        shift_id=payload.shift_id,
+        transaction_id=payload.transaction_id,
     )
 
 
@@ -47,6 +83,10 @@ def list_refunds(
     invoice_id: Optional[int] = Query(default=None),
     store_id: Optional[int] = Query(default=None, gt=0, description="Filter refunds by store ID"),
     status: Optional[str] = Query(default=None, description="Filter by status: 'pending', 'approved', 'rejected'"),
+    refund_status: Optional[str] = Query(
+        default=None,
+        description="Filter by settlement status: 'awaiting_approval', 'awaiting_transfer', 'initiated', 'completed', 'failed', 'rejected'",
+    ),
     refund_method: Optional[Literal["cash", "upi", "store_credit"]] = Query(
         default=None, description="Filter by refund method (cash, upi, store_credit)"
     ),
@@ -68,6 +108,7 @@ def list_refunds(
         invoice_id=invoice_id,
         store_id=store_id,
         status=status,
+        refund_status=refund_status,
         refund_method=refund_method,
         search=search,
         page=page,
@@ -110,7 +151,11 @@ def get_refund(
     )
 
 
-@router.post("/{refund_id}/approve", response_model=RefundResponse)
+@router.post(
+    "/{refund_id}/approve",
+    response_model=RefundResponse,
+    dependencies=[Depends(require_operational_write)],
+)
 def approve_refund(
     refund_id: int,
     user: User = Depends(require_permission("billing:refund")),
@@ -124,7 +169,11 @@ def approve_refund(
     )
 
 
-@router.post("/{refund_id}/reject", response_model=RefundResponse)
+@router.post(
+    "/{refund_id}/reject",
+    response_model=RefundResponse,
+    dependencies=[Depends(require_operational_write)],
+)
 def reject_refund(
     refund_id: int,
     payload: Optional[RefundRejectRequest] = None,
@@ -136,6 +185,70 @@ def reject_refund(
         user.tenant_id,
         refund_id,
         reason=rejection_reason,
+        user=user,
+    )
+
+
+@router.post(
+    "/{refund_id}/confirm-transfer",
+    response_model=RefundResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Confirm Manual UPI/Bank Refund Transfer (UTR)",
+)
+def confirm_refund_transfer(
+    refund_id: int,
+    payload: RefundTransferConfirmRequest,
+    user: User = Depends(require_permission("billing:refund")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).confirm_refund_transfer(
+        user.tenant_id,
+        refund_id,
+        utr_number=payload.refund_reference,
+        gateway_provider=payload.gateway_provider,
+        settled_at=payload.settled_at,
+        notes=payload.notes,
+        user=user,
+    )
+
+
+@router.post(
+    "/{refund_id}/fail-transfer",
+    response_model=RefundResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Mark UPI/Bank Refund Transfer Failed",
+)
+def fail_refund_transfer(
+    refund_id: int,
+    payload: RefundTransferFailRequest,
+    user: User = Depends(require_permission("billing:refund")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).fail_refund_transfer(
+        user.tenant_id,
+        refund_id,
+        failure_reason=payload.reason,
+        user=user,
+    )
+
+
+@router.post(
+    "/{refund_id}/retry-transfer",
+    response_model=RefundResponse,
+    dependencies=[Depends(require_operational_write)],
+    summary="Reconcile & Retry Failed UPI/Bank Refund Transfer",
+)
+def retry_refund_transfer(
+    refund_id: int,
+    payload: Optional[RefundRetryTransferRequest] = None,
+    user: User = Depends(require_permission("billing:refund")),
+    db: Session = Depends(get_db),
+):
+    return BillingService(db).retry_refund_transfer(
+        user.tenant_id,
+        refund_id,
+        payment_id=payload.payment_id if payload else None,
+        initiate_gateway=bool(payload.use_gateway) if payload else False,
         user=user,
     )
 

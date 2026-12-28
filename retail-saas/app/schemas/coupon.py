@@ -344,6 +344,7 @@ class CouponUpdate(BaseModel):
 
     discount_type: Optional[str] = Field(
         default=None,
+        description="Discount type ('percentage' or 'fixed')",
     )
 
     discount_value: Optional[Decimal] = Field(
@@ -389,6 +390,7 @@ class CouponUpdate(BaseModel):
         "json_schema_extra": {
             "example": {
                 "description": "string",
+                "discount_type": "percentage",
                 "discount_value": 0,
                 "minimum_order_amount": 1,
                 "maximum_discount": 1,
@@ -408,7 +410,9 @@ class CouponUpdate(BaseModel):
     @field_validator("discount_type", mode="before")
     @classmethod
     def validate_discount_type(cls, value: Any) -> Optional[str]:
-        return validate_discount_type_value(value, required=False)
+        if value is None:
+            raise ValueError("discount_type cannot be null; must be either 'percentage' or 'fixed'")
+        return validate_discount_type_value(value, required=True)
 
     @field_validator("discount_value", mode="before")
     @classmethod

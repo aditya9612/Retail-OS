@@ -765,49 +765,62 @@ class POSShiftService:
         cash_drops = Decimal("0.00")
         cash_payouts = Decimal("0.00")
         cash_additions = Decimal("0.00")
+        movement_cash_sales = Decimal("0.00")
+        movement_cash_refunds = Decimal("0.00")
 
         for m in movements:
             amt = Decimal(str(m.amount or 0))
-            m_type = m.movement_type.upper()
-            if m_type == "CASH_DROP":
+            m_type = (m.movement_type or "").strip().upper()
+            if m_type in ("CASH_DROP", "CASH_DROPS"):
                 cash_drops += amt
-            elif m_type == "CASH_PAYOUT":
+            elif m_type in ("CASH_PAYOUT", "CASH_PAYOUTS"):
                 cash_payouts += amt
-            elif m_type == "CASH_IN":
+            elif m_type in ("CASH_IN", "CASH_ADDITION", "CASH_ADDITIONS"):
                 cash_additions += amt
+            elif m_type in ("CASH_SALE", "CASH_SALES"):
+                movement_cash_sales += amt
+            elif m_type in ("CASH_REFUND", "CASH_REFUNDS"):
+                movement_cash_refunds += amt
 
-        # Query cash refunds linked to this shift, or fallback to refunds within shift window
-        shift_refunds = (
+        if not payments and movement_cash_sales > Decimal("0.00"):
+            cash_sales = movement_cash_sales
+            total_sales_amount += movement_cash_sales
+            payment_method_breakdown["cash"] = payment_method_breakdown.get("cash", Decimal("0.00")) + movement_cash_sales
+
+        # Query cash refunds explicitly linked to this shift, plus any unlinked settled cash refunds in the shift window
+        linked_refunds = (
             self.db.query(Refund)
             .filter(
                 Refund.tenant_id == shift.tenant_id,
                 Refund.shift_id == shift.id,
                 func.lower(Refund.refund_method) == "cash",
                 Refund.status.in_(["approved", "completed"]),
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
             )
             .all()
         )
-
-        if shift_refunds:
-            refunds = shift_refunds
-        else:
-            refunds = (
-                self.db.query(Refund)
-                .join(Invoice, Refund.invoice_id == Invoice.id)
-                .join(Order, Invoice.order_id == Order.id)
-                .filter(
-                    Refund.tenant_id == shift.tenant_id,
-                    Order.store_id == shift.store_id,
-                    Order.user_id == shift.cashier_id,
-                    func.lower(Refund.refund_method) == "cash",
-                    Refund.status.in_(["approved", "completed"]),
-                    Refund.created_at >= shift.opened_at,
-                    Refund.created_at <= end_time,
-                )
-                .all()
+        unlinked_window_refunds = (
+            self.db.query(Refund)
+            .join(Invoice, Refund.invoice_id == Invoice.id)
+            .join(Order, Invoice.order_id == Order.id)
+            .filter(
+                Refund.tenant_id == shift.tenant_id,
+                Refund.shift_id.is_(None),
+                Order.store_id == shift.store_id,
+                Order.user_id == shift.cashier_id,
+                func.lower(Refund.refund_method) == "cash",
+                Refund.status.in_(["approved", "completed"]),
+                func.coalesce(func.lower(Refund.refund_status), "completed") == "completed",
+                Refund.created_at >= shift.opened_at,
+                Refund.created_at <= end_time,
             )
+            .all()
+        )
+        refunds = list({r.id: r for r in [*linked_refunds, *unlinked_window_refunds]}.values())
 
         cash_refunds = sum((Decimal(str(r.refund_amount or 0)) for r in refunds), Decimal("0.00"))
+        if not refunds and movement_cash_refunds > Decimal("0.00"):
+            cash_refunds = movement_cash_refunds
 
         return {
             "cash_sales": cash_sales,

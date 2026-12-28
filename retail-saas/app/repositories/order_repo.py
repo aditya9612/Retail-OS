@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import List, Optional
 
 from sqlalchemy import func, or_
@@ -110,6 +111,58 @@ class OrderRepository:
             search=search,
         )
         return query.order_by(Order.created_at.desc(), Order.id.desc()).offset(skip).limit(limit).all()
+
+    def list_orders_for_export(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        status: Optional[str] = None,
+        order_type: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+        limit: int = 10000,
+    ) -> List[Order]:
+        """Load orders with customer, store, and items eager-loaded for export."""
+        query = self._apply_filters(
+            self.db.query(Order).options(
+                joinedload(Order.items),
+                joinedload(Order.customer),
+                joinedload(Order.store),
+            ),
+            tenant_id=tenant_id,
+            store_id=store_id,
+            status=status,
+            order_type=order_type,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        return query.order_by(Order.created_at.desc(), Order.id.desc()).limit(limit).all()
+
+    def get_paid_amounts_for_orders(
+        self,
+        tenant_id: int,
+        order_ids: list[int],
+    ) -> dict[int, Decimal]:
+        """Batch-aggregate completed Payment amounts per order_id to prevent N+1 queries."""
+        if not order_ids:
+            return {}
+        from app.models.payment import Payment
+
+        completed_statuses = ("completed", "paid", "captured", "success")
+        rows = (
+            self.db.query(
+                Payment.order_id,
+                func.coalesce(func.sum(Payment.amount), Decimal("0.00")),
+            )
+            .filter(
+                Payment.tenant_id == tenant_id,
+                Payment.order_id.in_(order_ids),
+                func.lower(func.trim(func.coalesce(Payment.status, ""))).in_(completed_statuses),
+            )
+            .group_by(Payment.order_id)
+            .all()
+        )
+        return {int(oid): Decimal(str(amt or 0)) for oid, amt in rows}
 
     def count_orders(
         self,

@@ -214,7 +214,8 @@ async def phonepe_callback(
     try:
         response = service.verify_phonepe_callback(gateway, payload, x_verify=x_verify)
     except AppException as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        detail = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
+        raise HTTPException(status_code=exc.status_code, detail=detail)
 
     data = response.get("data", {}) or {}
     state = str(data.get("state") or "").upper()
@@ -286,7 +287,8 @@ async def cashfree_callback(
             timestamp=x_webhook_timestamp,
         )
     except AppException as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        detail = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
+        raise HTTPException(status_code=exc.status_code, detail=detail)
 
     if order_status in ("PAID", "SUCCESS"):
         normalized = "completed"
@@ -397,6 +399,7 @@ def process_upi_refund(
         amount=payload.amount,
         reason=payload.reason,
         user=user,
+        refund_id=payload.refund_id,
     )
     return UPIRefundResponse(**result)
 

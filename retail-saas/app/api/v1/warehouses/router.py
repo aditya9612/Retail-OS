@@ -132,6 +132,12 @@ def get_warehouse(
     )
 
 
+@router.patch(
+    "/{warehouse_id}",
+    response_model=WarehouseResponse,
+    summary="Update Warehouse",
+    description="Update warehouse details including active status.",
+)
 @router.put(
     "/{warehouse_id}",
     response_model=WarehouseResponse,

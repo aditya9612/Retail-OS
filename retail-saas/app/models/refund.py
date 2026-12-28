@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base, TimestampMixin
@@ -9,6 +9,11 @@ from app.core.database import Base, TimestampMixin
 
 class Refund(Base, TimestampMixin):
     __tablename__ = "refunds"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_refunds_tenant_idempotency"),
+        UniqueConstraint("tenant_id", "gateway_refund_id", name="uq_refunds_tenant_gateway_refund_id"),
+        UniqueConstraint("tenant_id", "refund_reference", name="uq_refunds_tenant_refund_reference"),
+    )
 
     id: Mapped[int] = mapped_column(
         primary_key=True,
@@ -62,8 +67,25 @@ class Refund(Base, TimestampMixin):
         index=True,
     )
 
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        index=True,
+    )
+
     refund_status: Mapped[str | None] = mapped_column(
         String(30),
+        nullable=True,
+        index=True,
+    )
+
+    gateway_provider: Mapped[str | None] = mapped_column(
+        String(30),
+        nullable=True,
+    )
+
+    gateway_refund_id: Mapped[str | None] = mapped_column(
+        String(100),
         nullable=True,
         index=True,
     )
@@ -71,6 +93,23 @@ class Refund(Base, TimestampMixin):
     initiated_at: Mapped[datetime | None] = mapped_column(
         DateTime,
         nullable=True,
+    )
+
+    settled_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )
+
+    failure_reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    customer_consent: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="0",
+        nullable=False,
     )
 
     reason: Mapped[str | None] = mapped_column(
