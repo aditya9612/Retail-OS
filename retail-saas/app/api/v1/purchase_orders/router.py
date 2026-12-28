@@ -13,8 +13,6 @@ from app.models.user import User
 from app.schemas.common import ListWithCountsResponse
 from app.schemas.grn import GRNResponse
 from app.schemas.purchase_order import (
-    PurchaseOrderApproveRequest,
-    PurchaseOrderCancelRequest,
     PurchaseOrderCounts,
     PurchaseOrderCreate,
     PurchaseOrderDeleteResponse,
@@ -246,7 +244,7 @@ def get_purchase_order_pdf(
     description=(
         "Updates a draft purchase order, or reopens an unreceived 'approved' purchase order back to 'draft' "
         "(by passing status='draft') for editing. Workflow transitions ('approved', 'partially_received', "
-        "'received', 'cancelled') can use PATCH /status, POST /approve, POST /receive, or POST /cancel."
+        "'received', 'cancelled') must use PATCH /status or POST /receive."
     ),
 )
 def update_purchase_order(
@@ -318,51 +316,6 @@ def update_purchase_order_status(
         data=data,
         user=user,
         user_id=user.id,
-    )
-
-
-@router.post(
-    "/{purchase_order_id}/approve",
-    response_model=PurchaseOrderResponse,
-    dependencies=[Depends(require_operational_write)],
-    deprecated=True,
-    summary="Approve Purchase Order",
-    description="Marks a draft purchase order as approved and ready for supplier dispatch.",
-)
-def approve_purchase_order(
-    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
-    data: PurchaseOrderApproveRequest = PurchaseOrderApproveRequest(),
-    user: User = Depends(require_permission("purchase_orders:create")),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderService(db).approve_purchase_order(
-        tenant_id=user.tenant_id,
-        purchase_order_id=purchase_order_id,
-        data=data,
-        user_id=user.id,
-        user=user,
-    )
-
-
-@router.post(
-    "/{purchase_order_id}/cancel",
-    response_model=PurchaseOrderResponse,
-    dependencies=[Depends(require_operational_write)],
-    deprecated=True,
-    summary="Cancel Purchase Order",
-    description="Cancels an unreceived purchase order with a mandatory cancellation reason.",
-)
-def cancel_purchase_order(
-    purchase_order_id: int = FastAPIPath(..., gt=0, description="Positive Purchase Order ID"),
-    data: PurchaseOrderCancelRequest = ...,
-    user: User = Depends(require_permission("purchase_orders:create")),
-    db: Session = Depends(get_db),
-):
-    return PurchaseOrderService(db).cancel_purchase_order(
-        tenant_id=user.tenant_id,
-        purchase_order_id=purchase_order_id,
-        data=data,
-        user=user,
     )
 
 
