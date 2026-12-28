@@ -809,6 +809,17 @@ class GRNService:
 
             self.db.commit()
             self.db.refresh(grn)
+            try:
+                from app.services.notification_events import emit_grn_event
+                emit_grn_event(
+                    self.db,
+                    grn=grn,
+                    tenant_id=tenant_id,
+                    store_id=target_store_id,
+                    actor_user_id=user_id or (getattr(user, "id", None) if user else None),
+                )
+            except Exception:
+                pass
             return grn
         except Exception:
             self.db.rollback()

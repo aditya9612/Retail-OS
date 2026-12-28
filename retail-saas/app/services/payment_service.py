@@ -1502,6 +1502,16 @@ class PaymentService:
         order: Order | None,
     ) -> None:
         notify_order = order or getattr(locked_payment, "order", None)
+        try:
+            from app.services.notification_events import emit_payment_event
+            emit_payment_event(
+                self.db,
+                payment=locked_payment,
+                tenant_id=self.tenant_id,
+                order=notify_order,
+            )
+        except Exception:
+            pass
         if (locked_payment.status or "").strip().lower() == "completed":
             try:
                 customer = getattr(notify_order, "customer", None) if notify_order else None

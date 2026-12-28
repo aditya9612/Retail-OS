@@ -1274,6 +1274,11 @@ class OrderService:
             if commit:
                 self.db.commit()
                 self.db.refresh(order)
+                try:
+                    from app.services.notification_events import emit_order_event
+                    emit_order_event(self.db, order=order, event_type="confirmed")
+                except Exception:
+                    pass
                 if order.customer_id is not None:
                     try:
                         from app.services.sms_service import SMSService
@@ -1490,7 +1495,18 @@ class OrderService:
 
             self.db.add(tracking)
 
-            return self.repo.update(order)
+            updated_order = self.repo.update(order)
+            try:
+                from app.services.notification_events import emit_order_event
+                emit_order_event(
+                    self.db,
+                    order=updated_order,
+                    event_type="cancelled",
+                    actor_user_id=actor_id,
+                )
+            except Exception:
+                pass
+            return updated_order
         except OperationalError as exc:
             self.db.rollback()
             InventoryService._raise_if_mysql_lock_conflict(exc)
@@ -1649,6 +1665,16 @@ class OrderService:
             if commit:
                 self.db.commit()
                 self.db.refresh(order)
+                try:
+                    from app.services.notification_events import emit_order_event
+                    emit_order_event(
+                        self.db,
+                        order=order,
+                        event_type=status,
+                        actor_user_id=getattr(user, "id", None) if user else None,
+                    )
+                except Exception:
+                    pass
                 if status in {OrderStatus.SHIPPED.value, OrderStatus.DELIVERED.value}:
                     try:
                         from app.services.sms_service import SMSService
@@ -2124,6 +2150,17 @@ class OrderService:
                 self.db.refresh(invoice)
             if payment:
                 self.db.refresh(payment)
+
+            try:
+                from app.services.notification_events import emit_order_event
+                emit_order_event(
+                    self.db,
+                    order=order,
+                    event_type="pos_completed",
+                    actor_user_id=user_id,
+                )
+            except Exception:
+                pass
 
             return {
                 "order": order,

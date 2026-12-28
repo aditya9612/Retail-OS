@@ -36,12 +36,34 @@ class NotificationRepository:
             self.db.add_all(recipients)
             self.db.flush()
 
-    def get_by_idempotency_key(self, idempotency_key: str) -> Optional[Notification]:
-        return (
-            self.db.query(Notification)
-            .filter(Notification.idempotency_key == idempotency_key)
-            .first()
+    def replace_recipients(
+        self,
+        notification_id: int,
+        recipients: list[NotificationRecipient],
+    ) -> None:
+        (
+            self.db.query(NotificationRecipient)
+            .filter(NotificationRecipient.notification_id == notification_id)
+            .delete(synchronize_session=False)
         )
+        self.db.flush()
+        if recipients:
+            self.db.add_all(recipients)
+            self.db.flush()
+
+    def get_by_idempotency_key(
+        self,
+        idempotency_key: str,
+        tenant_id: Optional[int] = None,
+    ) -> Optional[Notification]:
+        query = self.db.query(Notification).filter(
+            Notification.idempotency_key == idempotency_key
+        )
+        if tenant_id is None:
+            query = query.filter(Notification.tenant_id.is_(None))
+        else:
+            query = query.filter(Notification.tenant_id == tenant_id)
+        return query.first()
 
     def get_notification(
         self,
@@ -88,6 +110,7 @@ class NotificationRepository:
         *,
         tenant_id: Optional[int],
         is_super_admin: bool = False,
+        include_all_tenants: bool = False,
         store_id: Optional[int] = None,
         category: Optional[str] = None,
         event_code: Optional[str] = None,
@@ -105,7 +128,7 @@ class NotificationRepository:
         if is_super_admin:
             if tenant_id is not None:
                 base_query = base_query.filter(Notification.tenant_id == tenant_id)
-            else:
+            elif not include_all_tenants:
                 base_query = base_query.filter(Notification.tenant_id.is_(None))
         else:
             base_query = base_query.filter(Notification.tenant_id == tenant_id)
@@ -168,6 +191,7 @@ class NotificationRepository:
         actor_id: int,
         tenant_id: Optional[int],
     ):
+        now = datetime.utcnow()
         query = (
             self.db.query(NotificationRecipient, Notification)
             .join(Notification, Notification.id == NotificationRecipient.notification_id)
@@ -176,6 +200,8 @@ class NotificationRepository:
                 NotificationRecipient.recipient_id == actor_id,
                 NotificationRecipient.is_deleted.is_(False),
                 Notification.is_deleted.is_(False),
+                Notification.status == NotificationStatus.DISPATCHED.value,
+                or_(Notification.expires_at.is_(None), Notification.expires_at > now),
             )
         )
         if tenant_id is None:
@@ -293,6 +319,7 @@ class NotificationRepository:
         actor_id: int,
         tenant_id: Optional[int],
     ) -> Optional[NotificationRecipient]:
+        now = datetime.utcnow()
         query = (
             self.db.query(NotificationRecipient)
             .join(Notification, Notification.id == NotificationRecipient.notification_id)
@@ -302,6 +329,8 @@ class NotificationRepository:
                 NotificationRecipient.recipient_id == actor_id,
                 NotificationRecipient.is_deleted.is_(False),
                 Notification.is_deleted.is_(False),
+                Notification.status == NotificationStatus.DISPATCHED.value,
+                or_(Notification.expires_at.is_(None), Notification.expires_at > now),
             )
         )
         if tenant_id is None:
@@ -317,12 +346,15 @@ class NotificationRepository:
         actor_id: int,
         tenant_id: Optional[int],
         now: datetime,
+        notification_ids: Optional[list[int]] = None,
     ) -> int:
         active_notification_exists = (
             self.db.query(Notification.id)
             .filter(
                 Notification.id == NotificationRecipient.notification_id,
                 Notification.is_deleted.is_(False),
+                Notification.status == NotificationStatus.DISPATCHED.value,
+                or_(Notification.expires_at.is_(None), Notification.expires_at > now),
             )
             .exists()
         )
@@ -334,6 +366,8 @@ class NotificationRepository:
             NotificationRecipient.is_read.is_(False),
             active_notification_exists,
         )
+        if notification_ids:
+            query = query.filter(NotificationRecipient.notification_id.in_(notification_ids))
         if tenant_id is None:
             query = query.filter(NotificationRecipient.tenant_id.is_(None))
         else:
@@ -398,6 +432,64 @@ class NotificationRepository:
         self.db.add(pref)
         self.db.flush()
         return pref
+
+    def get_effective_preference(
+        self,
+        *,
+        tenant_id: Optional[int],
+        actor_type: str,
+        actor_id: int,
+        event_code: str,
+    ) -> Optional[NotificationPreference]:
+        if tenant_id is None or actor_type not in ("user", "customer"):
+            return None
+        specific = self.get_preference(
+            tenant_id=tenant_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_code=event_code,
+        )
+        if specific is not None:
+            return specific
+        return self.get_preference(
+            tenant_id=tenant_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_code="GLOBAL",
+        )
+
+    def resolve_template(
+        self,
+        *,
+        tenant_id: Optional[int],
+        event_code: str,
+        channel: str,
+        locale: str = "en",
+    ) -> Optional[NotificationTemplate]:
+        candidates: list[tuple[Optional[int], str]] = []
+        if tenant_id is not None:
+            candidates.append((tenant_id, locale))
+            if locale != "en":
+                candidates.append((tenant_id, "en"))
+        candidates.append((None, locale))
+        if locale != "en":
+            candidates.append((None, "en"))
+
+        for tid, loc in candidates:
+            q = self.db.query(NotificationTemplate).filter(
+                NotificationTemplate.event_code == event_code,
+                NotificationTemplate.channel == channel,
+                NotificationTemplate.locale == loc,
+                NotificationTemplate.is_active.is_(True),
+            )
+            if tid is None:
+                q = q.filter(NotificationTemplate.tenant_id.is_(None))
+            else:
+                q = q.filter(NotificationTemplate.tenant_id == tid)
+            tpl = q.first()
+            if tpl is not None:
+                return tpl
+        return None
 
     # ------------------------------------------------------------------
     # Templates
@@ -553,3 +645,50 @@ class NotificationRepository:
             default_page_size=20,
         )
         return items, total, eff_page, eff_size, total_pages, counts
+
+    def add_delivery_logs(self, logs: list[NotificationDeliveryLog]) -> None:
+        if logs:
+            self.db.add_all(logs)
+            self.db.flush()
+
+    def list_due_scheduled_notifications(
+        self,
+        *,
+        now: datetime,
+        limit: int = 100,
+    ) -> list[Notification]:
+        return (
+            self.db.query(Notification)
+            .filter(
+                Notification.is_deleted.is_(False),
+                Notification.status == NotificationStatus.SCHEDULED.value,
+                Notification.scheduled_at.is_not(None),
+                Notification.scheduled_at <= now,
+            )
+            .order_by(Notification.scheduled_at.asc(), Notification.id.asc())
+            .limit(limit)
+            .all()
+        )
+
+    def list_retryable_delivery_logs(
+        self,
+        *,
+        now: datetime,
+        limit: int = 100,
+    ) -> list[NotificationDeliveryLog]:
+        return (
+            self.db.query(NotificationDeliveryLog)
+            .filter(
+                NotificationDeliveryLog.status.in_(
+                    [DeliveryStatus.PENDING.value, DeliveryStatus.FAILED.value, DeliveryStatus.QUEUED.value]
+                ),
+                NotificationDeliveryLog.attempt_count < NotificationDeliveryLog.max_attempts,
+                or_(
+                    NotificationDeliveryLog.next_retry_at.is_(None),
+                    NotificationDeliveryLog.next_retry_at <= now,
+                ),
+            )
+            .order_by(NotificationDeliveryLog.id.asc())
+            .limit(limit)
+            .all()
+        )

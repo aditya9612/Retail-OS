@@ -4452,6 +4452,17 @@ class BillingService:
             if commit:
                 self.db.commit()
                 self.db.refresh(refund)
+                try:
+                    from app.services.notification_events import emit_refund_event
+                    emit_refund_event(
+                        self.db,
+                        refund=refund,
+                        invoice=invoice,
+                        event_type="requested",
+                        actor_user_id=user.id if user else None,
+                    )
+                except Exception:
+                    pass
             else:
                 self.db.flush()
 
@@ -4630,6 +4641,20 @@ class BillingService:
         if commit:
             self.db.commit()
             try:
+                from app.services.notification_events import emit_refund_event
+                order_for_notif = self.db.query(Order).filter(Order.id == invoice.order_id).first() if invoice.order_id else None
+                cust_id = order_for_notif.customer_id if order_for_notif else getattr(invoice, "customer_id", None)
+                emit_refund_event(
+                    self.db,
+                    refund=refund,
+                    invoice=invoice,
+                    event_type="approved",
+                    customer_id=cust_id,
+                    actor_user_id=approved_by_user_id,
+                )
+            except Exception:
+                pass
+            try:
                 from app.services.sms_service import SMSService
 
                 order = self.db.query(Order).filter(Order.id == invoice.order_id).first() if invoice.order_id else None
@@ -4699,6 +4724,24 @@ class BillingService:
 
         self.db.commit()
         self.db.refresh(refund)
+
+        try:
+            from app.services.notification_events import emit_refund_event
+            inv_obj = self.db.query(Invoice).filter(Invoice.id == refund.invoice_id).first()
+            if inv_obj:
+                order_for_notif = self.db.query(Order).filter(Order.id == inv_obj.order_id).first() if inv_obj.order_id else None
+                cust_id = order_for_notif.customer_id if order_for_notif else getattr(inv_obj, "customer_id", None)
+                emit_refund_event(
+                    self.db,
+                    refund=refund,
+                    invoice=inv_obj,
+                    event_type="rejected",
+                    customer_id=cust_id,
+                    actor_user_id=user.id if user else None,
+                    reason=reason,
+                )
+        except Exception:
+            pass
 
         return refund
 

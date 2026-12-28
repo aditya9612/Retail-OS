@@ -173,7 +173,13 @@ class StoreTransferService:
             )
 
         StoreTransferRepository.create(db, transfer)
-        return StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        created = StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        try:
+            from app.services.notification_events import emit_transfer_event
+            emit_transfer_event(db, transfer=created, tenant_id=tenant_id, event_type="requested")
+        except Exception:
+            pass
+        return created
 
     @staticmethod
     def get_transfer(
@@ -249,7 +255,19 @@ class StoreTransferService:
             db,
             transfer
         )
-        return StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        updated = StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        try:
+            from app.services.notification_events import emit_transfer_event
+            emit_transfer_event(
+                db,
+                transfer=updated,
+                tenant_id=tenant_id,
+                event_type="approved",
+                actor_user_id=approved_by,
+            )
+        except Exception:
+            pass
+        return updated
 
     @staticmethod
     def reject_transfer(
@@ -276,7 +294,19 @@ class StoreTransferService:
             db,
             transfer
         )
-        return StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        updated = StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        try:
+            from app.services.notification_events import emit_transfer_event
+            emit_transfer_event(
+                db,
+                transfer=updated,
+                tenant_id=tenant_id,
+                event_type="rejected",
+                reason=rejection_reason,
+            )
+        except Exception:
+            pass
+        return updated
 
     @staticmethod
     def dispatch_transfer(
@@ -441,7 +471,19 @@ class StoreTransferService:
             StoreTransferService._rollback_and_raise(db, exc)
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
-        return StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        updated = StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        try:
+            from app.services.notification_events import emit_transfer_event
+            emit_transfer_event(
+                db,
+                transfer=updated,
+                tenant_id=tenant_id,
+                event_type="dispatched",
+                actor_user_id=user_id,
+            )
+        except Exception:
+            pass
+        return updated
 
     @staticmethod
     def receive_transfer(
@@ -592,7 +634,19 @@ class StoreTransferService:
             StoreTransferService._rollback_and_raise(db, exc)
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
-        return StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        updated = StoreTransferRepository.get_by_id(db, transfer.id, tenant_id=tenant_id)
+        try:
+            from app.services.notification_events import emit_transfer_event
+            emit_transfer_event(
+                db,
+                transfer=updated,
+                tenant_id=tenant_id,
+                event_type="received",
+                actor_user_id=user_id,
+            )
+        except Exception:
+            pass
+        return updated
 
     @staticmethod
     def receive_with_discrepancy(

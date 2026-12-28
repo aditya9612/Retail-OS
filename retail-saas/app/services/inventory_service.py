@@ -1031,6 +1031,30 @@ class InventoryService:
                 for mv in movements_to_add:
                     self.db.refresh(mv)
                 cache_delete_pattern(f"inventory:{tenant_id}:*")
+                try:
+                    threshold = Decimal(
+                        str(
+                            getattr(inventory, "reorder_point", None)
+                            or getattr(inventory, "min_stock_level", None)
+                            or getattr(product, "min_stock_alert", None)
+                            or 5
+                        )
+                    )
+                    final_stock = Decimal(str(movements_to_add[-1].new_stock))
+                    if final_stock <= threshold:
+                        from app.services.notification_events import emit_low_stock_alert
+                        emit_low_stock_alert(
+                            self.db,
+                            tenant_id=tenant_id,
+                            store_id=data.store_id,
+                            product=product,
+                            previous_stock=Decimal(str(previous_stock)),
+                            new_stock=final_stock,
+                            threshold=threshold,
+                            actor_user_id=created_by,
+                        )
+                except Exception:
+                    pass
             else:
                 self.db.flush()
         except OperationalError as exc:
@@ -2302,6 +2326,30 @@ class InventoryService:
                 for mv in movements_to_add:
                     self.db.refresh(mv)
                 cache_delete_pattern(f"inventory:{tenant_id}:*")
+                try:
+                    threshold = Decimal(
+                        str(
+                            getattr(inventory, "reorder_point", None)
+                            or getattr(inventory, "min_stock_level", None)
+                            or getattr(product, "min_stock_alert", None)
+                            or 5
+                        )
+                    )
+                    final_stock = Decimal(str(movements_to_add[-1].new_stock))
+                    if final_stock <= threshold:
+                        from app.services.notification_events import emit_low_stock_alert
+                        emit_low_stock_alert(
+                            self.db,
+                            tenant_id=tenant_id,
+                            store_id=data.store_id,
+                            product=product,
+                            previous_stock=Decimal(str(previous_stock)),
+                            new_stock=final_stock,
+                            threshold=threshold,
+                            actor_user_id=created_by,
+                        )
+                except Exception:
+                    pass
             else:
                 self.db.flush()
         except OperationalError as exc:

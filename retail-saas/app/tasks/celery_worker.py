@@ -16,6 +16,7 @@ celery_app = Celery(
         "app.tasks.report_tasks",
         "app.tasks.saas_lifecycle_tasks",
         "app.tasks.store_target_tasks",
+        "app.tasks.notification_tasks",
     ],
 )
 
@@ -49,6 +50,14 @@ celery_app.conf.update(
         "sms-auto-khata-reminders-daily": {
             "task": "process_auto_khata_sms_reminders",
             "schedule": crontab(minute=0, hour=10),
+        },
+        "notifications-dispatch-scheduled-every-minute": {
+            "task": "dispatch_scheduled_notifications",
+            "schedule": crontab(minute="*"),
+        },
+        "notifications-retry-deliveries-every-5-minutes": {
+            "task": "retry_notification_deliveries",
+            "schedule": crontab(minute="*/5"),
         },
     },
 )
