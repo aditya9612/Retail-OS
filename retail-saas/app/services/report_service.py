@@ -356,11 +356,12 @@ class ReportService:
                 float((total_sales - prev_total) / prev_total * 100), 2
             )
 
-        # Top products
+        # Top products (group by product_id + name + sku so case-variants on separate product IDs never merge)
         top_products_q = (
             self.db.query(
                 OrderItem.product_id,
                 Product.name,
+                Product.sku,
                 func.coalesce(func.sum(OrderItem.quantity), 0),
                 func.coalesce(func.sum(OrderItem.total_amount), Decimal("0.00")),
             )
@@ -377,8 +378,8 @@ class ReportService:
             top_products_q = top_products_q.filter(Order.store_id == resolved_store_id)
 
         top_rows = (
-            top_products_q.group_by(OrderItem.product_id, Product.name)
-            .order_by(func.sum(OrderItem.total_amount).desc())
+            top_products_q.group_by(OrderItem.product_id, Product.name, Product.sku)
+            .order_by(func.sum(OrderItem.total_amount).desc(), OrderItem.product_id.asc())
             .limit(5)
             .all()
         )
@@ -386,8 +387,9 @@ class ReportService:
             {
                 "product_id": r[0],
                 "product_name": r[1],
-                "quantity_sold": Decimal(str(r[2] or 0)),
-                "revenue": Decimal(str(r[3])),
+                "sku": r[2],
+                "quantity_sold": Decimal(str(r[3] or 0)),
+                "revenue": Decimal(str(r[4])),
             }
             for r in top_rows
         ]
@@ -1801,7 +1803,7 @@ class ReportService:
             headers = ["Metric", "Value"]
             rows = [
                 ["Year", res["year"]],
-                ["Month", res["month"]],
+                ["Month", datetime(res["year"], res["month"], 1).strftime("%B %Y")],
                 ["Order Count", res["order_count"]],
                 ["Gross Sales", str(res["gross_sales"])],
                 ["Discounts", str(res["discount_amount"])],
@@ -1883,8 +1885,8 @@ class ReportService:
 
         elif rtype == "inventory_stock":
             res = self.current_stock(user, store_id=resolved_store_id)
-            title = "Current Stock Inventory Report"
-            metadata = {"Store ID": str(resolved_store_id or "All Stores")}
+            title = "Inventory Stock Report"
+            metadata = {"As of Date": date.today().isoformat(), "Store ID": str(resolved_store_id or "All Stores")}
             kpis = [{"label": "Total Items", "value": len(res.get("items", []))}]
             headers = ["Product", "SKU", "Store ID", "Quantity", "Min Stock", "Status"]
             for it in res["items"]:
@@ -1899,9 +1901,24 @@ class ReportService:
 
         elif rtype == "inventory_low":
             res = self.low_stock(user, store_id=resolved_store_id)
-            title = "Low Stock Alert Report"
-            metadata = {"Store ID": str(resolved_store_id or "All Stores")}
-            kpis = [{"label": "Deficit Items", "value": len(res.get("items", []))}]
+            inv_scope_q = (
+                self.db.query(func.count(Inventory.id))
+                .join(Product, Inventory.product_id == Product.id)
+                .filter(
+                    Inventory.tenant_id == tenant_id,
+                    Inventory.batch_id.is_(None),
+                    Product.is_active == True,
+                )
+            )
+            if resolved_store_id is not None:
+                inv_scope_q = inv_scope_q.filter(Inventory.store_id == resolved_store_id)
+            res["total_inventory_skus"] = int(inv_scope_q.scalar() or 0)
+            title = "Low Stock & Reorder Report"
+            metadata = {"As of Date": date.today().isoformat(), "Store ID": str(resolved_store_id or "All Stores")}
+            kpis = [
+                {"label": "SKUs Audited", "value": res["total_inventory_skus"]},
+                {"label": "Low Stock SKUs", "value": len(res.get("items", []))},
+            ]
             headers = ["Product", "SKU", "Store ID", "Quantity", "Min Stock", "Deficit"]
             for it in res["items"]:
                 rows.append([
@@ -2287,22 +2304,81 @@ class ReportService:
         metadata.pop("Store ID", None)
 
         # -------------------------------------------------------------
-        # CSV FORMAT
+        # CSV FORMAT (Consistent multi-column schema, no decorative separators, machine-readable numbers)
         # -------------------------------------------------------------
         if fmt == "csv":
             from app.core.export_utils import build_csv_bytes
 
             csv_headers = list(headers)
             csv_rows = [list(r) for r in rows]
-            if presentation.summary_table and presentation.summary_table.get("rows") and csv_headers == ["Metric", "Value"]:
-                csv_rows.append(["---", "---"])
-                s_title = presentation.summary_table.get("title") or "Breakdown"
-                csv_rows.append([s_title, ""])
-                for sr in presentation.summary_table["rows"]:
-                    lbl = " | ".join(str(x) for x in sr[:-1] if str(x) != "")
-                    val = sr[-1] if sr else ""
-                    csv_rows.append([lbl, val])
 
+            if rtype == "sales_monthly":
+                # Emit separate columns for both summary metrics and top-selling product rows without concatenation
+                csv_headers = ["Section", "Rank", "Product Name / Metric", "Quantity Sold", "Value / Revenue"]
+                unified_rows: List[List[Any]] = []
+                for mr in rows:
+                    m_lbl = str(mr[0]) if len(mr) > 0 else ""
+                    m_val = mr[1] if len(mr) > 1 else ""
+                    if m_lbl == "Month":
+                        try:
+                            m_val = datetime(int(res["year"]), int(res["month"]), 1).strftime("%B %Y")
+                        except Exception:
+                            pass
+                    unified_rows.append(["Summary", "", m_lbl, "", m_val])
+                for rank_i, tp in enumerate(res.get("top_products", []), start=1):
+                    unified_rows.append([
+                        "Top Selling Products",
+                        rank_i,
+                        tp.get("product_name", ""),
+                        str(tp.get("quantity_sold", 0)),
+                        f"{Decimal(str(tp.get('revenue', '0.00'))):.2f}",
+                    ])
+                csv_rows = unified_rows
+
+            elif rtype in ("sales_daily", "daily_billing", "daily_billing_closure"):
+                pm_map = res.get("payment_methods", {}) if rtype == "sales_daily" else {
+                    "CASH": res.get("cash_sales", 0),
+                    "CARD": res.get("card_sales", 0),
+                    "UPI": res.get("upi_sales", 0),
+                    "WALLET": res.get("wallet_sales", 0),
+                }
+                pm_cnts = res.get("payment_method_counts", {})
+                pm_total = sum((Decimal(str(v or 0)) for v in pm_map.values()), Decimal("0.00"))
+                csv_headers = ["Section", "Metric / Payment Method", "Transaction Count", "Amount / Value", "Percentage Share"]
+                unified_rows = []
+                for mr in rows:
+                    m_lbl = str(mr[0]) if len(mr) > 0 else ""
+                    m_val = mr[1] if len(mr) > 1 else ""
+                    unified_rows.append(["Summary", m_lbl, "", m_val, ""])
+                for pm_k, pm_v in pm_map.items():
+                    dec_v = Decimal(str(pm_v or "0.00"))
+                    if rtype != "sales_daily" and dec_v == Decimal("0.00"):
+                        continue
+                    cnt_v = pm_cnts.get(pm_k, "")
+                    share_v = round(float(dec_v / pm_total * Decimal("100")), 2) if pm_total > 0 else 0.0
+                    unified_rows.append(["Payment Breakdown", str(pm_k).upper(), cnt_v, f"{dec_v:.2f}", f"{share_v:.2f}"])
+                csv_rows = unified_rows
+
+            elif rtype == "gst_sales":
+                csv_headers = ["Section", "GST Slab / Metric", "Taxable Amount", "Tax Amount", "Total / Value"]
+                unified_rows = []
+                for mr in rows:
+                    m_lbl = str(mr[0]) if len(mr) > 0 else ""
+                    m_val = mr[1] if len(mr) > 1 else ""
+                    unified_rows.append(["GST Tax Statement", m_lbl, "", "", m_val])
+                for rate_k, vals_d in (res.get("rate_breakdown") or {}).items():
+                    t_val = Decimal(str(vals_d.get("taxable_amount", "0.00")))
+                    t_tax = Decimal(str(vals_d.get("tax_amount", "0.00")))
+                    unified_rows.append(["GST Rate Breakdown", str(rate_k), f"{t_val:.2f}", f"{t_tax:.2f}", f"{(t_val + t_tax):.2f}"])
+                csv_rows = unified_rows
+
+            if presentation and getattr(presentation, "period_str", None):
+                metadata = {
+                    k: v
+                    for k, v in metadata.items()
+                    if k not in ("Date", "Period", "As of Date", "Year", "Month")
+                }
+                metadata["Report Period"] = presentation.period_str
             csv_bytes = build_csv_bytes(
                 headers=csv_headers,
                 rows=csv_rows,

@@ -652,26 +652,44 @@ class NumberedReportCanvas(canvas.Canvas):
         if not getattr(self, "_show_footer", True):
             return
         self.saveState()
-        # Thin divider rule above footer
+        # Subtle divider rule above footer aligned to global 32pt margins (~11.3 mm)
         self.setStrokeColor(colors.HexColor("#CBD5E1"))
-        self.setLineWidth(0.6)
+        self.setLineWidth(0.65)
         self.line(32, 28, A4[0] - 32, 28)
 
-        self.setFont("Helvetica", 7.5)
-        self.setFillColor(colors.HexColor("#64748B"))
-        if getattr(self, "_show_powered_by", True) and self._footer_left:
-            self.drawString(32, 16, self._footer_left)
-        if self._footer_center:
-            center_txt = str(self._footer_center)[:75]
-            c_font = _pick_report_font(center_txt, bold=False, unicode_font="ReportUnicode" if "ReportUnicode" in pdfmetrics.getRegisteredFontNames() else "Helvetica")
-            self.setFont(c_font, 7.5)
-            self.drawCentredString(A4[0] / 2.0, 16, center_txt)
+        footer_sz = 8.2
+        u_font = "ReportUnicode" if "ReportUnicode" in pdfmetrics.getRegisteredFontNames() else "Helvetica"
+        left_txt = str(self._footer_left) if (getattr(self, "_show_powered_by", True) and self._footer_left) else ""
+        right_txt = ""
         if getattr(self, "_show_page_number", True):
-            self.setFont("Helvetica", 7.5)
-            page_info = f"Page {self._pageNumber} of {page_count}"
+            right_txt = f"Page {self._pageNumber} of {page_count}"
             if getattr(self, "printed_at", None):
-                page_info += f" | Printed: {self.printed_at}"
-            self.drawRightString(A4[0] - 32, 16, page_info)
+                right_txt += f" | Printed: {self.printed_at}"
+
+        self.setFillColor(colors.HexColor("#475569"))
+        left_w = self.stringWidth(left_txt, u_font, footer_sz) if left_txt else 0.0
+        right_w = self.stringWidth(right_txt, u_font, footer_sz) if right_txt else 0.0
+
+        if left_txt:
+            self.setFont(u_font, footer_sz)
+            self.drawString(32, 16.5, left_txt)
+        if right_txt:
+            self.setFont(u_font, footer_sz)
+            self.drawRightString(A4[0] - 32, 16.5, right_txt)
+
+        if self._footer_center:
+            center_txt = str(self._footer_center).strip()
+            c_font = _pick_report_font(center_txt, bold=False, unicode_font=u_font)
+            side_guard = max(left_w, right_w)
+            max_center_w = max(80.0, (A4[0] - 64.0) - (2.0 * side_guard) - 24.0)
+            if self.stringWidth(center_txt, c_font, footer_sz) > max_center_w:
+                ell = "..."
+                while center_txt and self.stringWidth(center_txt + ell, c_font, footer_sz) > max_center_w:
+                    center_txt = center_txt[:-1]
+                center_txt = (center_txt.rstrip(" —-") + ell) if center_txt else ""
+            if center_txt:
+                self.setFont(c_font, footer_sz)
+                self.drawCentredString(A4[0] / 2.0, 16.5, center_txt)
         self.restoreState()
 
 
@@ -897,7 +915,7 @@ class BrandedReportHeader(Flowable):
         branding: Optional[BrandingContext],
         theme: ExportTheme,
         width: float = 531.0,
-        height: float = 72.0,
+        height: float = 68.0,
         logo_path: Optional[str] = None,
         unicode_font: str = "Helvetica",
     ):
@@ -999,11 +1017,12 @@ class BrandedReportHeader(Flowable):
             stat_parts = [f"Branch: {branch_nm}"] + stat_parts
         sub_text = " | ".join(stat_parts) if stat_parts else (website or "Retail & Store Operations")
         sub_font = _pick_report_font(sub_text, bold=False, unicode_font=self.unicode_font)
-        sub_lines = (simpleSplit(sub_text, sub_font, 7.8, left_max_w) or [sub_text])[:3]
+        sub_sz = 8.2
+        sub_lines = (simpleSplit(sub_text, sub_font, sub_sz, left_max_w) or [sub_text])[:3]
 
         name_step = name_size + 2.5
         sub_gap = 4.0
-        sub_step = 9.5
+        sub_step = 10.2
         block_h = len(name_lines) * name_step + sub_gap + len(sub_lines) * sub_step
         first_baseline_y = (h + block_h) / 2.0 - name_size * 0.85
 
@@ -1015,7 +1034,7 @@ class BrandedReportHeader(Flowable):
             curr_y -= name_step
 
         curr_y -= (sub_gap - 1.5)
-        canv.setFont(sub_font, 7.8)
+        canv.setFont(sub_font, sub_sz)
         canv.setFillColor(colors.HexColor("#475569"))
         for s_line in sub_lines:
             canv.drawString(text_x, curr_y, s_line)
@@ -1024,48 +1043,56 @@ class BrandedReportHeader(Flowable):
         # Vertical Divider Rule
         canv.setStrokeColor(colors.HexColor("#CBD5E1"))
         canv.setLineWidth(0.9)
-        canv.line(div_x, 10.0, div_x, h - 6.0)
+        canv.line(div_x, 9.0, div_x, h - 6.0)
 
-        # Right contact block with crisp vector icons (separate lines for email & website, clear of ribbon)
+        # Right contact block with crisp vector icons (~8pt readable text, safe margin from ribbon)
         rx = div_x + 12.0
-        right_max_w = max(100.0, w - rx - 84.0)
-        cy = h - 14.0
+        right_max_w = max(95.0, w - rx - 82.0)
+        cy = h - 13.0
         icon_col = brand_color
+        contact_sz = 8.0
+
+        def _fit_contact(val: str, fnt: str, sz: float, mw: float) -> str:
+            if canv.stringWidth(val, fnt, sz) <= mw:
+                return val
+            ell = "..."
+            t = val
+            while t and canv.stringWidth(t + ell, fnt, sz) > mw:
+                t = t[:-1]
+            return (t + ell) if t else val[:20]
 
         if addr:
             addr_font = _pick_report_font(addr, bold=False, unicode_font=self.unicode_font)
             _draw_contact_vector_icon(canv, "pin", rx, cy - 1.5, icon_col)
             canv.setFillColor(colors.HexColor("#334155"))
-            canv.setFont(addr_font, 7.5)
-            addr_lines = simpleSplit(addr, addr_font, 7.5, right_max_w) or [addr]
+            canv.setFont(addr_font, contact_sz)
+            addr_lines = simpleSplit(addr, addr_font, contact_sz, right_max_w) or [addr]
             for idx_a, aline in enumerate(addr_lines[:2]):
-                canv.drawString(rx + 11.0, cy - (idx_a * 8.8), aline)
-            cy -= (min(len(addr_lines), 2) * 8.8 + 2.8)
+                canv.drawString(rx + 11.0, cy - (idx_a * 9.5), aline)
+            cy -= (min(len(addr_lines), 2) * 9.5 + 3.0)
 
         if phone:
             p_font = _pick_report_font(phone, bold=False, unicode_font=self.unicode_font)
             _draw_contact_vector_icon(canv, "phone", rx, cy - 0.5, icon_col)
             canv.setFillColor(colors.HexColor("#334155"))
-            canv.setFont(p_font, 7.5)
-            canv.drawString(rx + 11.0, cy + 1.0, phone[:32])
-            cy -= 10.8
+            canv.setFont(p_font, contact_sz)
+            canv.drawString(rx + 11.0, cy + 1.0, _fit_contact(phone, p_font, contact_sz, max(95.0, w - rx - 66.0)))
+            cy -= 11.2
 
         if email:
             e_font = _pick_report_font(email, bold=False, unicode_font=self.unicode_font)
             _draw_contact_vector_icon(canv, "mail", rx, cy - 0.3, icon_col)
             canv.setFillColor(colors.HexColor("#334155"))
-            canv.setFont(e_font, 7.2)
-            email_lines = simpleSplit(email, e_font, 7.2, max(100.0, w - rx - 58.0)) or [email]
-            canv.drawString(rx + 11.0, cy + 1.0, email_lines[0])
-            cy -= 10.5
+            canv.setFont(e_font, contact_sz)
+            canv.drawString(rx + 11.0, cy + 1.0, _fit_contact(email, e_font, contact_sz, max(95.0, w - rx - 60.0)))
+            cy -= 11.0
 
         if website:
             w_font = _pick_report_font(website, bold=False, unicode_font=self.unicode_font)
             _draw_contact_vector_icon(canv, "store", rx, cy - 0.3, icon_col)
             canv.setFillColor(colors.HexColor("#334155"))
-            canv.setFont(w_font, 7.1)
-            web_lines = simpleSplit(website, w_font, 7.1, max(100.0, w - rx - 52.0)) or [website]
-            canv.drawString(rx + 11.0, cy + 1.0, web_lines[0])
+            canv.setFont(w_font, contact_sz)
+            canv.drawString(rx + 11.0, cy + 1.0, _fit_contact(website, w_font, contact_sz, max(95.0, w - rx - 54.0)))
 
         # Bottom dividing rule
         canv.setStrokeColor(colors.HexColor("#CBD5E1"))
@@ -1085,7 +1112,7 @@ class _ReportHeroBanner(Flowable):
         generated_by: str,
         currency: str,
         width: float = 531.0,
-        height: float = 50.0,
+        height: float = 46.0,
         unicode_font: str = "Helvetica",
     ):
         super().__init__()
@@ -3083,7 +3110,7 @@ class DocumentRenderer:
                 values=values,
                 center_label=str(chart_cfg.get("center_label") or "Total"),
                 width=width,
-                height=138.0,
+                height=114.0,
                 unicode_font=unicode_font,
             )
         curr_hint = is_currency or any(
@@ -3096,7 +3123,7 @@ class DocumentRenderer:
             values=values,
             is_currency=curr_hint,
             width=width,
-            height=138.0,
+            height=114.0,
             unicode_font=unicode_font,
         )
 
@@ -3178,23 +3205,32 @@ class DocumentRenderer:
             ("LEFTPADDING", (0, 0), (-1, -1), 0),
             ("RIGHTPADDING", (0, 0), (-1, -1), 0),
             ("TOPPADDING", (0, 0), (-1, -1), 0),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
         ]))
+        sec_hdr.keepWithNext = True
         out.append(sec_hdr)
 
         if not rows and empty_message and "exception" in title.lower():
+            is_missing_records = "no inventory records" in empty_message.lower() or "no records" in empty_message.lower()
             empty_draw = Drawing(16, 16)
-            empty_draw.add(Circle(8, 8, 7, fillColor=colors.HexColor("#16A34A"), strokeColor=None))
-            empty_draw.add(Line(5, 8, 7.5, 5.5, strokeColor=colors.white, strokeWidth=1.5))
-            empty_draw.add(Line(7.5, 5.5, 11.5, 11, strokeColor=colors.white, strokeWidth=1.5))
+            if is_missing_records:
+                empty_draw.add(Circle(8, 8, 7, fillColor=colors.HexColor("#E2E8F0"), strokeColor=colors.HexColor("#94A3B8"), strokeWidth=0.75))
+                empty_draw.add(Rect(7.3, 4.2, 1.4, 5.2, fillColor=colors.HexColor("#475569"), strokeColor=None))
+                empty_draw.add(Circle(8, 11.4, 0.9, fillColor=colors.HexColor("#475569"), strokeColor=None))
+                txt_hex, bg_hex, box_hex = "#475569", "#F8FAFC", "#CBD5E1"
+            else:
+                empty_draw.add(Circle(8, 8, 7, fillColor=colors.HexColor("#16A34A"), strokeColor=None))
+                empty_draw.add(Line(5, 8, 7.5, 5.5, strokeColor=colors.white, strokeWidth=1.5))
+                empty_draw.add(Line(7.5, 5.5, 11.5, 11, strokeColor=colors.white, strokeWidth=1.5))
+                txt_hex, bg_hex, box_hex = "#166534", "#F0FDF4", "#BBF7D0"
             empty_inner = PlatyTable(
-                [[empty_draw, Paragraph(f"<font size='8' color='#166534'><b>{_xml_escape(empty_message)}</b></font>", normal)]],
+                [[empty_draw, Paragraph(f"<font size='8' color='{txt_hex}'><b>{_xml_escape(empty_message)}</b></font>", normal)]],
                 colWidths=[24, printable_width - 36],
             )
             empty_box = PlatyTable([[empty_inner]], colWidths=[printable_width])
             empty_box.setStyle(PlatyTableStyle([
-                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F0FDF4")),
-                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#BBF7D0")),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg_hex)),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor(box_hex)),
                 ("TOPPADDING", (0, 0), (-1, -1), 5),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ]))
@@ -3210,14 +3246,18 @@ class DocumentRenderer:
             hi for hi, h in enumerate(headers)
             if any(k in str(h).lower() for k in ("status", "state", "tier"))
         }
+        center_count_indices = {
+            hi for hi, h in enumerate(headers)
+            if str(h).strip().lower() in ("transaction count", "transactions", "orders", "invoice count", "invoices", "#")
+        }
 
         h_cells = []
         for hi, h in enumerate(headers):
             hl = str(h).lower()
-            is_num_h = any(k in hl for k in ("amount", "value", "tax", "price", "total", "sales", "spend", "revenue", "cost", "profit", "margin", "qty", "quantity", "stock", "deficit", "level", "points", "share", "rate", "slab", "orders", "count", "collected", "percentage", "aov", "units", "ltv", "avg"))
-            align = "center" if (hi in status_col_indices or (hi == 0 and is_indexed)) else ("right" if (num_cols == 2 and hi == 1) or (is_num_h and hi > 0) else "left")
+            is_num_h = any(k in hl for k in ("amount", "value", "tax", "price", "total", "sales", "spend", "revenue", "cost", "profit", "margin", "qty", "quantity", "stock", "deficit", "level", "points", "share", "rate", "slab", "collected", "percentage", "aov", "units", "ltv", "avg"))
+            align = "center" if (hi in status_col_indices or hi in center_count_indices or (hi == 0 and is_indexed)) else ("right" if (num_cols == 2 and hi == 1) or (is_num_h and hi > 0) else "left")
             hf = _pick_report_font(h, bold=True, unicode_font=unicode_font)
-            h_cells.append(Paragraph(f"<para align='{align}'><font size='7.5' color='#FFFFFF' name='{hf}'><b>{_xml_escape(h)}</b></font></para>", normal))
+            h_cells.append(Paragraph(f"<para align='{align}'><font size='8.0' color='#FFFFFF' name='{hf}'><b>{_xml_escape(h)}</b></font></para>", normal))
         t_data: list[list[Any]] = [h_cells]
 
         if rows:
@@ -3239,11 +3279,11 @@ class DocumentRenderer:
                             disp = val_s
                             clean_num = disp.replace("₹", "").replace("$", "").replace("€", "").replace("£", "").replace("%", "").replace(",", "").replace("-", "").replace(".", "", 1).strip()
                             is_num = any(sym in disp for sym in ("₹", "$", "€", "£", "%")) or (clean_num.isdigit() and ci > 0)
-                        align = "center" if (ci in status_col_indices or (ci == 0 and is_indexed)) else ("right" if (num_cols == 2 and ci == 1) or (is_num and ci > 0) else "left")
+                        align = "center" if (ci in status_col_indices or ci in center_count_indices or (ci == 0 and is_indexed)) else ("right" if (num_cols == 2 and ci == 1) or (is_num and ci > 0) else "left")
                         vf = _pick_report_font(disp, bold=is_hi_row, unicode_font=unicode_font)
                         txt_col = "#FFFFFF" if is_hi_row else "#1E293B"
                         disp_xml = f"<b>{_xml_escape(disp)}</b>" if is_hi_row else _xml_escape(disp)
-                        row_cells.append(Paragraph(f"<para align='{align}'><font size='7.7' color='{txt_col}' name='{vf}'>{disp_xml}</font></para>", normal))
+                        row_cells.append(Paragraph(f"<para align='{align}'><font size='8.1' color='{txt_col}' name='{vf}'>{disp_xml}</font></para>", normal))
                 t_data.append(row_cells)
 
             if total_row:
@@ -3254,9 +3294,9 @@ class DocumentRenderer:
                 for ci in range(num_cols):
                     val = t_row[ci] if ci < len(t_row) else ""
                     val_s = str(val if val is not None else "")
-                    align = "center" if (ci == 0 and is_indexed) else ("right" if (num_cols == 2 and ci == 1) or ci >= 2 else "left")
+                    align = "center" if (ci in center_count_indices or (ci == 0 and is_indexed)) else ("right" if (num_cols == 2 and ci == 1) or ci >= 2 else "left")
                     tf = _pick_report_font(val_s, bold=True, unicode_font=unicode_font)
-                    tot_cells.append(Paragraph(f"<para align='{align}'><font size='7.6' color='#0F172A' name='{tf}'><b>{_xml_escape(val_s)}</b></font></para>", normal))
+                    tot_cells.append(Paragraph(f"<para align='{align}'><font size='8.0' color='#0F172A' name='{tf}'><b>{_xml_escape(val_s)}</b></font></para>", normal))
                 t_data.append(tot_cells)
         else:
             ef = _pick_report_font(empty_message, bold=False, unicode_font=unicode_font)
@@ -3271,10 +3311,10 @@ class DocumentRenderer:
             ("BACKGROUND", (0, 0), (-1, 0), navy_bg),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-            ("TOPPADDING", (0, 0), (-1, 0), 5.0),
-            ("BOTTOMPADDING", (0, 0), (-1, 0), 5.0),
-            ("TOPPADDING", (0, 1), (-1, -1), 4.0),
-            ("BOTTOMPADDING", (0, 1), (-1, -1), 4.0),
+            ("TOPPADDING", (0, 0), (-1, 0), 3.6),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 3.6),
+            ("TOPPADDING", (0, 1), (-1, -1), 2.4),
+            ("BOTTOMPADDING", (0, 1), (-1, -1), 2.4),
             ("LEFTPADDING", (0, 0), (-1, -1), 5),
             ("RIGHTPADDING", (0, 0), (-1, -1), 5),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
@@ -3314,7 +3354,7 @@ class DocumentRenderer:
             pagesize=A4,
             leftMargin=32,
             rightMargin=32,
-            topMargin=24,
+            topMargin=20,
             bottomMargin=34,
         )
 
@@ -3343,7 +3383,7 @@ class DocumentRenderer:
                 unicode_font=unicode_font,
             )
         )
-        elements.append(Spacer(1, 6))
+        elements.append(Spacer(1, 4))
 
         # 2. HERO BANNER + RIGHT METADATA CARD
         elements.append(
@@ -3358,7 +3398,7 @@ class DocumentRenderer:
                 unicode_font=unicode_font,
             )
         )
-        elements.append(Spacer(1, 6))
+        elements.append(Spacer(1, 4))
 
         # 3. STORE & PERIOD STRIP
         elements.append(
@@ -3371,7 +3411,7 @@ class DocumentRenderer:
                 period_label=str(getattr(p, "period_label", "Report Period :") or "Report Period :"),
             )
         )
-        elements.append(Spacer(1, 8))
+        elements.append(Spacer(1, 6))
 
         # 4. UNIFIED-THEME EQUAL-HEIGHT KPI CARDS ROW
         kpi_cards = list(getattr(p, "kpi_cards", None) or [])[:4]
@@ -3431,7 +3471,7 @@ class DocumentRenderer:
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
                 ]))
 
-                card_box = PlatyTable([[inner_t]], colWidths=[card_w], rowHeights=[42.0])
+                card_box = PlatyTable([[inner_t]], colWidths=[card_w], rowHeights=[38.0])
                 card_box.setStyle(PlatyTableStyle([
                     ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
                     ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
@@ -3439,8 +3479,8 @@ class DocumentRenderer:
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                     ("LEFTPADDING", (0, 0), (-1, -1), 7),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, -1), 6),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                 ]))
                 card_boxes.append(card_box)
 
@@ -3461,7 +3501,7 @@ class DocumentRenderer:
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
             ]))
             elements.append(kpi_table)
-            elements.append(Spacer(1, 8))
+            elements.append(Spacer(1, 5))
 
         # 5. REVENUE OVERVIEW / CHARTS OR COMPACT EMPTY STATE (hide empty zero charts completely)
         primary_chart_cfg = getattr(p, "chart_data", None)
@@ -3492,17 +3532,17 @@ class DocumentRenderer:
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
                 ]))
                 elements.append(charts_row)
-                elements.append(Spacer(1, 8))
+                elements.append(Spacer(1, 5))
         elif has_c1 or has_c2:
             single_cfg = primary_chart_cfg if has_c1 else secondary_chart_cfg
             c_single = self._build_chart_flowable(single_cfg, width=printable_width, unicode_font=unicode_font)
             if c_single:
                 elements.append(c_single)
-                elements.append(Spacer(1, 8))
+                elements.append(Spacer(1, 5))
         else:
             empty_msg = getattr(p, "empty_chart_message", None)
             if not empty_msg and (primary_chart_cfg or secondary_chart_cfg):
-                empty_msg = "No sales or activity recorded for the selected reporting period."
+                empty_msg = "No data available for the selected reporting period."
             if empty_msg:
                 ef = _pick_report_font(empty_msg, bold=False, unicode_font=unicode_font)
                 info_ic = Drawing(16, 16)
@@ -3524,13 +3564,13 @@ class DocumentRenderer:
                 empty_box.setStyle(PlatyTableStyle([
                     ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
                     ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
-                    ("TOPPADDING", (0, 0), (-1, -1), 7),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
                     ("LEFTPADDING", (0, 0), (-1, -1), 8),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 8),
                 ]))
                 elements.append(empty_box)
-                elements.append(Spacer(1, 8))
+                elements.append(Spacer(1, 6))
 
         def _append_summary_table():
             if getattr(p, "summary_table", None):
@@ -3550,7 +3590,7 @@ class DocumentRenderer:
                         accent_color=brand_accent,
                     )
                 )
-                elements.append(Spacer(1, 8))
+                elements.append(Spacer(1, 4.5))
 
         def _append_detail_table():
             d_tab = getattr(p, "detail_table", None) or {}
@@ -3570,7 +3610,7 @@ class DocumentRenderer:
                         accent_color=brand_accent,
                     )
                 )
-                elements.append(Spacer(1, 8))
+                elements.append(Spacer(1, 4.5))
 
         # 6 & 7. FINANCIAL SUMMARY -> PAYMENT BREAKDOWN (or ordered summary -> detail)
         if getattr(p, "detail_first", False):
@@ -3646,7 +3686,7 @@ class DocumentRenderer:
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
             ]))
             elements.append(tk_box)
-            elements.append(Spacer(1, 7))
+            elements.append(Spacer(1, 5))
 
         # 11. NOTES & METHODOLOGY AT END (above report footer)
         notes_list = list(getattr(p, "notes", None) or [])
@@ -3674,17 +3714,32 @@ class DocumentRenderer:
             notes_card.setStyle(PlatyTableStyle([
                 ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FFFBEB")),
                 ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#FDE68A")),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                 ("LEFTPADDING", (0, 0), (-1, -1), 8),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
             ]))
             elements.append(notes_card)
 
-        # 12. REPORT-SPECIFIC FOOTER (Never reuses invoice thank-you messages)
+        # 12. REPORT-SPECIFIC FOOTER (Never reuses invoice thank-you messages; preserves acronyms)
         biz_name = str(getattr(p.branding, "business_name", None) or "Retail Store").strip() or "Retail Store"
         raw_rep_title = str(getattr(p, "title", None) or "Report").strip()
-        pretty_rep_title = raw_rep_title.title() if raw_rep_title.isupper() else raw_rep_title
+        acronyms = {"GST", "HSN", "SAC", "SKU", "SKUS", "UPI", "CGST", "SGST", "IGST", "AOV", "CLV", "LTV", "POS", "COGS", "INR", "RFM", "ITC", "ID"}
+        small_words = {"and", "or", "of", "for", "by", "with", "in", "to", "on", "vs", "vs."}
+        if raw_rep_title.isupper():
+            words = raw_rep_title.split()
+            fmt_words = []
+            for wi, w_tok in enumerate(words):
+                clean_tok = w_tok.strip("()[]{}:,-")
+                if clean_tok in acronyms:
+                    fmt_words.append(w_tok)
+                elif wi > 0 and clean_tok.lower() in small_words:
+                    fmt_words.append(w_tok.lower())
+                else:
+                    fmt_words.append(w_tok.capitalize())
+            pretty_rep_title = " ".join(fmt_words)
+        else:
+            pretty_rep_title = raw_rep_title
         footer_center = f"{biz_name} \u2014 {pretty_rep_title}"
         show_footer = bool(getattr(p.branding, "show_footer", True))
         show_page_number = bool(getattr(p.branding, "show_page_number", True))
@@ -5801,10 +5856,10 @@ class DocumentRenderer:
             ("BACKGROUND", (0, 0), (-1, 0), navy_bg),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-            ("TOPPADDING", (0, 0), (-1, 0), 5.0),
-            ("BOTTOMPADDING", (0, 0), (-1, 0), 5.0),
-            ("TOPPADDING", (0, 1), (-1, -1), 4.0),
-            ("BOTTOMPADDING", (0, 1), (-1, -1), 4.0),
+            ("TOPPADDING", (0, 0), (-1, 0), 3.6),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 3.6),
+            ("TOPPADDING", (0, 1), (-1, -1), 2.4),
+            ("BOTTOMPADDING", (0, 1), (-1, -1), 2.4),
             ("LEFTPADDING", (0, 0), (-1, -1), 4),
             ("RIGHTPADDING", (0, 0), (-1, -1), 4),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
@@ -6343,10 +6398,10 @@ class DocumentRenderer:
             ("BACKGROUND", (0, 0), (-1, 0), navy_bg),
             ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
             ("VALIGN", (0, 1), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, 0), 5.0),
-            ("BOTTOMPADDING", (0, 0), (-1, 0), 5.0),
-            ("TOPPADDING", (0, 1), (-1, -1), 4.0),
-            ("BOTTOMPADDING", (0, 1), (-1, -1), 4.0),
+            ("TOPPADDING", (0, 0), (-1, 0), 3.6),
+            ("BOTTOMPADDING", (0, 0), (-1, 0), 3.6),
+            ("TOPPADDING", (0, 1), (-1, -1), 2.4),
+            ("BOTTOMPADDING", (0, 1), (-1, -1), 2.4),
             ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
             ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),

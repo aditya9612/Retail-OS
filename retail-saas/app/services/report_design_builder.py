@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -63,6 +63,53 @@ def _format_number(val: Any) -> str:
         return str(val)
 
 
+def _format_year(val: Any) -> str:
+    """Format calendar year without thousands separators (e.g., 2026)."""
+    if val is None or val == "":
+        return "N/A"
+    try:
+        return str(int(float(str(val))))
+    except (ValueError, TypeError):
+        return str(val)
+
+
+def _format_month_year(year_val: Any, month_val: Any) -> str:
+    """Format month and year cleanly (e.g., December 2026)."""
+    if month_val is None or month_val == "":
+        return "N/A"
+    try:
+        m_int = int(float(str(month_val)))
+        y_int = int(float(str(year_val))) if year_val not in (None, "") else date.today().year
+        return datetime(y_int, m_int, 1).strftime("%B %Y")
+    except (ValueError, TypeError):
+        return str(month_val)
+
+
+def _format_qty(val: Any) -> str:
+    """Format quantities cleanly (integers without .0000; decimals trimmed up to 2 places)."""
+    if val is None or val == "":
+        return "0"
+    try:
+        d = Decimal(str(val))
+        if d == d.to_integral_value():
+            return f"{int(d):,}"
+        q = d.normalize()
+        return f"{float(q):,.2f}"
+    except Exception:
+        return str(val)
+
+
+def _format_pct(val: Any) -> str:
+    """Format percentage or return N/A when unavailable."""
+    if val is None or str(val).strip() in ("", "N/A", "None"):
+        return "N/A"
+    s = str(val).strip().rstrip("%").strip()
+    try:
+        return f"{float(s):.2f}%"
+    except (ValueError, TypeError):
+        return str(val)
+
+
 _PDF_CURRENCY_HEADERS = {
     "gross sales",
     "net sales",
@@ -76,6 +123,14 @@ _PDF_CURRENCY_HEADERS = {
     "total spend",
     "total amount",
     "revenue",
+    "cost",
+    "profit",
+    "cost price",
+    "retail price",
+    "total cost value",
+    "total retail value",
+    "avg bill size",
+    "expenses",
     "taxable amount",
     "taxable value",
     "tax amount",
@@ -85,13 +140,80 @@ _PDF_CURRENCY_HEADERS = {
 }
 
 
+def _format_kv_pdf_rows(
+    rows: Optional[List[List[Any]]],
+    res: Any,
+    branding: Optional[BrandingContext],
+) -> List[List[Any]]:
+    """Apply semantic PDF formatting (currency, year, month, period, int, pct) to 2-column Metric/Value rows."""
+    out: List[List[Any]] = []
+    if not rows:
+        return out
+    yr_ctx = res.get("year") if isinstance(res, dict) else getattr(res, "year", None)
+    for r in rows:
+        if len(r) < 2:
+            out.append(list(r))
+            continue
+        k = str(r[0] or "").strip()
+        kl = k.lower()
+        v = r[1]
+        if v is None or str(v).strip() == "":
+            fmt_v = "N/A"
+        elif kl == "year":
+            fmt_v = _format_year(v)
+        elif kl == "month":
+            fmt_v = _format_month_year(yr_ctx, v)
+        elif kl == "period" and " to " in str(v):
+            parts = [p.strip() for p in str(v).split(" to ", 1)]
+            fmt_v = f"{_format_date_cfg(parts[0], branding)} to {_format_date_cfg(parts[1], branding)}"
+        elif kl in ("date", "start date", "end date", "as of date"):
+            fmt_v = _format_date_cfg(v, branding)
+        elif any(tok in kl.split() for tok in ("count", "invoices", "orders", "customers", "points", "skus", "threshold")):
+            try:
+                fmt_v = _format_number(int(float(str(v))))
+            except (ValueError, TypeError):
+                fmt_v = str(v)
+        elif any(tok in kl for tok in ("rate", "margin", "share", "%")):
+            fmt_v = _format_pct(v)
+        elif any(
+            tok in kl
+            for tok in (
+                "sales",
+                "tax",
+                "cgst",
+                "sgst",
+                "igst",
+                "amount",
+                "discount",
+                "refund",
+                "aov",
+                "revenue",
+                "cogs",
+                "expense",
+                "profit",
+                "spend",
+                "collection",
+                "liability",
+                "credit",
+                "ltv",
+                "cost",
+                "valuation",
+            )
+        ):
+            fmt_v = _format_currency(v, branding=branding)
+        else:
+            fmt_v = str(v)
+        out.append([k, fmt_v])
+    return out
+
+
 def _sanitize_pdf_detail_table(
     headers: Optional[List[str]],
     rows: Optional[List[List[Any]]],
     branding: Optional[BrandingContext],
     replace_store_id_with_index: bool = False,
 ) -> Tuple[List[str], List[List[Any]]]:
-    """Hide internal Store ID columns and format monetary cells for visible PDF tables without mutating raw export rows."""
+    """Hide internal ID columns and format monetary/qty cells for visible PDF tables without mutating raw export rows."""
     src_headers = list(headers or [])
     src_rows = [list(r) for r in (rows or [])]
     if not src_headers:
@@ -101,10 +223,11 @@ def _sanitize_pdf_detail_table(
     out_headers: List[str] = []
     replace_idx_pos: Optional[int] = None
     currency_cols: set[int] = set()
+    qty_cols: set[int] = set()
 
     for idx, h in enumerate(src_headers):
         hl = str(h or "").strip().lower()
-        if hl == "store id":
+        if hl in ("store id", "customer id"):
             if replace_store_id_with_index and replace_idx_pos is None:
                 replace_idx_pos = len(out_headers)
                 keep_indices.append(idx)
@@ -115,6 +238,8 @@ def _sanitize_pdf_detail_table(
         out_headers.append(str(h))
         if hl in _PDF_CURRENCY_HEADERS:
             currency_cols.add(out_col)
+        elif hl in ("quantity", "qty sold", "stock qty", "deficit", "quantity sold"):
+            qty_cols.add(out_col)
 
     out_rows: List[List[Any]] = []
     curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
@@ -129,6 +254,8 @@ def _sanitize_pdf_detail_table(
                 s_val = str(val).strip()
                 if not any(s_val.startswith(sym) for sym in (curr_sym, "₹", "$", "€", "£")):
                     val = _format_currency(val, branding=branding)
+            elif out_col in qty_cols and val not in (None, "", "—", "-", "N/A"):
+                val = _format_qty(val)
             new_row.append(val)
         out_rows.append(new_row)
 
@@ -224,7 +351,7 @@ class ReportDesignBuilder:
                 store_info = str(getattr(branding, "business_name", None) or "Selected Store")
 
         # 3. Resolve Period & Metadata using configured date_format, time_format, timezone, and currency
-        period_str = self._resolve_period_str(data, branding=branding, rtype=rtype)
+        period_label, period_str = self._resolve_period_str(data, branding=branding, rtype=rtype, res=res)
 
         from datetime import timezone as _tz
         from app.services.document_renderer_service import _format_doc_datetime
@@ -240,86 +367,125 @@ class ReportDesignBuilder:
 
         # 4. Dispatch based on report type
         if rtype == "inventory_valuation":
-            return self._build_inventory_valuation(
+            pres = self._build_inventory_valuation(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding
             )
         elif rtype in ("sales_daily", "daily_billing", "daily_billing_closure"):
-            return self._build_sales_daily(
+            pres = self._build_sales_daily(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype == "sales_monthly":
-            return self._build_sales_monthly(
+            pres = self._build_sales_monthly(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype == "sales_yearly":
-            return self._build_sales_yearly(
+            pres = self._build_sales_yearly(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype in ("gst_sales", "gst_summary"):
-            return self._build_gst_report(
+            pres = self._build_gst_report(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype in ("inventory_stock", "inventory_low"):
-            return self._build_inventory_stock_low(
+            pres = self._build_inventory_stock_low(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype in ("products_top_selling", "products_slow_moving", "products_profitability"):
-            return self._build_product_reports(
+            pres = self._build_product_reports(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype == "profit_loss":
-            return self._build_profit_loss(
+            pres = self._build_profit_loss(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype in ("customers_overview", "customers_retention", "customers_lifetime_value", "customers_segments"):
-            return self._build_customer_reports(
+            pres = self._build_customer_reports(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype == "payment_summary":
-            return self._build_payment_summary(
+            pres = self._build_payment_summary(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         elif rtype.startswith("multi_store_"):
-            return self._build_multi_store(
+            pres = self._build_multi_store(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
         else:
-            return self._build_generic(
+            pres = self._build_generic(
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
+        pres.period_label = period_label
+        return pres
 
     def _resolve_period_str(
         self,
         data: ReportExportRequest,
         branding: Optional[BrandingContext] = None,
         rtype: str = "",
-    ) -> str:
+        res: Any = None,
+    ) -> Tuple[str, str]:
         from datetime import timezone as _tz
         from zoneinfo import ZoneInfo
 
-        if data.start_date and data.end_date:
-            return f"{_format_date_cfg(data.start_date, branding)} to {_format_date_cfg(data.end_date, branding)}"
-        elif data.target_date:
-            return _format_date_cfg(data.target_date, branding)
-        elif data.year and data.month:
-            try:
-                m_name = datetime(data.year, data.month, 1).strftime("%B")
-                return f"{m_name} {data.year}"
-            except Exception:
-                return f"{data.year}-{data.month:02d}"
-        elif data.year:
-            s_d = date(data.year, 1, 1)
-            e_d = date(data.year, 12, 31)
-            return f"{_format_date_cfg(s_d, branding)} to {_format_date_cfg(e_d, branding)}"
-        else:
-            tz_name = str(getattr(branding, "timezone", None) or "Asia/Kolkata").strip()
-            try:
-                today_local = datetime.now(_tz.utc).astimezone(ZoneInfo(tz_name)).date()
-            except Exception:
-                today_local = date.today()
-            if rtype in ("sales_daily", "daily_billing", "daily_billing_closure"):
-                return _format_date_cfg(today_local, branding)
-            return f"As of {_format_date_cfg(today_local, branding)}"
+        tz_name = str(getattr(branding, "timezone", None) or "Asia/Kolkata").strip()
+        try:
+            today_local = datetime.now(_tz.utc).astimezone(ZoneInfo(tz_name)).date()
+        except Exception:
+            today_local = date.today()
+
+        def _rget(k: str) -> Any:
+            if res is None:
+                return None
+            return res.get(k) if isinstance(res, dict) else getattr(res, k, None)
+
+        def _to_date(val: Any) -> Optional[date]:
+            if isinstance(val, datetime):
+                return val.date()
+            if isinstance(val, date):
+                return val
+            if isinstance(val, str) and len(val) >= 10:
+                try:
+                    return date.fromisoformat(val[:10])
+                except ValueError:
+                    return None
+            return None
+
+        if rtype in ("sales_daily", "daily_billing", "daily_billing_closure"):
+            t_d = _to_date(_rget("date")) or data.target_date or data.start_date or today_local
+            return "Report Date :", _format_date_cfg(t_d, branding)
+
+        if rtype == "sales_monthly":
+            yr = int(_rget("year") or data.year or today_local.year)
+            mo = int(_rget("month") or data.month or today_local.month)
+            m_start = date(yr, mo, 1)
+            next_m = date(yr + 1, 1, 1) if mo == 12 else date(yr, mo + 1, 1)
+            m_end = next_m - timedelta(days=1) if hasattr(date, "today") else m_start
+            eff_end = min(m_end, today_local) if (yr == today_local.year and mo == today_local.month) else m_end
+            m_name = datetime(yr, mo, 1).strftime("%B")
+            return "Report Period :", f"{m_name} {yr} ({_format_date_cfg(m_start, branding)} to {_format_date_cfg(eff_end, branding)})"
+
+        if rtype == "sales_yearly":
+            yr = int(_rget("year") or data.year or today_local.year)
+            y_start = date(yr, 1, 1)
+            y_end = date(yr, 12, 31)
+            eff_end = min(y_end, today_local) if yr == today_local.year else y_end
+            return "Report Period :", f"{yr} ({_format_date_cfg(y_start, branding)} to {_format_date_cfg(eff_end, branding)})"
+
+        if rtype in ("inventory_stock", "inventory_low", "inventory_valuation", "multi_store_inventory"):
+            as_of = _to_date(_rget("as_of_date")) or today_local
+            return "As of Date :", _format_date_cfg(as_of, branding)
+
+        s_d = data.start_date or _to_date(_rget("start_date"))
+        e_d = data.end_date or _to_date(_rget("end_date"))
+        if s_d and e_d:
+            return "Report Period :", f"{_format_date_cfg(s_d, branding)} to {_format_date_cfg(e_d, branding)}"
+        if s_d:
+            return "Report Period :", f"From {_format_date_cfg(s_d, branding)}"
+        if e_d:
+            return "Report Period :", f"Through {_format_date_cfg(e_d, branding)}"
+        if rtype.startswith("products_") or rtype.startswith("customers_"):
+            return "Snapshot Date :", _format_date_cfg(today_local, branding)
+        return "As of Date :", _format_date_cfg(today_local, branding)
 
     # -------------------------------------------------------------------------
     # 1. INVENTORY VALUATION (Exact Reference Match)
@@ -841,26 +1007,38 @@ class ReportDesignBuilder:
             {"label": "ORDER COUNT", "value": _format_number(order_count), "raw_value": order_count, "icon": "box", "tint": "blue"},
             {"label": "GROSS SALES", "value": _format_currency(gross_sales, branding=branding), "raw_value": float(gross_sales), "icon": "currency", "tint": "green"},
             {"label": "NET SALES", "value": _format_currency(net_sales, branding=branding), "raw_value": float(net_sales), "icon": "chart", "tint": "purple"},
-            {"label": "GROWTH RATE", "value": growth_str, "raw_value": growth or 0, "icon": "layers", "tint": "orange"},
+            {"label": "GROWTH RATE", "value": growth_str, "raw_value": growth, "icon": "layers", "tint": "orange"},
         ]
 
         top_prods = res.get("top_products", [])
+        name_counts: Dict[str, int] = {}
+        for p in top_prods:
+            k_nm = str(p.get("product_name") or "").strip().lower()
+            name_counts[k_nm] = name_counts.get(k_nm, 0) + 1
+
         prod_rows = []
+        excel_prod_rows = []
         labels = []
         vals = []
         for idx, p in enumerate(top_prods, start=1):
-            p_name = p["product_name"]
+            p_name = str(p.get("product_name") or "Item")
+            if name_counts.get(p_name.strip().lower(), 0) > 1 and p.get("sku"):
+                p_disp = f"{p_name} [{p['sku']}]"
+            else:
+                p_disp = p_name
             qty = p["quantity_sold"]
             rev = Decimal(str(p["revenue"]))
-            prod_rows.append([idx, p_name, qty, _format_grouped_num(rev, branding=branding)])
-            labels.append(p_name)
+            prod_rows.append([idx, p_disp, _format_qty(qty), _format_grouped_num(rev, branding=branding)])
+            excel_prod_rows.append([idx, p_disp, float(qty), float(rev)])
+            labels.append(p_disp)
             vals.append(float(rev))
 
         summary_table = {
-            "title": "Top Selling Products This Month",
+            "title": "Top Selling Products This Month (Tax-Incl.)",
             "headers": ["#", "Product Name", "Quantity Sold", f"Revenue ({curr_sym})"],
             "rows": prod_rows,
             "total_row": None,
+            "empty_message": "No product sales recorded for the selected month.",
         }
 
         chart_data = {
@@ -875,17 +1053,20 @@ class ReportDesignBuilder:
             raw_rows or [],
             branding=branding,
         )
+        if pdf_det_h == ["Metric", "Value"]:
+            pdf_det_r = _format_kv_pdf_rows(pdf_det_r, res, branding)
         detail_table = {
             "title": "Monthly Performance Summary",
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": None,
+            "empty_message": "No monthly sales recorded for the selected period.",
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Metrics Summary", "headers": raw_headers or ["Metric", "Value"], "rows": raw_rows or [], "has_total": False},
-            {"title": "Top Products", "headers": ["#", "Product Name", "Quantity Sold", f"Revenue ({curr_sym})"], "rows": prod_rows, "has_total": False},
+            {"title": "Metrics Summary", "headers": raw_headers or ["Metric", "Value"], "rows": raw_rows or [], "has_total": False, "empty_message": "No monthly summary metrics available."},
+            {"title": "Top Products", "headers": ["#", "Product Name", "Quantity Sold", f"Revenue ({curr_sym})"], "rows": excel_prod_rows, "has_total": False, "empty_message": "No product sales recorded for the selected month."},
         ]
 
         secondary_chart_data = {
@@ -896,7 +1077,7 @@ class ReportDesignBuilder:
         }
         key_takeaways = (
             [
-                f"{_format_number(order_count)} completed orders generated {_format_currency(net_sales, branding=branding)} net sales.",
+                f"{_format_number(order_count)} completed orders generated {_format_currency(net_sales, branding=branding)} net sales (pre-tax gross: {_format_currency(gross_sales, branding=branding)}).",
                 f"Month-over-month revenue growth rate: {growth_str}.",
             ]
             if order_count > 0 or net_sales > 0
@@ -917,8 +1098,13 @@ class ReportDesignBuilder:
             summary_table=summary_table,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data,
+            empty_chart_message="No sales recorded for the selected reporting month.",
             detail_table=detail_table,
-            notes=["Compares against the immediately preceding calendar month.", f"Values reported in {currency}."],
+            notes=[
+                "Gross Sales sums pre-tax Order.subtotal; Net Sales sums tax-inclusive Order.total_amount less approved refunds.",
+                "Top Products revenue reflects tax-inclusive line totals (OrderItem.total_amount) for the top 5 products; differences vs Gross Sales reflect line taxes, discounts, or unranked SKUs.",
+                f"Values reported in {currency}.",
+            ],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1034,8 +1220,9 @@ class ReportDesignBuilder:
             summary_table=None,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if secondary_chart_data["values"] else None,
+            empty_chart_message="No sales recorded for the selected calendar year.",
             detail_table=summary_table,
-            notes=["Full 12-month calendar aggregation including delivered orders and approved refunds.", f"Values reported in {currency}."],
+            notes=["Full 12-month calendar aggregation including confirmed/delivered orders and approved refunds.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1102,6 +1289,7 @@ class ReportDesignBuilder:
                 "headers": ["#", "GST Slab", f"Taxable Value ({curr_sym})", f"Tax Collected ({curr_sym})"],
                 "rows": rb_rows,
                 "total_row": ["", "Total", _format_grouped_num(taxable, branding=branding), _format_grouped_num(tot_tax, branding=branding)],
+                "empty_message": "No eligible tax invoices found for the selected reporting period.",
             }
             if rb_rows
             else None
@@ -1119,17 +1307,20 @@ class ReportDesignBuilder:
             raw_rows or [],
             branding=branding,
         )
+        if pdf_det_h == ["Metric", "Value"]:
+            pdf_det_r = _format_kv_pdf_rows(pdf_det_r, res, branding)
         detail_table = {
             "title": "GST Tax Statement",
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": None,
+            "empty_message": "No eligible tax invoices found for the selected reporting period.",
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Rate Breakdown", "headers": ["#", "GST Slab", f"Taxable Value ({curr_sym})", f"Tax Collected ({curr_sym})"], "rows": rb_rows, "has_total": True, "total_cols": [3, 4]},
-            {"title": "GST Register", "headers": raw_headers or ["Component", "Value"], "rows": raw_rows or [], "has_total": False},
+            {"title": "Rate Breakdown", "headers": ["#", "GST Slab", f"Taxable Value ({curr_sym})", f"Tax Collected ({curr_sym})"], "rows": rb_rows, "has_total": True, "total_cols": [3, 4], "empty_message": "No GST rate breakdown records for the selected period."},
+            {"title": "GST Register", "headers": raw_headers or ["Component", "Value"], "rows": raw_rows or [], "has_total": False, "empty_message": "No eligible tax invoices found for the selected period."},
         ]
 
         if rtype == "gst_summary":
@@ -1147,6 +1338,8 @@ class ReportDesignBuilder:
                 if inv_cnt > 0 or out_tax > 0 or itc_val > 0
                 else []
             )
+            gst_title = "GST TAX SUMMARY REPORT"
+            gst_subtitle = "Output Tax Liability Summary & ITC Position"
         else:
             secondary_chart_data = {
                 "title": "Taxable Value vs Tax Collected",
@@ -1157,15 +1350,17 @@ class ReportDesignBuilder:
             key_takeaways = (
                 [
                     f"{_format_number(inv_cnt)} tax invoices included with taxable value {_format_currency(taxable, branding=branding)}.",
-                    f"Total GST collected/computed: {_format_currency(tot_tax, branding=branding)} (Gross invoiced: {_format_currency(tot_amt, branding=branding)}).",
+                    f"Total invoice GST computed: {_format_currency(tot_tax, branding=branding)} (Gross invoiced: {_format_currency(tot_amt, branding=branding)}).",
                 ]
                 if inv_cnt > 0 or tot_amt > 0
                 else []
             )
+            gst_title = "GST SALES REGISTER REPORT"
+            gst_subtitle = "Output GST Slab Distribution & Taxable Turnover"
 
         return ReportPresentationData(
-            title="GST COMPLIANCE & SALES REGISTER",
-            subtitle="Output GST Slab Distribution & Taxable Turnover",
+            title=gst_title,
+            subtitle=gst_subtitle,
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1177,8 +1372,13 @@ class ReportDesignBuilder:
             summary_table=summary_table,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data,
+            empty_chart_message="No eligible tax invoices found for the selected reporting period.",
             detail_table=detail_table,
-            notes=["GST figures reconciled from completed sales tax invoices.", "HSN summary details available on request."],
+            notes=[
+                "Aggregates tax snapshots persisted on invoices generated during the selected date range.",
+                "0% GST slab includes zero-rated, exempt, nil-rated, or untaxed invoice lines as recorded; verify product HSN/GST configuration independently.",
+                "Figures reflect invoiced tax totals rather than payment collection timing or statutory filing verification.",
+            ],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1202,33 +1402,100 @@ class ReportDesignBuilder:
     ) -> ReportPresentationData:
         items = res.get("items", [])
         tot_items = len(items)
-        tot_qty = sum(it.get("quantity", 0) for it in items)
-        tot_deficit = sum(it.get("deficit", 0) for it in items)
+        tot_qty = sum((Decimal(str(it.get("quantity", 0) or 0)) for it in items), Decimal("0"))
+        tot_deficit = sum((Decimal(str(it.get("deficit", 0) or 0)) for it in items), Decimal("0"))
         out_of_stock_cnt = len([i for i in items if (i.get("quantity") or 0) <= 0])
         low_stock_cnt = len([i for i in items if 0 < (i.get("quantity") or 0) <= (i.get("min_stock_level") or i.get("min_stock") or 0)])
         in_stock_cnt = max(0, tot_items - out_of_stock_cnt - low_stock_cnt)
         reorder_cnt = out_of_stock_cnt + low_stock_cnt
+        total_audited = int(res.get("total_inventory_skus") or 0)
 
-        kpi_cards = [
-            {"label": "TOTAL SKUs AUDITED", "value": _format_number(tot_items), "raw_value": tot_items, "icon": "box", "tint": "blue"},
-            {"label": "CURRENT STOCK UNITS", "value": _format_number(tot_qty), "raw_value": tot_qty, "icon": "layers", "tint": "green"},
-            {"label": "DEFICIT / SHORTAGE SKUs", "value": _format_number(tot_deficit if tot_deficit > 0 else reorder_cnt), "raw_value": tot_deficit if tot_deficit > 0 else reorder_cnt, "icon": "alert", "tint": "orange"},
-            {"label": "REORDER REQUIRED", "value": _format_number(reorder_cnt), "raw_value": reorder_cnt, "icon": "cart", "tint": "purple"},
-        ]
+        if rtype == "inventory_low":
+            kpi_cards = [
+                {"label": "SKUs AUDITED", "value": _format_number(total_audited if total_audited else tot_items), "raw_value": total_audited if total_audited else tot_items, "icon": "box", "tint": "blue"},
+                {"label": "LOW STOCK SKUs", "value": _format_number(tot_items), "raw_value": tot_items, "icon": "alert", "tint": "orange"},
+                {"label": "OUT OF STOCK SKUs", "value": _format_number(out_of_stock_cnt), "raw_value": out_of_stock_cnt, "icon": "cart", "tint": "purple"},
+                {"label": "TOTAL DEFICIT UNITS", "value": _format_qty(tot_deficit), "raw_value": float(tot_deficit), "icon": "layers", "tint": "green"},
+            ]
+            rep_title = "LOW STOCK & REORDER REPORT"
+            rep_subtitle = "Active SKUs At or Below Minimum Stock Threshold"
+            if tot_items == 0:
+                if total_audited == 0:
+                    empty_msg = ""
+                    empty_tbl_msg = "No inventory records available for the selected store."
+                    key_takeaways = ["No active inventory records were found in this scope; configure store inventory before tracking reorder thresholds."]
+                else:
+                    empty_msg = ""
+                    empty_tbl_msg = f"All {_format_number(total_audited)} audited SKUs are above minimum stock levels — no low-stock items found for the selected store."
+                    key_takeaways = [f"All {_format_number(total_audited)} audited SKUs meet or exceed their configured minimum stock thresholds."]
+            else:
+                empty_msg = ""
+                empty_tbl_msg = "No low-stock items found for the selected store."
+                key_takeaways = []
+                if low_stock_cnt > 0:
+                    key_takeaways.append(f"{_format_number(low_stock_cnt)} SKUs are below minimum stock threshold (but above zero).")
+                if out_of_stock_cnt > 0:
+                    key_takeaways.append(f"{_format_number(out_of_stock_cnt)} SKUs are currently out of stock.")
+                key_takeaways.append(f"{_format_number(tot_items)} SKUs require immediate reorder (Total Deficit: {_format_qty(tot_deficit)} units).")
 
-        chart_data = {
-            "title": "Stock Status (by SKU Count)",
-            "type": "donut",
-            "center_label": "Total SKUs",
-            "labels": ["In Stock", "Low Stock", "Out of Stock"],
-            "values": [in_stock_cnt, low_stock_cnt, out_of_stock_cnt],
-        }
-        secondary_chart_data = {
-            "title": "Stock Health Summary",
-            "type": "col",
-            "labels": ["Total SKUs", "In Stock", "Low Stock", "Out of Stock"],
-            "values": [tot_items, in_stock_cnt, low_stock_cnt, out_of_stock_cnt],
-        }
+            chart_data = {
+                "title": "Low Stock Severity Breakdown",
+                "type": "donut",
+                "center_label": "Flagged SKUs",
+                "labels": ["Low Stock", "Out of Stock"],
+                "values": [low_stock_cnt, out_of_stock_cnt],
+            } if tot_items > 0 else None
+            secondary_chart_data = {
+                "title": "Flagged Inventory Summary",
+                "type": "col",
+                "labels": ["Flagged SKUs", "Low Stock", "Out of Stock"],
+                "values": [tot_items, low_stock_cnt, out_of_stock_cnt],
+            } if tot_items > 0 else None
+            inv_notes = [
+                "Filters active store inventory rows where current quantity <= minimum stock level.",
+                "Good-stock items above minimum threshold are excluded from this exception report.",
+                "Deficit represents units required to restore each item to its configured minimum stock level.",
+            ]
+        else:
+            kpi_cards = [
+                {"label": "TOTAL SKUs AUDITED", "value": _format_number(tot_items), "raw_value": tot_items, "icon": "box", "tint": "blue"},
+                {"label": "CURRENT STOCK UNITS", "value": _format_qty(tot_qty), "raw_value": float(tot_qty), "icon": "layers", "tint": "green"},
+                {"label": "DEFICIT / SHORTAGE SKUs", "value": _format_number(reorder_cnt), "raw_value": reorder_cnt, "icon": "alert", "tint": "orange"},
+                {"label": "REORDER REQUIRED", "value": _format_number(reorder_cnt), "raw_value": reorder_cnt, "icon": "cart", "tint": "purple"},
+            ]
+            rep_title = "INVENTORY STOCK REPORT"
+            rep_subtitle = "Real-time Store Stock Position & Threshold Status"
+            empty_msg = "No inventory records available for the selected store."
+            empty_tbl_msg = "No inventory records available for the selected store."
+            chart_data = {
+                "title": "Stock Status (by SKU Count)",
+                "type": "donut",
+                "center_label": "Total SKUs",
+                "labels": ["In Stock", "Low Stock", "Out of Stock"],
+                "values": [in_stock_cnt, low_stock_cnt, out_of_stock_cnt],
+            }
+            secondary_chart_data = {
+                "title": "Stock Health Summary",
+                "type": "col",
+                "labels": ["Total SKUs", "In Stock", "Low Stock", "Out of Stock"],
+                "values": [tot_items, in_stock_cnt, low_stock_cnt, out_of_stock_cnt],
+            }
+            if tot_items == 0:
+                key_takeaways = ["No active inventory records were found in this scope."]
+            elif reorder_cnt == 0 and low_stock_cnt == 0 and out_of_stock_cnt == 0:
+                key_takeaways = [f"All {_format_number(tot_items)} audited SKUs are sufficiently stocked above minimum thresholds ({_format_qty(tot_qty)} total units)."]
+            else:
+                key_takeaways = []
+                if low_stock_cnt > 0:
+                    key_takeaways.append(f"{_format_number(low_stock_cnt)} SKUs are below minimum stock threshold.")
+                if out_of_stock_cnt > 0:
+                    key_takeaways.append(f"{_format_number(out_of_stock_cnt)} SKUs are currently out of stock.")
+                key_takeaways.append(f"{_format_number(reorder_cnt)} SKUs require immediate reorder.")
+            inv_notes = [
+                "Reflects current unbatched inventory balances synchronized from store stock records.",
+                "Includes in-stock, low-stock, and out-of-stock active SKUs.",
+                "Reorder status compares current quantity against configured minimum stock thresholds.",
+            ]
 
         detail_headers = list(raw_headers or ["Product", "SKU", "Store", "Quantity", "Min Stock", "Deficit"])
         detail_rows = [list(r) for r in (raw_rows or [])]
@@ -1252,34 +1519,21 @@ class ReportDesignBuilder:
             branding=branding,
         )
         detail_table = {
-            "title": "Inventory Stock Details – Highlighted Exceptions" if rtype == "inventory_low" else "Inventory Stock Details",
+            "title": "Low Stock & Reorder Exceptions" if rtype == "inventory_low" else "Inventory Stock Details",
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": None,
+            "empty_message": empty_tbl_msg,
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Stock Items", "headers": raw_headers or ["Product", "SKU", "Store", "Quantity", "Min Stock", "Status"], "rows": raw_rows or [], "has_total": False},
+            {"title": "Low Stock Items" if rtype == "inventory_low" else "Stock Items", "headers": raw_headers or ["Product", "SKU", "Store", "Quantity", "Min Stock", "Status"], "rows": raw_rows or [], "has_total": False, "empty_message": empty_tbl_msg},
         ]
 
-        if reorder_cnt == 0 and low_stock_cnt == 0 and out_of_stock_cnt == 0:
-            key_takeaways = (
-                [f"All {_format_number(tot_items)} audited SKUs are sufficiently stocked above minimum thresholds ({_format_number(tot_qty)} total units)."]
-                if tot_items > 0
-                else []
-            )
-        else:
-            key_takeaways = []
-            if low_stock_cnt > 0:
-                key_takeaways.append(f"{_format_number(low_stock_cnt)} SKUs are below minimum stock threshold.")
-            if out_of_stock_cnt > 0:
-                key_takeaways.append(f"{_format_number(out_of_stock_cnt)} SKUs are currently out of stock.")
-            key_takeaways.append(f"{_format_number(reorder_cnt)} SKUs require immediate reorder (Total Deficit: {_format_number(tot_deficit)} units).")
-
         return ReportPresentationData(
-            title="INVENTORY STOCK MONITORING REPORT",
-            subtitle="Real-time Stock Position & Reorder Analysis",
+            title=rep_title,
+            subtitle=rep_subtitle,
             report_type=rtype,
             store_info=store_info,
             period_str=period_str,
@@ -1290,12 +1544,9 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data,
+            empty_chart_message=empty_msg or None,
             detail_table=detail_table,
-            notes=[
-                "Base-date inventory levels synchronized from store warehouse.",
-                "Includes good, low, and out-of-stock items.",
-                "Reorder quantity is calculated based on minimum stock levels and deficit.",
-            ],
+            notes=inv_notes,
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1351,11 +1602,12 @@ class ReportDesignBuilder:
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": None,
+            "empty_message": "No eligible product records found for the selected criteria.",
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Product Rankings", "headers": raw_headers or ["Product", "SKU", "Qty Sold", "Revenue", "Orders"], "rows": raw_rows or [], "has_total": False},
+            {"title": "Product Rankings", "headers": raw_headers or ["Product", "SKU", "Qty Sold", "Revenue", "Orders"], "rows": raw_rows or [], "has_total": False, "empty_message": "No eligible product records found."},
         ]
 
         secondary_chart_data = {
@@ -1366,7 +1618,7 @@ class ReportDesignBuilder:
         }
         key_takeaways = (
             [
-                f"{_format_number(prod_count)} products analyzed totaling {_format_number(tot_qty)} units sold.",
+                f"{_format_number(prod_count)} products analyzed totaling {_format_qty(tot_qty)} units sold.",
                 f"Combined product revenue is {_format_currency(tot_rev, branding=branding)} (Average per SKU: {_format_currency(avg_rev, branding=branding)}).",
             ]
             if prod_count > 0 or tot_rev > 0
@@ -1386,8 +1638,9 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if vals else None,
+            empty_chart_message="No eligible product records found for the selected criteria.",
             detail_table=detail_table,
-            notes=["Based on confirmed invoice item lines.", f"Values reported in {currency}."],
+            notes=["Based on confirmed and delivered order item lines.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1434,16 +1687,20 @@ class ReportDesignBuilder:
             raw_rows or [],
             branding=branding,
         )
+        if len(pdf_det_h) == 2 and pdf_det_h[0] == "Financial Component":
+            pdf_det_r = _format_kv_pdf_rows(pdf_det_r, res, branding)
         detail_table = {
             "title": "Profit & Loss Financial Statement",
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": None,
+            "highlight_last_row": True,
+            "empty_message": "No financial transactions recorded for the selected reporting period.",
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Statement", "headers": raw_headers or ["Financial Component", f"Amount ({curr_sym})"], "rows": raw_rows or [], "has_total": False},
+            {"title": "Statement", "headers": raw_headers or ["Financial Component", f"Amount ({curr_sym})"], "rows": raw_rows or [], "has_total": False, "empty_message": "No financial statement rows available."},
         ]
 
         cogs_f = max(0.0, float(res.get("cogs", 0) or 0))
@@ -1477,8 +1734,9 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if (cogs_f + exp_f + net_f) > 0 else None,
+            empty_chart_message="No financial transactions recorded for the selected reporting period.",
             detail_table=detail_table,
-            notes=["Accrual basis financial reporting.", "Operating expenses include registered store overheads.", f"Values reported in {currency}."],
+            notes=["Accrual basis financial reporting.", "Operating expenses include active store expenses in the reporting period.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1518,16 +1776,19 @@ class ReportDesignBuilder:
             raw_rows or [],
             branding=branding,
         )
+        if pdf_det_h == ["Metric", "Value"]:
+            pdf_det_r = _format_kv_pdf_rows(pdf_det_r, res, branding)
         detail_table = {
             "title": "Customer Relationship Analytics",
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": None,
+            "empty_message": "No customer records found for the selected scope.",
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Customer Data", "headers": raw_headers or ["Metric", "Value"], "rows": raw_rows or [], "has_total": False},
+            {"title": "Customer Data", "headers": raw_headers or ["Metric", "Value"], "rows": raw_rows or [], "has_total": False, "empty_message": "No customer records found for the selected scope."},
         ]
 
         inactive_cust = max(0, int(tot_cust or 0) - int(act_cust or 0))
@@ -1567,8 +1828,9 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data,
+            empty_chart_message="No customer records found for the selected scope.",
             detail_table=detail_table,
-            notes=["Analyzes all registered customer profiles.", "Repeat customers measured by 2+ purchase orders."],
+            notes=["Analyzes registered customer profiles matching the selected tenant and store filters.", "Repeat customers are measured by 2+ confirmed/delivered orders."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1627,11 +1889,12 @@ class ReportDesignBuilder:
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": ["Total", str(tx_count), _format_currency(grand_total, branding=branding)] if pdf_det_r else None,
+            "empty_message": "No payment transactions recorded for the selected reporting period.",
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Payment Channels", "headers": raw_headers or ["Payment Method", "Transactions", "Total Amount"], "rows": raw_rows or [], "has_total": True, "total_cols": [2, 3]},
+            {"title": "Payment Channels", "headers": raw_headers or ["Payment Method", "Transactions", "Total Amount"], "rows": raw_rows or [], "has_total": True, "total_cols": [2, 3], "empty_message": "No payment transactions recorded for the selected period."},
         ]
 
         tx_counts = [float(d_vals.get("transaction_count", 0)) for d_vals in pb.values()]
@@ -1663,8 +1926,9 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if labels else None,
+            empty_chart_message="No payment transactions recorded for the selected reporting period.",
             detail_table=detail_table,
-            notes=["Payment gateway reconciliation across Cash, Card, UPI, and Wallet.", f"Values reported in {currency}."],
+            notes=["Payment mode reconciliation across completed transactions.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1768,11 +2032,12 @@ class ReportDesignBuilder:
             "headers": pdf_det_h,
             "rows": pdf_det_r,
             "total_row": None,
+            "empty_message": "No store performance records found for the selected outlets.",
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Store Comparison", "headers": raw_headers or ["Store ID", "Store Name", "Metric 1", "Metric 2"], "rows": raw_rows or [], "has_total": False},
+            {"title": "Store Comparison", "headers": raw_headers or ["Store ID", "Store Name", "Metric 1", "Metric 2"], "rows": raw_rows or [], "has_total": False, "empty_message": "No store records found for comparison."},
         ]
 
         secondary_chart_data = {
@@ -1803,6 +2068,7 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if secondary_chart_data["values"] else None,
+            empty_chart_message="No store performance records found for the selected reporting period.",
             detail_table=detail_table,
             notes=["Multi-store benchmark comparison across tenant enterprise stores.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,

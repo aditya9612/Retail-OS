@@ -584,16 +584,27 @@ class ExcelExportService:
             raw_val = card.get("raw_value")
             disp_val = card.get("value", "")
             c_val = ws_overview.cell(row=6, column=c_start)
+            lbl_text = card.get("label", "").upper()
+            curr_sym_xl = str(getattr(p.branding, "currency_symbol", None) or "₹").strip() or "₹"
+            curr_xl_fmt = f'"{curr_sym_xl}"#,##0.00'
 
-            if isinstance(raw_val, (int, float, Decimal)):
-                c_val.value = float(raw_val) if isinstance(raw_val, (float, Decimal)) else raw_val
-                lbl_text = card.get("label", "").upper()
-                if "VALUATION" in lbl_text or "SALES" in lbl_text or "REVENUE" in lbl_text or "PROFIT" in lbl_text:
-                    c_val.number_format = "₹#,##0.00"
+            if raw_val is None or str(disp_val).strip().upper() == "N/A":
+                c_val.value = "N/A"
+            elif isinstance(raw_val, (int, float, Decimal)):
+                if any(k in lbl_text for k in ("RATE", "GROWTH", "MARGIN", "SHARE", "%")):
+                    c_val.value = float(raw_val) / 100.0
+                    c_val.number_format = "0.00%"
+                elif lbl_text.strip() == "YEAR":
+                    c_val.value = int(float(raw_val))
+                    c_val.number_format = "0"
+                elif any(k in lbl_text for k in ("VALUATION", "SALES", "REVENUE", "PROFIT", "COST", "TAX", "LIABILITY", "CREDIT", "EXPENSE", "SPEND", "INVOICED", "AOV", "LTV", "VALUE", "TICKET", "GRAND TOTAL")):
+                    c_val.value = float(raw_val)
+                    c_val.number_format = curr_xl_fmt
                 else:
+                    c_val.value = float(raw_val) if isinstance(raw_val, (float, Decimal)) else raw_val
                     c_val.number_format = "#,##0"
             else:
-                c_val.value = disp_val
+                c_val.value = self._safe_excel_text(disp_val)
 
             c_val.font = Font(name="Calibri", size=16, bold=True, color="0F2942")
             c_val.alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -635,18 +646,23 @@ class ExcelExportService:
 
             for r in s_tab["rows"]:
                 ws_overview.row_dimensions[current_row].height = 20
+                row_lbl = str(r[0] or "").strip().lower() if r else ""
+                is_kv_tbl = len(s_tab["headers"]) == 2
                 for c_idx, val in enumerate(r, start=1):
                     cell = ws_overview.cell(row=current_row, column=c_idx)
                     cell.font = self.data_font
                     cell.border = cell_border
-                    num_val, fmt = self._parse_numeric(val)
-                    if num_val is not None:
-                        cell.value = num_val
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = fmt
+                    if is_kv_tbl and c_idx == 2:
+                        self._assign_kv_excel_cell(cell, row_lbl, val, curr_sym_xl=str(getattr(p.branding, "currency_symbol", None) or "₹").strip() or "₹")
                     else:
-                        cell.value = val
-                        cell.alignment = Alignment(horizontal="center" if c_idx == 1 else "left", vertical="center")
+                        num_val, fmt = self._parse_numeric(val)
+                        if num_val is not None:
+                            cell.value = num_val
+                            cell.alignment = Alignment(horizontal="right", vertical="center")
+                            cell.number_format = "0" if (c_idx > 1 and str(s_tab["headers"][c_idx - 1]).strip().lower() == "year") else fmt
+                        else:
+                            cell.value = self._safe_excel_text(val)
+                            cell.alignment = Alignment(horizontal="center" if c_idx == 1 else "left", vertical="center")
                 current_row += 1
 
             cat_data_end_row = current_row - 1
@@ -744,20 +760,26 @@ class ExcelExportService:
             current_row += 1
 
             det_start_row = current_row
+            is_det_kv = len(d_tab["headers"]) == 2
+            det_curr_sym = str(getattr(p.branding, "currency_symbol", None) or "₹").strip() or "₹"
             for r in d_tab["rows"][:10]:
                 ws_overview.row_dimensions[current_row].height = 20
+                row_lbl = str(r[0] or "").strip().lower() if r else ""
                 for c_idx, val in enumerate(r, start=1):
                     cell = ws_overview.cell(row=current_row, column=c_idx)
                     cell.font = self.data_font
                     cell.border = cell_border
-                    num_val, fmt = self._parse_numeric(val)
-                    if num_val is not None:
-                        cell.value = num_val
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = fmt
+                    if is_det_kv and c_idx == 2:
+                        self._assign_kv_excel_cell(cell, row_lbl, val, curr_sym_xl=det_curr_sym)
                     else:
-                        cell.value = val
-                        cell.alignment = Alignment(horizontal="center" if c_idx == 1 else "left", vertical="center")
+                        num_val, fmt = self._parse_numeric(val)
+                        if num_val is not None:
+                            cell.value = num_val
+                            cell.alignment = Alignment(horizontal="right", vertical="center")
+                            cell.number_format = "0" if (c_idx > 1 and str(d_tab["headers"][c_idx - 1]).strip().lower() == "year") else fmt
+                        else:
+                            cell.value = self._safe_excel_text(val)
+                            cell.alignment = Alignment(horizontal="center" if c_idx == 1 else "left", vertical="center")
                 current_row += 1
 
             det_end_row = current_row - 1
@@ -848,15 +870,20 @@ class ExcelExportService:
                     c2.alignment = Alignment(horizontal="right", vertical="center")
                 current_row += 1
 
-        # Adjust Overview Column Widths
+        # Adjust Overview Column Widths & Print Setup
         col_widths_overview = {1: 8, 2: 24, 3: 14, 4: 14, 5: 18, 6: 18, 7: 14, 8: 18}
         for col_idx, width in col_widths_overview.items():
             col_letter = get_column_letter(col_idx)
             ws_overview.column_dimensions[col_letter].width = width
+        ws_overview.sheet_properties.pageSetUpPr.fitToPage = True
+        ws_overview.page_setup.fitToWidth = 1
+        ws_overview.page_setup.fitToHeight = 0
 
         # -------------------------------------------------------------
         # 5. MULTI-SHEET DETAIL TABS
         # -------------------------------------------------------------
+        curr_sym_tab = str(getattr(p.branding, "currency_symbol", None) or "₹").strip() or "₹"
+        curr_fmt_tab = f'"{curr_sym_tab}"#,##0.00'
         for ws_spec in p.worksheets:
             if ws_spec.get("is_dashboard"):
                 continue
@@ -865,11 +892,14 @@ class ExcelExportService:
             ws_tab = wb.create_sheet(title=tab_title)
             ws_tab.freeze_panes = "A2"
             ws_tab.views.sheetView[0].showGridLines = True
+            ws_tab.sheet_properties.pageSetUpPr.fitToPage = True
+            ws_tab.page_setup.fitToWidth = 1
+            ws_tab.page_setup.fitToHeight = 0
 
             t_headers = ws_spec.get("headers", [])
             t_rows = ws_spec.get("rows", [])
 
-            ws_tab.append(t_headers)
+            ws_tab.append([self._safe_excel_text(h) for h in t_headers])
             ws_tab.row_dimensions[1].height = 26
             for col_idx in range(1, len(t_headers) + 1):
                 cell = ws_tab.cell(row=1, column=col_idx)
@@ -878,27 +908,50 @@ class ExcelExportService:
                 cell.alignment = Alignment(horizontal="center" if col_idx == 1 else "left", vertical="center")
                 cell.border = cell_border
 
+            is_kv_tab = len(t_headers) == 2 and str(t_headers[0]).strip().lower() in ("metric", "financial component", "component")
             start_data_r = 2
-            for row_idx, r in enumerate(t_rows, start=2):
-                ws_tab.row_dimensions[row_idx].height = 20
-                is_even = (row_idx % 2 == 0)
-                fill_row = self.zebra_fill if not is_even else None
+            if not t_rows and t_headers:
+                empty_tab_msg = str(ws_spec.get("empty_message") or "No records found for the selected filter.")
+                if len(t_headers) > 1:
+                    ws_tab.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(t_headers))
+                c_emp = ws_tab.cell(row=2, column=1, value=empty_tab_msg)
+                c_emp.font = Font(name="Calibri", size=10, italic=True, color="64748B")
+                c_emp.alignment = Alignment(horizontal="center", vertical="center")
+                c_emp.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                for ci in range(1, len(t_headers) + 1):
+                    ws_tab.cell(row=2, column=ci).border = cell_border
+                ws_tab.row_dimensions[2].height = 24
+            else:
+                for row_idx, r in enumerate(t_rows, start=2):
+                    ws_tab.row_dimensions[row_idx].height = 20
+                    is_even = (row_idx % 2 == 0)
+                    fill_row = self.zebra_fill if not is_even else None
+                    row_lbl = str(r[0] or "").strip().lower() if r else ""
 
-                for col_idx, val in enumerate(r, start=1):
-                    cell = ws_tab.cell(row=row_idx, column=col_idx)
-                    cell.font = self.data_font
-                    cell.border = cell_border
-                    if fill_row:
-                        cell.fill = fill_row
+                    for col_idx, val in enumerate(r, start=1):
+                        cell = ws_tab.cell(row=row_idx, column=col_idx)
+                        cell.font = self.data_font
+                        cell.border = cell_border
+                        if fill_row:
+                            cell.fill = fill_row
 
-                    num_val, fmt = self._parse_numeric(val)
-                    if num_val is not None:
-                        cell.value = num_val
-                        cell.alignment = Alignment(horizontal="right", vertical="center")
-                        cell.number_format = fmt
-                    else:
-                        cell.value = val
-                        cell.alignment = Alignment(horizontal="center" if col_idx == 1 else "left", vertical="center")
+                        if is_kv_tab and col_idx == 2:
+                            self._assign_kv_excel_cell(cell, row_lbl, val, curr_sym_xl=curr_sym_tab)
+                        else:
+                            num_val, fmt = self._parse_numeric(val)
+                            hdr_c_l = str(t_headers[col_idx - 1]).strip().lower() if col_idx - 1 < len(t_headers) else ""
+                            if num_val is not None:
+                                cell.value = num_val
+                                cell.alignment = Alignment(horizontal="right", vertical="center")
+                                if hdr_c_l in ("year", "store id", "customer id", "product id"):
+                                    cell.number_format = "0"
+                                elif any(k in hdr_c_l for k in ("sales", "revenue", "profit", "cost", "valuation", "spend", "aov", "tax", "amount")) and "count" not in hdr_c_l:
+                                    cell.number_format = curr_fmt_tab
+                                else:
+                                    cell.number_format = fmt
+                            else:
+                                cell.value = self._safe_excel_text(val)
+                                cell.alignment = Alignment(horizontal="center" if col_idx == 1 else "left", vertical="center")
 
             end_data_r = len(t_rows) + 1
 
@@ -917,8 +970,8 @@ class ExcelExportService:
                         cell.value = f"=SUM({col_letter}{start_data_r}:{col_letter}{end_data_r})"
                         cell.alignment = Alignment(horizontal="right", vertical="center")
                         hdr_text = t_headers[col_idx - 1].lower()
-                        if "₹" in hdr_text or "value" in hdr_text or "price" in hdr_text or "amount" in hdr_text or "sales" in hdr_text or "cost" in hdr_text or "revenue" in hdr_text:
-                            cell.number_format = "₹#,##0.00"
+                        if curr_sym_tab in hdr_text or any(k in hdr_text for k in ("₹", "value", "price", "amount", "sales", "cost", "revenue", "profit", "tax", "spend")):
+                            cell.number_format = curr_fmt_tab
                         elif "share" in hdr_text or "%" in hdr_text:
                             cell.number_format = "0.00%"
                         else:
@@ -927,10 +980,11 @@ class ExcelExportService:
             if len(t_headers) > 0 and len(t_rows) > 0:
                 ws_tab.auto_filter.ref = f"A1:{get_column_letter(len(t_headers))}{end_data_r}"
 
-            for col in ws_tab.columns:
-                max_len = max((len(str(c.value or "")) for c in col), default=10)
-                col_letter = get_column_letter(col[0].column)
-                ws_tab.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 45)
+            for ci_w in range(1, len(t_headers) + 1):
+                col_cells = [ws_tab.cell(row=r_i, column=ci_w) for r_i in range(1, max(2, len(t_rows) + 2))]
+                max_len = max((len(str(c.value or "")) for c in col_cells), default=10)
+                col_letter = get_column_letter(ci_w)
+                ws_tab.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 45)
 
         detail_sheets = [s for s in wb.worksheets if s.title != "Overview"]
         if detail_sheets:
@@ -938,6 +992,54 @@ class ExcelExportService:
         else:
             wb.active = ws_overview
         return wb
+
+    @staticmethod
+    def _safe_excel_text(val: Any) -> Any:
+        if val is None or isinstance(val, (int, float, Decimal, bool, datetime, date)):
+            return val
+        from app.core.export_utils import sanitize_csv_cell
+        return sanitize_csv_cell(str(val))
+
+    def _assign_kv_excel_cell(self, cell: Any, key_lower: str, val: Any, curr_sym_xl: str = "₹") -> None:
+        if val is None or str(val).strip() == "" or str(val).strip().upper() == "N/A":
+            cell.value = "N/A" if str(val).strip().upper() == "N/A" else ""
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+            return
+        if key_lower == "year":
+            try:
+                cell.value = int(float(str(val)))
+                cell.number_format = "0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                return
+            except (ValueError, TypeError):
+                pass
+        if any(tok in key_lower for tok in ("rate", "margin", "share", "%")):
+            s_v = str(val).strip().rstrip("%").strip()
+            try:
+                cell.value = float(s_v) / 100.0
+                cell.number_format = "0.00%"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                return
+            except (ValueError, TypeError):
+                pass
+        num_val, fmt = self._parse_numeric(val)
+        if num_val is not None:
+            cell.value = num_val
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+            if any(
+                tok in key_lower
+                for tok in (
+                    "sales", "tax", "cgst", "sgst", "igst", "amount", "discount", "refund",
+                    "aov", "revenue", "cogs", "expense", "profit", "spend", "collection",
+                    "liability", "credit", "ltv", "cost", "valuation",
+                )
+            ):
+                cell.number_format = f'"{curr_sym_xl}"#,##0.00'
+            else:
+                cell.number_format = "#,##0" if float(num_val).is_integer() and not any(tok in key_lower for tok in ("amount", "sales")) else fmt
+            return
+        cell.value = self._safe_excel_text(val)
+        cell.alignment = Alignment(horizontal="left", vertical="center")
 
     def _parse_numeric(self, val: Any) -> Tuple[Optional[float], Optional[str]]:
         if val is None or val == "":
