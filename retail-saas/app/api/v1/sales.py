@@ -357,7 +357,7 @@ def void_sale(
         description="Sale ID must be a positive integer",
     ),
     payload: SaleVoidRequest = SaleVoidRequest(),
-    user: User = Depends(require_permission("sales:delete", "sales:create")),
+    user: User = Depends(require_permission("sales:delete")),
     db: Session = Depends(get_db),
 ):
     perms = (user.role.permissions if user.role and user.role.permissions else []) or []
