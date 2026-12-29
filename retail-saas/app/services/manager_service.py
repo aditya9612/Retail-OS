@@ -30,6 +30,7 @@ from app.schemas.manager import (
     CashVarianceItem,
     DailySalesItem,
     DailySalesReport,
+    ManagerProfileResponse,
     OrderReturnActionRequest,
     OrderReturnApprovalResponse,
     RefundActionRequest,
@@ -87,6 +88,35 @@ class ManagerService:
         if not store:
             raise ForbiddenException("Assigned store is unavailable or inactive")
         return store
+
+
+    def get_manager_profile(self, db, user: User) -> ManagerProfileResponse:
+        self._require_manager(user)
+
+        if user.tenant_id is None or user.store_id is None:
+            raise NotFoundException("Manager does not have an assigned store")
+
+        store = (
+            db.query(Store)
+            .filter(
+                Store.id == user.store_id,
+                Store.tenant_id == user.tenant_id,
+            )
+            .first()
+        )
+
+        if store is None:
+            raise NotFoundException("Assigned store not found")
+
+        return ManagerProfileResponse(
+            id=user.id,
+            full_name=user.full_name,
+            email=user.email,
+            phone=user.phone,
+            profile_photo=user.profile_photo,
+            store=store,
+        )
+
 
     def _get_shift_for_manager(self, db, user: User, shift_id: int) -> POSShift:
         store = self._get_manager_store(db, user)

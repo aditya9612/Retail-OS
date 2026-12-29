@@ -22,6 +22,7 @@ from app.schemas.dashboard import DashboardResponse, ManagerOverviewMetrics
 from app.schemas.manager import (
     CashVarianceReport,
     DailySalesReport,
+    ManagerProfileResponse,
     OrderReturnActionRequest,
     OrderReturnApprovalResponse,
     RefundActionRequest,
@@ -55,6 +56,25 @@ def _require_manager(user: User = Depends(get_current_user)) -> User:
             detail="Only Store Managers can access this endpoint",
         )
     return user
+
+# ========================================================================
+# Manager Profile
+# ========================================================================
+
+@router.get(
+    "/profile",
+    response_model=ManagerProfileResponse,
+    summary="Get manager profile and assigned store details",
+)
+def get_manager_profile(
+    user: User = Depends(_require_manager),
+    service: ManagerService = Depends(_get_service),
+    db: Session = Depends(get_db),
+):
+    return service.get_manager_profile(
+        db=db,
+        user=user,
+    )
 
 
 # ========================================================================

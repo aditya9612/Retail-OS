@@ -26,6 +26,7 @@ class ShiftListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+
 class ShiftDetailResponse(ShiftListItem):
     total_sales: float = 0.0
     cash_movements: List[dict] = Field(default_factory=list)
@@ -248,5 +249,36 @@ class DailySalesReport(BaseModel):
     total_refund_amount: Decimal
     net_sales: Decimal
     items: List[DailySalesItem]
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# ---------------------------------------------------------------------------
+# Manager Profile
+# ---------------------------------------------------------------------------
+
+class ManagerStoreProfile(BaseModel):
+    id: int
+    name: str
+    is_active: bool
+    code: Optional[str] = None
+    address: Optional[str] = None
+    city: Optional[str] = None
+    district: Optional[str] = None
+    state: Optional[str] = None
+    pincode: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ManagerProfileResponse(BaseModel):
+    id: int
+    full_name: str
+    email: str
+    phone: Optional[str] = None
+    profile_photo: Optional[str] = None
+    store: ManagerStoreProfile
 
     model_config = ConfigDict(from_attributes=True)
