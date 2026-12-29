@@ -17,6 +17,9 @@ from reportlab.lib.utils import ImageReader, simpleSplit
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
+    BaseDocTemplate,
+    Frame,
+    PageTemplate,
     SimpleDocTemplate,
     Paragraph,
     Spacer,
@@ -632,6 +635,8 @@ class NumberedReportCanvas(canvas.Canvas):
         self._show_footer = True
         self._show_page_number = True
         self._show_powered_by = True
+        self._left_margin = 34.0
+        self._right_margin = 34.0
         self.printed_at = ""
 
     def showPage(self):
@@ -651,11 +656,14 @@ class NumberedReportCanvas(canvas.Canvas):
     def draw_page_number(self, page_count):
         if not getattr(self, "_show_footer", True):
             return
+        lm = float(getattr(self, "_left_margin", 34.0))
+        rm = float(getattr(self, "_right_margin", 34.0))
+        content_w = A4[0] - lm - rm
         self.saveState()
-        # Subtle divider rule above footer aligned to global 32pt margins (~11.3 mm)
+        # Subtle divider rule above footer aligned strictly to shared left_margin & right_margin
         self.setStrokeColor(colors.HexColor("#CBD5E1"))
         self.setLineWidth(0.65)
-        self.line(32, 28, A4[0] - 32, 28)
+        self.line(lm, 28, A4[0] - rm, 28)
 
         footer_sz = 8.2
         u_font = "ReportUnicode" if "ReportUnicode" in pdfmetrics.getRegisteredFontNames() else "Helvetica"
@@ -672,16 +680,16 @@ class NumberedReportCanvas(canvas.Canvas):
 
         if left_txt:
             self.setFont(u_font, footer_sz)
-            self.drawString(32, 16.5, left_txt)
+            self.drawString(lm, 16.5, left_txt)
         if right_txt:
             self.setFont(u_font, footer_sz)
-            self.drawRightString(A4[0] - 32, 16.5, right_txt)
+            self.drawRightString(A4[0] - rm, 16.5, right_txt)
 
         if self._footer_center:
             center_txt = str(self._footer_center).strip()
             c_font = _pick_report_font(center_txt, bold=False, unicode_font=u_font)
             side_guard = max(left_w, right_w)
-            max_center_w = max(80.0, (A4[0] - 64.0) - (2.0 * side_guard) - 24.0)
+            max_center_w = max(80.0, content_w - (2.0 * side_guard) - 24.0)
             if self.stringWidth(center_txt, c_font, footer_sz) > max_center_w:
                 ell = "..."
                 while center_txt and self.stringWidth(center_txt + ell, c_font, footer_sz) > max_center_w:
@@ -689,7 +697,7 @@ class NumberedReportCanvas(canvas.Canvas):
                 center_txt = (center_txt.rstrip(" —-") + ell) if center_txt else ""
             if center_txt:
                 self.setFont(c_font, footer_sz)
-                self.drawCentredString(A4[0] / 2.0, 16.5, center_txt)
+                self.drawCentredString(lm + content_w / 2.0, 16.5, center_txt)
         self.restoreState()
 
 
@@ -699,6 +707,8 @@ def make_numbered_canvas(
     show_footer: bool = True,
     show_page_number: bool = True,
     show_powered_by: bool = True,
+    left_margin: float = 34.0,
+    right_margin: float = 34.0,
 ):
     class CustomNumberedCanvas(NumberedReportCanvas):
         def __init__(self, *args, **kwargs):
@@ -708,6 +718,8 @@ def make_numbered_canvas(
             self._show_footer = show_footer
             self._show_page_number = show_page_number
             self._show_powered_by = show_powered_by
+            self._left_margin = left_margin
+            self._right_margin = right_margin
 
     return CustomNumberedCanvas
 
@@ -914,10 +926,12 @@ class BrandedReportHeader(Flowable):
         self,
         branding: Optional[BrandingContext],
         theme: ExportTheme,
-        width: float = 531.0,
+        width: float = 527.28,
         height: float = 68.0,
         logo_path: Optional[str] = None,
         unicode_font: str = "Helvetica",
+        right_margin: float = 34.0,
+        top_margin: float = 20.0,
     ):
         super().__init__()
         self.branding = branding
@@ -926,6 +940,8 @@ class BrandedReportHeader(Flowable):
         self.height = height
         self.logo_path = logo_path
         self.unicode_font = unicode_font
+        self.right_margin = right_margin
+        self.top_margin = top_margin
 
     def wrap(self, availWidth, availHeight):
         return self.width, self.height
@@ -938,9 +954,9 @@ class BrandedReportHeader(Flowable):
         # Top-right diagonal amber corner ribbon extending to physical top-right edge
         _draw_top_right_corner_accent(
             canv,
-            x_right=w + 32.0,
-            y_top=h + 24.0,
-            height=h + 24.0,
+            x_right=w + self.right_margin,
+            y_top=h + self.top_margin,
+            height=h + self.top_margin,
             accent_light=colors.HexColor("#F59E0B"),
             accent_dark=colors.HexColor("#B45309"),
         )
@@ -1244,6 +1260,17 @@ class _StorePeriodStrip(Flowable):
         canv.roundRect(0, 0, w, h, 4.0, stroke=1, fill=1)
 
         y_txt = 7.5
+        mid_x = w * 0.50
+
+        def _fit_strip(txt: str, fnt: str, sz: float, mw: float) -> str:
+            if canv.stringWidth(txt, fnt, sz) <= mw:
+                return txt
+            ell = "..."
+            t = txt
+            while t and canv.stringWidth(t + ell, fnt, sz) > mw:
+                t = t[:-1]
+            return (t.rstrip() + ell) if t else ""
+
         # Store icon & text
         _draw_contact_vector_icon(canv, "store", 9.0, 7.0, colors.HexColor("#1E3A8A"))
         canv.setFont("Helvetica-Bold", 7.8)
@@ -1251,10 +1278,9 @@ class _StorePeriodStrip(Flowable):
         canv.drawString(23.0, y_txt, "Store :")
         s_font = _pick_report_font(self.store_info, bold=False, unicode_font=self.unicode_font)
         canv.setFont(s_font, 7.8)
-        canv.drawString(54.0, y_txt, str(self.store_info)[:42])
+        canv.drawString(54.0, y_txt, _fit_strip(str(self.store_info), s_font, 7.8, max(60.0, mid_x - 62.0)))
 
         # Center pipe
-        mid_x = w * 0.50
         canv.setStrokeColor(colors.HexColor("#94A3B8"))
         canv.line(mid_x, 5.0, mid_x, h - 5.0)
 
@@ -1267,7 +1293,8 @@ class _StorePeriodStrip(Flowable):
         lbl_w = canv.stringWidth(lbl_str, "Helvetica-Bold", 7.8)
         p_font = _pick_report_font(self.period_str, bold=False, unicode_font=self.unicode_font)
         canv.setFont(p_font, 7.8)
-        canv.drawString(mid_x + 27.0 + lbl_w + 5.0, y_txt, str(self.period_str)[:42])
+        px = mid_x + 27.0 + lbl_w + 5.0
+        canv.drawString(px, y_txt, _fit_strip(str(self.period_str), p_font, 7.8, max(60.0, w - px - 8.0)))
         canv.restoreState()
 
 
@@ -3136,7 +3163,8 @@ class DocumentRenderer:
         if num_cols == 1:
             return [printable_width]
         if num_cols == 2:
-            return [printable_width * 0.58, printable_width * 0.42]
+            w0 = round(printable_width * 0.58, 2)
+            return [w0, round(printable_width - w0, 2)]
         if is_indexed:
             idx_w = 24.0
             rem = printable_width - idx_w
@@ -3152,7 +3180,9 @@ class DocumentRenderer:
                 else:
                     weights.append(1.0)
             tot_w = sum(weights) or 1.0
-            return [idx_w] + [round(rem * (w / tot_w), 2) for w in weights]
+            cols = [idx_w] + [round(rem * (w / tot_w), 2) for w in weights]
+            cols[-1] = round(cols[-1] + (printable_width - sum(cols)), 2)
+            return cols
         weights = []
         for hi, h in enumerate(headers):
             hl = str(h).lower()
@@ -3167,7 +3197,9 @@ class DocumentRenderer:
             else:
                 weights.append(1.0)
         tot_w = sum(weights) or 1.0
-        return [round(printable_width * (w / tot_w), 2) for w in weights]
+        cols = [round(printable_width * (w / tot_w), 2) for w in weights]
+        cols[-1] = round(cols[-1] + (printable_width - sum(cols)), 2)
+        return cols
 
     def _build_navy_data_table(
         self,
@@ -3349,20 +3381,39 @@ class DocumentRenderer:
         8. Optional Valuation Summary + Sky-blue Key Takeaways card + Running footer
         """
         buffer = io.BytesIO()
-        doc = SimpleDocTemplate(
+        page_w, page_h = A4
+        left_margin = 34.0
+        right_margin = 34.0
+        top_margin = 20.0
+        bottom_margin = 34.0
+        content_width = round(page_w - left_margin - right_margin, 2)
+        printable_width = content_width
+
+        frame = Frame(
+            left_margin,
+            bottom_margin,
+            content_width,
+            page_h - top_margin - bottom_margin,
+            id="report_frame",
+            leftPadding=0,
+            rightPadding=0,
+            topPadding=0,
+            bottomPadding=0,
+        )
+        doc = BaseDocTemplate(
             buffer,
             pagesize=A4,
-            leftMargin=32,
-            rightMargin=32,
-            topMargin=20,
-            bottomMargin=34,
+            leftMargin=left_margin,
+            rightMargin=right_margin,
+            topMargin=top_margin,
+            bottomMargin=bottom_margin,
         )
+        doc.addPageTemplates([PageTemplate(id="report_page", frames=[frame])])
 
         unicode_font = self._ensure_report_unicode_font()
         styles = getSampleStyleSheet()
         normal = styles["Normal"]
         normal.fontName = unicode_font
-        printable_width = 531.0
 
         elements: list[Flowable] = []
         theme = get_theme_for_report(getattr(p, "report_type", None) or getattr(p, "title", None))
@@ -3378,9 +3429,11 @@ class DocumentRenderer:
             BrandedReportHeader(
                 branding=p.branding,
                 theme=theme,
-                width=printable_width,
+                width=content_width,
                 logo_path=logo_path,
                 unicode_font=unicode_font,
+                right_margin=right_margin,
+                top_margin=top_margin,
             )
         )
         elements.append(Spacer(1, 4))
@@ -3394,7 +3447,7 @@ class DocumentRenderer:
                 generated_on=str(getattr(p, "generated_on", "")),
                 generated_by=str(getattr(p, "generated_by", "")),
                 currency=str(getattr(p, "currency", "INR (₹)")),
-                width=printable_width,
+                width=content_width,
                 unicode_font=unicode_font,
             )
         )
@@ -3406,7 +3459,7 @@ class DocumentRenderer:
                 store_info=str(getattr(p, "store_info", "All Stores")),
                 period_str=str(getattr(p, "period_str", "All Time")),
                 theme=theme,
-                width=printable_width,
+                width=content_width,
                 unicode_font=unicode_font,
                 period_label=str(getattr(p, "period_label", "Report Period :") or "Report Period :"),
             )
@@ -3418,11 +3471,13 @@ class DocumentRenderer:
         if kpi_cards:
             n_cards = len(kpi_cards)
             gap = 8.0
-            card_w = (printable_width - gap * (n_cards - 1)) / n_cards
+            card_w = round((content_width - gap * (n_cards - 1)) / n_cards, 2)
+            last_card_w = round(content_width - (card_w * (n_cards - 1)) - gap * (n_cards - 1), 2)
             default_shapes = ["box", "currency", "chart", "layers"]
 
             card_boxes = []
             for idx, card in enumerate(kpi_cards):
+                this_card_w = last_card_w if idx == (n_cards - 1) else card_w
                 lbl = str(card.get("label", "METRIC"))
                 val = str(card.get("value", ""))
 
@@ -3455,14 +3510,18 @@ class DocumentRenderer:
 
                 lbl_font = _pick_report_font(lbl, bold=True, unicode_font=unicode_font)
                 val_font = _pick_report_font(val, bold=True, unicode_font=unicode_font)
-                val_sz = 11.8 if len(val) <= 10 else (9.8 if len(val) <= 15 else 8.2)
+                max_val_w = max(40.0, this_card_w - 38.0)
+                val_sz = 11.8
+                bold_val_font = val_font if val_font != "Helvetica" else "Helvetica-Bold"
+                while val_sz > 7.0 and pdfmetrics.stringWidth(val, bold_val_font, val_sz) > max_val_w:
+                    val_sz -= 0.4
                 text_content = (
                     f"<para align='left'>"
                     f"<font size='6.4' color='#475569' name='{lbl_font}'><b>{_xml_escape(lbl)}</b></font><br/>"
-                    f"<font size='{val_sz}' color='#0F172A' name='{val_font}'><b>{_xml_escape(val)}</b></font>"
+                    f"<font size='{val_sz:.1f}' color='#0F172A' name='{val_font}'><b>{_xml_escape(val)}</b></font>"
                     f"</para>"
                 )
-                inner_t = PlatyTable([[d, Paragraph(text_content, normal)]], colWidths=[24, max(40.0, card_w - 36)])
+                inner_t = PlatyTable([[d, Paragraph(text_content, normal)]], colWidths=[24, max(40.0, this_card_w - 36)])
                 inner_t.setStyle(PlatyTableStyle([
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                     ("LEFTPADDING", (0, 0), (-1, -1), 0),
@@ -3471,7 +3530,7 @@ class DocumentRenderer:
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
                 ]))
 
-                card_box = PlatyTable([[inner_t]], colWidths=[card_w], rowHeights=[38.0])
+                card_box = PlatyTable([[inner_t]], colWidths=[this_card_w], rowHeights=[38.0])
                 card_box.setStyle(PlatyTableStyle([
                     ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
                     ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
@@ -3482,12 +3541,12 @@ class DocumentRenderer:
                     ("TOPPADDING", (0, 0), (-1, -1), 5),
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                 ]))
-                card_boxes.append(card_box)
+                card_boxes.append((card_box, this_card_w))
 
             kpi_row, kpi_widths = [], []
-            for i, cbox in enumerate(card_boxes):
+            for i, (cbox, cw) in enumerate(card_boxes):
                 kpi_row.append(cbox)
-                kpi_widths.append(card_w)
+                kpi_widths.append(cw)
                 if i < len(card_boxes) - 1:
                     kpi_row.append("")
                     kpi_widths.append(gap)
@@ -3520,10 +3579,13 @@ class DocumentRenderer:
         )
 
         if has_c1 and has_c2:
-            c1 = self._build_chart_flowable(primary_chart_cfg, width=260.0, unicode_font=unicode_font)
-            c2 = self._build_chart_flowable(secondary_chart_cfg, width=260.0, unicode_font=unicode_font)
+            chart_gap = 10.0
+            chart_w = round((content_width - chart_gap) / 2.0, 2)
+            actual_gap = round(content_width - (2.0 * chart_w), 2)
+            c1 = self._build_chart_flowable(primary_chart_cfg, width=chart_w, unicode_font=unicode_font)
+            c2 = self._build_chart_flowable(secondary_chart_cfg, width=chart_w, unicode_font=unicode_font)
             if c1 and c2:
-                charts_row = PlatyTable([[c1, "", c2]], colWidths=[260.0, 11.0, 260.0])
+                charts_row = PlatyTable([[c1, "", c2]], colWidths=[chart_w, actual_gap, chart_w])
                 charts_row.setStyle(PlatyTableStyle([
                     ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("LEFTPADDING", (0, 0), (-1, -1), 0),
@@ -3750,6 +3812,8 @@ class DocumentRenderer:
             show_footer=show_footer,
             show_page_number=show_page_number,
             show_powered_by=show_powered_by,
+            left_margin=left_margin,
+            right_margin=right_margin,
         )
         doc.build(elements, canvasmaker=canvas_maker)
         buffer.seek(0)
