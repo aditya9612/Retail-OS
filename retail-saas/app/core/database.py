@@ -341,6 +341,40 @@ def ensure_schema_compatibility() -> None:
                         exc,
                     )
 
+        if "document_settings" in existing_cols:
+            doc_cols = existing_cols["document_settings"]
+            doc_bool_additions = [
+                ("show_footer", 1),
+                ("show_company_stamp", 0),
+                ("show_page_number", 1),
+                ("show_powered_by", 1),
+                ("show_cashier_name", 1),
+            ]
+            for col_name, default_bit in doc_bool_additions:
+                if col_name not in doc_cols:
+                    try:
+                        with engine.begin() as conn:
+                            conn.execute(
+                                text(
+                                    f"ALTER TABLE `document_settings` "
+                                    f"ADD COLUMN `{col_name}` TINYINT(1) NOT NULL DEFAULT {default_bit}"
+                                )
+                            )
+                        doc_cols.add(col_name)
+                    except Exception as exc:
+                        logger.warning("Could not add document_settings.%s: %s", col_name, exc)
+                else:
+                    try:
+                        with engine.begin() as conn:
+                            conn.execute(
+                                text(
+                                    f"UPDATE `document_settings` SET `{col_name}` = {default_bit} "
+                                    f"WHERE `{col_name}` IS NULL"
+                                )
+                            )
+                    except Exception as exc:
+                        logger.warning("Could not backfill document_settings.%s: %s", col_name, exc)
+
         if "products" in existing_cols:
             prod_cols = existing_cols["products"]
 

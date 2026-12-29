@@ -3787,19 +3787,23 @@ class BillingService:
             .all()
         )
 
+        total_amt = Decimal(str(invoice.total_amount or 0))
+        paid_sum = sum(
+            (
+                Decimal(str(p.amount or 0))
+                for p in payments
+                if str(getattr(p, "status", "completed") or "completed").lower()
+                in ("completed", "paid", "captured", "success")
+            ),
+            Decimal("0.00"),
+        )
+
         inv_status = str(getattr(invoice, "status", "") or "").lower().strip()
         if inv_status in ("void", "cancelled", "refunded", "draft", "unpaid", "pending"):
             payment_status = inv_status.upper()
         elif inv_status in ("partial", "partially_paid"):
             payment_status = "PARTIAL"
         elif payments:
-            paid_sum = sum(
-                Decimal(str(p.amount or 0))
-                for p in payments
-                if str(getattr(p, "status", "completed") or "completed").lower()
-                in ("completed", "paid", "captured", "success")
-            )
-            total_amt = Decimal(str(invoice.total_amount or 0))
             if paid_sum >= total_amt and total_amt > 0:
                 payment_status = "PAID"
             elif paid_sum > 0:
@@ -3812,6 +3816,10 @@ class BillingService:
             payment_status = "PAID"
         else:
             payment_status = "UNPAID"
+
+        if payment_status == "PAID" and paid_sum < total_amt:
+            paid_sum = total_amt
+        balance_due = max(Decimal("0.00"), total_amt - paid_sum)
 
         # Use DocumentSettingsService and DocumentRenderer for PDF generation
         from app.services.document_settings_service import DocumentSettingsService
@@ -3839,6 +3847,8 @@ class BillingService:
             upi_payee_name=branding.upi_payee_name,
             payment_status=payment_status,
             public_pdf_url=public_pdf_url,
+            payable_amount=balance_due,
+            currency=(branding.currency if branding and getattr(branding, "currency", None) else "INR"),
         )
 
         cashier_name = ""
@@ -3868,6 +3878,8 @@ class BillingService:
             "igst_amount": float(invoice.igst_amount),
             "total_amount": float(invoice.total_amount),
             "total": float(invoice.total_amount),
+            "paid_amount": float(paid_sum),
+            "balance_due": float(balance_due),
             "qr_data": qr_data,
             "is_b2b": bool(customer and customer.gstin),
             "cashier": cashier_name,
@@ -3880,6 +3892,10 @@ class BillingService:
                 "name": customer.name if customer else "Walk-in Customer",
                 "phone": customer.phone if customer else "",
                 "address": customer.address if customer else "",
+                "city": getattr(customer, "city", "") or "",
+                "state": getattr(customer, "state", "") or "",
+                "pincode": getattr(customer, "pincode", "") or "",
+                "shipping_address": (getattr(order, "delivery_address", None) or getattr(order, "shipping_address", None) or "") if order else "",
                 "gstin": customer.gstin if customer else "",
             } if customer else None,
             "items": self._invoice_pdf_items(invoice, order),

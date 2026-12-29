@@ -679,21 +679,32 @@ def toggle_store_online_status(
     )
 
 
-@router.post("/upload-asset", response_model=StorefrontUploadResponse, summary="Upload Media Asset (Logo, Banner, Favicon)")
+@router.post("/upload-asset", response_model=StorefrontUploadResponse, summary="Upload Media Asset (Logo, Banner, Favicon, Signature, Stamp)")
 async def upload_storefront_asset(
-    file: UploadFile = File(..., description="Media file (PNG, JPG, JPEG, SVG, ICO, WEBP - max 5MB)"),
-    asset_type: str = Form(default="logo", description="Asset type: logo (default), banner, favicon, or og_image"),
+    file: UploadFile = File(..., description="Media file (PNG, JPG, JPEG, WEBP; ICO also allowed for favicon - max 5MB)"),
+    asset_type: str = Form(default="logo", description="Asset type: logo (default), banner, favicon, og_image, signature, or stamp"),
     store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID (> 0). If omitted, uploads company master asset."),
     user: User = Depends(require_settings_write),
     db: Session = Depends(get_db),
 ):
     """
-    Unified media asset upload endpoint for store/company logo, website banner, and browser favicon.
-    Automatically updates both the online website and all billing documents (invoices/bills) in real time.
+    Unified media asset upload endpoint for store/company logo, website banner, browser favicon,
+    authorized signature, and company stamp.
+    Automatically updates the online website and/or billing documents (invoices/bills) in real time.
     """
     tenant_id = _require_tenant_id(user)
     resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
     content = await file.read()
+    clean_type = (asset_type or "").strip().lower()
+    if clean_type in {"signature", "stamp"}:
+        return DocumentSettingsService(db).upload_document_asset(
+            tenant_id=tenant_id,
+            store_id=resolved_store_id,
+            asset_type=clean_type,
+            filename=file.filename or "",
+            content=content,
+        )
+
     res = StorefrontService(db).upload_asset(
         tenant_id=tenant_id,
         store_id=resolved_store_id,
@@ -709,15 +720,23 @@ async def upload_storefront_asset(
     return res
 
 
-@router.delete("/asset", response_model=StorefrontAssetDeleteResponse, summary="Delete Specific Storefront Media Asset")
+@router.delete("/asset", response_model=StorefrontAssetDeleteResponse, summary="Delete Specific Storefront or Document Media Asset")
 def delete_storefront_asset(
-    asset_type: Literal["logo", "banner", "favicon", "og_image"] = Query(..., description="Asset type to delete: logo, banner, favicon, or og_image"),
+    asset_type: Literal["logo", "banner", "favicon", "og_image", "signature", "stamp"] = Query(
+        ..., description="Asset type to delete: logo, banner, favicon, og_image, signature, or stamp"
+    ),
     store_id: Optional[int] = Query(default=None, gt=0, description="Optional store ID (> 0)"),
     user: User = Depends(require_settings_write),
     db: Session = Depends(get_db),
 ):
     tenant_id = _require_tenant_id(user)
     resolved_store_id = _resolve_setting_store_id(db, user, tenant_id, store_id, is_write=True)
+    if asset_type in {"signature", "stamp"}:
+        return DocumentSettingsService(db).delete_document_asset(
+            tenant_id=tenant_id,
+            store_id=resolved_store_id,
+            asset_type=asset_type,
+        )
     return StorefrontService(db).delete_asset(
         tenant_id=tenant_id,
         store_id=resolved_store_id,

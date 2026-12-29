@@ -47,8 +47,19 @@ class DocumentSettingBase(BaseModel):
     show_qr: bool = Field(default=True, description="Whether to display UPI payment QR code on printed documents")
     show_signature: bool = Field(default=False, description="Whether to include signature box on invoices")
     show_payment_details: bool = Field(default=True, description="Whether to display payment breakdown table")
+    show_footer: bool = Field(default=True, description="Whether to display page footer on printed documents")
+    footer_title: Optional[str] = Field(default=None, max_length=255, description="Primary center-aligned footer title")
+    footer_message: Optional[str] = Field(default=None, max_length=500, description="Secondary center-aligned footer message")
+    signature_label: Optional[str] = Field(default=None, max_length=100, description="Label printed below the signature line")
+    signatory_name: Optional[str] = Field(default=None, max_length=150, description="Optional signatory person name")
+    show_company_stamp: bool = Field(default=False, description="Whether to display uploaded company stamp on printed documents")
+    company_stamp_url: str | None = Field(default=None, max_length=500, description="Relative URL path to uploaded company stamp image")
+    show_page_number: bool = Field(default=True, description="Whether to display dynamic Page X of Y in footer")
+    show_powered_by: bool = Field(default=True, description="Whether to display Powered by RetailOS in footer")
+    show_cashier_name: bool = Field(default=True, description="Whether to display cashier name on retail bills")
     logo_path: str | None = Field(default=None, description="Relative URL path to uploaded logo image")
     signature_image_url: str | None = Field(default=None, max_length=500, description="Relative URL path to authorized signature image")
+    signature_url: str | None = Field(default=None, max_length=500, description="Alias for signature_image_url")
 
     # Storefront & Online Website Configuration (Unified)
     is_online: Optional[bool] = Field(default=None, description="Whether the online store is open/active for customers")
@@ -188,6 +199,34 @@ class DocumentSettingBase(BaseModel):
     def validate_secondary_phones(cls, v: str | None) -> str | None:
         return cls.validate_branding_phone(v)
 
+    @field_validator("footer_title", "footer_message", "signature_label", "signatory_name")
+    @classmethod
+    def validate_footer_and_sig_text(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        lower = cleaned.lower()
+        if "<script" in lower or "javascript:" in lower:
+            raise ValueError("Text cannot contain executable script content")
+        return cleaned
+
+    @field_validator("signature_image_url", "signature_url", "company_stamp_url")
+    @classmethod
+    def validate_document_asset_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        lower = cleaned.lower()
+        if "<script" in lower or "javascript:" in lower or ".." in cleaned:
+            raise ValueError("Invalid asset URL")
+        if not re.match(r"^(?:https?://|/)[^\s]+$", cleaned):
+            raise ValueError("Asset URL must start with / or http(s)://")
+        return cleaned
+
 
 class DocumentSettingCreate(DocumentSettingBase):
     model_config = ConfigDict(extra="forbid")
@@ -210,6 +249,24 @@ class DocumentSettingResponse(DocumentSettingBase):
     @classmethod
     def allow_existing_branding_fields(cls, v: Any) -> Any:
         return v
+
+    @field_validator("show_gstin", "show_qr", "show_payment_details", "show_footer", "show_page_number", "show_powered_by", "show_cashier_name", mode="before")
+    @classmethod
+    def coerce_null_true_bools(cls, v: Any) -> Any:
+        return True if v is None else v
+
+    @field_validator("show_signature", "show_company_stamp", mode="before")
+    @classmethod
+    def coerce_null_false_bools(cls, v: Any) -> Any:
+        return False if v is None else v
+
+    @model_validator(mode="after")
+    def sync_signature_url_alias(self) -> "DocumentSettingResponse":
+        if self.signature_url is None and self.signature_image_url is not None:
+            self.signature_url = self.signature_image_url
+        elif self.signature_image_url is None and self.signature_url is not None:
+            self.signature_image_url = self.signature_url
+        return self
 
 
 class DocumentSettingFetchResponse(BaseModel):
@@ -268,6 +325,7 @@ class BrandingContext(BaseModel):
     bank_account_details: str = ""
     footer_text: str = ""
     terms_and_conditions: str = ""
+    return_policy: str = ""
     invoice_prefix: str = "INV"
     bill_prefix: str = "BILL"
     padding_length: int = 6
@@ -280,8 +338,19 @@ class BrandingContext(BaseModel):
     show_qr: bool = True
     show_signature: bool = False
     show_payment_details: bool = True
+    show_footer: bool = True
+    footer_title: str = ""
+    footer_message: str = ""
+    signature_label: str = "Authorized Signatory"
+    signatory_name: str = ""
+    show_company_stamp: bool = False
+    company_stamp_url: str | None = None
+    show_page_number: bool = True
+    show_powered_by: bool = True
+    show_cashier_name: bool = True
     logo_url: str | None = None
     signature_image_url: str | None = None
+    signature_url: str | None = None
 
 
 # Alias for backward compatibility

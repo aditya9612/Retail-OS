@@ -62,10 +62,22 @@ class DocumentSetting(Base, TimestampMixin):
     show_qr: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     show_signature: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     show_payment_details: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    show_footer: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    show_company_stamp: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    show_page_number: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    show_powered_by: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    show_cashier_name: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
-    # Logo & signature are stored as paths relative to the static/uploads directory
+    # Footer & signature customization
+    footer_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    footer_message: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    signature_label: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    signatory_name: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+
+    # Logo, signature & stamp are stored as paths relative to the static/uploads directory
     logo_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     signature_image_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    company_stamp_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     # Relationships – only for convenience
     tenant: Mapped["Tenant"] = relationship("Tenant", backref="document_settings")

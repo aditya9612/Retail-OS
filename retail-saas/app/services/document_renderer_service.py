@@ -1,10 +1,12 @@
 import io
 import logging
 import re
-from datetime import datetime
-from decimal import Decimal
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Dict, Any, Optional
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import qrcode
 import html
@@ -257,8 +259,8 @@ def _format_statutory_parts(branding: Any) -> list[str]:
 
 def format_document_number(raw_number: Any, prefix: Optional[str] = None, doc_type: str = "invoice") -> str:
     """
-    Safely composes or adapts document numbers to prevent duplicate prefix composition
-    such as DM-BILL--INV-2026-000004 or DM-INV--INV-2026-000004.
+    Safely composes or adapts document numbers without duplicating prefixes
+    such as INV-SSM-INV-20261223-000002 or BILL-SSM-INV-20261223-000002.
     """
     raw = str(raw_number or "").strip()
     if not raw:
@@ -270,14 +272,35 @@ def format_document_number(raw_number: Any, prefix: Optional[str] = None, doc_ty
     if not clean_prefix:
         return raw
 
-    # If raw already starts with clean_prefix-
-    if raw.startswith(f"{clean_prefix}-") or raw == clean_prefix:
+    raw_upper = raw.upper()
+    prefix_upper = clean_prefix.upper()
+
+    # Already begins with configured prefix (e.g. INV-1001, DM-BILL-...)
+    if raw_upper.startswith(f"{prefix_upper}-") or raw_upper.startswith(f"{prefix_upper}_") or raw_upper == prefix_upper:
         return raw
 
-    # If raw already starts with a standard doc prefix (e.g. INV-..., ORD-..., CN-..., BILL-...)
-    # replace the leading doc-type token with clean_prefix so we never get BILL-INV-...
+    # Handle org-scoped numbers like SSM-INV-20261223-000002 or ORG-BILL-0001
+    m_org = re.match(
+        r"^([A-Za-z0-9_]+)[-_]+(INV|BILL|RCPT|POS)[-_]+(.+)$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if m_org:
+        org_tok, kind_tok, rest = m_org.group(1), m_org.group(2), m_org.group(3)
+        std_tokens = {"INV", "BILL", "RCPT", "POS"}
+        if prefix_upper in std_tokens:
+            if doc_type == "invoice" and kind_tok.upper() == "INV":
+                return raw
+            if kind_tok.upper() == prefix_upper:
+                return raw
+            return f"{org_tok}-{clean_prefix}-{rest}"
+        if prefix_upper.startswith(f"{org_tok.upper()}-") or prefix_upper.startswith(f"{org_tok.upper()}_"):
+            return f"{clean_prefix}-{rest}"
+        return f"{clean_prefix}-{rest}"
+
+    # If raw starts with a standard doc prefix (e.g. INV-2026-000004), replace leading token with clean_prefix
     m_doc = re.match(
-        r"^(?:INV|BILL|RCPT|POS|ORD|CN|PO|GRN|TR)[-_]+([A-Za-z0-9]+[-_].+)$",
+        r"^(?:INV|BILL|RCPT|POS|ORD|CN|PO|GRN|TR)[-_]+([A-Za-z0-9]+.*)$",
         raw,
         flags=re.IGNORECASE,
     )
@@ -295,6 +318,292 @@ def format_document_number(raw_number: Any, prefix: Optional[str] = None, doc_ty
         return f"{clean_prefix}-{m2.group(1)}"
 
     return f"{clean_prefix}-{raw}"
+
+
+def _format_number_grouped(value: Any, currency_code: str = "INR", decimals: int = 2) -> str:
+    """Format monetary values using Indian numbering (e.g. 1,15,000.00) for INR or standard grouping otherwise."""
+    try:
+        q = Decimal("1") if decimals <= 0 else Decimal("0." + "0" * (decimals - 1) + "1")
+        dec = Decimal(str(value or 0)).quantize(q, rounding=ROUND_HALF_UP)
+    except Exception:
+        dec = Decimal("0.00")
+
+    neg = dec < 0
+    dec = abs(dec)
+    s = f"{dec:.{decimals}f}"
+    if "." in s:
+        int_part, frac_part = s.split(".", 1)
+    else:
+        int_part, frac_part = s, ""
+
+    is_inr = str(currency_code or "INR").strip().upper() == "INR"
+    if is_inr and len(int_part) > 3:
+        last3 = int_part[-3:]
+        rest = int_part[:-3]
+        groups = []
+        while len(rest) > 2:
+            groups.append(rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            groups.append(rest)
+        groups.reverse()
+        grouped_int = ",".join(groups) + "," + last3
+    elif len(int_part) > 3:
+        grouped_int = f"{int(int_part):,}"
+    else:
+        grouped_int = int_part
+
+    sign = "-" if neg else ""
+    return f"{sign}{grouped_int}.{frac_part}" if decimals > 0 else f"{sign}{grouped_int}"
+
+
+def _build_full_address(
+    base_address: Optional[str],
+    city: Optional[str] = None,
+    state: Optional[str] = None,
+    pincode: Optional[str] = None,
+    country: Optional[str] = None,
+) -> str:
+    """Assemble full address from available components without duplicating existing segments."""
+    base = str(base_address or "").strip().strip(",")
+    parts: list[str] = [base] if base else []
+    base_low = base.lower()
+
+    def _present(val: Optional[str]) -> bool:
+        v = str(val or "").strip()
+        if not v:
+            return True
+        if v.lower() in base_low:
+            return True
+        return any(v.lower() == p.lower() for p in parts)
+
+    city_s = str(city or "").strip()
+    if city_s and not _present(city_s):
+        parts.append(city_s)
+
+    state_s = str(state or "").strip()
+    pin_s = str(pincode or "").strip()
+    state_added = False
+    if state_s and not _present(state_s):
+        if pin_s and not _present(pin_s):
+            parts.append(f"{state_s} - {pin_s}")
+        else:
+            parts.append(state_s)
+        state_added = True
+    if not state_added and pin_s and not _present(pin_s):
+        parts.append(pin_s)
+
+    country_s = str(country or "").strip()
+    if country_s and not _present(country_s):
+        parts.append(country_s)
+
+    return ", ".join(p for p in parts if p)
+
+
+def _format_doc_datetime(raw_val: Any, branding: Optional[BrandingContext], include_time: bool = True) -> str:
+    """Format date/datetime respecting configured timezone, date_format, and time_format."""
+    if raw_val is None or str(raw_val).strip() == "":
+        return "N/A"
+
+    date_fmt_cfg = str(getattr(branding, "date_format", None) or "DD/MM/YYYY").strip().upper()
+    time_fmt_cfg = str(getattr(branding, "time_format", None) or "12h").strip().lower()
+    tz_name = str(getattr(branding, "timezone", None) or "Asia/Kolkata").strip()
+
+    fmt_map = {
+        "DD/MM/YYYY": "%d/%m/%Y",
+        "DD-MM-YYYY": "%d-%m-%Y",
+        "MM/DD/YYYY": "%m/%d/%Y",
+        "MM-DD-YYYY": "%m-%d-%Y",
+        "YYYY-MM-DD": "%Y-%m-%d",
+        "YYYY/MM/DD": "%Y/%m/%d",
+    }
+    py_date_fmt = fmt_map.get(date_fmt_cfg, "%d/%m/%Y")
+    py_time_fmt = "%I:%M %p" if time_fmt_cfg == "12h" else "%H:%M"
+
+    dt_obj: Optional[datetime] = None
+    has_time = False
+    if isinstance(raw_val, datetime):
+        dt_obj = raw_val
+        has_time = include_time
+    elif hasattr(raw_val, "strftime"):
+        return raw_val.strftime(py_date_fmt)
+    else:
+        raw_s = str(raw_val).strip()
+        for iso_try in (raw_s, raw_s.replace("Z", "+00:00")):
+            try:
+                dt_obj = datetime.fromisoformat(iso_try)
+                has_time = include_time and ("T" in raw_s or ":" in raw_s)
+                break
+            except ValueError:
+                continue
+        if dt_obj is None:
+            for pat in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    dt_obj = datetime.strptime(raw_s, pat)
+                    has_time = include_time and ("%H" in pat)
+                    break
+                except ValueError:
+                    continue
+        if dt_obj is None:
+            return raw_s[:19]
+
+    if dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+    try:
+        dt_local = dt_obj.astimezone(ZoneInfo(tz_name))
+    except Exception:
+        dt_local = dt_obj
+
+    return dt_local.strftime(f"{py_date_fmt} {py_time_fmt}" if has_time else py_date_fmt)
+
+
+def _is_valid_gstin(gstin: Optional[str]) -> bool:
+    s = str(gstin or "").strip().upper()
+    return bool(re.match(r"^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$", s))
+
+
+def _evaluate_gst_compliance(
+    data: Dict[str, Any],
+    branding: Optional[BrandingContext],
+    items: list[dict],
+) -> dict[str, Any]:
+    """Inspect seller GSTIN, HSN presence, and tax totals to determine compliance & tax regime state."""
+    gstin_enabled = bool(getattr(branding, "show_gstin", True)) if branding else False
+    seller_gstin = str(getattr(branding, "gstin", None) or "").strip()
+    valid_gstin = gstin_enabled and _is_valid_gstin(seller_gstin)
+
+    cgst = float(data.get("cgst_amount") or 0)
+    sgst = float(data.get("sgst_amount") or 0)
+    igst = float(data.get("igst_amount") or 0)
+    cess = float(data.get("cess_amount") or 0)
+    hdr_tax = cgst + sgst + igst + cess
+
+    item_tax_sum = sum(float(it.get("gst_amount") or it.get("tax") or 0) for it in items)
+    total_tax = max(hdr_tax, item_tax_sum)
+
+    missing_hsn = any(not str(it.get("hsn_code") or "").strip() or str(it.get("hsn_code") or "").strip() == "-" for it in items) if items else False
+    any_gst_rate = any(float(it.get("gst_rate") or 0) > 0 for it in items)
+
+    is_zero_tax = total_tax <= 0.005 and not any_gst_rate
+    is_compliant = bool(valid_gstin and not missing_hsn and (total_tax > 0 or bool(data.get("tax_exempt")) or bool(data.get("nil_rated"))))
+    return {
+        "valid_gstin": valid_gstin,
+        "total_tax": total_tax,
+        "missing_hsn": missing_hsn,
+        "is_zero_tax": is_zero_tax,
+        "is_compliant": is_compliant,
+        "is_nil_or_exempt": bool(data.get("tax_exempt") or data.get("nil_rated")),
+    }
+
+
+def _is_valid_upi_id(upi_id: Optional[str]) -> bool:
+    s = str(upi_id or "").strip()
+    if not s or len(s) > 120:
+        return False
+    return bool(re.match(r"^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$", s))
+
+
+def _is_valid_ifsc_code(ifsc: Optional[str]) -> bool:
+    s = str(ifsc or "").strip().upper()
+    if not re.match(r"^[A-Z]{4}0[A-Z0-9]{6}$", s):
+        return False
+    # Reject placeholder / dummy all-zero or X-filled branch codes (e.g. SBIN0000000, HDFC0XXXXXX)
+    branch = s[5:]
+    if branch == "000000" or "XXXX" in branch or branch in ("TEST01", "DUMMY1", "123456"):
+        return False
+    return True
+
+
+def _is_valid_bank_account_number(acct: Optional[str]) -> bool:
+    raw = str(acct or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low in ("na", "n/a", "none", "null", "tbd", "dummy", "test", "-", "--"):
+        return False
+    if any(tok in low for tok in ("dummy", "sample", "placeholder", "xxxx")):
+        return False
+    compact = re.sub(r"[\s-]+", "", raw)
+    if not re.match(r"^[A-Za-z0-9]{8,20}$", compact):
+        return False
+    if len(set(compact)) <= 1:
+        return False
+    if compact in ("0123456789", "1234567890", "12345678", "9876543210", "012345678901"):
+        return False
+    return True
+
+
+def _sanitize_bank_details_lines(bank_details: Optional[str]) -> list[str]:
+    """
+    Parse bank_account_details cleanly onto separate lines while filtering out
+    empty, placeholder, or invalid bank account numbers and IFSC codes.
+    """
+    raw = str(bank_details or "").strip()
+    if not raw:
+        return []
+
+    placeholder_vals = {"", "na", "n/a", "none", "null", "tbd", "dummy", "test", "-", "--"}
+    clean_lines: list[str] = []
+    for raw_seg in re.split(r"\s*\|\s*|\r?\n", raw):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        if ":" in seg:
+            key, val = seg.split(":", 1)
+            k_low = key.strip().lower()
+            v_clean = val.strip()
+            if v_clean.lower() in placeholder_vals:
+                continue
+            if any(ak in k_low for ak in ("account no", "a/c no", "acc no", "ac no", "account number", "a/c number")):
+                if not _is_valid_bank_account_number(v_clean):
+                    continue
+            elif "ifsc" in k_low:
+                if not _is_valid_ifsc_code(v_clean):
+                    continue
+            elif "upi" in k_low:
+                if not _is_valid_upi_id(v_clean):
+                    continue
+            clean_lines.append(f"{key.strip()}: {v_clean}")
+        else:
+            if seg.lower() not in placeholder_vals:
+                clean_lines.append(seg)
+    return clean_lines
+
+
+def _validate_upi_qr_payload(qr_data: Optional[str], expected_currency: Optional[str] = None) -> bool:
+    """
+    Validate upi://pay QR URI for valid VPA (pa), non-empty payee name (pn),
+    valid 3-letter currency (cu), and positive payable amount (am).
+    """
+    if not qr_data or not str(qr_data).strip().lower().startswith("upi://"):
+        return False
+    try:
+        parsed = urlparse(str(qr_data).strip())
+        if parsed.scheme.lower() != "upi" or parsed.netloc.lower() != "pay":
+            return False
+        qs = parse_qs(parsed.query)
+        pa = (qs.get("pa") or [""])[0].strip()
+        pn = (qs.get("pn") or [""])[0].strip()
+        cu = (qs.get("cu") or ["INR"])[0].strip().upper()
+        am_str = (qs.get("am") or [""])[0].strip()
+
+        if not _is_valid_upi_id(pa):
+            return False
+        if not pn:
+            return False
+        if not re.match(r"^[A-Z]{3}$", cu):
+            return False
+        if expected_currency and cu != expected_currency.strip().upper():
+            return False
+        if am_str:
+            try:
+                if Decimal(am_str) <= Decimal("0.00"):
+                    return False
+            except Exception:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 class RendererError(AppException):
@@ -353,6 +662,113 @@ def make_numbered_canvas(footer_center: str = "", footer_left: str = "Generated 
             self._footer_left = footer_left
 
     return CustomNumberedCanvas
+
+
+class _TransactionalDocumentCanvas(canvas.Canvas):
+    """Two-pass canvas for Tax Invoice and Retail Bill with dynamic 'Page X of Y' footer on every page."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["pageCompression"] = 0
+        super().__init__(*args, **kwargs)
+        self._saved_page_states: list[dict[str, Any]] = []
+        self._tx_footer_cfg: dict[str, Any] = {}
+
+    def set_footer_config(self, cfg: dict[str, Any]) -> None:
+        self._tx_footer_cfg = dict(cfg)
+
+    def showPage(self):
+        self._saved_page_states.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        states = list(self._saved_page_states)
+        if not states:
+            self.showPage()
+            states = list(self._saved_page_states)
+        num_pages = len(states)
+        for state in states:
+            self.__dict__.update(state)
+            self._draw_transactional_footer(num_pages)
+            super().showPage()
+        super().save()
+
+    def _draw_transactional_footer(self, page_count: int) -> None:
+        cfg = self._tx_footer_cfg or {}
+        if not cfg.get("show_footer", True):
+            return
+
+        width, _ = A4
+        margin = float(cfg.get("margin", 40.0))
+        theme_color = cfg.get("theme_color") or colors.HexColor("#1E3A8A")
+        font_picker = cfg.get("font_picker")
+        store_name = str(cfg.get("store_name") or "Retail Store").strip() or "Retail Store"
+        custom_title = str(cfg.get("footer_title") or "").strip()
+        custom_msg = str(cfg.get("footer_message") or "").strip()
+        legacy_text = str(cfg.get("footer_text") or "").strip()
+
+        footer_title = custom_title or f"Thank you for shopping with {store_name}!"
+
+        # Resolve secondary footer message without duplicating thank-you greeting
+        if custom_msg:
+            footer_msg = "" if custom_msg.lower() == footer_title.lower() else custom_msg
+        elif legacy_text:
+            low_leg = legacy_text.lower()
+            low_title = footer_title.lower().rstrip("!.")
+            is_dup_thank_you = (
+                low_leg.rstrip("!.") == low_title
+                or (not custom_title and low_leg.startswith("thank you for shopping"))
+                or (low_title and low_title in low_leg and len(low_leg) <= len(low_title) + 20)
+            )
+            footer_msg = "We look forward to serving you again." if is_dup_thank_you else legacy_text
+        else:
+            footer_msg = "We look forward to serving you again."
+
+        show_page_number = bool(cfg.get("show_page_number", True))
+        show_powered_by = bool(cfg.get("show_powered_by", True))
+
+        def _pick_f(txt: str, bold: bool) -> str:
+            if font_picker:
+                return font_picker(txt, bold)
+            return "Helvetica-Bold" if bold else "Helvetica"
+
+        def _fit(txt: str, fnt: str, sz: float, max_w: float) -> str:
+            if self.stringWidth(txt, fnt, sz) <= max_w:
+                return txt
+            ell = "..."
+            t = txt
+            while t and self.stringWidth(t + ell, fnt, sz) > max_w:
+                t = t[:-1]
+            return (t + ell) if t else ""
+
+        printable_w = width - 2.0 * margin
+        self.saveState()
+        # Thin separator rule
+        self.setStrokeColor(colors.HexColor("#CBD5E1"))
+        self.setLineWidth(0.65)
+        self.line(margin, 50.0, width - margin, 50.0)
+
+        # Center-aligned primary greeting
+        if footer_title:
+            title_font = _pick_f(footer_title, True)
+            self.setFont(title_font, 8.2)
+            self.setFillColor(theme_color)
+            self.drawCentredString(width / 2.0, 38.0, _fit(footer_title, title_font, 8.2, printable_w))
+
+        # Center-aligned secondary message (skip if empty)
+        if footer_msg:
+            msg_font = _pick_f(footer_msg, False)
+            self.setFont(msg_font, 7.6)
+            self.setFillColor(colors.HexColor("#475569"))
+            self.drawCentredString(width / 2.0, 27.5, _fit(footer_msg, msg_font, 7.6, printable_w))
+
+        # Bottom left: Powered by RetailOS | Bottom right: Page X of Y
+        self.setFont("Helvetica", 7.2)
+        self.setFillColor(colors.HexColor("#64748B"))
+        if show_powered_by:
+            self.drawString(margin, 15.5, "Powered by RetailOS")
+        if show_page_number:
+            self.drawRightString(width - margin, 15.5, f"Page {self._pageNumber} of {page_count}")
+        self.restoreState()
 
 
 def _load_clean_logo_image(
@@ -1053,6 +1469,7 @@ class DocumentRenderer:
         self.default_font = "Helvetica"
         self.bold_font = "Helvetica-Bold"
         self._register_fonts()
+        self.unicode_font = self._ensure_report_unicode_font()
 
     def _register_fonts(self):
         """Register custom fonts for Unicode and Marathi/Devanagari support."""
@@ -1098,11 +1515,63 @@ class DocumentRenderer:
                     logger.debug(f"Could not register Devanagari-Bold font {bold_path}: {e}")
 
     def _get_font(self, text: Optional[str], bold: bool = False) -> str:
-        """Returns the appropriate font name based on text content (Unicode vs Latin)."""
-        if text and any('\u0900' <= ch <= '\u097F' for ch in str(text)):
+        """Returns the appropriate font name based on text content (Devanagari / Unicode vs ASCII)."""
+        s = str(text or "")
+        if s and any('\u0900' <= ch <= '\u097F' for ch in s):
             if self.has_devanagari_font:
                 return "Devanagari-Bold" if (bold and self.has_devanagari_bold) else "Devanagari"
+        if s and not all(ord(ch) < 128 for ch in s):
+            uf = getattr(self, "unicode_font", "Helvetica")
+            if uf and uf != "Helvetica":
+                return f"{uf}-Bold" if bold else uf
         return self.bold_font if bold else self.default_font
+
+    def _draw_currency_right(
+        self,
+        c: canvas.Canvas,
+        x_right: float,
+        y: float,
+        amount: Any,
+        font_name: str,
+        font_size: float,
+        currency_code: str = "INR",
+        currency_symbol: str = "₹",
+        sign_prefix: str = "",
+        show_symbol: bool = True,
+    ) -> None:
+        """
+        Draws right-aligned formatted monetary values with proper Unicode currency symbol rendering (e.g. ₹1,15,000.00)
+        while preserving crisp ASCII Helvetica digits for testability and high legibility.
+        """
+        try:
+            dec_amt = Decimal(str(amount or 0))
+        except Exception:
+            dec_amt = Decimal("0.00")
+
+        effective_sign = sign_prefix
+        if not effective_sign and dec_amt < 0:
+            effective_sign = "-"
+        num_str = _format_number_grouped(abs(dec_amt), currency_code=currency_code, decimals=2)
+
+        c.setFont(font_name, font_size)
+        c.drawRightString(x_right, y, num_str)
+
+        sym = str(currency_symbol or "").strip() if show_symbol else ""
+        if not sym and not effective_sign:
+            return
+
+        num_w = c.stringWidth(num_str, font_name, font_size)
+        cursor_x = x_right - num_w
+        if sym:
+            sym_font = self._get_font(sym, bold="Bold" in font_name)
+            sym_w = c.stringWidth(sym, sym_font, font_size)
+            cursor_x -= (sym_w + 0.6)
+            c.setFont(sym_font, font_size)
+            c.drawString(cursor_x, y, sym)
+        if effective_sign:
+            sign_w = c.stringWidth(effective_sign, font_name, font_size)
+            c.setFont(font_name, font_size)
+            c.drawString(cursor_x - sign_w - 0.3, y, effective_sign)
 
     def _validate_logo_path(self, logo_url: Optional[str]) -> Optional[str]:
         """Validates and securely resolves logo file paths.
@@ -1152,7 +1621,7 @@ class DocumentRenderer:
             logger.warning(f"Logo file does not exist at path: {clean_url}")
             return None
 
-        if resolved_path.suffix.lower() not in [".png", ".jpg", ".jpeg"]:
+        if resolved_path.suffix.lower() not in [".png", ".jpg", ".jpeg", ".webp"]:
             logger.warning(f"Logo file has invalid extension: {resolved_path.suffix}")
             return None
 
@@ -1247,23 +1716,319 @@ class DocumentRenderer:
             trimmed = trimmed[:-1]
         return (trimmed + ellipsis) if trimmed else ""
 
+    def _build_transactional_footer_config(
+        self,
+        branding: Optional[BrandingContext],
+        theme_color: colors.Color,
+        margin: float = 40.0,
+    ) -> dict[str, Any]:
+        store_name = (
+            str(getattr(branding, "business_name", None) or getattr(branding, "branch_name", None) or "Retail Store").strip()
+            or "Retail Store"
+        )
+        return {
+            "margin": margin,
+            "theme_color": theme_color,
+            "font_picker": self._get_font,
+            "store_name": store_name,
+            "show_footer": bool(getattr(branding, "show_footer", True)) if branding else True,
+            "footer_title": str(getattr(branding, "footer_title", None) or "").strip(),
+            "footer_message": str(getattr(branding, "footer_message", None) or "").strip(),
+            "footer_text": str(getattr(branding, "footer_text", None) or "").strip(),
+            "show_page_number": bool(getattr(branding, "show_page_number", True)) if branding else True,
+            "show_powered_by": bool(getattr(branding, "show_powered_by", True)) if branding else True,
+        }
+
+    def _draw_signature_and_terms_section(
+        self,
+        c: canvas.Canvas,
+        y: float,
+        width: float,
+        height: float,
+        margin: float,
+        branding: BrandingContext,
+        theme_color: colors.Color,
+        border_color: colors.Color,
+        text_dark: colors.Color,
+        text_muted: colors.Color,
+        data: Dict[str, Any],
+        is_bill: bool = False,
+    ) -> float:
+        """
+        Shared two-column Terms (~60%) & Centered Authorized Signature/Stamp (~40%) section
+        rendered on the final page. Never splits across pages and always respects bottom footer margin.
+        """
+        min_content_y = 68.0 if getattr(branding, "show_footer", True) else 38.0
+        printable_w = width - 2.0 * margin
+        col_gap = 18.0
+        left_w = printable_w * 0.58
+        right_col_x0 = margin + left_w + col_gap
+        right_end_x = width - margin
+        right_col_w = max(120.0, right_end_x - right_col_x0)
+        right_cx = right_col_x0 + right_col_w / 2.0
+
+        # Prepare Left Side content (Terms & Return Policy) - hide empty & avoid duplicate policy text
+        terms_text = str(getattr(branding, "terms_and_conditions", None) or "").strip()
+        return_policy_text = str(getattr(branding, "return_policy", None) or "").strip()
+        if return_policy_text and terms_text and return_policy_text.lower() == terms_text.lower():
+            return_policy_text = ""
+
+        terms_lines: list[str] = []
+        if terms_text:
+            t_font = self._get_font(terms_text, False)
+            for para in terms_text.splitlines():
+                p_clean = para.strip()
+                if p_clean:
+                    terms_lines.extend(simpleSplit(p_clean, t_font, 7.8, left_w) or [p_clean])
+
+        return_lines: list[str] = []
+        ret_font = self._get_font(return_policy_text or "Return", False)
+        if return_policy_text:
+            for para in return_policy_text.splitlines():
+                p_clean = para.strip()
+                if p_clean:
+                    return_lines.extend(simpleSplit(p_clean, ret_font, 7.8, left_w) or [p_clean])
+
+        left_h = 0.0
+        if terms_lines:
+            left_h += 12.0 + len(terms_lines) * 10.0 + 6.0
+        if return_lines:
+            left_h += 12.0 + len(return_lines) * 10.0
+
+        # Prepare Right Side content (Signature, Stamp, Signatory, Cashier)
+        show_sig = bool(getattr(branding, "show_signature", False))
+        stamp_url = getattr(branding, "company_stamp_url", None)
+        show_stamp = bool(getattr(branding, "show_company_stamp", False) and stamp_url)
+        sig_url = getattr(branding, "signature_url", None) or getattr(branding, "signature_image_url", None)
+        sig_label = str(getattr(branding, "signature_label", None) or "Authorized Signatory").strip() or "Authorized Signatory"
+        signatory_name = str(getattr(branding, "signatory_name", None) or "").strip()
+        cashier_name = str(data.get("cashier") or "").strip()
+        show_cashier = bool(is_bill and getattr(branding, "show_cashier_name", True) and cashier_name)
+
+        # Recommended stamp size: 18-22 mm (~54-58 pt); signature width: 30-40 mm (~96 pt)
+        sig_loaded = _load_clean_logo_image(self._validate_logo_path(sig_url), max_w=96.0, max_h=38.0) if (show_sig and sig_url) else None
+        stamp_loaded = _load_clean_logo_image(self._validate_logo_path(stamp_url), max_w=56.0, max_h=54.0) if show_stamp else None
+
+        company_name = str(getattr(branding, "business_name", None) or getattr(branding, "branch_name", None) or "Retail Store").strip()
+        for_text = f"For {company_name}"
+
+        media_box_h = 54.0 if stamp_loaded is not None else 40.0
+        right_h = 0.0
+        if show_sig or stamp_loaded is not None:
+            right_h += 13.0          # "For [Company]"
+            right_h += media_box_h   # Stamp + Signature side-by-side or manual space
+            if show_sig:
+                right_h += 14.0      # Rule + signature_label
+                if signatory_name:
+                    right_h += 11.0
+        if show_cashier:
+            right_h += 11.0
+
+        # Skip entire section cleanly if neither terms, signature, stamp, nor cashier is present
+        if left_h == 0.0 and right_h == 0.0:
+            return y
+
+        block_h = max(left_h, right_h) + 14.0
+        if y - block_h < min_content_y:
+            c.showPage()
+            doc_no_cont = str(data.get("_cont_doc_no") or data.get("invoice_number") or "")
+            date_cont = str(data.get("_cont_date_str") or "")
+            cust_cont = str((data.get("customer") or {}).get("name") or "Walk-in Customer")
+            if doc_no_cont:
+                y = self._draw_continuation_banner(
+                    c,
+                    width,
+                    height,
+                    margin,
+                    theme_color,
+                    "RETAIL BILL / RECEIPT" if is_bill else "TAX INVOICE",
+                    doc_no_cont,
+                    date_cont,
+                    cust_cont,
+                )
+            else:
+                y = height - margin - 10.0
+
+        # Top subtle separator above Signature & Terms section
+        c.setStrokeColor(border_color)
+        c.setLineWidth(0.6)
+        c.line(margin, y, right_end_x, y)
+        y -= 12.0
+
+        # Draw Left Column (Terms & Policies with #475569 high-readability text contrast)
+        terms_body_color = colors.HexColor("#475569")
+        ly = y
+        if terms_lines:
+            c.setFont(self.bold_font, 8.2)
+            c.setFillColor(theme_color)
+            c.drawString(margin, ly, "Terms & Conditions")
+            ly -= 11.0
+            t_font = self._get_font(terms_text, False)
+            c.setFont(t_font, 7.8)
+            c.setFillColor(terms_body_color)
+            for ln in terms_lines:
+                c.drawString(margin, ly, ln)
+                ly -= 10.0
+            ly -= 5.0
+
+        if return_lines:
+            c.setFont(self.bold_font, 8.2)
+            c.setFillColor(theme_color)
+            c.drawString(margin, ly, "Return & Exchange Policy")
+            ly -= 11.0
+            c.setFont(ret_font, 7.8)
+            c.setFillColor(terms_body_color)
+            for ln in return_lines:
+                c.drawString(margin, ly, ln)
+                ly -= 10.0
+
+        # Draw Right Column (Centered Signature & Stamp block inside 40% column)
+        ry = y
+        if show_sig or stamp_loaded is not None:
+            for_font = self._get_font(for_text, True)
+            c.setFont(for_font, 8.6)
+            c.setFillColor(text_dark)
+            c.drawCentredString(right_cx, ry, self._fit_text_width(c, for_text, for_font, 8.6, right_col_w - 6.0))
+            ry -= 8.0
+
+            media_bottom_y = ry - media_box_h
+            if stamp_loaded is not None and (show_sig and sig_loaded is not None):
+                st_reader, st_w, st_h = stamp_loaded
+                sg_reader, sg_w, sg_h = sig_loaded
+                img_gap = 10.0
+                avail_pair = right_col_w - 8.0
+                pair_w = st_w + img_gap + sg_w
+                if pair_w > avail_pair and pair_w > 0:
+                    scale = (avail_pair - img_gap) / (st_w + sg_w)
+                    st_w, st_h = st_w * scale, st_h * scale
+                    sg_w, sg_h = sg_w * scale, sg_h * scale
+                    pair_w = st_w + img_gap + sg_w
+                pair_x0 = right_cx - pair_w / 2.0
+                st_y = media_bottom_y + (media_box_h - st_h) / 2.0
+                sg_y = media_bottom_y + (media_box_h - sg_h) / 2.0
+                c.drawImage(st_reader, pair_x0, st_y, width=st_w, height=st_h, mask="auto")
+                c.drawImage(sg_reader, pair_x0 + st_w + img_gap, sg_y, width=sg_w, height=sg_h, mask="auto")
+            elif stamp_loaded is not None:
+                st_reader, st_w, st_h = stamp_loaded
+                st_x = right_cx - st_w / 2.0
+                st_y = media_bottom_y + (media_box_h - st_h) / 2.0
+                c.drawImage(st_reader, st_x, st_y, width=st_w, height=st_h, mask="auto")
+            elif show_sig and sig_loaded is not None:
+                sg_reader, sg_w, sg_h = sig_loaded
+                sg_x = right_cx - sg_w / 2.0
+                sg_y = media_bottom_y + (media_box_h - sg_h) / 2.0
+                c.drawImage(sg_reader, sg_x, sg_y, width=sg_w, height=sg_h, mask="auto")
+
+            ry = media_bottom_y - 3.0
+
+            if show_sig:
+                sig_line_w = min(138.0, right_col_w - 16.0)
+                c.setStrokeColor(theme_color)
+                c.setLineWidth(0.8)
+                c.line(right_cx - sig_line_w / 2.0, ry, right_cx + sig_line_w / 2.0, ry)
+                ry -= 11.0
+                lbl_font = self._get_font(sig_label, True)
+                c.setFont(lbl_font, 8.2)
+                c.setFillColor(theme_color)
+                c.drawCentredString(right_cx, ry, self._fit_text_width(c, sig_label, lbl_font, 8.2, right_col_w - 6.0))
+                ry -= 10.5
+                if signatory_name:
+                    sn_font = self._get_font(signatory_name, False)
+                    c.setFont(sn_font, 7.8)
+                    c.setFillColor(text_dark)
+                    c.drawCentredString(right_cx, ry, self._fit_text_width(c, signatory_name, sn_font, 7.8, right_col_w - 6.0))
+                    ry -= 10.5
+
+        if show_cashier:
+            c_txt = f"Cashier: {cashier_name}"
+            cf = self._get_font(c_txt, False)
+            c.setFont(cf, 7.8)
+            c.setFillColor(text_muted)
+            c.drawCentredString(right_cx, ry, self._fit_text_width(c, c_txt, cf, 7.8, right_col_w - 6.0))
+            ry -= 10.5
+
+        return min(ly, ry)
+
+    @staticmethod
+    def _resolve_contrast_theme_color(hex_color: Optional[str], fallback_hex: str) -> colors.Color:
+        """Ensure theme color is dark enough for crisp contrast on white/pastel cards and behind white banner text."""
+        try:
+            col = colors.HexColor(hex_color) if hex_color else colors.HexColor(fallback_hex)
+        except Exception:
+            return colors.HexColor(fallback_hex)
+
+        def _lin(c_val: float) -> float:
+            return c_val / 12.92 if c_val <= 0.03928 else ((c_val + 0.055) / 1.055) ** 2.4
+
+        lum = 0.2126 * _lin(col.red) + 0.7152 * _lin(col.green) + 0.0722 * _lin(col.blue)
+        if lum <= 0.20:
+            return col
+        if lum > 0.60:
+            return colors.HexColor(fallback_hex)
+
+        # Darken medium-bright colors proportionally while preserving hue
+        scale = (0.16 / lum) ** 0.5
+        return colors.Color(
+            max(0.0, min(1.0, col.red * scale)),
+            max(0.0, min(1.0, col.green * scale)),
+            max(0.0, min(1.0, col.blue * scale)),
+        )
+
     def _render_invoice(self, data: Dict[str, Any], branding: BrandingContext) -> bytes:
-        """Renders a formal A4 Tax Invoice PDF using ReportLab with corporate blue theme."""
+        """Renders a formal A4 Tax Invoice PDF using ReportLab with corporate blue/configured theme."""
         buffer = io.BytesIO()
-        c = canvas.Canvas(buffer, pagesize=A4, pageCompression=0)
+        c = _TransactionalDocumentCanvas(buffer, pagesize=A4)
+        primary_color = self._resolve_contrast_theme_color(getattr(branding, "primary_color", None), "#1F497D")
+        c.set_footer_config(self._build_transactional_footer_config(branding, primary_color, margin=36.0))
         self._draw_tax_invoice(c, data, branding)
+        c.showPage()
         c.save()
         buffer.seek(0)
         return buffer.getvalue()
 
     def _render_bill(self, data: Dict[str, Any], branding: BrandingContext) -> bytes:
-        """Renders a retail POS-style A4 Bill / Receipt PDF with emerald green theme."""
+        """Renders a retail POS-style A4 Bill / Receipt PDF with emerald green/configured theme."""
         buffer = io.BytesIO()
-        c = canvas.Canvas(buffer, pagesize=A4, pageCompression=0)
+        c = _TransactionalDocumentCanvas(buffer, pagesize=A4)
+        primary_green = self._resolve_contrast_theme_color(getattr(branding, "secondary_color", None), "#1B5E20")
+        c.set_footer_config(self._build_transactional_footer_config(branding, primary_green, margin=36.0))
         self._draw_bill_receipt(c, data, branding)
+        c.showPage()
         c.save()
         buffer.seek(0)
         return buffer.getvalue()
+
+    def _draw_continuation_banner(
+        self,
+        c: canvas.Canvas,
+        width: float,
+        height: float,
+        margin: float,
+        primary_color: colors.Color,
+        doc_title: str,
+        doc_no: str,
+        date_str: str,
+        customer_name: str,
+    ) -> float:
+        """Draw a compact identification bar on continuation pages (Page 2+)."""
+        y = height - margin
+        printable_w = width - 2.0 * margin
+        c.saveState()
+        c.setFillColor(colors.HexColor("#F8FAFC"))
+        c.setStrokeColor(primary_color)
+        c.setLineWidth(0.75)
+        c.roundRect(margin, y - 22.0, printable_w, 22.0, 3.0, fill=1, stroke=1)
+        c.setFont(self.bold_font, 8.2)
+        c.setFillColor(primary_color)
+        left_txt = f"{doc_title}  |  No: {doc_no}"
+        c.drawString(margin + 8.0, y - 14.0, left_txt)
+        right_txt = f"Date: {date_str}  |  {customer_name}"
+        rf = self._get_font(right_txt, False)
+        c.setFont(rf, 7.8)
+        c.setFillColor(colors.HexColor("#334155"))
+        c.drawRightString(width - margin - 8.0, y - 14.0, self._fit_text_width(c, right_txt, rf, 7.8, printable_w * 0.50))
+        c.restoreState()
+        return y - 30.0
 
     def _draw_transactional_header_and_banner(
         self,
@@ -1281,15 +2046,68 @@ class DocumentRenderer:
         fallback_biz_name: str = "Retail Store",
     ) -> float:
         """
-        Draws the unified reference-matched top header and hero banner for all transactional A4 PDFs:
-        - Left logo + Business Name + statutory subtitle
-        - Vertical divider + Right contact info + Top-right diagonal amber accent ribbon
-        - Hero banner (theme color with angled cut + icon + title + subtitle) + Right white metadata card & optional QR
+        Draws the unified top header and hero banner for transactional A4 PDFs:
+        - Left logo + Business Name (16-18pt) + wrapped statutory details (GSTIN/PAN/CIN/FSSAI)
+        - Vertical divider + Right full deduplicated address/contact + Top-right diagonal amber accent ribbon
+        - Hero banner (theme color with angled cut + icon + title + subtitle) + Right metadata card & QR
         Returns the Y coordinate immediately below the banner/metadata block.
         """
         printable_w = width - 2 * margin
-        top_y = height - margin + 16.0
-        header_h = 68.0
+        top_y = height - margin + 12.0
+
+        biz_name = str(getattr(branding, "business_name", None) or fallback_biz_name or "Retail Store").strip() or "Retail Store"
+        addr = _build_full_address(
+            getattr(branding, "address", None),
+            getattr(branding, "city", None),
+            getattr(branding, "state", None),
+            getattr(branding, "pincode", None),
+            getattr(branding, "country", None),
+        )
+        phone = str(getattr(branding, "phone", None) or "").strip()
+        email = str(getattr(branding, "email", None) or "").strip()
+        website = str(getattr(branding, "website", None) or "").strip()
+        logo_url = getattr(branding, "logo_url", None) if branding else None
+
+        # Pre-calculate left & right header text height so header grows dynamically without clipping
+        div_x = margin + printable_w * 0.50
+        text_x = margin
+        logo_path = self._validate_logo_path(logo_url)
+        loaded_logo = _load_clean_logo_image(logo_path, max_w=82.0, max_h=54.0)
+        if loaded_logo is not None:
+            text_x = margin + loaded_logo[1] + 12.0
+        left_max_w = max(85.0, div_x - text_x - 10.0)
+
+        name_font = self._get_font(biz_name, True)
+        name_lines, name_sz = _compute_brand_name_lines(
+            c, biz_name, name_font, left_max_w, preferred_size=17.5, min_single_line_size=11.5
+        )
+        stat_parts = _format_statutory_parts(branding)
+        sub_line = " | ".join(stat_parts) if stat_parts else (website or "")
+        sub_font = self._get_font(sub_line, False)
+        split_sub = (simpleSplit(sub_line, sub_font, 7.8, left_max_w) or [sub_line])[:3] if sub_line else []
+
+        name_step = name_sz + 2.5
+        sub_gap = 4.0 if split_sub else 0.0
+        sub_step = 9.8
+        left_block_h = len(name_lines) * name_step + sub_gap + len(split_sub) * sub_step
+
+        rx = div_x + 12.0
+        right_max_w = max(95.0, (width - margin) - rx - 70.0)
+        right_items: list[tuple[str, list[str], str, float]] = []
+        if addr:
+            af = self._get_font(addr, False)
+            addr_lines = (simpleSplit(addr, af, 7.6, right_max_w) or [addr])[:3]
+            right_items.append(("pin", addr_lines, af, 7.6))
+        if phone:
+            right_items.append(("phone", [phone[:34]], self.default_font, 7.6))
+        if email or website:
+            tail = email or website
+            ef = self._get_font(tail, False)
+            tail_lines = (simpleSplit(tail, ef, 7.5, right_max_w) or [tail])[:2]
+            right_items.append(("mail", tail_lines, ef, 7.5))
+
+        total_right_h = sum(len(lines) * 9.5 + 2.5 for _, lines, _, _ in right_items)
+        header_h = max(68.0, left_block_h + 14.0, total_right_h + 14.0, (loaded_logo[2] + 14.0 if loaded_logo else 68.0))
         rule_y = top_y - header_h
 
         # 1. Top-right diagonal corner accent ribbon (full-bleed to physical page edge)
@@ -1302,78 +2120,34 @@ class DocumentRenderer:
             accent_dark=colors.HexColor("#B45309"),
         )
 
-        biz_name = str(getattr(branding, "business_name", None) or fallback_biz_name or "Retail Store").strip() or "Retail Store"
-        addr = str(getattr(branding, "address", None) or "")
-        phone = str(getattr(branding, "phone", None) or "")
-        email = str(getattr(branding, "email", None) or "")
-        website = str(getattr(branding, "website", None) or "")
-        logo_url = getattr(branding, "logo_url", None) if branding else None
-
-        # Left Logo (auto-trimmed & generously proportioned for crisp brand lockup)
-        text_x = margin
-        logo_path = self._validate_logo_path(logo_url)
-        loaded_logo = _load_clean_logo_image(logo_path, max_w=82.0, max_h=54.0)
+        # Draw Logo vertically centered
         if loaded_logo is not None:
             img_reader, lw, lh = loaded_logo
             logo_y = rule_y + (header_h - lh) / 2.0
             c.drawImage(img_reader, margin, logo_y, width=lw, height=lh, mask="auto")
-            text_x = margin + lw + 12.0
 
-        div_x = margin + printable_w * 0.51
-        left_max_w = max(85.0, div_x - text_x - 10.0)
-
-        name_font = self._get_font(biz_name, True)
-        name_lines, name_sz = _compute_brand_name_lines(
-            c, biz_name, name_font, left_max_w, preferred_size=16.0, min_single_line_size=11.0
-        )
-
-        stat_parts = _format_statutory_parts(branding)
-        sub_line = "  |  ".join(stat_parts) if stat_parts else (website or "Retail & Store Operations")
-        sub_font = self._get_font(sub_line, False)
-        split_sub = (simpleSplit(sub_line, sub_font, 8.0, left_max_w) or [sub_line])[:2]
-
-        # Vertically center Business Name + Statutory line cleanly with the Logo
-        name_step = name_sz + 2.5
-        sub_gap = 4.0
-        sub_step = 10.0
-        block_h = len(name_lines) * name_step + sub_gap + len(split_sub) * sub_step
-        curr_y = (rule_y + top_y + block_h) / 2.0 - name_sz * 0.85
-
+        # Vertically center Business Name + Statutory line
+        curr_y = (rule_y + top_y + left_block_h) / 2.0 - name_sz * 0.85
         c.setFont(name_font, name_sz)
         c.setFillColor(colors.HexColor("#0F172A"))
         for n_line in name_lines:
             c.drawString(text_x, curr_y, n_line)
             curr_y -= name_step
 
-        curr_y -= (sub_gap - 1.5)
-        c.setFont(sub_font, 8.0)
-        c.setFillColor(colors.HexColor("#475569"))
-        for s_line in split_sub:
-            c.drawString(text_x, curr_y, s_line)
-            curr_y -= sub_step
+        if split_sub:
+            curr_y -= (sub_gap - 1.5)
+            c.setFont(sub_font, 7.8)
+            c.setFillColor(colors.HexColor("#475569"))
+            for s_line in split_sub:
+                c.drawString(text_x, curr_y, s_line)
+                curr_y -= sub_step
 
         # Vertical Divider
         c.setStrokeColor(colors.HexColor("#CBD5E1"))
         c.setLineWidth(0.85)
-        c.line(div_x, rule_y + 8.0, div_x, top_y - 6.0)
+        c.line(div_x, rule_y + 8.0, div_x, top_y - 4.0)
 
-        # Right Contact Details (vertically centered in header height)
-        rx = div_x + 12.0
-        right_max_w = max(95.0, (width - margin) - rx - 66.0)
-        right_items: list[tuple[str, list[str], str, float]] = []
-        if addr:
-            af = self._get_font(addr, False)
-            addr_lines = (simpleSplit(addr, af, 7.6, right_max_w) or [addr])[:2]
-            right_items.append(("pin", addr_lines, af, 7.6))
-        if phone:
-            right_items.append(("phone", [phone[:30]], self.default_font, 7.6))
-        if email or website:
-            tail = email or website
-            ef = self._get_font(tail, False)
-            tail_lines = (simpleSplit(tail, ef, 7.5, right_max_w) or [tail])[:1]
-            right_items.append(("mail", tail_lines, ef, 7.5))
-
-        total_right_h = sum(len(lines) * 9.5 + 2.5 for _, lines, _, _ in right_items)
+        # Right Contact Details (vertically centered, strictly clear of corner ribbon)
         cy = (rule_y + top_y + total_right_h) / 2.0 - 7.5 if right_items else (top_y - 16.0)
         for kind, lines_list, fnt, fsz in right_items:
             _draw_contact_vector_icon(c, kind, rx, cy - 1.0, primary_color)
@@ -1383,14 +2157,14 @@ class DocumentRenderer:
                 c.drawString(rx + 10.5, cy - (idx_l * 9.2), txt_l)
             cy -= len(lines_list) * 9.5 + 2.5
 
-        # Bottom Header Rule (clean full-width divider under logo/contact & ribbon)
+        # Bottom Header Rule
         c.setStrokeColor(primary_color)
         c.setLineWidth(1.0)
         c.line(margin, rule_y, width - margin, rule_y)
 
         # 2. Hero Title Banner + Right Metadata Card
-        banner_top = rule_y - 6.0
-        banner_h = 46.0
+        banner_top = rule_y - 7.0
+        banner_h = 48.0
         banner_bot = banner_top - banner_h
 
         c.saveState()
@@ -1400,8 +2174,8 @@ class DocumentRenderer:
         c.roundRect(margin, banner_bot, printable_w, banner_h, 4.0, stroke=1, fill=1)
 
         # Left Dark/Themed Hero Polygon
-        cut_top = margin + printable_w * 0.57
-        cut_bot = margin + printable_w * 0.535
+        cut_top = margin + printable_w * 0.54
+        cut_bot = margin + printable_w * 0.505
         p = c.beginPath()
         p.moveTo(margin, banner_bot)
         p.lineTo(cut_bot, banner_bot)
@@ -1422,74 +2196,101 @@ class DocumentRenderer:
         c.rect(bx + 5.0, by + 8.5, 14.0, 2.5, stroke=0, fill=1)
         c.rect(bx + 5.0, by + 4.5, 9.5, 2.5, stroke=0, fill=1)
 
-        # Document Title & Subtitle
+        # Document Title & Subtitle (12-14pt title)
         tx = margin + 42.0
         max_tw = cut_bot - tx - 8.0
-        t_sz = 12.0
-        while t_sz > 8.5 and c.stringWidth(doc_title, self.bold_font, t_sz) > max_tw:
+        t_sz = 13.0
+        while t_sz > 9.0 and c.stringWidth(doc_title, self.bold_font, t_sz) > max_tw:
             t_sz -= 0.5
         c.setFont(self.bold_font, t_sz)
         c.setFillColor(colors.white)
-        c.drawString(tx, banner_top - 20.0, doc_title)
+        c.drawString(tx, banner_top - 20.5, doc_title)
 
         if doc_subtitle:
             sf = self._get_font(doc_subtitle, False)
-            c.setFont(sf, 7.5)
+            c.setFont(sf, 7.6)
             c.setFillColor(colors.HexColor("#E2E8F0"))
-            sub_l = simpleSplit(doc_subtitle, sf, 7.5, max_tw) or [doc_subtitle]
-            c.drawString(tx, banner_top - 33.0, sub_l[0])
+            sub_l = (simpleSplit(doc_subtitle, sf, 7.6, max_tw) or [doc_subtitle])[:2]
+            for s_idx, s_txt in enumerate(sub_l):
+                c.drawString(tx, banner_top - 33.0 - (s_idx * 8.5), s_txt)
 
-        # Optional QR tucked on right of metadata card
+        # Optional QR tucked on right of metadata card with quiet zone
         has_qr = bool(branding and getattr(branding, "show_qr", True) and qr_data)
-        qr_reserve = 42.0 if has_qr else 6.0
+        qr_reserve = 46.0 if has_qr else 6.0
         if has_qr:
-            qr_reader = self._make_qr_reader(qr_data, box_size=3)
+            qr_reader = self._make_qr_reader(qr_data, box_size=4)
             if qr_reader is not None:
-                c.drawImage(qr_reader, width - margin - 39.0, banner_bot + 5.0, width=35.0, height=35.0)
+                c.drawImage(qr_reader, width - margin - 42.0, banner_bot + 5.5, width=37.0, height=37.0)
 
-        # Right Metadata Rows + Optional Status Pill
-        mx = cut_top + 4.0
-        max_mw = (width - margin - qr_reserve) - mx - 4.0
-        row_ys = [banner_top - 13.5, banner_top - 25.5, banner_top - 37.5]
-        for (lbl, val), ry in zip(meta_rows[:3], row_ys):
-            c.setFont(self.bold_font, 7.2)
+        # Status Pill drawn first so row 3 text strictly stops before pill_x0
+        pill_w = 0.0
+        pill_x_right = width - margin - qr_reserve - 2.0
+        if status_text:
+            pill_w = _draw_status_pill_canvas(
+                c,
+                x_right=pill_x_right,
+                y_center=banner_bot + 10.5,
+                status_text=status_text,
+                font_size=6.4,
+            )
+
+        # Right Metadata Rows (never overlapping status pill or QR)
+        mx = cut_top + 6.0
+        full_mw = (width - margin - qr_reserve) - mx - 4.0
+        row_ys = [banner_top - 13.5, banner_top - 26.0, banner_top - 38.5]
+        for idx_r, ((lbl, val), ry) in enumerate(zip(meta_rows[:3], row_ys)):
+            c.setFont(self.bold_font, 7.3)
             c.setFillColor(colors.HexColor("#475569"))
             lbl_txt = f"{lbl}: "
             c.drawString(mx, ry, lbl_txt)
-            lw = c.stringWidth(lbl_txt, self.bold_font, 7.2)
+            lw = c.stringWidth(lbl_txt, self.bold_font, 7.3)
             vf = self._get_font(str(val), True)
-            c.setFont(vf, 7.4)
+            c.setFont(vf, 7.5)
             c.setFillColor(colors.HexColor("#0F172A"))
             v_str = str(val or "")
-            v_lines = simpleSplit(v_str, vf, 7.4, max(32.0, max_mw - lw)) or [v_str]
+            row_max_w = full_mw - (pill_w + 6.0 if (idx_r == 2 and pill_w > 0) else 0.0)
+            v_lines = simpleSplit(v_str, vf, 7.5, max(28.0, row_max_w - lw)) or [v_str]
             c.drawString(mx + lw, ry, v_lines[0])
 
-        if status_text:
-            pill_x_right = width - margin - qr_reserve - 2.0
-            _draw_status_pill_canvas(c, x_right=pill_x_right, y_center=banner_bot + 10.5, status_text=status_text, font_size=6.3)
-
         c.restoreState()
-        return banner_bot - 10.0
+        return banner_bot - 11.0
 
     def _draw_tax_invoice(self, c: canvas.Canvas, data: Dict[str, Any], branding: BrandingContext):
-        """Draws a formal Tax Invoice with unified corporate header/banner, Seller/Buyer cards, and detailed GST breakdown."""
+        """Draws a formal Tax Invoice with dynamic layout, GST compliance check, Indian currency formatting, and multi-page support."""
         width, height = A4
-        margin = 40
+        margin = 36.0
+        printable_w = width - 2.0 * margin
 
-        primary_color = colors.HexColor(getattr(branding, "primary_color", None) or "#1F497D")       # Corporate Theme Color
-        box_bg = colors.HexColor("#F0F4F8")              # Light blue-gray fill
-        border_color = colors.HexColor("#CBD5E1")        # Slate border
-        text_dark = colors.HexColor("#1E293B")           # Deep slate text
-        text_muted = colors.HexColor("#64748B")          # Secondary text
+        primary_color = self._resolve_contrast_theme_color(getattr(branding, "primary_color", None), "#1F497D")
+        box_bg = colors.HexColor("#F0F4F8")
+        border_color = colors.HexColor("#CBD5E1")
+        text_dark = colors.HexColor("#1E293B")
+        text_muted = colors.HexColor("#64748B")
+
+        curr_code = str(getattr(branding, "currency", None) or "INR").strip().upper() or "INR"
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
 
         invoice_num = data.get("invoice_number", "")
         doc_no = format_document_number(invoice_num, branding.invoice_prefix, "invoice")
         created_at_val = data.get("created_at")
-        date_str = created_at_val.strftime("%d-%m-%Y") if hasattr(created_at_val, "strftime") else (str(created_at_val)[:10] if created_at_val else "N/A")
+        date_str = _format_doc_datetime(created_at_val, branding, include_time=False)
+        data["_cont_doc_no"] = doc_no
+        data["_cont_date_str"] = date_str
         order_no = data.get("order_number")
         inv_type = "B2B Tax Invoice" if data.get("is_b2b") else "B2C Retail Invoice"
         payment_status = str(data.get("payment_status", "PAID")).upper()
         place_of_supply = str(data.get("place_of_supply") or getattr(branding, "state", "") or "").strip()
+
+        items = data.get("items", [])
+        compliance = _evaluate_gst_compliance(data, branding, items)
+        if compliance["is_compliant"]:
+            doc_subtitle = f"Original for Recipient  |  {inv_type}  |  GST Compliant"
+        elif compliance["is_nil_or_exempt"]:
+            doc_subtitle = f"Original for Recipient  |  {inv_type}  |  Nil-Rated / Exempt"
+        elif not (getattr(branding, "show_gstin", True) and getattr(branding, "gstin", "")):
+            doc_subtitle = f"Original for Recipient  |  {inv_type}  |  Non-GST / Bill of Supply"
+        else:
+            doc_subtitle = f"Original for Recipient  |  {inv_type}"
 
         meta_rows = [("Invoice No", doc_no), ("Date", date_str)]
         if place_of_supply:
@@ -1499,6 +2300,19 @@ class DocumentRenderer:
         else:
             meta_rows.append(("Category", inv_type))
 
+        # Never display a payment-request QR on already PAID documents
+        raw_qr = str(data.get("qr_data") or "").strip()
+        is_paid_doc = payment_status in ("PAID", "SETTLED", "COMPLETED")
+        is_upi_qr = raw_qr.lower().startswith("upi://")
+        valid_upi_qr = is_upi_qr and _validate_upi_qr_payload(raw_qr, expected_currency=curr_code)
+        grand_total = float(data.get("total_amount") if data.get("total_amount") is not None else (data.get("total") or 0))
+        if is_upi_qr and (is_paid_doc or not valid_upi_qr):
+            display_qr = f"INVOICE:{doc_no}|STATUS:{payment_status}|TOTAL:{grand_total:.2f}" if is_paid_doc else None
+            qr_is_payment = False
+        else:
+            display_qr = raw_qr or None
+            qr_is_payment = bool(valid_upi_qr and not is_paid_doc)
+
         y = self._draw_transactional_header_and_banner(
             c=c,
             width=width,
@@ -1507,109 +2321,168 @@ class DocumentRenderer:
             branding=branding,
             primary_color=primary_color,
             doc_title="TAX INVOICE",
-            doc_subtitle=f"Original for Recipient  |  {inv_type} | GST Compliant",
+            doc_subtitle=doc_subtitle,
             meta_rows=meta_rows,
             status_text=payment_status,
-            qr_data=data.get("qr_data"),
+            qr_data=display_qr,
         )
 
-        # 4. Structured Seller & Buyer Cards
-        card_w = (width - 2 * margin - 15) / 2.0
-        card_h = 66
-        # Seller Card (Left)
-        c.setFillColor(colors.HexColor("#FAFAFA"))
-        c.setStrokeColor(border_color)
-        c.rect(margin, y - card_h, card_w, card_h, fill=1, stroke=1)
-        c.setFillColor(primary_color)
-        c.setFont(self.bold_font, 9)
-        c.drawString(margin + 8, y - 13, "BILLED FROM (SELLER)")
-        c.setFillColor(text_dark)
-        c.setFont(self._get_font(branding.business_name, True), 8.5)
-        c.drawString(margin + 8, y - 25, (branding.business_name or "")[:38])
-        c.setFont(self.default_font, 7.8)
-        branch_lbl = getattr(branding, "branch_name", "") or ""
-        seller_line2 = f"Branch: {branch_lbl}" if (branch_lbl and branch_lbl.lower() != (branding.business_name or "").lower()) else (branding.address or "")
-        if seller_line2:
-            c.drawString(margin + 8, y - 36, seller_line2[:42])
-        if branding.phone:
-            c.drawString(margin + 8, y - 47, f"Phone: {branding.phone}")
+        # 4. Structured Equal-Width Dynamic Seller & Buyer Cards
+        card_gap = 14.0
+        card_w = (printable_w - card_gap) / 2.0
+        card_inner_w = card_w - 16.0
+
+        seller_rows: list[tuple[str, str, float, colors.Color]] = []
+        biz_nm = str(getattr(branding, "business_name", None) or "").strip()
+        if biz_nm:
+            for ln in (simpleSplit(biz_nm, self._get_font(biz_nm, True), 8.8, card_inner_w) or [biz_nm])[:2]:
+                seller_rows.append((ln, self._get_font(ln, True), 8.8, text_dark))
+        branch_lbl = str(getattr(branding, "branch_name", None) or "").strip()
+        if branch_lbl and branch_lbl.lower() != biz_nm.lower():
+            b_txt = f"Branch: {branch_lbl}"
+            for ln in (simpleSplit(b_txt, self._get_font(b_txt, False), 7.8, card_inner_w) or [b_txt])[:2]:
+                seller_rows.append((ln, self._get_font(ln, False), 7.8, text_muted))
+        seller_full_addr = _build_full_address(
+            getattr(branding, "address", None),
+            getattr(branding, "city", None),
+            getattr(branding, "state", None),
+            getattr(branding, "pincode", None),
+            getattr(branding, "country", None),
+        )
+        if seller_full_addr:
+            af = self._get_font(seller_full_addr, False)
+            for ln in (simpleSplit(seller_full_addr, af, 7.8, card_inner_w) or [seller_full_addr])[:3]:
+                seller_rows.append((ln, af, 7.8, text_dark))
+        if getattr(branding, "phone", None):
+            ph_txt = f"Phone: {branding.phone}"
+            seller_rows.append((ph_txt, self.default_font, 7.8, text_dark))
         gst_pan_parts = []
-        if branding.show_gstin and branding.gstin:
+        if getattr(branding, "show_gstin", True) and getattr(branding, "gstin", None):
             gst_pan_parts.append(f"GSTIN: {branding.gstin}")
         if getattr(branding, "pan_number", None):
             gst_pan_parts.append(f"PAN: {branding.pan_number}")
         if gst_pan_parts:
-            c.drawString(margin + 8, y - 58, " | ".join(gst_pan_parts)[:46])
+            gp_txt = " | ".join(gst_pan_parts)
+            for ln in (simpleSplit(gp_txt, self.default_font, 7.6, card_inner_w) or [gp_txt])[:2]:
+                seller_rows.append((ln, self.default_font, 7.6, text_dark))
 
-        # Buyer Card (Right)
         customer = data.get("customer") or {}
-        c.setFillColor(colors.HexColor("#FAFAFA"))
-        c.setStrokeColor(border_color)
-        c.rect(margin + card_w + 15, y - card_h, card_w, card_h, fill=1, stroke=1)
-        c.setFillColor(primary_color)
-        c.setFont(self.bold_font, 9)
-        c.drawString(margin + card_w + 23, y - 13, "BILLED TO (BUYER)")
-        c.setFillColor(text_dark)
-        cust_name = customer.get("name") or "Walk-in Customer"
-        c.setFont(self._get_font(cust_name, True), 8.5)
-        c.drawString(margin + card_w + 23, y - 25, cust_name[:38])
-        c.setFont(self.default_font, 7.8)
-        cust_phone = customer.get("phone") or ""
+        cust_name = str(customer.get("name") or "Walk-in Customer").strip() or "Walk-in Customer"
+        buyer_rows: list[tuple[str, str, float, colors.Color]] = []
+        for ln in (simpleSplit(cust_name, self._get_font(cust_name, True), 8.8, card_inner_w) or [cust_name])[:2]:
+            buyer_rows.append((ln, self._get_font(ln, True), 8.8, text_dark))
+        cust_phone = str(customer.get("phone") or "").strip()
         if cust_phone:
-            c.drawString(margin + card_w + 23, y - 36, f"Mobile: {cust_phone}")
-        if customer.get("address"):
-            c.drawString(margin + card_w + 23, y - 47, str(customer.get("address"))[:42])
-        cust_gstin = customer.get("gstin") or ""
+            buyer_rows.append((f"Mobile: {cust_phone}", self.default_font, 7.8, text_dark))
+        cust_bill_addr = _build_full_address(
+            customer.get("address"),
+            customer.get("city"),
+            customer.get("state"),
+            customer.get("pincode"),
+            customer.get("country"),
+        )
+        if cust_bill_addr:
+            bf = self._get_font(cust_bill_addr, False)
+            for ln in (simpleSplit(f"Address: {cust_bill_addr}", bf, 7.8, card_inner_w) or [cust_bill_addr])[:3]:
+                buyer_rows.append((ln, bf, 7.8, text_dark))
+        ship_addr = str(customer.get("shipping_address") or "").strip()
+        if ship_addr and ship_addr.lower() != cust_bill_addr.lower():
+            sf = self._get_font(ship_addr, False)
+            for ln in (simpleSplit(f"Ship To: {ship_addr}", sf, 7.6, card_inner_w) or [ship_addr])[:2]:
+                buyer_rows.append((ln, sf, 7.6, text_muted))
+        cust_gstin = str(customer.get("gstin") or "").strip()
         if cust_gstin:
-            c.drawString(margin + card_w + 23, y - 58, f"Buyer GSTIN: {cust_gstin}")
-        elif order_no:
-            c.drawString(margin + card_w + 23, y - 58, f"Order Ref: {order_no}")
+            buyer_rows.append((f"Buyer GSTIN: {cust_gstin}", self.default_font, 7.7, text_dark))
+        if order_no:
+            buyer_rows.append((f"Order Ref: {order_no}", self.default_font, 7.6, text_muted))
 
-        y -= (card_h + 12)
+        row_step = 10.2
+        seller_h = 22.0 + len(seller_rows) * row_step
+        buyer_h = 22.0 + len(buyer_rows) * row_step
+        card_h = max(seller_h, buyer_h, 66.0)
 
-        # 5. Items Table Header
+        for cx, title_lbl, rows_list in [
+            (margin, "BILLED FROM (SELLER)", seller_rows),
+            (margin + card_w + card_gap, "BILLED TO (BUYER)", buyer_rows),
+        ]:
+            c.setFillColor(colors.HexColor("#FAFAFA"))
+            c.setStrokeColor(border_color)
+            c.setLineWidth(0.75)
+            c.roundRect(cx, y - card_h, card_w, card_h, 3.0, fill=1, stroke=1)
+            c.setFillColor(primary_color)
+            c.setFont(self.bold_font, 8.6)
+            c.drawString(cx + 8.0, y - 13.0, title_lbl)
+            cur_cy = y - 25.0
+            for txt_l, fnt_l, sz_l, col_l in rows_list:
+                c.setFillColor(col_l)
+                c.setFont(fnt_l, sz_l)
+                c.drawString(cx + 8.0, cur_cy, txt_l)
+                cur_cy -= row_step
+
+        y -= (card_h + 12.0)
+
+        # 5. Items Table Header (aligned headers over centered/right-aligned columns)
+        # Total width = 523.27: S.No.(26) + Desc(146) + HSN(46) + Qty(30) + Rate(56) + Disc(44) + Taxable(58) + GST(54) + Total(63.27)
+        c_sno = margin + 13.0
+        c_desc = margin + 28.0
+        desc_w = 140.0
+        c_hsn = margin + 195.0
+        c_qty = margin + 233.0
+        c_rate_r = margin + 301.0
+        c_disc_r = margin + 345.0
+        c_taxable_r = margin + 403.0
+        c_gst_r = margin + 457.0
+        c_total_r = width - margin - 5.0
+
         def _draw_inv_table_header(curr_y: float) -> float:
             c.setFillColor(primary_color)
-            c.rect(margin, curr_y - 16, width - 2 * margin, 16, fill=1, stroke=0)
+            c.rect(margin, curr_y - 18.0, printable_w, 18.0, fill=1, stroke=0)
             c.setFillColor(colors.white)
-            c.setFont(self.bold_font, 8.0)
-            c.drawString(margin + 4, curr_y - 11.5, "#")
-            c.drawString(margin + 20, curr_y - 11.5, "Item Description")
-            c.drawString(margin + 175, curr_y - 11.5, "HSN")
-            c.drawString(margin + 218, curr_y - 11.5, "Qty")
-            c.drawString(margin + 248, curr_y - 11.5, "Rate")
-            c.drawString(margin + 295, curr_y - 11.5, "Disc")
-            c.drawString(margin + 338, curr_y - 11.5, "Taxable")
-            c.drawString(margin + 398, curr_y - 11.5, "GST")
-            c.drawRightString(width - margin - 5, curr_y - 11.5, "Total")
-            return curr_y - 21
+            c.setFont(self.bold_font, 7.8)
+            c.drawCentredString(c_sno, curr_y - 12.2, "S.No.")
+            c.drawString(c_desc, curr_y - 12.2, "Item Description")
+            c.drawCentredString(c_hsn, curr_y - 12.2, "HSN/SAC")
+            c.drawCentredString(c_qty, curr_y - 12.2, "Qty")
+            c.drawRightString(c_rate_r, curr_y - 12.2, "Rate")
+            c.drawRightString(c_disc_r, curr_y - 12.2, "Disc")
+            c.drawRightString(c_taxable_r, curr_y - 12.2, "Taxable")
+            c.drawRightString(c_gst_r, curr_y - 12.2, "GST")
+            c.drawRightString(c_total_r, curr_y - 12.2, f"Total ({curr_code})")
+            return curr_y - 20.0
 
         y = _draw_inv_table_header(y)
 
-        # 6. Items Table Rows & HSN Tax Aggregation
-        items = data.get("items", [])
+        # 6. Items Table Rows (wrapped product descriptions + HSN Tax Aggregation)
+        min_table_y = 76.0 if getattr(branding, "show_footer", True) else 44.0
         hsn_summary: Dict[str, Dict[str, float]] = {}
         for idx, item in enumerate(items, start=1):
-            if y < 210:
-                self._draw_footer(c, branding)
+            p_name = str(item.get("product_name") or item.get("description") or "Item").strip()
+            item_font = self._get_font(p_name, False)
+            name_lines = (simpleSplit(p_name, item_font, 8.2, desc_w) or [p_name])[:4]
+            gst_rate_val = float(item.get("gst_rate") or 0)
+            row_h = max(16.0, len(name_lines) * 10.5 + 6.0)
+
+            if y - row_h < min_table_y:
                 c.showPage()
-                y = height - margin
+                y = self._draw_continuation_banner(
+                    c, width, height, margin, primary_color, "TAX INVOICE", doc_no, date_str, cust_name
+                )
                 y = _draw_inv_table_header(y)
 
             if idx % 2 == 0:
                 c.setFillColor(colors.HexColor("#F8FAFC"))
-                c.rect(margin, y - 11, width - 2 * margin, 14, fill=1, stroke=0)
+                c.rect(margin, y - row_h, printable_w, row_h, fill=1, stroke=0)
 
+            text_y = y - 11.0
             c.setFillColor(text_dark)
-            c.setFont(self.default_font, 8.2)
-            c.drawString(margin + 4, y - 8, str(idx))
+            c.setFont(self.default_font, 8.0)
+            c.drawCentredString(c_sno, text_y, str(idx))
 
-            p_name = str(item.get("product_name") or item.get("description") or "Item")
-            item_font = self._get_font(p_name, False)
             c.setFont(item_font, 8.2)
-            c.drawString(margin + 20, y - 8, self._fit_text_width(c, p_name, item_font, 8.2, 150.0))
+            for l_i, n_ln in enumerate(name_lines):
+                c.drawString(c_desc, text_y - (l_i * 10.2), n_ln)
 
-            hsn_str = str(item.get("hsn_code") or "-")
+            hsn_str = str(item.get("hsn_code") or "").strip() or "-"
             qty_val = float(item.get("quantity") or 1)
             unit_price = float(item.get("unit_price") or item.get("rate") or item.get("amount") or 0)
             disc = float(item.get("discount_amount") or item.get("discount") or 0)
@@ -1617,16 +2490,20 @@ class DocumentRenderer:
             line_total = float(item.get("total_amount") or item.get("total") or 0)
             taxable_val = max(0.0, (unit_price * qty_val) - disc)
 
-            c.setFont(self.default_font, 8.2)
-            c.drawString(margin + 175, y - 8, hsn_str[:8])
-            c.drawString(margin + 218, y - 8, f"{qty_val:g}")
-            c.drawString(margin + 248, y - 8, f"{unit_price:.2f}")
-            c.drawString(margin + 295, y - 8, f"{disc:.2f}")
-            c.drawString(margin + 338, y - 8, f"{taxable_val:.2f}")
-            c.drawString(margin + 398, y - 8, f"{gst:.2f}")
-            c.drawRightString(width - margin - 5, y - 8, f"{line_total:.2f}")
+            c.setFont(self.default_font, 8.0)
+            c.drawCentredString(c_hsn, text_y, hsn_str[:8])
+            c.drawCentredString(c_qty, text_y, f"{qty_val:g}")
+            c.drawRightString(c_rate_r, text_y, _format_number_grouped(unit_price, curr_code))
+            c.drawRightString(c_disc_r, text_y, _format_number_grouped(disc, curr_code))
+            c.drawRightString(c_taxable_r, text_y, _format_number_grouped(taxable_val, curr_code))
+            gst_disp = _format_number_grouped(gst, curr_code)
+            if gst_rate_val > 0 and len(name_lines) == 1:
+                c.drawRightString(c_gst_r, text_y, f"{gst_disp}")
+            else:
+                c.drawRightString(c_gst_r, text_y, gst_disp)
+            c.drawRightString(c_total_r, text_y, _format_number_grouped(line_total, curr_code))
 
-            h_key = hsn_str if hsn_str != "-" else "N/A"
+            h_key = f"{hsn_str} ({gst_rate_val:g}%)" if (hsn_str != "-" and gst_rate_val > 0) else (hsn_str if hsn_str != "-" else "N/A")
             bucket = hsn_summary.setdefault(h_key, {"taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "tax": 0.0})
             bucket["taxable"] += taxable_val
             bucket["tax"] += gst
@@ -1643,225 +2520,258 @@ class DocumentRenderer:
             bucket["sgst"] += i_sgst
             bucket["igst"] += i_igst
 
-            y -= 14
+            y -= row_h
 
         c.setStrokeColor(border_color)
         c.line(margin, y, width - margin, y)
-        y -= 12
+        y -= 12.0
 
-        # Ensure sufficient room for bottom HSN summary + Bank/QR + Totals block
-        if y < 195:
-            self._draw_footer(c, branding)
+        # Ensure sufficient room for HSN summary + Bank/QR + Totals block without overlapping footer
+        min_content_y = 68.0 if getattr(branding, "show_footer", True) else 38.0
+        if y - 155.0 < min_content_y:
             c.showPage()
-            y = height - margin - 10
+            y = self._draw_continuation_banner(
+                c, width, height, margin, primary_color, "TAX INVOICE", doc_no, date_str, cust_name
+            )
 
         section_top_y = y
 
-        # 7A. Left Column: HSN-wise Tax Summary + Bank Details & Scannable QR Box
-        left_w = 278.0
+        # 7A. Left Column: HSN-wise Tax Summary + Wrapped Bank Details & Scannable QR Box
+        left_w = printable_w * 0.54
         left_y = section_top_y
         total_tax_sum = float(data.get("cgst_amount") or 0) + float(data.get("sgst_amount") or 0) + float(data.get("igst_amount") or 0)
         if hsn_summary and (total_tax_sum > 0 or any(k != "N/A" for k in hsn_summary)):
             c.setFont(self.bold_font, 8.2)
             c.setFillColor(primary_color)
             c.drawString(margin, left_y, "Tax Summary / HSN Breakdown")
-            left_y -= 10
+            left_y -= 10.0
             c.setFillColor(box_bg)
             c.setStrokeColor(border_color)
-            c.rect(margin, left_y - 13, left_w, 13, fill=1, stroke=1)
+            c.rect(margin, left_y - 14.0, left_w, 14.0, fill=1, stroke=1)
             c.setFillColor(text_dark)
             c.setFont(self.bold_font, 7.2)
-            c.drawString(margin + 5, left_y - 9.5, "HSN")
-            c.drawRightString(margin + 115, left_y - 9.5, "Taxable")
-            c.drawRightString(margin + 168, left_y - 9.5, "CGST")
-            c.drawRightString(margin + 220, left_y - 9.5, "SGST/IGST")
-            c.drawRightString(margin + left_w - 5, left_y - 9.5, "Total Tax")
-            left_y -= 13
+            c.drawString(margin + 5.0, left_y - 10.0, "HSN/SAC")
+            c.drawRightString(margin + left_w * 0.42, left_y - 10.0, "Taxable")
+            c.drawRightString(margin + left_w * 0.61, left_y - 10.0, "CGST")
+            c.drawRightString(margin + left_w * 0.81, left_y - 10.0, "SGST/IGST")
+            c.drawRightString(margin + left_w - 5.0, left_y - 10.0, "Tax")
+            left_y -= 14.0
             c.setFont(self.default_font, 7.2)
-            for h_code, vals in list(hsn_summary.items())[:4]:
+            for h_code, vals in list(hsn_summary.items())[:5]:
                 c.setStrokeColor(border_color)
-                c.rect(margin, left_y - 12, left_w, 12, fill=0, stroke=1)
+                c.rect(margin, left_y - 12.5, left_w, 12.5, fill=0, stroke=1)
                 c.setFillColor(text_dark)
-                c.drawString(margin + 5, left_y - 9, str(h_code)[:10])
-                c.drawRightString(margin + 115, left_y - 9, f"{vals['taxable']:.2f}")
-                c.drawRightString(margin + 168, left_y - 9, f"{vals['cgst']:.2f}")
-                c.drawRightString(margin + 220, left_y - 9, f"{(vals['sgst'] + vals['igst']):.2f}")
-                c.drawRightString(margin + left_w - 5, left_y - 9, f"{vals['tax']:.2f}")
-                left_y -= 12
-            left_y -= 10
+                c.drawString(margin + 5.0, left_y - 9.2, str(h_code)[:14])
+                c.drawRightString(margin + left_w * 0.42, left_y - 9.2, _format_number_grouped(vals["taxable"], curr_code))
+                c.drawRightString(margin + left_w * 0.61, left_y - 9.2, _format_number_grouped(vals["cgst"], curr_code))
+                c.drawRightString(margin + left_w * 0.81, left_y - 9.2, _format_number_grouped(vals["sgst"] + vals["igst"], curr_code))
+                c.drawRightString(margin + left_w - 5.0, left_y - 9.2, _format_number_grouped(vals["tax"], curr_code))
+                left_y -= 12.5
+            left_y -= 10.0
 
-        # Bank Details & QR Card
-        bank_details = getattr(branding, "bank_account_details", None)
-        upi_id_val = getattr(branding, "upi_id", None)
-        qr_enabled = bool(branding and getattr(branding, "show_qr", True) and data.get("qr_data"))
-        if bank_details or upi_id_val or qr_enabled:
-            card_bh = 62.0
+        # Bank Details & QR Card (dynamic height, sanitized against dummy/empty account/IFSC values)
+        raw_bank_details = str(getattr(branding, "bank_account_details", None) or "").strip()
+        raw_upi_val = str(getattr(branding, "upi_id", None) or "").strip()
+        sanitized_bank_segs = _sanitize_bank_details_lines(raw_bank_details)
+        valid_upi_val = raw_upi_val if _is_valid_upi_id(raw_upi_val) else ""
+        qr_enabled = bool(branding and getattr(branding, "show_qr", True) and display_qr)
+        if sanitized_bank_segs or valid_upi_val or qr_enabled:
+            text_avail_w = left_w - (68.0 if qr_enabled else 16.0)
+            bank_lines: list[str] = []
+            for seg in sanitized_bank_segs:
+                bank_lines.extend(simpleSplit(seg, self.default_font, 7.4, text_avail_w) or [seg])
+            if valid_upi_val:
+                upi_line = f"UPI ID: {valid_upi_val}"
+                bank_lines.extend(simpleSplit(upi_line, self.default_font, 7.4, text_avail_w) or [upi_line])
+            has_bank_info = bool(bank_lines)
+            if not bank_lines:
+                bank_lines = ["Scan QR for verified digital invoice" if not qr_is_payment else "Scan QR to complete UPI payment"]
+
+            card_bh = max(66.0, 24.0 + len(bank_lines) * 9.8 + 8.0)
             c.setFillColor(colors.HexColor("#F8FAFC"))
             c.setStrokeColor(border_color)
             c.roundRect(margin, left_y - card_bh, left_w, card_bh, 3.0, fill=1, stroke=1)
             c.setFillColor(primary_color)
             c.setFont(self.bold_font, 8.0)
-            c.drawString(margin + 7, left_y - 12, "BANK DETAILS & UPI / QR")
-            c.setFillColor(text_dark)
-            c.setFont(self.default_font, 7.3)
-            by_line = left_y - 23
-            if bank_details:
-                for bline in (simpleSplit(str(bank_details), self.default_font, 7.3, left_w - (70.0 if qr_enabled else 14.0)) or [])[:3]:
-                    c.drawString(margin + 7, by_line, bline)
-                    by_line -= 9.5
-            if upi_id_val:
-                c.drawString(margin + 7, by_line, f"UPI ID: {upi_id_val}"[:38])
-            elif not bank_details:
-                c.setFillColor(text_muted)
-                c.drawString(margin + 7, by_line, "Scan QR for Payment / Digital Copy")
+            if has_bank_info:
+                card_heading = "BANK DETAILS & PAYMENT QR" if qr_is_payment else "BANK DETAILS & VERIFICATION QR"
+            else:
+                card_heading = "PAYMENT QR" if qr_is_payment else "VERIFICATION QR"
+            c.drawString(margin + 8.0, left_y - 12.5, card_heading)
+            c.setFillColor(text_dark if has_bank_info else text_muted)
+            c.setFont(self.default_font, 7.4)
+            by_line = left_y - 24.0
+            for bline in bank_lines:
+                c.drawString(margin + 8.0, by_line, bline)
+                by_line -= 9.8
             if qr_enabled:
-                qr_reader = self._make_qr_reader(data.get("qr_data"), box_size=3)
+                qr_reader = self._make_qr_reader(display_qr, box_size=4)
                 if qr_reader is not None:
-                    qr_x = margin + left_w - 52.0
+                    qr_x = margin + left_w - 54.0
+                    c.setFillColor(colors.white)
+                    c.rect(qr_x - 2.0, left_y - 53.0, 48.0, 48.0, fill=1, stroke=0)
                     c.drawImage(qr_reader, qr_x, left_y - 51.0, width=44.0, height=44.0)
                     c.setFont(self.bold_font, 6.2)
                     c.setFillColor(primary_color)
-                    qr_lbl = "Scan to Pay" if str(data.get("qr_data", "")).startswith("upi://") else "Digital Invoice"
-                    c.drawCentredString(qr_x + 22.0, left_y - 58.5, qr_lbl)
-            left_y -= (card_bh + 10)
+                    qr_lbl = "Scan to Pay UPI" if qr_is_payment else ("Paid / Verified" if is_paid_doc else "Digital Invoice")
+                    c.drawCentredString(qr_x + 22.0, left_y - 60.0, qr_lbl)
+            left_y -= (card_bh + 10.0)
 
-        # 7B. Financial Summary Box (Right Aligned)
-        totals_x = margin + 305
+        # 7B. Financial Summary Box (Right Aligned, Indian Currency Formatting)
+        totals_x = margin + left_w + 16.0
+        totals_w = (width - margin) - totals_x
         ry = section_top_y
-        c.setFont(self.bold_font, 8.8)
-        c.setFillColor(text_dark)
+        val_x_r = width - margin - 6.0
+
+        def _draw_summary_row(label: str, val_amt: float, bold: bool = False, col: colors.Color = text_dark, sign_prefix: str = "") -> None:
+            nonlocal ry
+            fnt = self.bold_font if bold else self.default_font
+            c.setFont(fnt, 8.6)
+            c.setFillColor(col)
+            c.drawString(totals_x, ry, label)
+            self._draw_currency_right(c, val_x_r, ry, val_amt, fnt, 8.6, curr_code, curr_sym, sign_prefix=sign_prefix)
+            ry -= 13.5
 
         subtotal_val = float(data.get("subtotal") if data.get("subtotal") is not None else (data.get("total") or 0))
-        c.drawString(totals_x, ry, "Subtotal (Taxable):")
-        c.drawRightString(width - margin - 5, ry, f"{subtotal_val:.2f}")
-        ry -= 13
+        _draw_summary_row("Subtotal (Taxable):", subtotal_val, bold=True)
 
         if data.get("discount_amount"):
-            disc_val = float(data["discount_amount"])
-            c.drawString(totals_x, ry, "Total Discount:")
-            c.drawRightString(width - margin - 5, ry, f"-{disc_val:.2f}")
-            ry -= 13
-
+            _draw_summary_row("Total Discount:", abs(float(data["discount_amount"])), sign_prefix="-")
         if data.get("cgst_amount"):
-            cgst_val = float(data["cgst_amount"])
-            c.drawString(totals_x, ry, "CGST:")
-            c.drawRightString(width - margin - 5, ry, f"{cgst_val:.2f}")
-            ry -= 13
-
+            _draw_summary_row("CGST:", float(data["cgst_amount"]))
         if data.get("sgst_amount"):
-            sgst_val = float(data["sgst_amount"])
-            c.drawString(totals_x, ry, "SGST:")
-            c.drawRightString(width - margin - 5, ry, f"{sgst_val:.2f}")
-            ry -= 13
-
+            _draw_summary_row("SGST:", float(data["sgst_amount"]))
         if data.get("igst_amount"):
-            igst_val = float(data["igst_amount"])
-            c.drawString(totals_x, ry, "IGST:")
-            c.drawRightString(width - margin - 5, ry, f"{igst_val:.2f}")
-            ry -= 13
-
+            _draw_summary_row("IGST:", float(data["igst_amount"]))
+        if data.get("cess_amount"):
+            _draw_summary_row("Cess:", float(data["cess_amount"]))
         if data.get("round_off"):
             ro_val = float(data["round_off"])
-            c.drawString(totals_x, ry, "Round Off:")
-            c.drawRightString(width - margin - 5, ry, f"{ro_val:+.2f}")
-            ry -= 13
+            _draw_summary_row("Round Off:", abs(ro_val), sign_prefix=("+" if ro_val > 0 else "-"))
 
-        # Grand Total Highlight Box
-        grand_total = float(data.get("total_amount") if data.get("total_amount") is not None else (data.get("total") or 0))
+        # Grand Total Highlight Box (vertically centered label & right-aligned formatted ₹ amount)
+        box_h = 20.0
         c.setFillColor(primary_color)
-        c.rect(totals_x - 5, ry - 16, (width - margin) - (totals_x - 5), 18, fill=1, stroke=0)
+        c.roundRect(totals_x - 5.0, ry - 15.0, totals_w + 5.0, box_h, 2.5, fill=1, stroke=0)
         c.setFillColor(colors.white)
-        c.setFont(self.bold_font, 10)
-        c.drawString(totals_x, ry - 12, "Grand Total:")
-        c.drawRightString(width - margin - 5, ry - 12, f"{grand_total:.2f}")
-        ry -= 26
+        c.setFont(self.bold_font, 9.6)
+        c.drawString(totals_x, ry - 8.5, "Grand Total:")
+        self._draw_currency_right(c, val_x_r, ry - 8.5, grand_total, self.bold_font, 9.6, curr_code, curr_sym)
+        ry -= 26.0
 
-        y = min(left_y, ry)
+        paid_amt = data.get("paid_amount")
+        balance_due = data.get("balance_due")
+        if paid_amt is not None and (not is_paid_doc or (balance_due is not None and float(balance_due) > 0.005)):
+            _draw_summary_row("Paid Amount:", float(paid_amt))
+        if balance_due is not None and float(balance_due) > 0.005:
+            _draw_summary_row("Balance Due:", float(balance_due), bold=True, col=colors.HexColor("#991B1B"))
 
-        # 8. Amount in Words
+        y = min(left_y, ry) - 2.0
+
+        # 8. Amount in Words (wrapped dynamically without truncation)
         c.setFillColor(text_dark)
         words = amount_to_indian_words(Decimal(str(grand_total)))
-        c.setFont(self.bold_font, 8.5)
+        c.setFont(self.bold_font, 8.3)
         c.drawString(margin, y, "Amount in Words:")
-        c.setFont(self.default_font, 8.5)
-        words_max_w = (width - margin) - (margin + 90)
-        c.drawString(margin + 90, y, self._fit_text_width(c, words, self.default_font, 8.5, words_max_w))
-        y -= 15
+        w_font = self._get_font(words, False)
+        words_max_w = (width - margin) - (margin + 88.0)
+        words_lines = simpleSplit(words, w_font, 8.3, max(120.0, words_max_w)) or [words]
+        c.setFont(w_font, 8.3)
+        for wl in words_lines:
+            c.drawString(margin + 88.0, y, wl)
+            y -= 11.5
+        y -= 3.0
 
-        # 9. Payment Details
+        # 9. Payment Details (wrapped cleanly, preserving readable amount tokens)
         if branding.show_payment_details:
             payments = data.get("payments", [])
             if payments:
-                c.setFont(self.bold_font, 8.5)
+                c.setFont(self.bold_font, 8.3)
+                c.setFillColor(text_dark)
                 c.drawString(margin, y, "Payment Details:")
                 pay_strs = []
                 for p in payments:
                     method = str(p.get("method") or p.get("payment_mode") or "Payment").upper()
                     amt = float(p.get("amount", 0))
+                    amt_fmt = _format_number_grouped(amt, curr_code)
                     ref = f" (Ref: {p['transaction_id']})" if p.get("transaction_id") else ""
-                    pay_strs.append(f"{method}: {amt:.2f}{ref}")
-                c.setFont(self.default_font, 8.5)
-                pay_max_w = (width - margin) - (margin + 80)
-                c.drawString(margin + 80, y, self._fit_text_width(c, " | ".join(pay_strs), self.default_font, 8.5, pay_max_w))
-                y -= 15
+                    pay_strs.append(f"{method}: {amt_fmt}{ref}")
+                pay_joined = " | ".join(pay_strs)
+                pay_max_w = (width - margin) - (margin + 82.0)
+                pay_lines = simpleSplit(pay_joined, self.default_font, 8.2, max(120.0, pay_max_w)) or [pay_joined]
+                c.setFont(self.default_font, 8.2)
+                for pl in pay_lines:
+                    c.drawString(margin + 82.0, y, pl)
+                    y -= 11.5
+                y -= 3.0
 
-        # 10. Terms and Signature
-        terms_display = getattr(branding, "terms_and_conditions", None) or branding.footer_text
-        if terms_display:
-            t_font = self._get_font(str(terms_display), False)
-            c.setFont(t_font, 8)
-            c.setFillColor(text_muted)
-            max_terms_w = (width - 2 * margin - 135) if branding.show_signature else (width - 2 * margin)
-            wrapped_terms = simpleSplit(f"Terms: {terms_display}", t_font, 8, max(180.0, max_terms_w)) or []
-            for t_idx, t_line in enumerate(wrapped_terms[:3]):
-                c.drawString(margin, y - (t_idx * 10), t_line)
-
-        if branding.show_signature:
-            sig_path = self._validate_logo_path(getattr(branding, "signature_image_url", None))
-            if sig_path:
-                try:
-                    self._prepare_and_draw_logo(c, getattr(branding, "signature_image_url", None), width - margin, y + 18, max_w=90.0, max_h=24.0)
-                except Exception:
-                    pass
-            c.setFont(self.bold_font, 9)
-            c.setFillColor(primary_color)
-            c.drawRightString(width - margin, y - 10, "Authorized Signatory")
-            c.setStrokeColor(primary_color)
-            c.line(width - margin - 120, y - 13, width - margin, y - 13)
-
-        self._draw_footer(c, branding)
+        # 10. Two-Column Terms & Centered Authorized Signature Section (final page only)
+        self._draw_signature_and_terms_section(
+            c=c,
+            y=y,
+            width=width,
+            height=height,
+            margin=margin,
+            branding=branding,
+            theme_color=primary_color,
+            border_color=border_color,
+            text_dark=text_dark,
+            text_muted=text_muted,
+            data=data,
+            is_bill=False,
+        )
 
     def _draw_bill_receipt(self, c: canvas.Canvas, data: Dict[str, Any], branding: BrandingContext):
-        """Draws a compact retail POS Bill / Receipt using unified reference header/banner styling."""
+        """Draws a compact retail POS Bill / Receipt with unified header, Indian formatting, and multi-page support."""
         width, height = A4
-        margin = 40
+        margin = 36.0
+        printable_w = width - 2.0 * margin
 
-        primary_green = colors.HexColor(getattr(branding, "secondary_color", None) or "#1B5E20")       # Accent/POS Theme
-        accent_green = colors.HexColor("#2E7D32")        # Emerald Accent
-        fill_light_green = colors.HexColor("#E8F5E9")    # Light Green fill
-        border_green = colors.HexColor("#A5D6A7")        # Soft green border
+        primary_green = self._resolve_contrast_theme_color(getattr(branding, "secondary_color", None), "#1B5E20")
+        accent_green = colors.HexColor("#2E7D32")
+        fill_light_green = colors.HexColor("#E8F5E9")
+        border_green = colors.HexColor("#A5D6A7")
         text_dark = colors.HexColor("#1E293B")
         text_muted = colors.HexColor("#64748B")
+
+        curr_code = str(getattr(branding, "currency", None) or "INR").strip().upper() or "INR"
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
 
         invoice_num = data.get("invoice_number", "")
         doc_no = format_document_number(invoice_num, branding.bill_prefix, "bill")
         created_at_val = data.get("created_at")
-        date_str = created_at_val.strftime("%d-%m-%Y %H:%M") if hasattr(created_at_val, "strftime") else (str(created_at_val)[:16] if created_at_val else "N/A")
+        date_str = _format_doc_datetime(created_at_val, branding, include_time=True)
+        data["_cont_doc_no"] = doc_no
+        data["_cont_date_str"] = date_str
         customer = data.get("customer") or {}
-        cust_name = customer.get("name") or "Walk-in Customer"
-        cust_phone = customer.get("phone") or ""
+        cust_name = str(customer.get("name") or "Walk-in Customer").strip() or "Walk-in Customer"
+        cust_phone = str(customer.get("phone") or "").strip()
         cashier_name = str(data.get("cashier") or "").strip()
+        show_cashier = bool(getattr(branding, "show_cashier_name", True))
+        payment_status = str(data.get("payment_status", "PAID")).upper()
         tax_total_check = float(data.get("cgst_amount", 0) or 0) + float(data.get("sgst_amount", 0) or 0) + float(data.get("igst_amount", 0) or 0)
         is_non_gst = not (getattr(branding, "show_gstin", True) and getattr(branding, "gstin", "")) and tax_total_check == 0.0
-        bill_subtitle = "Bill of Supply / Compact Copy" if is_non_gst else "Point of Sale Retail Receipt"
+        bill_subtitle = "Bill of Supply / Retail Copy" if is_non_gst else "Point of Sale Retail Receipt"
 
         meta_rows = [("Bill No", doc_no), ("Date", date_str)]
-        if cashier_name:
+        if show_cashier and cashier_name:
             meta_rows.append(("Cashier", cashier_name[:22]))
         elif getattr(branding, "branch_name", ""):
             meta_rows.append(("Branch", str(branding.branch_name)[:22]))
         else:
             meta_rows.append(("Customer", cust_name[:22]))
+
+        raw_qr = str(data.get("qr_data") or "").strip()
+        is_paid_doc = payment_status in ("PAID", "SETTLED", "COMPLETED")
+        is_upi_qr = raw_qr.lower().startswith("upi://")
+        valid_upi_qr = is_upi_qr and _validate_upi_qr_payload(raw_qr, expected_currency=curr_code)
+        grand_total = float(data.get("total_amount") if data.get("total_amount") is not None else (data.get("total") or 0))
+        if is_upi_qr and (is_paid_doc or not valid_upi_qr):
+            display_qr = f"BILL:{doc_no}|STATUS:{payment_status}|TOTAL:{grand_total:.2f}" if is_paid_doc else None
+            qr_is_payment = False
+        else:
+            display_qr = raw_qr or None
+            qr_is_payment = bool(valid_upi_qr and not is_paid_doc)
 
         y = self._draw_transactional_header_and_banner(
             c=c,
@@ -1873,66 +2783,90 @@ class DocumentRenderer:
             doc_title="RETAIL BILL / RECEIPT",
             doc_subtitle=bill_subtitle,
             meta_rows=meta_rows,
-            status_text=str(data.get("payment_status", "PAID")).upper(),
-            qr_data=data.get("qr_data"),
+            status_text=payment_status,
+            qr_data=display_qr,
         )
 
-        # 3B. Single-Line Compact Customer & Payment Bar
+        # 3B. Compact Customer & Payment Bar (dynamic wrapping if long)
         payments = data.get("payments", [])
         pm_summary = ", ".join(
             sorted({str(p.get("method") or p.get("payment_mode") or "CASH").upper() for p in payments})
-        ) if payments else str(data.get("payment_status", "CASH")).upper()
-        bar_parts = [f"Customer: {cust_name[:28]}"]
+        ) if payments else payment_status
+        bar_parts = [f"Customer: {cust_name}"]
         if cust_phone:
             bar_parts.append(f"Mobile: {cust_phone}")
         bar_parts.append(f"Payment: {pm_summary}")
+        bar_text = "   |   ".join(bar_parts)
+        bar_font = self._get_font(bar_text, False)
+        bar_lines = (simpleSplit(bar_text, bar_font, 8.2, printable_w - 16.0) or [bar_text])[:2]
+        bar_h = max(20.0, len(bar_lines) * 10.5 + 8.0)
+
         c.setFillColor(fill_light_green)
         c.setStrokeColor(border_green)
-        c.roundRect(margin, y - 20, width - 2 * margin, 20, 3.0, fill=1, stroke=1)
+        c.setLineWidth(0.75)
+        c.roundRect(margin, y - bar_h, printable_w, bar_h, 3.0, fill=1, stroke=1)
         c.setFillColor(text_dark)
-        c.setFont(self._get_font(" | ".join(bar_parts), False), 8.2)
-        c.drawString(margin + 8, y - 13, "   |   ".join(bar_parts)[:95])
-        y -= 28
+        c.setFont(bar_font, 8.2)
+        for bi, bln in enumerate(bar_lines):
+            c.drawString(margin + 8.0, y - 13.0 - (bi * 10.5), bln)
+        y -= (bar_h + 9.0)
 
         # 4. Compact Item Table Header
+        # Total width = 523.27: S.No.(28) + Item Name(215) + Qty(40) + MRP(58) + Rate(58) + Disc(54) + Total(70.27)
+        b_sno = margin + 14.0
+        b_name = margin + 30.0
+        b_name_w = 208.0
+        b_qty = margin + 263.0
+        b_mrp_r = margin + 338.0
+        b_rate_r = margin + 396.0
+        b_disc_r = margin + 450.0
+        b_total_r = width - margin - 5.0
+
         def _draw_bill_table_header(curr_y: float) -> float:
             c.setFillColor(accent_green)
-            c.rect(margin, curr_y - 16, width - 2 * margin, 16, fill=1, stroke=0)
+            c.rect(margin, curr_y - 18.0, printable_w, 18.0, fill=1, stroke=0)
             c.setFillColor(colors.white)
-            c.setFont(self.bold_font, 8.3)
-            c.drawString(margin + 5, curr_y - 11.5, "#")
-            c.drawString(margin + 24, curr_y - 11.5, "Item Name")
-            c.drawString(margin + 225, curr_y - 11.5, "Qty")
-            c.drawString(margin + 270, curr_y - 11.5, "MRP")
-            c.drawString(margin + 325, curr_y - 11.5, "Rate")
-            c.drawString(margin + 380, curr_y - 11.5, "Disc")
-            c.drawRightString(width - margin - 6, curr_y - 11.5, "Total")
-            return curr_y - 21
+            c.setFont(self.bold_font, 8.1)
+            c.drawCentredString(b_sno, curr_y - 12.2, "S.No.")
+            c.drawString(b_name, curr_y - 12.2, "Item Name")
+            c.drawCentredString(b_qty, curr_y - 12.2, "Qty")
+            c.drawRightString(b_mrp_r, curr_y - 12.2, "MRP")
+            c.drawRightString(b_rate_r, curr_y - 12.2, "Rate")
+            c.drawRightString(b_disc_r, curr_y - 12.2, "Disc")
+            c.drawRightString(b_total_r, curr_y - 12.2, f"Total ({curr_code})")
+            return curr_y - 20.0
 
         y = _draw_bill_table_header(y)
 
-        # 5. Items Table Rows
+        # 5. Items Table Rows (wrapped long item names, consistent numeric alignment)
+        min_table_y = 76.0 if getattr(branding, "show_footer", True) else 44.0
         items = data.get("items", [])
         item_savings_sum = 0.0
         for idx, item in enumerate(items, start=1):
-            if y < 180:
-                self._draw_footer(c, branding)
+            p_name = str(item.get("product_name") or item.get("description") or "Item").strip()
+            bill_item_font = self._get_font(p_name, False)
+            name_lines = (simpleSplit(p_name, bill_item_font, 8.3, b_name_w) or [p_name])[:4]
+            row_h = max(16.0, len(name_lines) * 10.5 + 6.0)
+
+            if y - row_h < min_table_y:
                 c.showPage()
-                y = height - margin
+                y = self._draw_continuation_banner(
+                    c, width, height, margin, primary_green, "RETAIL BILL / RECEIPT", doc_no, date_str, cust_name
+                )
                 y = _draw_bill_table_header(y)
 
             if idx % 2 == 0:
                 c.setFillColor(colors.HexColor("#F9FBF9"))
-                c.rect(margin, y - 10, width - 2 * margin, 13, fill=1, stroke=0)
+                c.rect(margin, y - row_h, printable_w, row_h, fill=1, stroke=0)
 
+            text_y = y - 11.0
             c.setFillColor(text_dark)
-            c.setFont(self.default_font, 8.3)
-            c.drawString(margin + 5, y - 8, str(idx))
+            c.setFont(self.default_font, 8.1)
+            c.drawCentredString(b_sno, text_y, str(idx))
 
-            p_name = str(item.get("product_name") or item.get("description") or "Item")
-            bill_item_font = self._get_font(p_name, False)
             c.setFont(bill_item_font, 8.3)
-            c.drawString(margin + 24, y - 8, self._fit_text_width(c, p_name, bill_item_font, 8.3, 194.0))
+            for l_i, n_ln in enumerate(name_lines):
+                c.drawString(b_name, text_y - (l_i * 10.3), n_ln)
 
             qty_val = float(item.get("quantity") or 1)
             unit_price = float(item.get("unit_price") or item.get("rate") or item.get("amount") or 0)
@@ -1943,125 +2877,136 @@ class DocumentRenderer:
             line_total = float(item.get("total_amount") or item.get("total") or 0)
             item_savings_sum += max(0.0, (mrp_val - unit_price) * qty_val)
 
-            c.setFont(self.default_font, 8.3)
-            c.drawString(margin + 225, y - 8, f"{qty_val:g}")
-            c.drawString(margin + 270, y - 8, f"{mrp_val:.2f}")
-            c.drawString(margin + 325, y - 8, f"{unit_price:.2f}")
-            c.drawString(margin + 380, y - 8, f"{disc:.2f}")
-            c.drawRightString(width - margin - 6, y - 8, f"{line_total:.2f}")
+            c.setFont(self.default_font, 8.2)
+            c.drawCentredString(b_qty, text_y, f"{qty_val:g}")
+            c.drawRightString(b_mrp_r, text_y, _format_number_grouped(mrp_val, curr_code))
+            c.drawRightString(b_rate_r, text_y, _format_number_grouped(unit_price, curr_code))
+            c.drawRightString(b_disc_r, text_y, _format_number_grouped(disc, curr_code))
+            c.drawRightString(b_total_r, text_y, _format_number_grouped(line_total, curr_code))
 
-            y -= 13.5
+            y -= row_h
 
         c.setStrokeColor(border_green)
         c.line(margin, y, width - margin, y)
-        y -= 14
+        y -= 14.0
 
-        if y < 150:
-            self._draw_footer(c, branding)
+        min_content_y = 68.0 if getattr(branding, "show_footer", True) else 38.0
+        if y - 105.0 < min_content_y:
             c.showPage()
-            y = height - margin - 10
+            y = self._draw_continuation_banner(
+                c, width, height, margin, primary_green, "RETAIL BILL / RECEIPT", doc_no, date_str, cust_name
+            )
 
         bottom_y = y
 
-        # 6A. Bottom Left: Thank you + Scannable QR Code + Return Policy
+        # 6A. Bottom Left: Scannable QR Code with distinct Payment vs Verification messaging
         left_cur_y = bottom_y
-        c.setFont(self.bold_font, 9.0)
-        c.setFillColor(primary_green)
-        c.drawString(margin, left_cur_y, "Thank you for shopping with us!")
-        left_cur_y -= 12
-
-        qr_enabled = bool(branding and getattr(branding, "show_qr", True) and data.get("qr_data"))
+        qr_enabled = bool(branding and getattr(branding, "show_qr", True) and display_qr)
         if qr_enabled:
-            qr_reader = self._make_qr_reader(data.get("qr_data"), box_size=3)
+            qr_reader = self._make_qr_reader(display_qr, box_size=4)
             if qr_reader is not None:
-                c.drawImage(qr_reader, margin, left_cur_y - 52.0, width=52.0, height=52.0)
-                c.setFont(self.bold_font, 7.0)
+                c.setFillColor(colors.white)
+                c.rect(margin - 2.0, left_cur_y - 56.0, 58.0, 58.0, fill=1, stroke=0)
+                c.drawImage(qr_reader, margin, left_cur_y - 54.0, width=54.0, height=54.0)
+                c.setFont(self.bold_font, 7.6)
                 c.setFillColor(primary_green)
-                qr_cap = "Scan to Pay via UPI" if str(data.get("qr_data", "")).startswith("upi://") else "Scan for Digital Bill"
-                c.drawString(margin + 60.0, left_cur_y - 20.0, qr_cap)
-                c.setFont(self.default_font, 7.0)
+                if qr_is_payment:
+                    qr_cap = "Scan to Pay via UPI"
+                    qr_sub = "Quick UPI checkout"
+                elif is_paid_doc:
+                    qr_cap = "Paid Receipt / Verified"
+                    qr_sub = "Digital bill & verification"
+                else:
+                    qr_cap = "Scan for Digital Bill"
+                    qr_sub = "Instant verification & digital copy"
+                c.drawString(margin + 64.0, left_cur_y - 22.0, qr_cap)
+                c.setFont(self.default_font, 7.1)
                 c.setFillColor(text_muted)
-                c.drawString(margin + 60.0, left_cur_y - 31.0, "Goods once sold can be exchanged")
-                c.drawString(margin + 60.0, left_cur_y - 41.0, "within 7 days with original bill.")
-                left_cur_y -= 60.0
+                c.drawString(margin + 64.0, left_cur_y - 34.0, qr_sub)
+                left_cur_y -= 62.0
 
-        terms_display = getattr(branding, "terms_and_conditions", None)
-        if terms_display:
-            t_font = self._get_font(str(terms_display), False)
-            c.setFont(t_font, 7.3)
-            c.setFillColor(text_muted)
-            for idx_t, line_s in enumerate((simpleSplit(f"Terms: {terms_display}", t_font, 7.3, 250.0) or [])[:2]):
-                c.drawString(margin, left_cur_y - (idx_t * 9), line_s)
-            left_cur_y -= 20
-
-        # 6B. Bottom Right: Prominent Totals Summary Card
-        totals_x = margin + 305
+        # 6B. Bottom Right: Prominent Totals Summary Card with Indian Currency Formatting
+        totals_x = margin + printable_w * 0.56
+        totals_w = (width - margin) - totals_x
         ry = bottom_y
-        c.setFont(self.bold_font, 8.8)
-        c.setFillColor(text_dark)
+        val_x_r = width - margin - 6.0
+
+        def _draw_bill_sum_row(label: str, val_amt: float, bold: bool = False, col: colors.Color = text_dark, sign_prefix: str = "") -> None:
+            nonlocal ry
+            fnt = self.bold_font if bold else self.default_font
+            c.setFont(fnt, 8.6)
+            c.setFillColor(col)
+            c.drawString(totals_x, ry, label)
+            self._draw_currency_right(c, val_x_r, ry, val_amt, fnt, 8.6, curr_code, curr_sym, sign_prefix=sign_prefix)
+            ry -= 13.5
 
         subtotal_val = float(data.get("subtotal") if data.get("subtotal") is not None else (data.get("total") or 0))
-        c.drawString(totals_x, ry, "Subtotal:")
-        c.drawRightString(width - margin - 5, ry, f"{subtotal_val:.2f}")
-        ry -= 13
+        _draw_bill_sum_row("Subtotal:", subtotal_val, bold=True)
 
-        total_saved = float(data.get("discount_amount") or 0) + item_savings_sum
-        if total_saved > 0:
-            c.setFillColor(accent_green)
-            c.drawString(totals_x, ry, "You Saved (Discount):")
-            c.drawRightString(width - margin - 5, ry, f"-{total_saved:.2f}")
-            c.setFillColor(text_dark)
-            ry -= 13
+        bill_disc = float(data.get("discount_amount") or 0)
+        if bill_disc > 0:
+            _draw_bill_sum_row("Discount:", bill_disc, bold=False, col=accent_green, sign_prefix="-")
+        if item_savings_sum > 0:
+            _draw_bill_sum_row("You Saved (MRP):", item_savings_sum, bold=True, col=accent_green)
 
         tax_sum = tax_total_check
         if tax_sum > 0:
-            c.drawString(totals_x, ry, "Taxes (GST):")
-            c.drawRightString(width - margin - 5, ry, f"{tax_sum:.2f}")
-            ry -= 13
+            _draw_bill_sum_row("Taxes (GST):", tax_sum)
         elif is_non_gst:
             c.setFillColor(text_muted)
             c.setFont(self.default_font, 8.0)
             c.drawString(totals_x, ry, "Tax:")
-            c.drawRightString(width - margin - 5, ry, "Composition / Non-GST")
-            c.setFont(self.bold_font, 8.8)
-            c.setFillColor(text_dark)
-            ry -= 13
+            c.drawRightString(val_x_r, ry, "Composition / Non-GST")
+            ry -= 13.5
 
-        grand_total = float(data.get("total_amount") if data.get("total_amount") is not None else (data.get("total") or 0))
+        # Total Amount Highlight Box (vertically centered)
         c.setFillColor(fill_light_green)
         c.setStrokeColor(accent_green)
-        c.rect(totals_x - 5, ry - 18, (width - margin) - (totals_x - 5), 20, fill=1, stroke=1)
+        c.setLineWidth(1.0)
+        c.roundRect(totals_x - 5.0, ry - 16.0, totals_w + 5.0, 21.0, 2.5, fill=1, stroke=1)
         c.setFillColor(primary_green)
-        c.setFont(self.bold_font, 11)
-        c.drawString(totals_x, ry - 13, "TOTAL AMOUNT:")
-        c.drawRightString(width - margin - 5, ry - 13, f"{grand_total:.2f}")
-        ry -= 26
+        c.setFont(self.bold_font, 10.2)
+        c.drawString(totals_x, ry - 9.0, "TOTAL AMOUNT:")
+        self._draw_currency_right(c, val_x_r, ry - 9.0, grand_total, self.bold_font, 10.2, curr_code, curr_sym)
+        ry -= 26.0
+
+        paid_amt = data.get("paid_amount")
+        balance_due = data.get("balance_due")
+        if paid_amt is not None and (not is_paid_doc or (balance_due is not None and float(balance_due) > 0.005)):
+            _draw_bill_sum_row("Paid Amount:", float(paid_amt))
+        if balance_due is not None and float(balance_due) > 0.005:
+            _draw_bill_sum_row("Balance Due:", float(balance_due), bold=True, col=colors.HexColor("#991B1B"))
 
         if branding.show_payment_details and payments:
             pay_strs = []
             for p in payments:
                 method = str(p.get("method") or p.get("payment_mode") or "Payment").upper()
                 amt = float(p.get("amount", 0))
-                pay_strs.append(f"{method}: {amt:.2f}")
+                pay_strs.append(f"{method}: {_format_number_grouped(amt, curr_code)}")
             c.setFont(self.default_font, 7.8)
             c.setFillColor(text_dark)
             c.drawString(totals_x, ry, "Payment Split:")
-            split_max_w = (width - margin - 5) - (totals_x + 62)
-            c.drawRightString(width - margin - 5, ry, self._fit_text_width(c, " | ".join(pay_strs), self.default_font, 7.8, max(60.0, split_max_w)))
-            ry -= 14
+            split_max_w = val_x_r - (totals_x + 62.0)
+            c.drawRightString(val_x_r, ry, self._fit_text_width(c, " | ".join(pay_strs), self.default_font, 7.8, max(60.0, split_max_w)))
+            ry -= 14.0
 
-        if branding.show_signature:
-            sig_y = min(left_cur_y, ry) - 6
-            c.setFont(self.bold_font, 8.5)
-            c.setFillColor(primary_green)
-            c.drawRightString(width - margin, sig_y, "Authorized Signatory")
-            c.setStrokeColor(primary_green)
-            c.line(width - margin - 115, sig_y - 3, width - margin, sig_y - 3)
+        summary_bottom_y = min(left_cur_y, ry) - 6.0
 
-        retail_note = branding.footer_text or "Thank you for shopping with us! Please visit again."
-        c.setFont(self._get_font(retail_note, False), 8)
-        c.setFillColor(text_muted)
-        c.drawCentredString(width / 2.0, 32, retail_note)
+        # 7. Two-Column Terms & Centered Authorized Signature Section (final page only)
+        self._draw_signature_and_terms_section(
+            c=c,
+            y=summary_bottom_y,
+            width=width,
+            height=height,
+            margin=margin,
+            branding=branding,
+            theme_color=primary_green,
+            border_color=border_green,
+            text_dark=text_dark,
+            text_muted=text_muted,
+            data=data,
+            is_bill=True,
+        )
 
     def _build_chart_flowable(
         self,

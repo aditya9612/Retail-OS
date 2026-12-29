@@ -1,5 +1,6 @@
 import io
 import json
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -33,25 +34,40 @@ def _build_qr_payload(
     upi_payee_name: str | None = None,
     payment_status: str | None = None,
     public_pdf_url: str | None = None,
+    payable_amount: Decimal | float | int | str | None = None,
+    currency: str | None = "INR",
 ) -> str:
     """
     Build a functional scannable QR payload:
-    1. For unpaid/partial invoices with a store UPI ID -> standard UPI payment URI (upi://pay?...).
+    1. For unpaid/partial invoices with a valid store UPI ID and positive outstanding payable amount -> standard UPI URI.
     2. For paid/other invoices when public_pdf_url is available -> signed public invoice PDF URL.
     3. Fallback -> compact verifiable GST/invoice JSON payload.
     """
     status_norm = str(payment_status or getattr(invoice, "status", "") or "").strip().upper()
     total_dec = Decimal(str(getattr(invoice, "total_amount", 0) or 0))
+    outstanding_dec = (
+        Decimal(str(payable_amount))
+        if payable_amount is not None
+        else total_dec
+    )
     clean_upi = str(upi_id).strip() if upi_id and str(upi_id).strip() else None
+    upi_valid = bool(clean_upi and re.match(r"^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$", clean_upi))
+    clean_curr = str(currency or "INR").strip().upper() or "INR"
+    if not re.match(r"^[A-Z]{3}$", clean_curr):
+        clean_curr = "INR"
 
-    if clean_upi and total_dec > Decimal("0.00") and status_norm in ("UNPAID", "PARTIAL", "PENDING", "ISSUED", ""):
-        payee = str(upi_payee_name or (store.name if store and store.name else "Retail Store")).strip()
+    if (
+        upi_valid
+        and outstanding_dec > Decimal("0.00")
+        and status_norm in ("UNPAID", "PARTIAL", "PENDING", "ISSUED", "")
+    ):
+        payee = str(upi_payee_name or (store.name if store and store.name else "Retail Store")).strip() or "Retail Store"
         params = urlencode(
             {
                 "pa": clean_upi,
                 "pn": payee[:50],
-                "am": _fmt(total_dec),
-                "cu": "INR",
+                "am": _fmt(outstanding_dec),
+                "cu": clean_curr,
                 "tn": f"Inv {invoice.invoice_number}"[:40],
             }
         )

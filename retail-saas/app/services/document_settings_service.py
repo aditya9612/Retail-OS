@@ -1,17 +1,42 @@
+from pathlib import Path
 from typing import Literal, Optional
+import uuid
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import NotFoundException
+from app.core.exceptions import AppException, NotFoundException
 from app.models.document_setting import DocumentSetting
 from app.models.store import Store
 from app.models.storefront_setting import StorefrontSetting
 from app.models.tenant import Tenant
 from app.repositories.storefront_repo import _safe_unlink_upload
-from app.schemas.document_setting import BrandingContext, DocumentSettingCreate, DocumentSettingUpdate
+from app.schemas.document_setting import (
+    BrandingContext,
+    DocumentSettingCreate,
+    DocumentSettingResponse,
+    DocumentSettingUpdate,
+)
 
 
-NON_NULLABLE_DOC_FIELDS = {"padding_length", "invoice_start_number", "show_gstin", "show_qr", "show_signature", "show_payment_details"}
+NON_NULLABLE_DOC_FIELD_DEFAULTS = {
+    "padding_length": 6,
+    "invoice_start_number": 1,
+    "show_gstin": True,
+    "show_qr": True,
+    "show_signature": False,
+    "show_payment_details": True,
+    "show_footer": True,
+    "show_company_stamp": False,
+    "show_page_number": True,
+    "show_powered_by": True,
+    "show_cashier_name": True,
+}
+
+NON_NULLABLE_DOC_FIELDS = set(NON_NULLABLE_DOC_FIELD_DEFAULTS.keys())
+
+DOCUMENT_ASSET_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+DOCUMENT_ASSET_MAX_BYTES = 5 * 1024 * 1024
+DOCUMENT_UPLOAD_DIR = Path("uploads/documents")
 
 
 class DocumentSettingsService:
@@ -71,12 +96,21 @@ class DocumentSettingsService:
             self.db.add(setting)
 
         payload = data.model_dump(exclude_unset=True) if hasattr(data, "model_dump") else data.dict(exclude_unset=True)
+        if "signature_url" in payload:
+            sig_alias = payload.pop("signature_url")
+            if "signature_image_url" not in payload:
+                payload["signature_image_url"] = sig_alias
         for key, value in payload.items():
             if not hasattr(setting, key):
                 continue
             if value is None and key in NON_NULLABLE_DOC_FIELDS:
                 continue
             setattr(setting, key, value)
+
+        # Backfill any NULL values on non-nullable fields (e.g., from legacy ALTER TABLE ADD COLUMN ... NULL)
+        for nn_key, nn_default in NON_NULLABLE_DOC_FIELD_DEFAULTS.items():
+            if getattr(setting, nn_key, None) is None:
+                setattr(setting, nn_key, nn_default)
 
         try:
             self.db.commit()
@@ -91,6 +125,9 @@ class DocumentSettingsService:
                 if value is None and key in NON_NULLABLE_DOC_FIELDS:
                     continue
                 setattr(setting, key, value)
+            for nn_key, nn_default in NON_NULLABLE_DOC_FIELD_DEFAULTS.items():
+                if getattr(setting, nn_key, None) is None:
+                    setattr(setting, nn_key, nn_default)
             self.db.commit()
         self.db.refresh(setting)
         return setting
@@ -132,16 +169,122 @@ class DocumentSettingsService:
         if scope in {"all", "document"} and setting:
             logo_to_unlink = setting.logo_path
             sig_to_unlink = getattr(setting, "signature_image_url", None)
+            stamp_to_unlink = getattr(setting, "company_stamp_url", None)
             self.db.delete(setting)
             self.db.commit()
             _safe_unlink_upload(logo_to_unlink)
             _safe_unlink_upload(sig_to_unlink)
+            _safe_unlink_upload(stamp_to_unlink)
 
         if scope in {"all", "storefront"} and sf_setting:
             from app.repositories.storefront_repo import StorefrontRepository
             StorefrontRepository(self.db).delete_storefront_setting(tenant_id, store_id)
 
         return True
+
+    def upload_document_asset(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        asset_type: str,
+        filename: str,
+        content: bytes,
+    ):
+        """Upload and persist a document asset ('signature' or 'stamp') for tenant or store scope."""
+        from app.schemas.storefront import StorefrontUploadResponse
+        from app.services.storefront_service import _validate_image_binary
+
+        clean_type = (asset_type or "").strip().lower()
+        if clean_type not in {"signature", "stamp"}:
+            raise AppException("Invalid document asset_type. Allowed: signature, stamp")
+
+        if not filename:
+            raise AppException("Filename cannot be empty")
+
+        ext = Path(filename).suffix.lower()
+        if ext not in DOCUMENT_ASSET_EXTENSIONS:
+            raise AppException(
+                f"Unsupported file format '{ext}'. Allowed for {clean_type}: PNG, JPG, JPEG, WEBP"
+            )
+
+        if len(content) > DOCUMENT_ASSET_MAX_BYTES:
+            raise AppException("File size exceeds 5MB limit")
+
+        _validate_image_binary(ext, content)
+
+        if store_id is not None:
+            store = (
+                self.db.query(Store)
+                .filter(Store.id == store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if not store:
+                raise NotFoundException(f"Store with ID {store_id} not found for this tenant.")
+
+        DOCUMENT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        scope_prefix = f"store_{store_id}" if store_id is not None else "tenant"
+        safe_filename = f"{clean_type}_{tenant_id}_{scope_prefix}_{uuid.uuid4().hex[:8]}{ext}"
+        target_path = (DOCUMENT_UPLOAD_DIR / safe_filename).resolve()
+        uploads_root = Path("uploads").resolve()
+        if target_path != uploads_root and uploads_root not in target_path.parents:
+            raise AppException("Invalid destination path")
+
+        with open(target_path, "wb") as f:
+            f.write(content)
+
+        file_url = f"/uploads/documents/{safe_filename}"
+        existing_setting = self.get_setting(tenant_id, store_id=store_id)
+        field_name = "signature_image_url" if clean_type == "signature" else "company_stamp_url"
+        old_url = getattr(existing_setting, field_name, None) if existing_setting else None
+
+        updated_setting = self.create_or_update_setting(
+            tenant_id=tenant_id,
+            data=DocumentSettingUpdate(**{field_name: file_url}),
+            store_id=store_id,
+        )
+
+        if old_url and old_url != file_url:
+            _safe_unlink_upload(old_url)
+
+        label = "Authorized signature" if clean_type == "signature" else "Company stamp"
+        return StorefrontUploadResponse(
+            asset_type=clean_type,
+            url=file_url,
+            message=f"{label} uploaded and updated successfully",
+            setting=DocumentSettingResponse.model_validate(updated_setting),
+        )
+
+    def delete_document_asset(
+        self,
+        tenant_id: int,
+        store_id: Optional[int],
+        asset_type: str,
+    ):
+        """Remove a document asset ('signature' or 'stamp') from DocumentSetting and disk."""
+        from app.schemas.storefront import StorefrontAssetDeleteResponse
+
+        clean_type = (asset_type or "").strip().lower()
+        if clean_type not in {"signature", "stamp"}:
+            raise AppException("Invalid document asset_type. Allowed: signature, stamp")
+
+        setting = self.get_setting(tenant_id, store_id=store_id)
+        field_name = "signature_image_url" if clean_type == "signature" else "company_stamp_url"
+        current_url = getattr(setting, field_name, None) if setting else None
+        if not current_url:
+            raise NotFoundException(f"No {clean_type} asset found for this scope")
+
+        setattr(setting, field_name, None)
+        self.db.commit()
+        self.db.refresh(setting)
+        _safe_unlink_upload(current_url)
+
+        label = "Authorized signature" if clean_type == "signature" else "Company stamp"
+        return StorefrontAssetDeleteResponse(
+            success=True,
+            asset_type=clean_type,
+            message=f"{label} deleted successfully",
+            url=None,
+        )
 
     def _get_sf_fallback(self, tenant_id: int, store_id: Optional[int]) -> Optional[StorefrontSetting]:
         sf_row = None
@@ -283,8 +426,13 @@ class DocumentSettingsService:
         show_qr = flag_src.show_qr if flag_src is not None else True
         show_signature = flag_src.show_signature if flag_src is not None else False
         show_payment_details = flag_src.show_payment_details if flag_src is not None else True
+        show_footer = flag_src.show_footer if flag_src is not None and getattr(flag_src, "show_footer", None) is not None else True
+        show_company_stamp = bool(getattr(flag_src, "show_company_stamp", False)) if flag_src is not None else False
+        show_page_number = flag_src.show_page_number if flag_src is not None and getattr(flag_src, "show_page_number", None) is not None else True
+        show_powered_by = flag_src.show_powered_by if flag_src is not None and getattr(flag_src, "show_powered_by", None) is not None else True
+        show_cashier_name = flag_src.show_cashier_name if flag_src is not None and getattr(flag_src, "show_cashier_name", None) is not None else True
 
-        # Resolve Logo
+        # Resolve Logo, Signature & Stamp
         logo_url = _pick_str("logo_path") or None
         if not logo_url and store and getattr(store, "logo_url", None):
             logo_url = getattr(store, "logo_url")
@@ -294,6 +442,8 @@ class DocumentSettingsService:
             logo_url = sf_fallback.logo_url
 
         signature_image_url = _pick_str("signature_image_url") or None
+        company_stamp_url = _pick_str("company_stamp_url") or None
+        return_policy = str(getattr(sf_fallback, "return_policy", None) or "").strip() if sf_fallback else ""
 
         return BrandingContext(
             business_name=business_name,
@@ -321,6 +471,7 @@ class DocumentSettingsService:
             bank_account_details=_pick_str("bank_account_details"),
             footer_text=_pick_str("footer_text"),
             terms_and_conditions=_pick_str("terms_and_conditions"),
+            return_policy=return_policy,
             invoice_prefix=_pick_str("invoice_prefix", "INV") or "INV",
             bill_prefix=_pick_str("bill_prefix", "BILL") or "BILL",
             padding_length=(
@@ -341,6 +492,17 @@ class DocumentSettingsService:
             show_qr=show_qr,
             show_signature=show_signature,
             show_payment_details=show_payment_details,
+            show_footer=show_footer,
+            footer_title=_pick_str("footer_title"),
+            footer_message=_pick_str("footer_message"),
+            signature_label=_pick_str("signature_label", "Authorized Signatory") or "Authorized Signatory",
+            signatory_name=_pick_str("signatory_name"),
+            show_company_stamp=show_company_stamp,
+            company_stamp_url=company_stamp_url,
+            show_page_number=show_page_number,
+            show_powered_by=show_powered_by,
+            show_cashier_name=show_cashier_name,
             logo_url=logo_url,
             signature_image_url=signature_image_url,
+            signature_url=signature_image_url,
         )
