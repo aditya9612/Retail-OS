@@ -5,7 +5,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import case, distinct, func
 from sqlalchemy.orm import Session
 
-from app.core.security import is_tenant_wide_authorized
+from app.core.security import get_user_assigned_store_ids, is_tenant_wide_authorized
 from app.core.tenant import get_request_store_id_ctx
 from app.models.invoice import Invoice
 from app.models.inventory import Inventory
@@ -63,30 +63,37 @@ class MultiStoreAnalyticsService:
 
         # Store-assigned manager / staff restriction (including unassigned non-admin staff)
         if not is_tenant_wide_authorized(user, self.db):
-            if user.store_id is None:
+            assigned_ids = get_user_assigned_store_ids(user, self.db)
+            if not assigned_ids:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access denied: user has no assigned store",
                 )
             ctx_store_id = get_request_store_id_ctx()
-            if ctx_store_id is not None and ctx_store_id != user.store_id:
+            if ctx_store_id is not None and int(ctx_store_id) not in assigned_ids:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Access denied: store-assigned users cannot view comparison across other stores",
                 )
             if store_ids is not None:
-                if any(sid != user.store_id for sid in store_ids):
+                if any(int(sid) not in assigned_ids for sid in store_ids):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="Access denied: store-assigned users cannot view comparison across other stores",
                     )
-            assigned_store = tenant_store_map.get(user.store_id)
-            if not assigned_store:
+                selected_ids = list(dict.fromkeys(int(sid) for sid in store_ids))
+            elif ctx_store_id is not None:
+                selected_ids = [int(ctx_store_id)]
+            else:
+                selected_ids = assigned_ids
+
+            result = [tenant_store_map[sid] for sid in selected_ids if sid in tenant_store_map]
+            if not result:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Assigned store not found",
                 )
-            return [assigned_store]
+            return result
 
         # Tenant Owner / Admin path
         effective_store_ids = store_ids

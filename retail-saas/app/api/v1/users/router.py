@@ -24,6 +24,7 @@ from app.core.exceptions import ForbiddenException
 from app.core.security import (
     enforce_single_store_access,
     get_current_user,
+    get_user_assigned_store_ids,
     is_tenant_wide_authorized,
     require_permission,
     resolve_authorized_store_id,
@@ -40,7 +41,6 @@ from app.schemas.user import (
     AssignStoreResponse,
     RemoveStoreRequest,
     RemoveStoreResponse,
-    UsersByStoreResponse,
 )
 from app.services.user_service import UserService
 from app.utils.constants import RoleEnum, OFFICIAL_ROLES
@@ -190,15 +190,29 @@ def _resolve_user_create_store_id(
     db: Session,
     current_user: User,
     requested_store_id: Optional[int],
+    requested_store_ids: Optional[list[int]] = None,
 ) -> tuple[Optional[int], Optional[int]]:
     if not is_tenant_wide_authorized(current_user, db):
-        if current_user.store_id is None:
+        assigned_ids = get_user_assigned_store_ids(current_user, db)
+        if not assigned_ids:
             raise ForbiddenException("Access denied: user has no assigned store")
 
-        if requested_store_id is not None and requested_store_id != current_user.store_id:
+        all_requested = []
+        if requested_store_id is not None:
+            all_requested.append(int(requested_store_id))
+        for sid in requested_store_ids or []:
+            if int(sid) not in all_requested:
+                all_requested.append(int(sid))
+
+        if any(sid not in assigned_ids for sid in all_requested):
             raise ForbiddenException("Access denied: cannot create user for another store")
 
-        return current_user.store_id, current_user.store_id
+        eff_store = (
+            all_requested[0]
+            if all_requested
+            else (int(current_user.store_id) if current_user.store_id in assigned_ids else assigned_ids[0])
+        )
+        return eff_store, eff_store
 
     effective_store_id = resolve_authorized_store_id(
         db,
@@ -222,19 +236,22 @@ def _get_authorized_target_user(
         user_id,
     )
 
+    target_store_ids = get_user_assigned_store_ids(target_user, db)
     enforce_single_store_access(
         db,
         current_user,
         target_user.store_id,
+        alt_record_store_id=(target_store_ids[1] if len(target_store_ids) > 1 else None),
         cross_store_msg="Access denied to user of another store",
         not_found_msg="User not found",
     )
 
-    staff_scope = (
-        None
-        if is_tenant_wide_authorized(current_user, db)
-        else current_user.store_id
-    )
+    if is_tenant_wide_authorized(current_user, db):
+        staff_scope = None
+    else:
+        actor_assigned = get_user_assigned_store_ids(current_user, db)
+        shared = [sid for sid in actor_assigned if sid in target_store_ids]
+        staff_scope = shared[0] if shared else current_user.store_id
 
     return target_user, staff_scope
 
@@ -276,6 +293,7 @@ async def create_user(
             db,
             current_user,
             user_data.store_id,
+            user_data.store_ids,
         )
 
         if effective_store_id != user_data.store_id:
@@ -408,6 +426,7 @@ async def create_user(
         db,
         current_user,
         user_data.store_id,
+        user_data.store_ids,
     )
 
     if effective_store_id != user_data.store_id:
@@ -431,6 +450,11 @@ def list_users(
     page_size: int = Query(20, ge=1, le=100),
     include_inactive: bool = Query(False),
     store_id: Optional[int] = Query(None, description="Filter users by store ID"),
+    role: Optional[str] = Query(
+        None,
+        description="Filter users by role name (e.g. admin, manager, cashier, staff, customer)",
+    ),
+    role_id: Optional[int] = Query(None, gt=0, description="Filter users by role ID"),
     current_user: User = Depends(require_permission("users:read")),
     db: Session = Depends(get_db),
 ):
@@ -448,6 +472,8 @@ def list_users(
         page_size=page_size,
         include_inactive=include_inactive,
         store_id=effective_store_id,
+        role=role,
+        role_id=role_id,
     )
 
 
@@ -462,48 +488,6 @@ def get_my_profile(
     return UserService(db).get_user(
         current_user.tenant_id,
         current_user.id,
-    )
-
-
-@router.get(
-    "/by-store",
-    response_model=UsersByStoreResponse,
-    summary="List Users Grouped By Store",
-    description="Shows how many and which users are assigned to each store with store, role, active status, and search filters.",
-)
-def get_users_by_store(
-    store_id: Optional[int] = Query(None, description="Filter by a specific Store ID"),
-    role: Optional[str] = Query(None, description="Filter users by Role name (e.g. staff, manager, accountant, cashier)"),
-    role_id: Optional[int] = Query(None, description="Filter users by Role ID"),
-    is_active: Optional[bool] = Query(None, description="Filter users by active status (true/false)"),
-    search: Optional[str] = Query(None, description="Search users by name, email, or phone number"),
-    include_unassigned: bool = Query(True, description="Include unassigned/head office users (store_id=null)"),
-    current_user: User = Depends(require_permission("users:read")),
-    db: Session = Depends(get_db),
-):
-    staff_scope = (
-        None
-        if is_tenant_wide_authorized(current_user, db)
-        else current_user.store_id
-    )
-
-    effective_store_id = resolve_effective_store_id(
-        db,
-        current_user,
-        store_id,
-        cross_store_msg="Access denied to another store",
-        not_found_msg="Store not found or inactive",
-    )
-
-    return UserService(db).get_users_by_store(
-        tenant_id=current_user.tenant_id,
-        current_user_store_id=staff_scope,
-        store_id=effective_store_id,
-        role=role,
-        role_id=role_id,
-        is_active=is_active,
-        search=search,
-        include_unassigned=include_unassigned,
     )
 
 
@@ -599,8 +583,8 @@ def delete_user(
 @router.post(
     "/{user_id}/assign-store",
     response_model=AssignStoreResponse,
-    summary="Assign Store to User",
-    description="Assigns or moves a user to a specific store within the tenant organization.",
+    summary="Assign Store(s) to User",
+    description="Assigns one or multiple stores to a user within the tenant organization.",
 )
 @router.patch(
     "/{user_id}/assign-store",
@@ -618,45 +602,61 @@ def assign_store(
             "Only Store Owner or Tenant Admin can assign users to stores"
         )
 
-    target_user = UserService(db).get_user(
+    UserService(db).get_user(
         current_user.tenant_id,
         user_id,
     )
 
-    if target_user.store_id is not None:
-        enforce_single_store_access(
+    authorized_store_id: Optional[int] = None
+    if data.store_id is not None:
+        authorized_store_id = resolve_authorized_store_id(
             db,
             current_user,
-            target_user.store_id,
-            cross_store_msg="Access denied to user of another store",
-            not_found_msg="User not found",
+            data.store_id,
+            allow_tenant_default=False,
+            allow_unscoped_if_tenant_wide=False,
+            require_active=False,
+            cross_store_msg="Only Store Owner or Tenant Admin can assign users to stores",
+            not_found_msg="Store not found",
+            use_header_fallback=False,
         )
 
-    authorized_store_id = resolve_authorized_store_id(
-        db,
-        current_user,
-        data.store_id,
-        allow_tenant_default=False,
-        allow_unscoped_if_tenant_wide=False,
-        require_active=False,
-        cross_store_msg="Only Store Owner or Tenant Admin can assign users to stores",
-        not_found_msg="Store not found",
-    )
+    authorized_store_ids: Optional[list[int]] = None
+    if data.store_ids is not None:
+        authorized_store_ids = [
+            resolve_authorized_store_id(
+                db,
+                current_user,
+                sid,
+                allow_tenant_default=False,
+                allow_unscoped_if_tenant_wide=False,
+                require_active=False,
+                cross_store_msg="Only Store Owner or Tenant Admin can assign users to stores",
+                not_found_msg="Store not found",
+                use_header_fallback=False,
+            )
+            for sid in data.store_ids
+        ]
 
     user = UserService(db).assign_store(
         tenant_id=current_user.tenant_id,
         user_id=user_id,
         store_id=authorized_store_id,
+        store_ids=authorized_store_ids,
+        primary_store_id=data.primary_store_id,
+        replace=data.replace,
     )
 
     store_name = user.store.name if getattr(user, "store", None) else None
     role_name = user.role.name if getattr(user, "role", None) else None
 
     return AssignStoreResponse(
-        message="Store assigned successfully",
+        message="Store assigned successfully" if len(user.store_ids) <= 1 else "Stores assigned successfully",
         user_id=user.id,
         store_id=user.store_id,
         store_name=store_name,
+        store_ids=user.store_ids,
+        stores=user.stores,
         role=role_name,
     )
 
@@ -664,8 +664,8 @@ def assign_store(
 @router.post(
     "/{user_id}/remove-store",
     response_model=RemoveStoreResponse,
-    summary="Remove User from Store",
-    description="Removes/unassigns a user from their currently assigned store, setting store_id to null.",
+    summary="Remove User from Store(s)",
+    description="Removes one, multiple, or all assigned stores from a user.",
 )
 @router.patch(
     "/{user_id}/remove-store",
@@ -685,15 +685,20 @@ def remove_store(
     )
 
     effective_store_id = data.store_id if data else None
+    effective_store_ids = data.store_ids if data else None
 
     if staff_scope is not None:
         if effective_store_id is not None and effective_store_id != staff_scope:
             raise ForbiddenException(
                 "You can only remove users from your assigned store"
             )
+        if effective_store_ids and any(sid != staff_scope for sid in effective_store_ids):
+            raise ForbiddenException(
+                "You can only remove users from your assigned store"
+            )
         effective_store_id = staff_scope
 
-    elif effective_store_id is None:
+    elif effective_store_id is None and effective_store_ids is None:
         effective_store_id = resolve_effective_store_id(
             db,
             current_user,
@@ -701,10 +706,11 @@ def remove_store(
             not_found_msg="Store not found",
         )
 
-    user, previous_store_id = UserService(db).remove_store(
+    user, previous_store_id, removed_store_ids = UserService(db).remove_store(
         tenant_id=current_user.tenant_id,
         user_id=user_id,
         store_id=effective_store_id,
+        store_ids=effective_store_ids,
         current_user_store_id=staff_scope,
     )
 
@@ -715,5 +721,8 @@ def remove_store(
         user_id=user.id,
         store_id=user.store_id,
         previous_store_id=previous_store_id,
+        store_ids=user.store_ids,
+        removed_store_ids=removed_store_ids,
+        stores=user.stores,
         role=role_name,
     )

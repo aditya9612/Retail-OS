@@ -5,7 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from fastapi.exceptions import RequestValidationError
-from app.core.exceptions import BadRequestException, ConflictException, NotFoundException
+from app.core.exceptions import AppException, BadRequestException, ConflictException, NotFoundException
 from app.utils.location_verifier import verify_address_city_match
 from app.utils.india_districts import validate_state_district_match
 from app.models.coupon import Coupon
@@ -165,6 +165,7 @@ class StoreService:
         self,
         tenant_id: int,
         store_id: int | None = None,
+        store_ids: list[int] | None = None,
         include_inactive: bool = False,
         is_active: bool | None = None,
         search: str | None = None,
@@ -201,6 +202,7 @@ class StoreService:
             is_active=is_active,
             search=search,
             is_warehouse=is_warehouse,
+            store_ids=store_ids,
         )
         self._hydrate_store_gstins(tenant_id, stores)
         return stores
@@ -209,6 +211,7 @@ class StoreService:
         self,
         tenant_id: int,
         store_id: int | None = None,
+        store_ids: list[int] | None = None,
         include_inactive: bool = False,
         is_active: bool | None = None,
         search: str | None = None,
@@ -220,6 +223,7 @@ class StoreService:
         items = self.list_stores(
             tenant_id=tenant_id,
             store_id=store_id,
+            store_ids=store_ids,
             include_inactive=include_inactive,
             is_active=is_active,
             search=search,
@@ -238,7 +242,7 @@ class StoreService:
             eff_size = total
             total_pages = 1 if total > 0 else 0
 
-        counts = self.repo.get_counts(tenant_id=tenant_id, store_id=store_id)
+        counts = self.repo.get_counts(tenant_id=tenant_id, store_id=store_id, store_ids=store_ids)
         return {
             "success": True,
             "message": "Stores retrieved successfully" if paged_items else "No stores found",

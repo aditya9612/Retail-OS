@@ -33,8 +33,14 @@ class StoreRepository:
         is_active: bool | None = None,
         search: str | None = None,
         is_warehouse: bool | None = None,
+        store_ids: list[int] | None = None,
     ) -> list[Store]:
         query = self.db.query(Store).filter(Store.tenant_id == tenant_id)
+
+        if store_ids is not None:
+            if not store_ids:
+                return []
+            query = query.filter(Store.id.in_(store_ids))
 
         if is_active is True:
             query = query.filter(Store.is_active == True)
@@ -57,7 +63,12 @@ class StoreRepository:
 
         return query.order_by(Store.id.desc()).all()
 
-    def get_counts(self, tenant_id: int, store_id: int | None = None) -> dict[str, int]:
+    def get_counts(
+        self,
+        tenant_id: int,
+        store_id: int | None = None,
+        store_ids: list[int] | None = None,
+    ) -> dict[str, int]:
         """Return store status and type counts in a single query."""
         query = self.db.query(
             func.count(Store.id).label("total"),
@@ -68,6 +79,16 @@ class StoreRepository:
         ).filter(Store.tenant_id == tenant_id)
         if store_id is not None:
             query = query.filter(Store.id == store_id)
+        elif store_ids is not None:
+            if not store_ids:
+                return {
+                    "total": 0,
+                    "active": 0,
+                    "inactive": 0,
+                    "retail_outlets": 0,
+                    "warehouses": 0,
+                }
+            query = query.filter(Store.id.in_(store_ids))
         row = query.one()
         return {
             "total": int(row.total or 0),

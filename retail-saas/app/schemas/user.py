@@ -57,6 +57,35 @@ def validate_profile_photo(value: Optional[str]) -> Optional[str]:
     return value
 
 
+def _normalize_store_ids(value: Any) -> Optional[list[int]]:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError("store_ids must be a list of positive store IDs")
+    cleaned: list[int] = []
+    for item in value:
+        if isinstance(item, bool):
+            raise ValueError("store_ids must contain positive integers")
+        try:
+            sid = int(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("store_ids must contain positive integers") from exc
+        if sid <= 0:
+            raise ValueError("All store_ids must be positive integers (> 0)")
+        if sid not in cleaned:
+            cleaned.append(sid)
+    return cleaned
+
+
+class AssignedStoreSummary(BaseModel):
+    id: int
+    name: Optional[str] = None
+    code: Optional[str] = None
+    is_primary: bool = False
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class UserBase(BaseModel):
 
     email: EmailStr = Field(
@@ -80,8 +109,18 @@ class UserBase(BaseModel):
     store_id: Optional[int] = Field(
         default=None,
         gt=0,
-        description="Optional Store ID. Can be assigned later via /users/{user_id}/assign-store",
+        description="Optional Primary Store ID. Can be assigned later via /users/{user_id}/assign-store",
     )
+
+    store_ids: Optional[list[int]] = Field(
+        default=None,
+        description="Optional list of Store IDs to assign to this user (multi-store access)",
+    )
+
+    @field_validator("store_ids", mode="before")
+    @classmethod
+    def validate_base_store_ids(cls, value: Any) -> Optional[list[int]]:
+        return _normalize_store_ids(value)
 
     role_id: Optional[int] = Field(
         default=None,
@@ -307,9 +346,20 @@ class UserUpdate(BaseModel):
     store_id: Optional[int] = Field(
         default=None,
         gt=0,
-        description="Assigned Store ID",
+        description="Assigned Primary Store ID",
         examples=[1],
     )
+
+    store_ids: Optional[list[int]] = Field(
+        default=None,
+        description="Updated list of assigned Store IDs (replaces user's store assignments when provided)",
+        examples=[[1, 2]],
+    )
+
+    @field_validator("store_ids", mode="before")
+    @classmethod
+    def validate_update_store_ids(cls, value: Any) -> Optional[list[int]]:
+        return _normalize_store_ids(value)
 
     role_id: Optional[int] = Field(
         default=None,
@@ -516,7 +566,9 @@ class UserResponse(BaseModel):
     email: str = Field(..., description="User email address", examples=["cashier@retailmart.com"])
     full_name: str = Field(..., description="Full name of user", examples=["Amit Sharma"])
     phone: Optional[str] = Field(None, description="Normalized phone number", examples=["9876543210"])
-    store_id: Optional[int] = Field(None, description="Assigned store ID", examples=[1])
+    store_id: Optional[int] = Field(None, description="Primary assigned store ID", examples=[1])
+    store_ids: list[int] = Field(default_factory=list, description="All assigned store IDs", examples=[[1, 2]])
+    stores: list[AssignedStoreSummary] = Field(default_factory=list, description="Details of all assigned stores")
     role_id: int = Field(..., description="Assigned role ID", examples=[2])
     is_active: bool = Field(True, description="Account active status", examples=[True])
     role: Optional[RoleResponse] = None
@@ -533,19 +585,51 @@ class UserResponse(BaseModel):
 
 
 class AssignStoreRequest(BaseModel):
-    store_id: int = Field(
-        ...,
+    store_id: Optional[int] = Field(
+        default=None,
         gt=0,
-        description="Store ID to assign to the user",
+        description="Single Store ID to assign to the user (legacy/single-store mode)",
         examples=[1],
     )
+    store_ids: Optional[list[int]] = Field(
+        default=None,
+        min_length=1,
+        description="List of Store IDs to assign to the user for multi-store access",
+        examples=[[1, 2]],
+    )
+    primary_store_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional primary Store ID among the assigned stores (defaults to first store)",
+        examples=[1],
+    )
+    replace: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether to replace existing store assignments (default true when passing store_id or store_ids; "
+            "pass false to append new stores to existing assignments)"
+        ),
+    )
+
+    @field_validator("store_ids", mode="before")
+    @classmethod
+    def validate_assign_store_ids(cls, value: Any) -> Optional[list[int]]:
+        return _normalize_store_ids(value)
+
+    @model_validator(mode="after")
+    def validate_assign_payload(self) -> "AssignStoreRequest":
+        if self.store_id is None and not self.store_ids:
+            raise ValueError("Either 'store_id' or 'store_ids' must be provided")
+        return self
 
 
 class AssignStoreResponse(BaseModel):
     message: str = Field("Store assigned successfully", description="Status message", examples=["Store assigned successfully"])
     user_id: int = Field(..., description="User ID", examples=[1])
-    store_id: int = Field(..., description="Assigned Store ID", examples=[1])
-    store_name: Optional[str] = Field(None, description="Assigned Store Name", examples=["Downtown Branch"])
+    store_id: int = Field(..., description="Primary Assigned Store ID", examples=[1])
+    store_name: Optional[str] = Field(None, description="Primary Assigned Store Name", examples=["Downtown Branch"])
+    store_ids: list[int] = Field(default_factory=list, description="All assigned Store IDs", examples=[[1, 2]])
+    stores: list[AssignedStoreSummary] = Field(default_factory=list, description="All assigned stores")
     role: Optional[str] = Field(None, description="User role name", examples=["cashier"])
 
 
@@ -553,55 +637,28 @@ class RemoveStoreRequest(BaseModel):
     store_id: Optional[int] = Field(
         default=None,
         gt=0,
-        description="Optional Store ID to verify before removing user from store. If provided, ensures user is assigned to this store.",
+        description="Optional Store ID to remove from user. If omitted along with store_ids, removes all stores.",
         examples=[1],
     )
+    store_ids: Optional[list[int]] = Field(
+        default=None,
+        min_length=1,
+        description="Optional list of Store IDs to remove from the user.",
+        examples=[[1, 2]],
+    )
+
+    @field_validator("store_ids", mode="before")
+    @classmethod
+    def validate_remove_store_ids(cls, value: Any) -> Optional[list[int]]:
+        return _normalize_store_ids(value)
 
 
 class RemoveStoreResponse(BaseModel):
     message: str = Field("User removed from store successfully", description="Status message", examples=["User removed from store successfully"])
     user_id: int = Field(..., description="User ID", examples=[1])
-    store_id: Optional[int] = Field(None, description="New Store ID (null)", examples=[None])
-    previous_store_id: Optional[int] = Field(None, description="Previously assigned Store ID", examples=[1])
+    store_id: Optional[int] = Field(None, description="Remaining primary Store ID (null if no stores left)", examples=[None])
+    previous_store_id: Optional[int] = Field(None, description="Previously primary/removed Store ID", examples=[1])
+    store_ids: list[int] = Field(default_factory=list, description="Remaining assigned Store IDs")
+    removed_store_ids: list[int] = Field(default_factory=list, description="Store IDs removed in this operation")
+    stores: list[AssignedStoreSummary] = Field(default_factory=list, description="Remaining assigned stores")
     role: Optional[str] = Field(None, description="User role name", examples=["cashier"])
-
-
-class StoreUserItem(BaseModel):
-    id: int
-    full_name: str
-    email: str
-    phone: Optional[str] = None
-    role_id: int
-    role_name: str
-    is_active: bool
-    created_at: datetime
-
-    model_config = ConfigDict(
-        from_attributes=True,
-    )
-
-
-class StoreUsersSummary(BaseModel):
-    store_id: Optional[int] = Field(
-        default=None,
-        description="Store ID, or null for unassigned / head office users",
-    )
-    store_name: str
-    store_code: Optional[str] = None
-    is_main: bool = False
-    total_users: int
-    users: list[StoreUserItem] = Field(default_factory=list)
-
-    model_config = ConfigDict(
-        from_attributes=True,
-    )
-
-
-class UsersByStoreResponse(BaseModel):
-    total_stores: int
-    total_users: int
-    stores: list[StoreUsersSummary]
-
-    model_config = ConfigDict(
-        from_attributes=True,
-    )

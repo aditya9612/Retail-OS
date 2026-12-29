@@ -292,19 +292,193 @@ def _wrap_text_lines(text: str, max_chars: int) -> list[str]:
     words = str(text or "").split()
     if not words:
         return []
+    limit = max(1, int(max_chars))
     lines: list[str] = []
     cur = ""
     for w in words:
-        if not cur:
-            cur = w[:max_chars] if len(w) > max_chars else w
-        elif len(cur) + 1 + len(w) <= max_chars:
+        if len(w) > limit:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            for i in range(0, len(w), limit):
+                chunk = w[i:i + limit]
+                if len(chunk) == limit and i + limit < len(w):
+                    lines.append(chunk)
+                else:
+                    cur = chunk
+        elif not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= limit:
             cur = f"{cur} {w}"
         else:
             lines.append(cur)
-            cur = w[:max_chars] if len(w) > max_chars else w
+            cur = w
     if cur:
         lines.append(cur)
     return lines
+
+
+def _wrap_measured_lines(
+    text: str,
+    max_width: float,
+    measure_width: Callable[[str], float],
+) -> list[str]:
+    """Wrap text to fit strictly within `max_width`, splitting long unbroken tokens cleanly."""
+    words = str(text or "").split()
+    if not words:
+        return []
+    limit = max(10.0, float(max_width))
+    lines: list[str] = []
+    cur = ""
+
+    def _push_long_token(tok: str) -> str:
+        buf = ""
+        for ch in tok:
+            cand = buf + ch
+            if buf and measure_width(cand) > limit:
+                lines.append(buf)
+                buf = ch
+            else:
+                buf = cand
+        return buf
+
+    for w in words:
+        if not cur:
+            if measure_width(w) <= limit:
+                cur = w
+            else:
+                cur = _push_long_token(w)
+        else:
+            cand = f"{cur} {w}"
+            if measure_width(cand) <= limit:
+                cur = cand
+            else:
+                lines.append(cur)
+                if measure_width(w) <= limit:
+                    cur = w
+                else:
+                    cur = _push_long_token(w)
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _compute_thermal_table_layout(
+    items: list[dict[str, Any]],
+    content_w: float,
+    left_x: float,
+    base_sz: float,
+    min_sz: float,
+    min_item_w: float,
+    base_gap: float,
+    measure_fn: Callable[[str, bool, float], float],
+) -> dict[str, Any]:
+    """
+    Compute guaranteed non-overlapping column positions for the 6-column thermal item table.
+    - Dynamically sizes Qty, GST, MRP, Rate, Amount from actual formatted values + headers.
+    - Uses single-row layout whenever Item retains >= `min_item_w` (gently scaling font if needed).
+    - Automatically switches to a 2-line stacked layout when amounts/qty are too wide so neither
+      numbers nor product names ever overlap or get truncated.
+    """
+    formatted_rows = [
+        {
+            "qty": _fmt_qty(it["qty"]),
+            "gst": it["gst_label"],
+            "mrp": _fmt_indian_number(it["mrp"]),
+            "rate": _fmt_indian_number(it["rate"]),
+            "amt": _fmt_indian_number(it["amt"]),
+        }
+        for it in items
+    ]
+    cols = [("qty", "Qty"), ("gst", "GST"), ("mrp", "MRP"), ("rate", "Rate"), ("amt", "Amount")]
+
+    def _measure_cols(font_sz: float) -> dict[str, float]:
+        widths: dict[str, float] = {}
+        for key, hdr in cols:
+            max_w = measure_fn(hdr, True, font_sz)
+            for row in formatted_rows:
+                cw = measure_fn(row[key], False, font_sz)
+                if cw > max_w:
+                    max_w = cw
+            widths[key] = max_w
+        return widths
+
+    # 1. Try single-row 6-column layout at decreasing candidate font sizes
+    candidates: list[float] = []
+    for factor in (1.0, 0.93, 0.86):
+        cand = base_sz * factor
+        if cand >= min_sz - 1e-6:
+            candidates.append(cand)
+    if not candidates or abs(candidates[-1] - min_sz) > 1e-4:
+        candidates.append(min_sz)
+
+    for font_sz in candidates:
+        gap = max(base_gap * 0.72, base_gap * (font_sz / max(base_sz, 1e-6)))
+        widths = _measure_cols(font_sz)
+        num_block_w = sum(widths.values()) + 5.0 * gap
+        item_w = content_w - num_block_w
+        if item_w >= min_item_w:
+            amt_r = left_x + content_w
+            rate_r = amt_r - widths["amt"] - gap
+            mrp_r = rate_r - widths["rate"] - gap
+            gst_r = mrp_r - widths["mrp"] - gap
+            qty_r = gst_r - widths["gst"] - gap
+            return {
+                "mode": "single",
+                "font_sz": font_sz,
+                "gap": gap,
+                "widths": widths,
+                "rows": formatted_rows,
+                "item_max_w": item_w,
+                "qty_r": qty_r,
+                "gst_r": gst_r,
+                "mrp_r": mrp_r,
+                "rate_r": rate_r,
+                "amt_r": amt_r,
+            }
+
+    # 2. Fallback: 2-line stacked layout (full-width product name + full-width 5 numeric columns)
+    stacked_candidates = list(candidates) + [min_sz * 0.88, min_sz * 0.78]
+    chosen_sz = stacked_candidates[-1]
+    chosen_widths = _measure_cols(chosen_sz)
+    chosen_gap = base_gap * 0.65
+
+    for font_sz in stacked_candidates:
+        min_gap = max(base_gap * 0.65, base_gap * (font_sz / max(base_sz, 1e-6)))
+        widths = _measure_cols(font_sz)
+        if sum(widths.values()) + 4.0 * min_gap <= content_w:
+            chosen_sz = font_sz
+            chosen_widths = widths
+            chosen_gap = (content_w - sum(widths.values())) / 4.0
+            break
+    else:
+        # Extreme multi-crore safety net: scale proportionally to fit within content_w
+        needed = sum(chosen_widths.values()) + 4.0 * chosen_gap
+        if needed > content_w and needed > 0:
+            ratio = (content_w * 0.98) / needed
+            chosen_sz = max(2.0, chosen_sz * ratio)
+            chosen_widths = _measure_cols(chosen_sz)
+            chosen_gap = max(1.0, (content_w - sum(chosen_widths.values())) / 4.0)
+
+    amt_r = left_x + content_w
+    rate_r = amt_r - chosen_widths["amt"] - chosen_gap
+    mrp_r = rate_r - chosen_widths["rate"] - chosen_gap
+    gst_r = mrp_r - chosen_widths["mrp"] - chosen_gap
+    qty_r = gst_r - chosen_widths["gst"] - chosen_gap
+
+    return {
+        "mode": "stacked",
+        "font_sz": chosen_sz,
+        "gap": chosen_gap,
+        "widths": chosen_widths,
+        "rows": formatted_rows,
+        "item_max_w": content_w,
+        "qty_r": qty_r,
+        "gst_r": gst_r,
+        "mrp_r": mrp_r,
+        "rate_r": rate_r,
+        "amt_r": amt_r,
+    }
 
 
 def render_code128_png_bytes(value: str, width: int = 400, height: int = 50) -> bytes:
@@ -680,39 +854,21 @@ def render_thermal_png(
     paper_width: Optional[str] = None,
 ) -> bytes:
     """Render photo-matched 80mm (or 58mm) thermal POS receipt PNG from 100% dynamic context."""
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFont
 
     eff_pw = resolve_paper_width(paper_width, ctx.get("paper_width") or ctx.get("document_template"))
     bd = _compute_thermal_breakdown(ctx)
     items = bd["items"]
     curr = str(ctx.get("currency_symbol") or "₹")
     width = 576  # 80mm at 203 DPI
+    pad_x = 34
+    content_w = width - 2 * pad_x
 
     doc_num = str(ctx.get("invoice_number") or ctx.get("order_number") or "")
     doc_label = str(ctx.get("doc_number_label") or ("Bill No" if ctx.get("invoice_number") else "Order No"))
 
-    addr_lines = _wrap_text_lines(bd["store_address_line"], 48)
-    terms_lines: list[str] = []
-    if ctx.get("terms_and_conditions"):
-        for ln in str(ctx["terms_and_conditions"]).splitlines():
-            ln_clean = ln.strip()
-            if ln_clean:
-                terms_lines.extend(_wrap_text_lines(ln_clean, 48))
-
-    item_row_lines = sum(max(1, len(_wrap_text_lines(it["name"], 16))) for it in items)
-    est_height = (
-        1040
-        + len(addr_lines) * 20
-        + item_row_lines * 24
-        + len(terms_lines) * 20
-        + (250 if (ctx.get("show_qr", True) and ctx.get("qr_data")) else 0)
-        + (110 if doc_num else 0)
-        + (80 if ctx.get("logo_url") else 55)
-    )
-
-    img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
-    draw = ImageDraw.Draw(img)
-
+    req_char = curr if len(curr.strip()) == 1 else ""
+    bold_p, reg_p = resolve_thermal_font_paths(require_char=req_char)
     fonts, has_curr_glyph = load_thermal_pil_fonts(
         {
             "title": (21, True),
@@ -723,10 +879,9 @@ def render_thermal_png(
             "small": (11, False),
             "gt": (19, True),
         },
-        require_char=(curr if len(curr.strip()) == 1 else ""),
+        require_char=req_char,
     )
     font_title = fonts["title"]
-    font_head = fonts["head"]
     font_subhead = fonts["subhead"]
     font_bold = fonts["bold"]
     font_regular = fonts["regular"]
@@ -736,7 +891,117 @@ def render_thermal_png(
     if curr == "₹" and not has_curr_glyph:
         curr = "Rs. "
 
-    pad_x = 34
+    _font_cache: dict[tuple[int, bool], Any] = {}
+
+    def get_pil_font(sz: float, is_bold: bool):
+        px = max(8, int(round(sz)))
+        key = (px, is_bold)
+        if key in _font_cache:
+            return _font_cache[key]
+        if px == 13:
+            fnt = font_bold if is_bold else font_regular
+        elif px == 11 and not is_bold:
+            fnt = font_small
+        elif bold_p and reg_p:
+            try:
+                fnt = ImageFont.truetype(str(bold_p if is_bold else reg_p), px)
+            except Exception:
+                fnt = font_bold if is_bold else font_regular
+        else:
+            try:
+                fnt = ImageFont.load_default(size=px)
+            except TypeError:
+                fnt = font_bold if is_bold else font_regular
+        _font_cache[key] = fnt
+        return fnt
+
+    scratch_img = Image.new("RGB", (1, 1), color=(255, 255, 255))
+    scratch_draw = ImageDraw.Draw(scratch_img)
+
+    def pil_text_w(text: str, fnt) -> float:
+        if not text:
+            return 0.0
+        bb = scratch_draw.textbbox((0, 0), text, font=fnt)
+        return float(bb[2] - bb[0])
+
+    def pil_measure_fn(text: str, is_bold: bool, sz: float) -> float:
+        return pil_text_w(text, get_pil_font(sz, is_bold))
+
+    table_layout = _compute_thermal_table_layout(
+        items=items,
+        content_w=float(content_w),
+        left_x=float(pad_x),
+        base_sz=13.0,
+        min_sz=10.5,
+        min_item_w=135.0,
+        base_gap=10.0,
+        measure_fn=pil_measure_fn,
+    )
+    tbl_sz = table_layout["font_sz"]
+    tbl_reg_font = get_pil_font(tbl_sz, False)
+    tbl_bold_font = get_pil_font(tbl_sz, True)
+    tbl_item_font = tbl_bold_font if table_layout["mode"] == "stacked" else tbl_reg_font
+
+    wrapped_items: list[list[str]] = [
+        _wrap_measured_lines(
+            it["name"],
+            table_layout["item_max_w"],
+            lambda t: pil_text_w(t, tbl_item_font),
+        )
+        or ["Item"]
+        for it in items
+    ]
+
+    store_txt = str(ctx.get("store_name") or "RETAIL STORE").upper()
+    store_lines = _wrap_measured_lines(store_txt, float(content_w), lambda t: pil_text_w(t, font_title)) or [store_txt]
+    branch_name = str(ctx.get("branch_name") or "").strip()
+    branch_lines = (
+        _wrap_measured_lines(f"Branch: {branch_name}", float(content_w), lambda t: pil_text_w(t, font_small))
+        if (branch_name and branch_name.lower() != store_txt.lower())
+        else []
+    )
+    addr_lines = (
+        _wrap_measured_lines(bd["store_address_line"], float(content_w), lambda t: pil_text_w(t, font_small))
+        if bd["store_address_line"]
+        else []
+    )
+    contact_lines = (
+        _wrap_measured_lines(bd["contact_gstin_line"], float(content_w), lambda t: pil_text_w(t, font_small))
+        if bd["contact_gstin_line"]
+        else []
+    )
+    foot_txt = bd["footer_note"]
+    foot_lines = _wrap_measured_lines(foot_txt, float(content_w), lambda t: pil_text_w(t, font_bold)) if foot_txt else []
+    terms_lines: list[str] = []
+    if ctx.get("terms_and_conditions"):
+        for ln in str(ctx["terms_and_conditions"]).splitlines():
+            ln_clean = ln.strip()
+            if ln_clean:
+                terms_lines.extend(_wrap_measured_lines(ln_clean, float(content_w), lambda t: pil_text_w(t, font_small)))
+
+    item_height_est = 0
+    for w_lines in wrapped_items:
+        if table_layout["mode"] == "stacked":
+            item_height_est += len(w_lines) * 19 + 24
+        else:
+            item_height_est += 22 + max(0, len(w_lines) - 1) * 19
+
+    est_height = (
+        960
+        + len(store_lines) * 28
+        + len(branch_lines) * 20
+        + len(addr_lines) * 20
+        + len(contact_lines) * 20
+        + item_height_est
+        + len(foot_lines) * 22
+        + len(terms_lines) * 20
+        + (260 if (ctx.get("show_qr", True) and ctx.get("qr_data")) else 0)
+        + (130 if doc_num else 0)
+        + (100 if ctx.get("logo_url") else 65)
+    )
+
+    img = Image.new("RGB", (width, est_height), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
 
     def draw_center(text: str, fnt, fill=(0, 0, 0), step: int = 20) -> None:
         nonlocal y
@@ -753,21 +1018,34 @@ def render_thermal_png(
     def draw_kv_right(label: str, val: str, fl=font_regular, fr=font_regular, cl=(0, 0, 0), cr=(0, 0, 0), step: int = 22) -> None:
         nonlocal y
         draw.text((pad_x, y), label, font=fl, fill=cl)
-        bb = draw.textbbox((0, 0), val, font=fr)
-        draw.text((width - pad_x - (bb[2] - bb[0]), y), val, font=fr, fill=cr)
+        lbl_w = pil_text_w(label, fl)
+        avail_val_w = max(40.0, float(content_w) - lbl_w - 10.0)
+        use_fr = fr
+        if pil_text_w(val, use_fr) > avail_val_w:
+            for cand_px in (12, 11, 10, 9):
+                cand_f = get_pil_font(cand_px, use_fr == font_bold)
+                if pil_text_w(val, cand_f) <= avail_val_w or cand_px == 9:
+                    use_fr = cand_f
+                    break
+        bb = draw.textbbox((0, 0), val, font=use_fr)
+        draw.text((width - pad_x - (bb[2] - bb[0]), y), val, font=use_fr, fill=cr)
         y += step
 
-    def draw_right_at(x_right: int, top_y: int, val: str, fnt=font_regular, fill=(0, 0, 0)) -> None:
+    def draw_right_at(x_right: float, top_y: int, val: str, fnt=font_regular, fill=(0, 0, 0)) -> None:
         bb = draw.textbbox((0, 0), val, font=fnt)
-        draw.text((x_right - (bb[2] - bb[0]), top_y), val, font=fnt, fill=fill)
+        draw.text((int(round(x_right)) - (bb[2] - bb[0]), top_y), val, font=fnt, fill=fill)
 
     def draw_meta_colon(label: str, val: str, colon_x: Optional[int] = None, step: int = 20) -> None:
         nonlocal y
         cx = (pad_x + 80) if colon_x is None else colon_x
         draw.text((pad_x, y), label, font=font_regular, fill=(0, 0, 0))
         draw.text((cx, y), ":", font=font_regular, fill=(0, 0, 0))
-        draw.text((cx + 12, y), val, font=font_regular, fill=(0, 0, 0))
-        y += step
+        val_x = cx + 12
+        avail_w = max(80.0, float(width - pad_x - val_x))
+        wrapped = _wrap_measured_lines(str(val or ""), avail_w, lambda t: pil_text_w(t, font_regular)) or [""]
+        for ln in wrapped:
+            draw.text((val_x, y), ln, font=font_regular, fill=(0, 0, 0))
+            y += step
 
     y = 22
 
@@ -802,19 +1080,17 @@ def render_thermal_png(
         y += _draw_cart_icon_pil(draw, width // 2, y) + 6
 
     # 2. Centered Header
-    store_txt = str(ctx.get("store_name") or "RETAIL STORE").upper()
-    for sln in _wrap_text_lines(store_txt, 34):
+    for sln in store_lines:
         draw_center(sln, font_title, fill=(0, 0, 0), step=26)
 
-    branch_name = str(ctx.get("branch_name") or "").strip()
-    if branch_name and branch_name.lower() != store_txt.lower():
-        draw_center(f"Branch: {branch_name}", font_small, fill=(0, 0, 0), step=18)
+    for bln in branch_lines:
+        draw_center(bln, font_small, fill=(0, 0, 0), step=18)
 
     for aln in addr_lines:
         draw_center(aln, font_small, fill=(0, 0, 0), step=18)
 
-    if bd["contact_gstin_line"]:
-        draw_center(bd["contact_gstin_line"], font_small, fill=(0, 0, 0), step=19)
+    for cln in contact_lines:
+        draw_center(cln, font_small, fill=(0, 0, 0), step=19)
 
     y += 4
     draw_center(bd["doc_title"], font_subhead, fill=(0, 0, 0), step=22)
@@ -848,35 +1124,57 @@ def render_thermal_png(
 
     draw_dashed(10)
 
-    # 4. 6-Column Item Table (Item | Qty | GST | MRP | Rate | Amount)
-    col_qty_r = 256
-    col_gst_r = 308
-    col_mrp_r = 380
-    col_rate_r = 460
-    col_amt_r = width - pad_x
+    # 4. 6-Column Item Table (Dynamic non-overlapping widths + 2-line fallback for large amounts)
+    col_qty_r = table_layout["qty_r"]
+    col_gst_r = table_layout["gst_r"]
+    col_mrp_r = table_layout["mrp_r"]
+    col_rate_r = table_layout["rate_r"]
+    col_amt_r = table_layout["amt_r"]
 
-    draw.text((pad_x, y), "Item", font=font_bold, fill=(0, 0, 0))
-    draw_right_at(col_qty_r, y, "Qty", fnt=font_bold, fill=(0, 0, 0))
-    draw_right_at(col_gst_r, y, "GST", fnt=font_bold, fill=(0, 0, 0))
-    draw_right_at(col_mrp_r, y, "MRP", fnt=font_bold, fill=(0, 0, 0))
-    draw_right_at(col_rate_r, y, "Rate", fnt=font_bold, fill=(0, 0, 0))
-    draw_right_at(col_amt_r, y, "Amount", fnt=font_bold, fill=(0, 0, 0))
-    y += 20
+    if table_layout["mode"] == "stacked":
+        draw.text((pad_x, y), "Item", font=tbl_bold_font, fill=(0, 0, 0))
+        y += 18
+        draw_right_at(col_qty_r, y, "Qty", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_gst_r, y, "GST", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_mrp_r, y, "MRP", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_rate_r, y, "Rate", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_amt_r, y, "Amount", fnt=tbl_bold_font, fill=(0, 0, 0))
+        y += 20
+    else:
+        draw.text((pad_x, y), "Item", font=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_qty_r, y, "Qty", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_gst_r, y, "GST", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_mrp_r, y, "MRP", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_rate_r, y, "Rate", fnt=tbl_bold_font, fill=(0, 0, 0))
+        draw_right_at(col_amt_r, y, "Amount", fnt=tbl_bold_font, fill=(0, 0, 0))
+        y += 20
     draw_dashed(10)
 
-    for it in items:
-        wrapped_name = _wrap_text_lines(it["name"], 15) or ["Item"]
-        first_y = y
-        draw.text((pad_x, first_y), wrapped_name[0], font=font_regular, fill=(0, 0, 0))
-        draw_right_at(col_qty_r, first_y, _fmt_qty(it["qty"]), fnt=font_regular)
-        draw_right_at(col_gst_r, first_y, it["gst_label"], fnt=font_regular)
-        draw_right_at(col_mrp_r, first_y, _fmt_indian_number(it["mrp"]), fnt=font_regular)
-        draw_right_at(col_rate_r, first_y, _fmt_indian_number(it["rate"]), fnt=font_regular)
-        draw_right_at(col_amt_r, first_y, _fmt_indian_number(it["amt"]), fnt=font_regular)
-        y += 20
-        for extra_ln in wrapped_name[1:3]:
-            draw.text((pad_x, y), extra_ln, font=font_small, fill=(0, 0, 0))
-            y += 18
+    row_step = max(17, int(round(20 * (tbl_sz / 13.0))))
+    extra_step = max(16, int(round(18 * (tbl_sz / 13.0))))
+    for row_vals, wrapped_name in zip(table_layout["rows"], wrapped_items):
+        if table_layout["mode"] == "stacked":
+            for ln in wrapped_name:
+                draw.text((pad_x, y), ln, font=tbl_item_font, fill=(0, 0, 0))
+                y += extra_step
+            draw_right_at(col_qty_r, y, row_vals["qty"], fnt=tbl_reg_font)
+            draw_right_at(col_gst_r, y, row_vals["gst"], fnt=tbl_reg_font)
+            draw_right_at(col_mrp_r, y, row_vals["mrp"], fnt=tbl_reg_font)
+            draw_right_at(col_rate_r, y, row_vals["rate"], fnt=tbl_reg_font)
+            draw_right_at(col_amt_r, y, row_vals["amt"], fnt=tbl_reg_font)
+            y += row_step + 4
+        else:
+            first_y = y
+            draw.text((pad_x, first_y), wrapped_name[0], font=tbl_reg_font, fill=(0, 0, 0))
+            draw_right_at(col_qty_r, first_y, row_vals["qty"], fnt=tbl_reg_font)
+            draw_right_at(col_gst_r, first_y, row_vals["gst"], fnt=tbl_reg_font)
+            draw_right_at(col_mrp_r, first_y, row_vals["mrp"], fnt=tbl_reg_font)
+            draw_right_at(col_rate_r, first_y, row_vals["rate"], fnt=tbl_reg_font)
+            draw_right_at(col_amt_r, first_y, row_vals["amt"], fnt=tbl_reg_font)
+            y += row_step
+            for extra_ln in wrapped_name[1:]:
+                draw.text((pad_x, y), extra_ln, font=tbl_reg_font, fill=(0, 0, 0))
+                y += extra_step
 
     y += 4
     draw_dashed(10)
@@ -894,8 +1192,17 @@ def render_thermal_png(
         draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=True))
 
     y += 4
-    draw.text((pad_x, y + 1), "GRAND TOTAL:", font=font_gt, fill=(0, 0, 0))
-    draw_right_at(width - pad_x, y, _fmt_curr(bd["grand_total"], curr), fnt=font_gt, fill=(0, 0, 0))
+    gt_val_str = _fmt_curr(bd["grand_total"], curr)
+    gt_fnt = font_gt
+    gt_lbl_w = pil_text_w("GRAND TOTAL:", gt_fnt)
+    if gt_lbl_w + pil_text_w(gt_val_str, gt_fnt) + 12 > content_w:
+        for cand_px in (16, 14, 13, 12, 11):
+            cand_f = get_pil_font(cand_px, True)
+            if pil_text_w("GRAND TOTAL:", cand_f) + pil_text_w(gt_val_str, cand_f) + 10 <= content_w or cand_px == 11:
+                gt_fnt = cand_f
+                break
+    draw.text((pad_x, y + 1), "GRAND TOTAL:", font=gt_fnt, fill=(0, 0, 0))
+    draw_right_at(width - pad_x, y, gt_val_str, fnt=gt_fnt, fill=(0, 0, 0))
     y += 34
 
     # 6. Rounded Pill Savings Box (Photo style)
@@ -903,8 +1210,15 @@ def render_thermal_png(
         sav_txt = f"YOU SAVED: {curr}{_fmt_indian_number(bd['total_mrp_savings'])} ON MRP!"
         bx0, bx1, by0, by1 = pad_x, width - pad_x, y, y + 34
         draw.rounded_rectangle([(bx0, by0), (bx1, by1)], radius=8, fill=(250, 250, 250), outline=(30, 30, 30), width=2)
-        sbb = draw.textbbox((0, 0), sav_txt, font=font_subhead)
-        draw.text(((width - (sbb[2] - sbb[0])) // 2, by0 + 9), sav_txt, font=font_subhead, fill=(10, 10, 10))
+        sav_fnt = font_subhead
+        if pil_text_w(sav_txt, sav_fnt) > content_w - 16:
+            for cand_px in (12, 11, 10, 9):
+                cand_f = get_pil_font(cand_px, True)
+                if pil_text_w(sav_txt, cand_f) <= content_w - 14 or cand_px == 9:
+                    sav_fnt = cand_f
+                    break
+        sbb = draw.textbbox((0, 0), sav_txt, font=sav_fnt)
+        draw.text(((width - (sbb[2] - sbb[0])) // 2, by0 + (34 - (sbb[3] - sbb[1])) // 2 - 1), sav_txt, font=sav_fnt, fill=(10, 10, 10))
         y += 44
 
     # 7. Payment Details (aligned colons matching photo)
@@ -934,10 +1248,8 @@ def render_thermal_png(
             pass
 
     # 9. Dynamic Bold Footer & Terms
-    foot_txt = bd["footer_note"]
-    if foot_txt:
-        for fln in _wrap_text_lines(foot_txt, 46):
-            draw_center(fln, font_bold, fill=(0, 0, 0), step=20)
+    for fln in foot_lines:
+        draw_center(fln, font_bold, fill=(0, 0, 0), step=20)
     for tln in terms_lines:
         draw_center(tln, font_small, fill=(0, 0, 0), step=18)
 
@@ -1070,7 +1382,13 @@ def render_thermal_pdf(
             c.setFont(fl, sz)
             c.setFillColor(colors.black)
             c.drawString(margin, y, label)
-            c.setFont(fr, sz)
+            lbl_w = c.stringWidth(label, fl, sz)
+            avail_val_w = max(30.0 * s, content_w - lbl_w - 6.0 * s)
+            val_sz = sz
+            val_w = c.stringWidth(val, fr, val_sz)
+            if val_w > avail_val_w and val_w > 0:
+                val_sz = max(3.5 * s, val_sz * (avail_val_w / val_w))
+            c.setFont(fr, val_sz)
             c.setFillColor(colors.black)
             c.drawRightString(page_width - margin, y, val)
             y -= step * s
@@ -1085,8 +1403,8 @@ def render_thermal_pdf(
             c.drawString(cx, y, ":")
             val_x = cx + 4.5 * s
             avail_w = max(40.0 * s, page_width - margin - val_x)
-            wrapped = simpleSplit(str(val or ""), reg_font, sz, avail_w) or [""]
-            for idx, ln in enumerate(wrapped[:2]):
+            wrapped = _wrap_measured_lines(str(val or ""), avail_w, lambda t: c.stringWidth(t, reg_font, sz)) or [""]
+            for ln in wrapped[:6]:
                 c.drawString(val_x, y, ln)
                 y -= step * s
 
@@ -1125,7 +1443,8 @@ def render_thermal_pdf(
 
         branch_name = str(ctx.get("branch_name") or "").strip()
         if branch_name and branch_name.lower() != store_txt.lower():
-            draw_center(f"Branch: {branch_name}", bold_font, 5.8 * s, fill=colors.black, step=8.0)
+            for bln in (simpleSplit(f"Branch: {branch_name}", bold_font, 5.8 * s, content_w) or [f"Branch: {branch_name}"]):
+                draw_center(bln, bold_font, 5.8 * s, fill=colors.black, step=8.0)
 
         if bd["store_address_line"]:
             for aln in simpleSplit(bd["store_address_line"], reg_font, 5.7 * s, content_w):
@@ -1174,43 +1493,83 @@ def render_thermal_pdf(
 
         draw_dashed(8.0)
 
-        # 4. 6-Column Item Table
-        col_qty_r = margin + content_w * 0.43
-        col_gst_r = margin + content_w * 0.54
-        col_mrp_r = margin + content_w * 0.69
-        col_rate_r = margin + content_w * 0.84
-        col_amt_r = page_width - margin
-        item_max_w = max(45.0 * s, col_qty_r - margin - 14.0 * s)
+        # 4. 6-Column Item Table (Dynamic non-overlapping widths + 2-line fallback for large amounts)
+        table_layout = _compute_thermal_table_layout(
+            items=items,
+            content_w=content_w,
+            left_x=margin,
+            base_sz=5.8 * s,
+            min_sz=4.8 * s,
+            min_item_w=52.0 * s,
+            base_gap=4.5 * s,
+            measure_fn=lambda txt, is_bold, fsz: c.stringWidth(txt, bold_font if is_bold else reg_font, fsz),
+        )
+        tbl_sz = table_layout["font_sz"]
+        col_qty_r = table_layout["qty_r"]
+        col_gst_r = table_layout["gst_r"]
+        col_mrp_r = table_layout["mrp_r"]
+        col_rate_r = table_layout["rate_r"]
+        col_amt_r = table_layout["amt_r"]
+        item_max_w = table_layout["item_max_w"]
 
-        th_sz = 5.8 * s
-        c.setFont(bold_font, th_sz)
+        c.setFont(bold_font, tbl_sz)
         c.setFillColor(colors.black)
-        c.drawString(margin, y, "Item")
-        c.drawRightString(col_qty_r, y, "Qty")
-        c.drawRightString(col_gst_r, y, "GST")
-        c.drawRightString(col_mrp_r, y, "MRP")
-        c.drawRightString(col_rate_r, y, "Rate")
-        c.drawRightString(col_amt_r, y, "Amount")
-        y -= 5.2 * s
+        if table_layout["mode"] == "stacked":
+            c.drawString(margin, y, "Item")
+            y -= 7.4 * s
+            c.drawRightString(col_qty_r, y, "Qty")
+            c.drawRightString(col_gst_r, y, "GST")
+            c.drawRightString(col_mrp_r, y, "MRP")
+            c.drawRightString(col_rate_r, y, "Rate")
+            c.drawRightString(col_amt_r, y, "Amount")
+            y -= 5.2 * s
+        else:
+            c.drawString(margin, y, "Item")
+            c.drawRightString(col_qty_r, y, "Qty")
+            c.drawRightString(col_gst_r, y, "GST")
+            c.drawRightString(col_mrp_r, y, "MRP")
+            c.drawRightString(col_rate_r, y, "Rate")
+            c.drawRightString(col_amt_r, y, "Amount")
+            y -= 5.2 * s
         draw_dashed(8.5)
 
-        td_sz = 5.8 * s
-        for it in items:
-            wrapped_name = simpleSplit(it["name"], reg_font, td_sz, item_max_w) or ["Item"]
-            c.setFont(reg_font, td_sz)
-            c.setFillColor(colors.black)
-            c.drawString(margin, y, wrapped_name[0])
-            c.drawRightString(col_qty_r, y, _fmt_qty(it["qty"]))
-            c.drawRightString(col_gst_r, y, it["gst_label"])
-            c.drawRightString(col_mrp_r, y, _fmt_indian_number(it["mrp"]))
-            c.drawRightString(col_rate_r, y, _fmt_indian_number(it["rate"]))
-            c.drawRightString(col_amt_r, y, _fmt_indian_number(it["amt"]))
-            y -= 8.4 * s
-            for extra_ln in wrapped_name[1:3]:
-                c.setFont(reg_font, 5.3 * s)
+        item_font = bold_font if table_layout["mode"] == "stacked" else reg_font
+        row_step = max(6.8 * s, 8.4 * s * (tbl_sz / (5.8 * s)))
+        extra_step = max(6.4 * s, 7.6 * s * (tbl_sz / (5.8 * s)))
+        for it, row_vals in zip(items, table_layout["rows"]):
+            wrapped_name = _wrap_measured_lines(
+                it["name"],
+                item_max_w,
+                lambda t: c.stringWidth(t, item_font, tbl_sz),
+            ) or ["Item"]
+            if table_layout["mode"] == "stacked":
+                c.setFont(item_font, tbl_sz)
                 c.setFillColor(colors.black)
-                c.drawString(margin, y, extra_ln)
-                y -= 7.6 * s
+                for ln in wrapped_name:
+                    c.drawString(margin, y, ln)
+                    y -= extra_step
+                c.setFont(reg_font, tbl_sz)
+                c.drawRightString(col_qty_r, y, row_vals["qty"])
+                c.drawRightString(col_gst_r, y, row_vals["gst"])
+                c.drawRightString(col_mrp_r, y, row_vals["mrp"])
+                c.drawRightString(col_rate_r, y, row_vals["rate"])
+                c.drawRightString(col_amt_r, y, row_vals["amt"])
+                y -= row_step + 1.8 * s
+            else:
+                c.setFont(reg_font, tbl_sz)
+                c.setFillColor(colors.black)
+                c.drawString(margin, y, wrapped_name[0])
+                c.drawRightString(col_qty_r, y, row_vals["qty"])
+                c.drawRightString(col_gst_r, y, row_vals["gst"])
+                c.drawRightString(col_mrp_r, y, row_vals["mrp"])
+                c.drawRightString(col_rate_r, y, row_vals["rate"])
+                c.drawRightString(col_amt_r, y, row_vals["amt"])
+                y -= row_step
+                for extra_ln in wrapped_name[1:]:
+                    c.setFont(reg_font, tbl_sz)
+                    c.setFillColor(colors.black)
+                    c.drawString(margin, y, extra_ln)
+                    y -= extra_step
 
         y -= 1.5 * s
         draw_dashed(8.0)
@@ -1227,23 +1586,32 @@ def render_thermal_pdf(
             draw_kv_right("Round Off:", _fmt_curr(bd["round_off"], curr, signed=True))
 
         y -= 2.5 * s
-        c.setFont(bold_font, 8.8 * s)
+        gt_val_str = _fmt_curr(bd["grand_total"], curr)
+        gt_sz = 8.8 * s
+        gt_total_w = c.stringWidth("GRAND TOTAL:", bold_font, gt_sz) + c.stringWidth(gt_val_str, bold_font, gt_sz) + 6.0 * s
+        if gt_total_w > content_w and gt_total_w > 0:
+            gt_sz = max(5.0 * s, gt_sz * (content_w / gt_total_w))
+        c.setFont(bold_font, gt_sz)
         c.setFillColor(colors.black)
         c.drawString(margin, y, "GRAND TOTAL:")
-        c.drawRightString(page_width - margin, y, _fmt_curr(bd["grand_total"], curr))
+        c.drawRightString(page_width - margin, y, gt_val_str)
         y -= 13.5 * s
 
         # 6. Pill Savings Box
         if bd["total_mrp_savings"] > Decimal("0.00"):
             sav_txt = f"YOU SAVED: {curr}{_fmt_indian_number(bd['total_mrp_savings'])} ON MRP!"
             box_h = 14.0 * s
+            sav_sz = 6.2 * s
+            sav_w = c.stringWidth(sav_txt, bold_font, sav_sz)
+            if sav_w > content_w - 8.0 * s and sav_w > 0:
+                sav_sz = max(4.0 * s, sav_sz * ((content_w - 8.0 * s) / sav_w))
             c.saveState()
             c.setFillColor(colors.white)
             c.setStrokeColor(colors.black)
             c.setLineWidth(1.0 * s)
             c.roundRect(margin, y - 3.0 * s, content_w, box_h, radius=3.0 * s, fill=1, stroke=1)
             c.setFillColor(colors.black)
-            c.setFont(bold_font, 6.2 * s)
+            c.setFont(bold_font, sav_sz)
             c.drawCentredString(page_width / 2.0, y + 1.5 * s, sav_txt)
             c.restoreState()
             y -= 15.5 * s
@@ -1408,18 +1776,42 @@ def render_thermal_html(
     c_mob = str(ctx.get("customer_mobile") or "").strip()
     cust_disp = f"{c_name} / {c_mob}" if c_mob else c_name
 
+    max_qty_len = max([3] + [len(_fmt_qty(it["qty"])) for it in bd["items"]])
+    max_gst_len = max([3] + [len(it["gst_label"]) for it in bd["items"]])
+    max_mrp_len = max([3] + [len(_fmt_indian_number(it["mrp"])) for it in bd["items"]])
+    max_rate_len = max([4] + [len(_fmt_indian_number(it["rate"])) for it in bd["items"]])
+    max_amt_len = max([6] + [len(_fmt_indian_number(it["amt"])) for it in bd["items"]])
+    max_num_chars = max_qty_len + max_gst_len + max_mrp_len + max_rate_len + max_amt_len
+    use_stacked_html = (max_num_chars > 24) if eff_pw == "58mm" else (max_num_chars > 33)
+    tbl_font_px = ("8.8px" if eff_pw == "58mm" else "9.6px") if (use_stacked_html or max_num_chars > 28) else ("9.5px" if eff_pw == "58mm" else "10.5px")
+
     items_rows_html = ""
     for it in bd["items"]:
-        items_rows_html += (
-            f'<tr>'
-            f'<td class="c-item">{_html.escape(it["name"])}</td>'
-            f'<td class="c-num">{_fmt_qty(it["qty"])}</td>'
-            f'<td class="c-num">{_html.escape(it["gst_label"])}</td>'
-            f'<td class="c-num">{_fmt_indian_number(it["mrp"])}</td>'
-            f'<td class="c-num">{_fmt_indian_number(it["rate"])}</td>'
-            f'<td class="c-num">{_fmt_indian_number(it["amt"])}</td>'
-            f'</tr>'
-        )
+        if use_stacked_html:
+            items_rows_html += (
+                f'<tr class="item-name-row">'
+                f'<td colspan="6" class="c-item-full">{_html.escape(it["name"])}</td>'
+                f'</tr>'
+                f'<tr class="item-num-row">'
+                f'<td></td>'
+                f'<td class="c-num">{_fmt_qty(it["qty"])}</td>'
+                f'<td class="c-num">{_html.escape(it["gst_label"])}</td>'
+                f'<td class="c-num">{_fmt_indian_number(it["mrp"])}</td>'
+                f'<td class="c-num">{_fmt_indian_number(it["rate"])}</td>'
+                f'<td class="c-num">{_fmt_indian_number(it["amt"])}</td>'
+                f'</tr>'
+            )
+        else:
+            items_rows_html += (
+                f'<tr>'
+                f'<td class="c-item">{_html.escape(it["name"])}</td>'
+                f'<td class="c-num">{_fmt_qty(it["qty"])}</td>'
+                f'<td class="c-num">{_html.escape(it["gst_label"])}</td>'
+                f'<td class="c-num">{_fmt_indian_number(it["mrp"])}</td>'
+                f'<td class="c-num">{_fmt_indian_number(it["rate"])}</td>'
+                f'<td class="c-num">{_fmt_indian_number(it["amt"])}</td>'
+                f'</tr>'
+            )
 
     disc_row = ""
     if bd["display_discount"] > Decimal("0.00"):
@@ -1521,14 +1913,16 @@ def render_thermal_html(
   .m-col {{ text-align: center; }}
   .m-val {{ word-break: break-word; }}
   .meta-line {{ font-size: 11px; color: #111; margin-bottom: 2px; }}
-  .items-table {{ width: 100%; border-collapse: collapse; font-size: 10.5px; }}
-  .items-table th {{ text-align: right; font-weight: 800; padding: 2px 0 4px; border-bottom: 1.5px dashed #444; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
-  .items-table th:first-child {{ text-align: left; }}
+  .items-table {{ width: 100%; border-collapse: collapse; font-size: {tbl_font_px}; }}
+  .items-table th {{ text-align: right; font-weight: 800; padding: 2px 0 4px; border-bottom: 1.5px dashed #444; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; padding-left: 4px; }}
+  .items-table th:first-child {{ text-align: left; padding-left: 0; }}
   .items-table td {{ padding: 4px 0 2px; vertical-align: top; }}
-  .c-item {{ text-align: left; width: 32%; word-break: break-word; padding-right: 4px !important; }}
-  .c-num {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 3px !important; }}
-  .sum-row {{ display: flex; justify-content: space-between; margin-bottom: 2px; font-size: 11.5px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
-  .grand-row {{ display: flex; justify-content: space-between; font-size: 15.5px; font-weight: 900; margin: 8px 0 6px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
+  .c-item {{ text-align: left; min-width: 72px; word-break: break-word; overflow-wrap: anywhere; padding-right: 6px !important; }}
+  .c-item-full {{ text-align: left; font-weight: 700; word-break: break-word; overflow-wrap: anywhere; padding-top: 5px !important; padding-bottom: 1px !important; }}
+  .item-num-row td {{ padding-top: 1px !important; padding-bottom: 4px !important; }}
+  .c-num {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-left: 5px !important; }}
+  .sum-row {{ display: flex; justify-content: space-between; gap: 8px; margin-bottom: 2px; font-size: 11.5px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
+  .grand-row {{ display: flex; justify-content: space-between; gap: 8px; font-size: 15px; font-weight: 900; margin: 8px 0 6px; font-family: 'DejaVu Sans', 'Noto Sans', Arial, Helvetica, sans-serif; }}
   .savings-box {{
     margin: 8px 0 10px;
     padding: 7px 6px;
@@ -1701,35 +2095,74 @@ def render_thermal_text_from_ctx(
     lines.append("-" * width)
 
     if width >= 48:
-        item_w = 13
-        lines.append(f"{'Item':<{item_w}}{'Qty':>3} {'GST':>4} {'MRP':>8} {'Rate':>8} {'Amount':>8}"[:width])
-        lines.append("-" * width)
-        for it in bd["items"]:
-            wrapped = _wrap_text_lines(it["name"], item_w - 1) or ["Item"]
-            first_row = f"{wrapped[0]:<{item_w}}{_fmt_qty(it['qty']):>3} {it['gst_label']:>4} {it['mrp']:>8.2f} {it['rate']:>8.2f} {it['amt']:>8.2f}"
-            lines.append(first_row[:width])
-            for extra in wrapped[1:3]:
-                lines.append(f"  {extra}"[:width])
+        w_qty = max([3] + [len(_fmt_qty(it["qty"])) for it in bd["items"]])
+        w_gst = max([4] + [len(it["gst_label"]) for it in bd["items"]])
+        w_mrp = max([5] + [len(f"{it['mrp']:.2f}") for it in bd["items"]])
+        w_rate = max([5] + [len(f"{it['rate']:.2f}") for it in bd["items"]])
+        w_amt = max([6] + [len(f"{it['amt']:.2f}") for it in bd["items"]])
+        num_w = w_qty + 1 + w_gst + 1 + w_mrp + 1 + w_rate + 1 + w_amt
+        rem_item_w = width - num_w - 1
+        if rem_item_w >= 11:
+            item_w = rem_item_w + 1
+            lines.append(f"{'Item':<{item_w}}{'Qty':>{w_qty}} {'GST':>{w_gst}} {'MRP':>{w_mrp}} {'Rate':>{w_rate}} {'Amount':>{w_amt}}"[:width])
+            lines.append("-" * width)
+            for it in bd["items"]:
+                wrapped = _wrap_text_lines(it["name"], item_w - 1) or ["Item"]
+                first_row = f"{wrapped[0]:<{item_w}}{_fmt_qty(it['qty']):>{w_qty}} {it['gst_label']:>{w_gst}} {it['mrp']:>{w_mrp}.2f} {it['rate']:>{w_rate}.2f} {it['amt']:>{w_amt}.2f}"
+                lines.append(first_row[:width])
+                for extra in wrapped[1:]:
+                    lines.append(f"  {extra}"[:width])
+        else:
+            lines.append("Item")
+            lines.append(f"{'Qty':>{w_qty}} {'GST':>{w_gst}} {'MRP':>{w_mrp}} {'Rate':>{w_rate}} {'Amount':>{w_amt}}".rjust(width))
+            lines.append("-" * width)
+            for it in bd["items"]:
+                for ln in (_wrap_text_lines(it["name"], width) or ["Item"]):
+                    lines.append(ln)
+                num_row = f"{_fmt_qty(it['qty']):>{w_qty}} {it['gst_label']:>{w_gst}} {it['mrp']:>{w_mrp}.2f} {it['rate']:>{w_rate}.2f} {it['amt']:>{w_amt}.2f}"
+                lines.append(num_row.rjust(width) if len(num_row) <= width else num_row)
     elif width >= 42:
-        item_w = width - 26
-        lines.append(f"{'Item':<{item_w}}{'Qty':>4} {'MRP':>7} {'Rate':>7} {'Amt':>7}"[:width])
-        lines.append("-" * width)
-        for it in bd["items"]:
-            wrapped = _wrap_text_lines(it["name"], item_w - 1) or ["Item"]
-            first_row = f"{wrapped[0]:<{item_w}}{_fmt_qty(it['qty']):>4} {it['mrp']:>7.2f} {it['rate']:>7.2f} {it['amt']:>7.2f}"
-            lines.append(first_row[:width])
-            for extra in wrapped[1:3]:
-                lines.append(f"  {extra}"[:width])
+        w_qty = max([4] + [len(_fmt_qty(it["qty"])) for it in bd["items"]])
+        w_mrp = max([5] + [len(f"{it['mrp']:.2f}") for it in bd["items"]])
+        w_rate = max([5] + [len(f"{it['rate']:.2f}") for it in bd["items"]])
+        w_amt = max([5] + [len(f"{it['amt']:.2f}") for it in bd["items"]])
+        num_w = w_qty + 1 + w_mrp + 1 + w_rate + 1 + w_amt
+        rem_item_w = width - num_w - 1
+        if rem_item_w >= 10:
+            item_w = rem_item_w + 1
+            lines.append(f"{'Item':<{item_w}}{'Qty':>{w_qty}} {'MRP':>{w_mrp}} {'Rate':>{w_rate}} {'Amt':>{w_amt}}"[:width])
+            lines.append("-" * width)
+            for it in bd["items"]:
+                wrapped = _wrap_text_lines(it["name"], item_w - 1) or ["Item"]
+                first_row = f"{wrapped[0]:<{item_w}}{_fmt_qty(it['qty']):>{w_qty}} {it['mrp']:>{w_mrp}.2f} {it['rate']:>{w_rate}.2f} {it['amt']:>{w_amt}.2f}"
+                lines.append(first_row[:width])
+                for extra in wrapped[1:]:
+                    lines.append(f"  {extra}"[:width])
+        else:
+            lines.append("Item")
+            lines.append(f"{'Qty':>{w_qty}} {'MRP':>{w_mrp}} {'Rate':>{w_rate}} {'Amt':>{w_amt}}".rjust(width))
+            lines.append("-" * width)
+            for it in bd["items"]:
+                for ln in (_wrap_text_lines(it["name"], width) or ["Item"]):
+                    lines.append(ln)
+                num_row = f"{_fmt_qty(it['qty']):>{w_qty}} {it['mrp']:>{w_mrp}.2f} {it['rate']:>{w_rate}.2f} {it['amt']:>{w_amt}.2f}"
+                lines.append(num_row.rjust(width) if len(num_row) <= width else num_row)
     else:
         lines.append(f"{'Item':<14}{'Qty':>4} {'Rate':>6} {'Amt':>7}"[:width])
         lines.append("-" * width)
         for it in bd["items"]:
-            wrapped = _wrap_text_lines(it["name"], width) or ["Item"]
-            lines.append(wrapped[0][:width])
+            for ln in (_wrap_text_lines(it["name"], width) or ["Item"]):
+                lines.append(ln[:width])
             qty_s = _fmt_qty(it["qty"])
             gst_note = f" [{it['gst_label']}]" if it["gst_rate"] > 0 else ""
             mrp_note = f" (MRP {it['mrp']:.2f})" if it["mrp"] > it["rate"] else ""
-            lines.append(kv_row(f"  {qty_s} x {it['rate']:.2f}{gst_note}{mrp_note}", f"{it['amt']:.2f}")[:width])
+            left_part = f"  {qty_s} x {it['rate']:.2f}{gst_note}{mrp_note}"
+            amt_part = f"{it['amt']:.2f}"
+            if len(left_part) + 1 + len(amt_part) <= width:
+                lines.append(kv_row(left_part, amt_part))
+            else:
+                lines.append(left_part[:width])
+                lines.append(amt_part.rjust(width))
 
     lines.append("-" * width)
     lines.append(kv_row("Subtotal:", f"Rs. {bd['display_subtotal']:.2f}"))

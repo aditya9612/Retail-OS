@@ -341,6 +341,20 @@ class SaaSSubscriptionLifecycleService:
                     sub.status = "expired"
                     self.subscription_service.sync_tenant_projection(sub)
                     expired_count += 1
+                    try:
+                        from app.services.notification_events import emit_saas_lifecycle_event
+                        emit_saas_lifecycle_event(
+                            self.db,
+                            tenant_id=sub.tenant_id,
+                            event_type="subscription_expired",
+                            title="SaaS Subscription Expired",
+                            message="Your subscription grace period has ended and your plan is now expired. Renew to restore write access.",
+                            priority="critical",
+                            entity_id=sub.id,
+                            idempotency_key=f"saas-expired:{sub.id}:{now.strftime('%Y-%m-%d')}",
+                        )
+                    except Exception:
+                        pass
 
         self.db.flush()
         return expired_count
@@ -393,7 +407,7 @@ class SaaSSubscriptionLifecycleService:
                     continue
 
                 # Generate renewal invoice using snapshot from SaaSSubscription
-                self.invoice_service.create_invoice(
+                inv_obj = self.invoice_service.create_invoice(
                     subscription_id=sub.id,
                     billing_reason="subscription_cycle",
                     due_date=sub.current_period_end,
@@ -401,6 +415,21 @@ class SaaSSubscriptionLifecycleService:
                     idempotent=True,
                 )
                 generated_count += 1
+                try:
+                    from app.services.notification_events import emit_saas_lifecycle_event
+                    emit_saas_lifecycle_event(
+                        self.db,
+                        tenant_id=sub.tenant_id,
+                        event_type="renewal_invoice",
+                        title="Upcoming Subscription Renewal Invoice",
+                        message=f"Your renewal invoice for billing cycle ending {sub.current_period_end.strftime('%Y-%m-%d')} has been generated.",
+                        priority="high",
+                        entity_type="saas_invoice",
+                        entity_id=getattr(inv_obj, "id", None),
+                        idempotency_key=f"saas-renewal:{sub.id}:{sub.current_period_end.strftime('%Y-%m-%d')}",
+                    )
+                except Exception:
+                    pass
 
         self.db.flush()
         return generated_count

@@ -1383,6 +1383,12 @@ class StorefrontService:
         # Clear cart only after commit succeeds
         self.clear_cart(tenant_id, customer.id)
 
+        try:
+            from app.services.notification_events import emit_order_event
+            emit_order_event(self.db, order=order, event_type="online_placed")
+        except Exception:
+            pass
+
         # Asynchronously send WhatsApp confirmation if configured
         try:
             from app.tasks.whatsapp_tasks import send_order_confirmation_task
@@ -1855,6 +1861,12 @@ class StorefrontService:
 
         cache_delete_pattern(f"inventory:{tenant_id}:*")
 
+        try:
+            from app.services.notification_events import emit_order_event
+            emit_order_event(self.db, order=order, event_type="cancelled")
+        except Exception:
+            pass
+
         msg = f"Order #{order.order_number} has been cancelled successfully."
         if refunded_to_wallet and refund_amount:
             msg += f" Rs.{refund_amount} has been refunded to your wallet."
@@ -2057,30 +2069,66 @@ class StorefrontService:
         page: Optional[int] = None,
         page_size: Optional[int] = None,
     ):
+        from sqlalchemy import or_
         from app.models.customer import CustomerCommunication
-        query = (
+        from app.models.notification import (
+            Notification,
+            NotificationRecipient,
+            NotificationRecipientType,
+            NotificationStatus,
+        )
+
+        now = datetime.utcnow()
+        unified_rows = (
+            self.db.query(NotificationRecipient, Notification)
+            .join(Notification, Notification.id == NotificationRecipient.notification_id)
+            .filter(
+                NotificationRecipient.tenant_id == tenant_id,
+                NotificationRecipient.recipient_type == NotificationRecipientType.CUSTOMER.value,
+                NotificationRecipient.recipient_id == customer_id,
+                NotificationRecipient.is_deleted.is_(False),
+                Notification.is_deleted.is_(False),
+                Notification.status == NotificationStatus.DISPATCHED.value,
+                or_(Notification.expires_at.is_(None), Notification.expires_at > now),
+            )
+            .order_by(NotificationRecipient.created_at.desc())
+            .all()
+        )
+        comms = (
             self.db.query(CustomerCommunication)
             .filter(CustomerCommunication.customer_id == customer_id)
             .order_by(CustomerCommunication.sent_at.desc())
+            .all()
         )
-        total = query.count()
-        if page is not None and page_size is not None:
-            query = query.offset((page - 1) * page_size).limit(page_size)
-        elif page_size is not None:
-            query = query.limit(page_size)
 
-        comms = query.all()
-        items = [
+        combined: list[StorefrontNotificationItem] = [
+            StorefrontNotificationItem(
+                id=notif.id,
+                type=str(notif.category),
+                message=f"{notif.title}: {notif.message}",
+                status="read" if rec.is_read else "unread",
+                created_at=rec.created_at or notif.created_at or now,
+            )
+            for rec, notif in unified_rows
+        ] + [
             StorefrontNotificationItem(
                 id=c.id,
                 type=str(c.communication_type),
                 message=c.message,
                 status=str(c.delivery_status),
-                created_at=c.sent_at or datetime.utcnow(),
+                created_at=c.sent_at or now,
             )
             for c in comms
         ]
-        return StorefrontNotificationListResponse(items=items, total=total)
+        combined.sort(key=lambda item: item.created_at, reverse=True)
+        total = len(combined)
+        if page is not None and page_size is not None:
+            start = (page - 1) * page_size
+            combined = combined[start : start + page_size]
+        elif page_size is not None:
+            combined = combined[:page_size]
+
+        return StorefrontNotificationListResponse(items=combined, total=total)
 
     # --------------------------------------------------------------------------
     # 12. Customer Wishlist (Feature-Flag Controlled)

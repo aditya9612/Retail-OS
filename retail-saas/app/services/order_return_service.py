@@ -655,6 +655,11 @@ class OrderReturnService:
             order_return,
         )
         OrderReturnService._notify_return_sms(db, tenant_id, updated, "approved")
+        try:
+            from app.services.notification_events import emit_return_event
+            emit_return_event(db, order_return=updated, event_type="approved", actor_user_id=user_id)
+        except Exception:
+            pass
         return updated
 
     @staticmethod
@@ -697,6 +702,17 @@ class OrderReturnService:
             order_return,
         )
         OrderReturnService._notify_return_sms(db, tenant_id, updated, "rejected", reason=remarks)
+        try:
+            from app.services.notification_events import emit_return_event
+            emit_return_event(
+                db,
+                order_return=updated,
+                event_type="rejected",
+                actor_user_id=user_id,
+                reason=remarks,
+            )
+        except Exception:
+            pass
         return updated
 
     @staticmethod
@@ -941,6 +957,11 @@ class OrderReturnService:
             db.commit()
             db.refresh(order_return)
             OrderReturnService._notify_return_sms(db, tenant_id, order_return, "completed")
+            try:
+                from app.services.notification_events import emit_return_event
+                emit_return_event(db, order_return=order_return, event_type="completed")
+            except Exception:
+                pass
             return order_return
         except OperationalError as exc:
             db.rollback()

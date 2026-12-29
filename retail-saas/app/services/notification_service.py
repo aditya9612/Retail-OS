@@ -1,9 +1,10 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+import logging
+from typing import Any, Optional
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.exceptions import (
     AppException,
@@ -13,15 +14,20 @@ from app.core.exceptions import (
 )
 from app.core.security import (
     enforce_single_store_access,
+    get_user_assigned_store_ids,
     is_tenant_wide_authorized,
     resolve_authorized_store_id,
     resolve_effective_store_id,
 )
 from app.models.customer import Customer
 from app.models.notification import (
+    DeliveryStatus,
     Notification,
     NotificationActorType,
+    NotificationChannel,
+    NotificationDeliveryLog,
     NotificationPreference,
+    NotificationPriority,
     NotificationRecipient,
     NotificationRecipientType,
     NotificationScope,
@@ -29,7 +35,9 @@ from app.models.notification import (
     NotificationStatus,
     NotificationTemplate,
 )
+from app.models.role import Role
 from app.models.super_admin import SuperAdmin
+from app.models.tenant import Tenant
 from app.models.user import User
 from app.repositories.notification_repository import NotificationRepository
 from app.schemas.common import TotalCountOnly
@@ -56,12 +64,21 @@ from app.schemas.notification import (
     NotificationTemplateCreate,
     NotificationTemplateDeleteResponse,
     NotificationTemplateListResponse,
+    NotificationTemplatePreviewResponse,
     NotificationTemplateResponse,
     NotificationTemplateUpdate,
     NotificationUpdate,
     _validate_event_code_str,
     _validate_quiet_window,
 )
+from app.services.notification_dispatcher import (
+    deliver_channel_log,
+    notification_realtime_manager,
+    render_template_text,
+    resolve_channel_decision,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -148,6 +165,8 @@ class NotificationService:
             scheduled_at=notification.scheduled_at,
             expires_at=notification.expires_at,
             idempotency_key=notification.idempotency_key,
+            target_roles=notification.target_roles,
+            channels=notification.channels,
             recipient_count=recipient_count,
             read_count=read_count,
             created_at=notification.created_at,
@@ -257,7 +276,7 @@ class NotificationService:
                 and effective_store_id is not None
             ):
                 for u in user_map.values():
-                    if u.store_id != effective_store_id:
+                    if effective_store_id not in get_user_assigned_store_ids(u, self.db):
                         raise ForbiddenException(
                             "Store-scoped users cannot target staff outside their assigned store"
                         )
@@ -313,6 +332,275 @@ class NotificationService:
             )
         return rows
 
+    def _resolve_role_based_recipients(
+        self,
+        *,
+        scope: str,
+        effective_tenant_id: Optional[int],
+        effective_store_id: Optional[int],
+        target_roles: Optional[list[str]] = None,
+        include_tenant_admins: bool = True,
+    ) -> list[NotificationRecipient]:
+        role_set = {r.strip().lower() for r in (target_roles or []) if r and r.strip()}
+        rows: list[NotificationRecipient] = []
+        seen: set[tuple[str, int]] = set()
+
+        if scope == NotificationScope.SYSTEM.value:
+            include_super_admins = (not role_set) or ("super_admin" in role_set) or ("superadmin" in role_set)
+            if include_super_admins:
+                for sa in self.db.query(SuperAdmin).filter(SuperAdmin.is_active.is_(True)).all():
+                    key = (NotificationRecipientType.SUPER_ADMIN.value, sa.id)
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(
+                            NotificationRecipient(
+                                tenant_id=None,
+                                store_id=None,
+                                recipient_type=NotificationRecipientType.SUPER_ADMIN.value,
+                                recipient_id=sa.id,
+                            )
+                        )
+
+            user_roles = {r for r in role_set if r not in ("super_admin", "superadmin")}
+            if user_roles or not role_set:
+                desired_roles = user_roles if user_roles else {"owner", "admin"}
+                users = (
+                    self.db.query(User)
+                    .join(Role, Role.id == User.role_id)
+                    .join(Tenant, Tenant.id == User.tenant_id)
+                    .filter(
+                        User.is_active.is_(True),
+                        User.is_deleted.is_(False),
+                        Tenant.is_active.is_(True),
+                    )
+                    .all()
+                )
+                for u in users:
+                    rname = (u.role.name or "").strip().lower() if u.role else ""
+                    if rname in desired_roles:
+                        key = (NotificationRecipientType.USER.value, u.id)
+                        if key not in seen:
+                            seen.add(key)
+                            rows.append(
+                                NotificationRecipient(
+                                    tenant_id=u.tenant_id,
+                                    store_id=u.store_id,
+                                    recipient_type=NotificationRecipientType.USER.value,
+                                    recipient_id=u.id,
+                                )
+                            )
+            return rows
+
+        if effective_tenant_id is None:
+            return []
+
+        users = (
+            self.db.query(User)
+            .options(joinedload(User.role))
+            .filter(
+                User.tenant_id == effective_tenant_id,
+                User.is_active.is_(True),
+                User.is_deleted.is_(False),
+            )
+            .all()
+        )
+        for u in users:
+            rname = (u.role.name or "").strip().lower() if u.role else ""
+            rperms = (u.role.permissions or []) if u.role else []
+            is_admin_role = rname in ("owner", "admin", "superadmin") or ("*" in rperms)
+
+            if scope == NotificationScope.STORE.value and effective_store_id is not None:
+                u_store_ids = get_user_assigned_store_ids(u, self.db)
+                in_target_store = effective_store_id in u_store_ids
+                tenant_wide_admin = (not u_store_ids) and is_admin_role and include_tenant_admins
+                if not (in_target_store or tenant_wide_admin):
+                    continue
+
+            if role_set:
+                matches_role = rname in role_set or (
+                    include_tenant_admins and is_admin_role and rname in ("owner", "admin") and (
+                        "owner" in role_set or "admin" in role_set
+                    )
+                )
+                if not matches_role:
+                    continue
+
+            key = (NotificationRecipientType.USER.value, u.id)
+            if key not in seen:
+                seen.add(key)
+                rows.append(
+                    NotificationRecipient(
+                        tenant_id=u.tenant_id,
+                        store_id=effective_store_id if effective_store_id is not None else u.store_id,
+                        recipient_type=NotificationRecipientType.USER.value,
+                        recipient_id=u.id,
+                    )
+                )
+        return rows
+
+    def _resolve_contact_destinations(
+        self,
+        recipients: list[NotificationRecipient],
+    ) -> dict[tuple[str, int], dict[str, Optional[str]]]:
+        user_ids = [r.recipient_id for r in recipients if r.recipient_type == NotificationRecipientType.USER.value]
+        cust_ids = [r.recipient_id for r in recipients if r.recipient_type == NotificationRecipientType.CUSTOMER.value]
+        sa_ids = [r.recipient_id for r in recipients if r.recipient_type == NotificationRecipientType.SUPER_ADMIN.value]
+        contacts: dict[tuple[str, int], dict[str, Optional[str]]] = {}
+
+        if user_ids:
+            for u in self.db.query(User).filter(User.id.in_(user_ids)).all():
+                contacts[(NotificationRecipientType.USER.value, u.id)] = {
+                    "email": u.email,
+                    "phone": u.phone,
+                    "whatsapp": u.phone,
+                }
+        if cust_ids:
+            for c in self.db.query(Customer).filter(Customer.id.in_(cust_ids)).all():
+                wa_phone = c.phone if getattr(c, "whatsapp_opt_in", True) is not False else None
+                contacts[(NotificationRecipientType.CUSTOMER.value, c.id)] = {
+                    "email": c.email,
+                    "phone": c.phone,
+                    "whatsapp": wa_phone,
+                }
+        if sa_ids:
+            for sa in self.db.query(SuperAdmin).filter(SuperAdmin.id.in_(sa_ids)).all():
+                contacts[(NotificationRecipientType.SUPER_ADMIN.value, sa.id)] = {
+                    "email": getattr(sa, "email", None),
+                    "phone": getattr(sa, "phone", None),
+                    "whatsapp": None,
+                }
+        return contacts
+
+    def _prepare_and_dispatch(
+        self,
+        *,
+        notification: Notification,
+        recipient_rows: list[NotificationRecipient],
+        channels: list[str],
+        now: Optional[datetime] = None,
+    ) -> tuple[list[NotificationRecipient], list[NotificationDeliveryLog]]:
+        """
+        Enforce actor channel preferences, quiet hours, digest mode, create delivery logs,
+        and return (kept_in_app_recipients, delivery_logs).
+        """
+        now_dt = now or datetime.utcnow()
+        contacts = self._resolve_contact_destinations(recipient_rows)
+        kept_recipients: list[NotificationRecipient] = []
+        delivery_logs: list[NotificationDeliveryLog] = []
+        channel_list = channels or [NotificationChannel.IN_APP.value]
+
+        for rec in recipient_rows:
+            pref = self.repo.get_effective_preference(
+                tenant_id=rec.tenant_id,
+                actor_type=rec.recipient_type,
+                actor_id=rec.recipient_id,
+                event_code=notification.event_code,
+            )
+
+            in_app_allowed = True
+            if NotificationChannel.IN_APP.value in channel_list:
+                action, _, _ = resolve_channel_decision(
+                    channel=NotificationChannel.IN_APP.value,
+                    priority=notification.priority,
+                    pref=pref,
+                    now_dt=now_dt,
+                )
+                in_app_allowed = action != "skip"
+
+            if in_app_allowed:
+                kept_recipients.append(rec)
+
+        return kept_recipients, delivery_logs
+
+    def _finalize_delivery_logs_and_realtime(
+        self,
+        *,
+        notification: Notification,
+        all_target_recipients: list[NotificationRecipient],
+        kept_recipients: list[NotificationRecipient],
+        channels: list[str],
+    ) -> None:
+        now_dt = datetime.utcnow()
+        contacts = self._resolve_contact_destinations(all_target_recipients)
+        kept_by_key = {(r.recipient_type, r.recipient_id): r for r in kept_recipients}
+        channel_list = channels or [NotificationChannel.IN_APP.value]
+        logs: list[NotificationDeliveryLog] = []
+
+        for rec in all_target_recipients:
+            key = (rec.recipient_type, rec.recipient_id)
+            persisted_rec = kept_by_key.get(key)
+            pref = self.repo.get_effective_preference(
+                tenant_id=rec.tenant_id,
+                actor_type=rec.recipient_type,
+                actor_id=rec.recipient_id,
+                event_code=notification.event_code,
+            )
+            dest_info = contacts.get(key, {})
+
+            for ch in channel_list:
+                action, next_retry_at, skip_reason = resolve_channel_decision(
+                    channel=ch,
+                    priority=notification.priority,
+                    pref=pref,
+                    now_dt=now_dt,
+                )
+                dest_val: Optional[str] = None
+                if ch == NotificationChannel.IN_APP.value:
+                    dest_val = f"{rec.recipient_type}:{rec.recipient_id}"
+                elif ch == NotificationChannel.EMAIL.value:
+                    dest_val = dest_info.get("email")
+                elif ch == NotificationChannel.SMS.value:
+                    dest_val = dest_info.get("phone")
+                elif ch == NotificationChannel.WHATSAPP.value:
+                    dest_val = dest_info.get("whatsapp")
+
+                log = NotificationDeliveryLog(
+                    tenant_id=notification.tenant_id,
+                    notification_id=notification.id,
+                    recipient_id=persisted_rec.id if persisted_rec is not None else None,
+                    channel=ch,
+                    destination=dest_val,
+                    status=DeliveryStatus.PENDING.value,
+                    attempt_count=0,
+                    max_attempts=3,
+                )
+
+                if action == "skip":
+                    log.status = DeliveryStatus.SKIPPED.value
+                    log.error_message = skip_reason
+                elif action == "queue":
+                    log.status = DeliveryStatus.QUEUED.value
+                    log.next_retry_at = next_retry_at
+                    log.error_message = skip_reason
+                else:
+                    deliver_channel_log(self.db, log, notification)
+
+                logs.append(log)
+
+        self.repo.add_delivery_logs(logs)
+        self.db.flush()
+
+        for rec in kept_recipients:
+            try:
+                counts = self.repo.get_unread_counts(
+                    actor_type=rec.recipient_type,
+                    actor_id=rec.recipient_id,
+                    tenant_id=rec.tenant_id,
+                )
+                item_payload = self._to_inbox_item(rec, notification).model_dump(mode="json")
+                notification_realtime_manager.push_sync(
+                    rec.recipient_type,
+                    rec.recipient_id,
+                    {
+                        "type": "notification",
+                        "notification": item_payload,
+                        "unread_count": counts["unread_count"],
+                        "critical_unread_count": counts["critical_unread_count"],
+                    },
+                )
+            except Exception:
+                pass
+
     def _get_scoped_notification(
         self,
         *,
@@ -348,11 +636,6 @@ class NotificationService:
         actor: NotificationActorContext,
         data: NotificationCreate,
     ) -> NotificationResponse:
-        if data.idempotency_key:
-            existing = self.repo.get_by_idempotency_key(data.idempotency_key)
-            if existing is not None:
-                raise ConflictException("A notification with this idempotency_key already exists")
-
         if actor.is_super_admin:
             if data.scope != NotificationScope.SYSTEM:
                 raise ForbiddenException("Super Admins can only create system-scoped notifications")
@@ -398,14 +681,56 @@ class NotificationService:
                     cross_store_msg="Access denied: cannot create notification for another store",
                 )
 
+        if data.idempotency_key:
+            existing = self.repo.get_by_idempotency_key(
+                data.idempotency_key,
+                tenant_id=effective_tenant_id,
+            )
+            if existing is not None:
+                raise ConflictException("A notification with this idempotency_key already exists")
+
         self._validate_scope_recipients(data.scope, data.recipients)
 
-        recipient_rows = self._resolve_and_validate_recipients(
-            actor=actor,
-            effective_tenant_id=effective_tenant_id,
-            effective_store_id=effective_store_id,
-            recipients_in=data.recipients,
+        if data.recipients:
+            recipient_rows = self._resolve_and_validate_recipients(
+                actor=actor,
+                effective_tenant_id=effective_tenant_id,
+                effective_store_id=effective_store_id,
+                recipients_in=data.recipients,
+            )
+        elif data.scope in (
+            NotificationScope.SYSTEM,
+            NotificationScope.TENANT,
+            NotificationScope.STORE,
+        ):
+            recipient_rows = self._resolve_role_based_recipients(
+                scope=data.scope.value,
+                effective_tenant_id=effective_tenant_id,
+                effective_store_id=effective_store_id,
+                target_roles=data.target_roles,
+                include_tenant_admins=True,
+            )
+        else:
+            recipient_rows = []
+
+        channel_values = (
+            [ch.value for ch in data.channels]
+            if data.channels
+            else [NotificationChannel.IN_APP.value]
         )
+
+        final_title = data.title
+        final_message = data.message
+        if data.template_context is not None:
+            tpl = self.repo.resolve_template(
+                tenant_id=effective_tenant_id,
+                event_code=data.event_code,
+                channel=NotificationChannel.IN_APP.value,
+            )
+            if tpl is not None:
+                if tpl.subject_template:
+                    final_title = render_template_text(tpl.subject_template, data.template_context) or final_title
+                final_message = render_template_text(tpl.body_template, data.template_context) or final_message
 
         notification = Notification(
             tenant_id=effective_tenant_id,
@@ -414,9 +739,11 @@ class NotificationService:
             event_code=data.event_code,
             category=data.category.value,
             priority=data.priority.value,
-            title=data.title,
-            message=data.message,
+            title=final_title,
+            message=final_message,
             data_payload=data.data_payload,
+            target_roles=data.target_roles,
+            channels=channel_values,
             entity_type=data.entity_type,
             entity_id=data.entity_id,
             sender_type=sender_type,
@@ -427,11 +754,26 @@ class NotificationService:
             idempotency_key=data.idempotency_key,
         )
 
+        kept_recipients = recipient_rows
+        if notification.status == NotificationStatus.DISPATCHED.value:
+            kept_recipients, _ = self._prepare_and_dispatch(
+                notification=notification,
+                recipient_rows=recipient_rows,
+                channels=channel_values,
+            )
+
         try:
             self.repo.create_notification(notification)
-            for rec in recipient_rows:
+            for rec in kept_recipients:
                 rec.notification_id = notification.id
-            self.repo.add_recipients(recipient_rows)
+            self.repo.add_recipients(kept_recipients)
+            if notification.status == NotificationStatus.DISPATCHED.value:
+                self._finalize_delivery_logs_and_realtime(
+                    notification=notification,
+                    all_target_recipients=recipient_rows,
+                    kept_recipients=kept_recipients,
+                    channels=channel_values,
+                )
             self.db.commit()
             self.db.refresh(notification)
         except IntegrityError as exc:
@@ -445,7 +787,7 @@ class NotificationService:
 
         return self._to_notification_response(
             notification,
-            recipient_count=len(recipient_rows),
+            recipient_count=len(kept_recipients),
             read_count=0,
         )
 
@@ -453,6 +795,8 @@ class NotificationService:
         self,
         actor: NotificationActorContext,
         *,
+        tenant_id: Optional[int] = None,
+        include_all_tenants: bool = False,
         store_id: Optional[int] = None,
         category: Optional[str] = None,
         event_code: Optional[str] = None,
@@ -475,10 +819,15 @@ class NotificationService:
                 store_id,
                 cross_store_msg="Access denied: cannot view notifications for another store",
             )
+            effective_tenant_id = actor.tenant_id
+        else:
+            effective_tenant_id = tenant_id
+            effective_store_id = store_id
 
         items, total, eff_page, eff_size, total_pages, counts = self.repo.list_notifications(
-            tenant_id=None if actor.is_super_admin else actor.tenant_id,
+            tenant_id=effective_tenant_id,
             is_super_admin=actor.is_super_admin,
+            include_all_tenants=include_all_tenants,
             store_id=effective_store_id,
             category=category,
             event_code=event_code,
@@ -590,6 +939,67 @@ class NotificationService:
             notification.scheduled_at = data.scheduled_at
         if "expires_at" in fields:
             notification.expires_at = data.expires_at
+        if "target_roles" in fields:
+            notification.target_roles = data.target_roles
+        if "channels" in fields and data.channels is not None:
+            notification.channels = [ch.value for ch in data.channels]
+
+        if notification.status == NotificationStatus.DISPATCHED.value:
+            notification.scheduled_at = None
+
+        if "recipients" in fields and data.recipients is not None:
+            self._validate_scope_recipients(NotificationScope(notification.scope), data.recipients)
+            new_rows = self._resolve_and_validate_recipients(
+                actor=actor,
+                effective_tenant_id=notification.tenant_id,
+                effective_store_id=notification.store_id,
+                recipients_in=data.recipients,
+            )
+            for rec in new_rows:
+                rec.notification_id = notification.id
+            self.repo.replace_recipients(notification.id, new_rows)
+        elif "target_roles" in fields and notification.scope in (
+            NotificationScope.SYSTEM.value,
+            NotificationScope.TENANT.value,
+            NotificationScope.STORE.value,
+        ):
+            new_rows = self._resolve_role_based_recipients(
+                scope=notification.scope,
+                effective_tenant_id=notification.tenant_id,
+                effective_store_id=notification.store_id,
+                target_roles=notification.target_roles,
+                include_tenant_admins=True,
+            )
+            for rec in new_rows:
+                rec.notification_id = notification.id
+            self.repo.replace_recipients(notification.id, new_rows)
+
+        if notification.status == NotificationStatus.DISPATCHED.value:
+            current_recipients = (
+                self.db.query(NotificationRecipient)
+                .filter(
+                    NotificationRecipient.notification_id == notification.id,
+                    NotificationRecipient.is_deleted.is_(False),
+                )
+                .all()
+            )
+            channels_list = notification.channels or [NotificationChannel.IN_APP.value]
+            kept_recipients, _ = self._prepare_and_dispatch(
+                notification=notification,
+                recipient_rows=current_recipients,
+                channels=channels_list,
+            )
+            kept_keys = {(r.recipient_type, r.recipient_id) for r in kept_recipients}
+            for rec in current_recipients:
+                if (rec.recipient_type, rec.recipient_id) not in kept_keys:
+                    self.db.delete(rec)
+            self.db.flush()
+            self._finalize_delivery_logs_and_realtime(
+                notification=notification,
+                all_target_recipients=current_recipients,
+                kept_recipients=kept_recipients,
+                channels=channels_list,
+            )
 
         try:
             self.db.commit()
@@ -711,6 +1121,11 @@ class NotificationService:
                 rec.is_archived = True
                 rec.archived_at = now
             msg = "Notification archived"
+        elif action == "unarchive":
+            if rec.is_archived:
+                rec.is_archived = False
+                rec.archived_at = None
+            msg = "Notification unarchived"
         else:
             raise AppException("Unsupported inbox action", status_code=400)
 
@@ -740,6 +1155,55 @@ class NotificationService:
 
     def archive_notification(self, actor: NotificationActorContext, notification_id: int) -> InboxStateActionResponse:
         return self._update_recipient_state(actor=actor, notification_id=notification_id, action="archive")
+
+    def unarchive_notification(self, actor: NotificationActorContext, notification_id: int) -> InboxStateActionResponse:
+        return self._update_recipient_state(actor=actor, notification_id=notification_id, action="unarchive")
+
+    def delete_my_notification(self, actor: NotificationActorContext, notification_id: int) -> NotificationDeleteResponse:
+        rec = self.repo.get_recipient_by_notification(
+            notification_id=notification_id,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            tenant_id=actor.tenant_id,
+        )
+        if not rec:
+            raise NotFoundException("Notification not found")
+        rec.is_deleted = True
+        rec.deleted_at = datetime.utcnow()
+        try:
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return NotificationDeleteResponse(
+            success=True,
+            message="Notification removed from inbox",
+            deleted_id=notification_id,
+        )
+
+    def mark_selected_read(
+        self,
+        actor: NotificationActorContext,
+        notification_ids: list[int],
+    ) -> MarkAllReadResponse:
+        now = datetime.utcnow()
+        try:
+            updated = self.repo.mark_all_read(
+                actor_type=actor.actor_type,
+                actor_id=actor.actor_id,
+                tenant_id=actor.tenant_id,
+                now=now,
+                notification_ids=notification_ids,
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return MarkAllReadResponse(
+            success=True,
+            message=f"Marked {updated} notification(s) as read",
+            updated_count=updated,
+        )
 
     def mark_all_as_read(self, actor: NotificationActorContext) -> MarkAllReadResponse:
         now = datetime.utcnow()
@@ -1133,3 +1597,248 @@ class NotificationService:
             total_pages=total_pages,
             counts=DeliveryLogCounts(**counts),
         )
+
+    def preview_template(
+        self,
+        actor: NotificationActorContext,
+        template_id: int,
+        context: dict[str, Any],
+    ) -> NotificationTemplatePreviewResponse:
+        tpl_resp = self.get_template(actor, template_id)
+        return NotificationTemplatePreviewResponse(
+            template_id=tpl_resp.id,
+            event_code=tpl_resp.event_code,
+            channel=tpl_resp.channel,
+            locale=tpl_resp.locale,
+            rendered_subject=render_template_text(tpl_resp.subject_template, context),
+            rendered_body=render_template_text(tpl_resp.body_template, context) or tpl_resp.body_template,
+        )
+
+    # ------------------------------------------------------------------
+    # Scheduled Dispatch & Domain Event Emitter
+    # ------------------------------------------------------------------
+
+    def dispatch_due_scheduled(self, limit: int = 100) -> int:
+        now = datetime.utcnow()
+        due = self.repo.list_due_scheduled_notifications(now=now, limit=limit)
+        dispatched_count = 0
+        for notif in due:
+            try:
+                notif.status = NotificationStatus.DISPATCHED.value
+                notif.scheduled_at = None
+                existing_recs = (
+                    self.db.query(NotificationRecipient)
+                    .filter(
+                        NotificationRecipient.notification_id == notif.id,
+                        NotificationRecipient.is_deleted.is_(False),
+                    )
+                    .all()
+                )
+                if not existing_recs and notif.scope in (
+                    NotificationScope.SYSTEM.value,
+                    NotificationScope.TENANT.value,
+                    NotificationScope.STORE.value,
+                ):
+                    existing_recs = self._resolve_role_based_recipients(
+                        scope=notif.scope,
+                        effective_tenant_id=notif.tenant_id,
+                        effective_store_id=notif.store_id,
+                        target_roles=notif.target_roles,
+                        include_tenant_admins=True,
+                    )
+                    for rec in existing_recs:
+                        rec.notification_id = notif.id
+                    self.repo.add_recipients(existing_recs)
+
+                channels_list = notif.channels or [NotificationChannel.IN_APP.value]
+                kept_recs, _ = self._prepare_and_dispatch(
+                    notification=notif,
+                    recipient_rows=existing_recs,
+                    channels=channels_list,
+                    now=now,
+                )
+                kept_keys = {(r.recipient_type, r.recipient_id) for r in kept_recs}
+                for rec in existing_recs:
+                    if (rec.recipient_type, rec.recipient_id) not in kept_keys:
+                        self.db.delete(rec)
+                self.db.flush()
+                self._finalize_delivery_logs_and_realtime(
+                    notification=notif,
+                    all_target_recipients=existing_recs,
+                    kept_recipients=kept_recs,
+                    channels=channels_list,
+                )
+                self.db.commit()
+                dispatched_count += 1
+            except Exception as exc:
+                self.db.rollback()
+                logger.warning("Failed to dispatch scheduled notification %s: %s", notif.id, exc)
+        return dispatched_count
+
+    @classmethod
+    def emit_event(
+        cls,
+        db: Session,
+        *,
+        tenant_id: Optional[int],
+        store_id: Optional[int] = None,
+        event_code: str,
+        category: str,
+        priority: str = NotificationPriority.NORMAL.value,
+        title: str,
+        message: str,
+        target_roles: Optional[list[str]] = None,
+        include_tenant_admins: bool = True,
+        customer_id: Optional[int] = None,
+        user_ids: Optional[list[int]] = None,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[int] = None,
+        data_payload: Optional[dict[str, Any]] = None,
+        channels: Optional[list[str]] = None,
+        idempotency_key: Optional[str] = None,
+        actor_user_id: Optional[int] = None,
+        template_context: Optional[dict[str, Any]] = None,
+    ) -> Optional[Notification]:
+        """
+        Fail-safe domain event emitter for role-wise & customer notifications.
+        Never raises to callers so core business transactions cannot be disrupted.
+        """
+        try:
+            svc = cls(db)
+            if idempotency_key:
+                existing = svc.repo.get_by_idempotency_key(idempotency_key, tenant_id=tenant_id)
+                if existing is not None:
+                    return existing
+
+            scope = (
+                NotificationScope.SYSTEM.value
+                if tenant_id is None
+                else (NotificationScope.STORE.value if store_id is not None else NotificationScope.TENANT.value)
+            )
+            channel_list = channels or [NotificationChannel.IN_APP.value]
+
+            final_title = title
+            final_message = message
+            if template_context:
+                tpl = svc.repo.resolve_template(
+                    tenant_id=tenant_id,
+                    event_code=event_code,
+                    channel=NotificationChannel.IN_APP.value,
+                )
+                if tpl is not None:
+                    if tpl.subject_template:
+                        final_title = render_template_text(tpl.subject_template, template_context) or final_title
+                    final_message = render_template_text(tpl.body_template, template_context) or final_message
+
+            recipients: list[NotificationRecipient] = []
+            seen: set[tuple[str, int]] = set()
+
+            if target_roles is not None or (not user_ids and customer_id is None):
+                role_rows = svc._resolve_role_based_recipients(
+                    scope=scope,
+                    effective_tenant_id=tenant_id,
+                    effective_store_id=store_id,
+                    target_roles=target_roles,
+                    include_tenant_admins=include_tenant_admins,
+                )
+                for r in role_rows:
+                    key = (r.recipient_type, r.recipient_id)
+                    if key not in seen:
+                        seen.add(key)
+                        recipients.append(r)
+
+            if user_ids:
+                active_users = (
+                    db.query(User)
+                    .filter(
+                        User.id.in_(list(set(user_ids))),
+                        User.is_active.is_(True),
+                        User.is_deleted.is_(False),
+                    )
+                    .all()
+                )
+                for u in active_users:
+                    if tenant_id is not None and u.tenant_id != tenant_id:
+                        continue
+                    key = (NotificationRecipientType.USER.value, u.id)
+                    if key not in seen:
+                        seen.add(key)
+                        recipients.append(
+                            NotificationRecipient(
+                                tenant_id=u.tenant_id,
+                                store_id=store_id if store_id is not None else u.store_id,
+                                recipient_type=NotificationRecipientType.USER.value,
+                                recipient_id=u.id,
+                            )
+                        )
+
+            if customer_id is not None:
+                cust = (
+                    db.query(Customer)
+                    .filter(Customer.id == customer_id, Customer.status == "active")
+                    .first()
+                )
+                if cust and (tenant_id is None or cust.tenant_id == tenant_id):
+                    key = (NotificationRecipientType.CUSTOMER.value, cust.id)
+                    if key not in seen:
+                        seen.add(key)
+                        recipients.append(
+                            NotificationRecipient(
+                                tenant_id=cust.tenant_id,
+                                store_id=store_id,
+                                recipient_type=NotificationRecipientType.CUSTOMER.value,
+                                recipient_id=cust.id,
+                            )
+                        )
+
+            if not recipients:
+                return None
+
+            notif = Notification(
+                tenant_id=tenant_id,
+                store_id=store_id,
+                scope=scope,
+                event_code=event_code,
+                category=category,
+                priority=priority,
+                title=final_title,
+                message=final_message,
+                data_payload=data_payload,
+                target_roles=[r.strip().lower() for r in target_roles] if target_roles else None,
+                channels=channel_list,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                sender_type=(
+                    NotificationSenderType.USER.value
+                    if actor_user_id is not None
+                    else NotificationSenderType.SYSTEM.value
+                ),
+                sender_id=actor_user_id,
+                status=NotificationStatus.DISPATCHED.value,
+                idempotency_key=idempotency_key,
+            )
+            kept_recipients, _ = svc._prepare_and_dispatch(
+                notification=notif,
+                recipient_rows=recipients,
+                channels=channel_list,
+            )
+            svc.repo.create_notification(notif)
+            for rec in kept_recipients:
+                rec.notification_id = notif.id
+            svc.repo.add_recipients(kept_recipients)
+            svc._finalize_delivery_logs_and_realtime(
+                notification=notif,
+                all_target_recipients=recipients,
+                kept_recipients=kept_recipients,
+                channels=channel_list,
+            )
+            db.commit()
+            db.refresh(notif)
+            return notif
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            logger.warning("NotificationService.emit_event(%s) failed: %s", event_code, exc)
+            return None

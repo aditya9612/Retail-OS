@@ -1,14 +1,37 @@
 from typing import Optional
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
+from app.models.role import Role
 from app.models.user import User
+from app.models.user_store import UserStore
 
 
 class UserRepository:
     def __init__(self, db: Session):
         self.db = db
+
+    @staticmethod
+    def _build_scope_filters(
+        store_id: Optional[int] = None,
+        role: Optional[str] = None,
+        role_id: Optional[int] = None,
+    ) -> list:
+        filters = [User.is_deleted.is_(False)]
+        if store_id is not None:
+            filters.append(
+                or_(
+                    User.store_id == store_id,
+                    User.store_assignments.any(UserStore.store_id == store_id),
+                )
+            )
+        if role_id is not None:
+            filters.append(User.role_id == role_id)
+        if role is not None and role.strip():
+            role_clean = role.strip().lower()
+            filters.append(User.role.has(func.lower(Role.name) == role_clean))
+        return filters
 
     def create(self, user: User) -> User:
         self.db.add(user)
@@ -97,18 +120,22 @@ class UserRepository:
         limit: int = 100,
         include_inactive: bool = False,
         store_id: Optional[int] = None,
+        role: Optional[str] = None,
+        role_id: Optional[int] = None,
     ) -> list[User]:
+        filters = self._build_scope_filters(
+            store_id=store_id,
+            role=role,
+            role_id=role_id,
+        )
         query = (
             self.db.query(User)
             .options(joinedload(User.role))
             .filter(
                 User.tenant_id == tenant_id,
-                User.is_deleted.is_(False),
+                *filters,
             )
         )
-
-        if store_id is not None:
-            query = query.filter(User.store_id == store_id)
 
         if not include_inactive:
             query = query.filter(
@@ -149,11 +176,19 @@ class UserRepository:
             .count()
         )
 
-    def get_counts(self, tenant_id: int, store_id: Optional[int] = None) -> dict[str, int]:
+    def get_counts(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+        role: Optional[str] = None,
+        role_id: Optional[int] = None,
+    ) -> dict[str, int]:
         from app.utils.pagination import count_boolean_flag
-        extra = [User.is_deleted.is_(False)]
-        if store_id is not None:
-            extra.append(User.store_id == store_id)
+        extra = self._build_scope_filters(
+            store_id=store_id,
+            role=role,
+            role_id=role_id,
+        )
         return count_boolean_flag(self.db, User, tenant_id, User.is_active, extra_filters=extra)
 
     def count_filtered(
@@ -161,13 +196,18 @@ class UserRepository:
         tenant_id: int,
         include_inactive: bool = False,
         store_id: Optional[int] = None,
+        role: Optional[str] = None,
+        role_id: Optional[int] = None,
     ) -> int:
+        filters = self._build_scope_filters(
+            store_id=store_id,
+            role=role,
+            role_id=role_id,
+        )
         query = self.db.query(User).filter(
             User.tenant_id == tenant_id,
-            User.is_deleted.is_(False),
+            *filters,
         )
-        if store_id is not None:
-            query = query.filter(User.store_id == store_id)
         if not include_inactive:
             query = query.filter(User.is_active.is_(True))
         return query.count()

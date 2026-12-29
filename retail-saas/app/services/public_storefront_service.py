@@ -1044,6 +1044,12 @@ class PublicStorefrontService:
             self.db.commit()
             self.db.refresh(order)
 
+            try:
+                from app.services.notification_events import emit_order_event
+                emit_order_event(self.db, order=order, event_type="online_placed")
+            except Exception:
+                pass
+
             if used_guest_cart and token:
                 self._delete_guest_cart(store.tenant_id, store.id, token)
 

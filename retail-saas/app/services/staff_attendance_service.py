@@ -4,7 +4,11 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
-from app.core.security import enforce_single_store_access, resolve_effective_store_id
+from app.core.security import (
+    enforce_single_store_access,
+    get_user_assigned_store_ids,
+    resolve_effective_store_id,
+)
 from app.models.staff_attendance import ShiftSchedule, StaffAttendance
 from app.models.store import Store
 from app.models.user import User
@@ -33,7 +37,8 @@ class StaffAttendanceService:
         )
         if not staff:
             raise NotFoundException("Staff member not found")
-        if staff.store_id is not None and staff.store_id != store_id:
+        staff_stores = get_user_assigned_store_ids(staff, self.db)
+        if staff_stores and store_id not in staff_stores:
             raise ForbiddenException("Staff member is assigned to a different store")
         return staff
 

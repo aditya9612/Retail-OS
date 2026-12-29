@@ -21,6 +21,7 @@ from app.models.purchase_order import PurchaseOrder, PurchaseOrderItem
 from app.models.store import Store
 from app.models.store_transfer import StoreTransfer
 from app.models.supplier import Supplier
+from app.repositories.purchase_order_repo import PurchaseOrderRepository
 from app.schemas.inventory import (
     BulkInventoryAdjustmentRequest,
     InventoryAdjustmentRequest,
@@ -1042,6 +1043,30 @@ class InventoryService:
                 for mv in movements_to_add:
                     self.db.refresh(mv)
                 cache_delete_pattern(f"inventory:{tenant_id}:*")
+                try:
+                    threshold = Decimal(
+                        str(
+                            getattr(inventory, "reorder_point", None)
+                            or getattr(inventory, "min_stock_level", None)
+                            or getattr(product, "min_stock_alert", None)
+                            or 5
+                        )
+                    )
+                    final_stock = Decimal(str(movements_to_add[-1].new_stock))
+                    if final_stock <= threshold:
+                        from app.services.notification_events import emit_low_stock_alert
+                        emit_low_stock_alert(
+                            self.db,
+                            tenant_id=tenant_id,
+                            store_id=data.store_id,
+                            product=product,
+                            previous_stock=Decimal(str(previous_stock)),
+                            new_stock=final_stock,
+                            threshold=threshold,
+                            actor_user_id=created_by,
+                        )
+                except Exception:
+                    pass
             else:
                 self.db.flush()
         except OperationalError as exc:
@@ -2444,6 +2469,30 @@ class InventoryService:
                 for mv in movements_to_add:
                     self.db.refresh(mv)
                 cache_delete_pattern(f"inventory:{tenant_id}:*")
+                try:
+                    threshold = Decimal(
+                        str(
+                            getattr(inventory, "reorder_point", None)
+                            or getattr(inventory, "min_stock_level", None)
+                            or getattr(product, "min_stock_alert", None)
+                            or 5
+                        )
+                    )
+                    final_stock = Decimal(str(movements_to_add[-1].new_stock))
+                    if final_stock <= threshold:
+                        from app.services.notification_events import emit_low_stock_alert
+                        emit_low_stock_alert(
+                            self.db,
+                            tenant_id=tenant_id,
+                            store_id=data.store_id,
+                            product=product,
+                            previous_stock=Decimal(str(previous_stock)),
+                            new_stock=final_stock,
+                            threshold=threshold,
+                            actor_user_id=created_by,
+                        )
+                except Exception:
+                    pass
             else:
                 self.db.flush()
         except OperationalError as exc:
@@ -2457,6 +2506,82 @@ class InventoryService:
             raise
 
         return movements_to_add[-1]
+
+    def get_operational_stock_valuation(
+        self,
+        tenant_id: int,
+        store_id: Optional[int] = None,
+    ) -> tuple[Decimal, int]:
+        """Compute operational (active, non-expired) stock cost value and expired product count.
+
+        - Non-batch products (`track_batch=False`): canonical `Inventory (batch_id IS NULL)` rows
+          for active products, excluding expired stock (`track_expiry=True` and expiry < today).
+        - Batch-tracked products (`track_batch=True`): active, non-expired `ProductBatch` rows
+          (`remaining_quantity > 0`) valued at `ProductBatch.unit_cost`.
+        """
+        today = date.today()
+        inv_query = (
+            self.db.query(Inventory)
+            .options(joinedload(Inventory.product))
+            .join(Product, Inventory.product_id == Product.id)
+            .filter(
+                Inventory.tenant_id == tenant_id,
+                Inventory.batch_id.is_(None),
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+            )
+        )
+        if store_id is not None:
+            inv_query = inv_query.filter(Inventory.store_id == store_id)
+
+        inventories = inv_query.all()
+
+        inventory_value = Decimal("0.00")
+        expired_product_ids: set[int] = set()
+
+        for inv in inventories:
+            if getattr(inv.product, "track_batch", False):
+                continue
+
+            if getattr(inv.product, "track_expiry", False):
+                prod_exp = self._coerce_date(getattr(inv.product, "expiry_date", None))
+                exp_date = self._coerce_date(inv.expiry_date)
+                is_expired = (exp_date is not None and exp_date < today) or (
+                    prod_exp is not None and prod_exp < today
+                )
+                if is_expired:
+                    expired_product_ids.add(inv.product_id)
+                    continue
+
+            unit_val = self._resolve_product_cost_value(inv.product)
+            inventory_value += Decimal(str(inv.quantity)) * unit_val
+
+        tracked_batch_q = (
+            self.db.query(ProductBatch, Product)
+            .join(Product, ProductBatch.product_id == Product.id)
+            .filter(
+                ProductBatch.tenant_id == tenant_id,
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+                Product.track_batch.is_(True),
+                ProductBatch.is_active.is_(True),
+                ProductBatch.remaining_quantity > 0,
+            )
+        )
+        if store_id is not None:
+            tracked_batch_q = tracked_batch_q.filter(ProductBatch.store_id == store_id)
+
+        for batch, _prod in tracked_batch_q.all():
+            b_exp = self._coerce_date(batch.expiry_date)
+            is_expired = b_exp is not None and b_exp < today
+            if is_expired:
+                expired_product_ids.add(batch.product_id)
+                continue
+
+            unit_val = self._resolve_positive_decimal(getattr(batch, "unit_cost", None))
+            inventory_value += Decimal(str(batch.remaining_quantity)) * unit_val
+
+        return inventory_value, len(expired_product_ids)
 
     def get_dashboard(
         self,
@@ -2479,21 +2604,6 @@ class InventoryService:
                 Product.expiry_date >= today,
             )
         )
-
-        inv_query = (
-            self.db.query(Inventory)
-            .join(Product, Inventory.product_id == Product.id)
-            .filter(
-                Inventory.tenant_id == tenant_id,
-                Inventory.batch_id.is_(None),
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
-            )
-        )
-        if store_id is not None:
-            inv_query = inv_query.filter(Inventory.store_id == store_id)
-
-        inventories = inv_query.all()
 
         prod_query = (
             self.db.query(func.count(distinct(Inventory.product_id)))
@@ -2548,54 +2658,10 @@ class InventoryService:
             low_stock_query = low_stock_query.filter(Inventory.store_id == store_id)
         low_stock = int(low_stock_query.scalar() or 0)
 
-        inventory_value = Decimal("0.00")
-        expired_product_ids: set[int] = set()
-
-        # Non-batch-tracked products: canonical Inventory (batch_id IS NULL) only
-        for inv in inventories:
-            if getattr(inv.product, "track_batch", False):
-                continue
-
-            if getattr(inv.product, "track_expiry", False):
-                prod_exp = self._coerce_date(getattr(inv.product, "expiry_date", None))
-                exp_date = self._coerce_date(inv.expiry_date)
-                is_expired = (exp_date is not None and exp_date < today) or (
-                    prod_exp is not None and prod_exp < today
-                )
-                if is_expired:
-                    expired_product_ids.add(inv.product_id)
-                    continue
-
-            unit_val = self._resolve_product_cost_value(inv.product)
-            inventory_value += Decimal(str(inv.quantity)) * unit_val
-
-        # Batch-tracked products: active ProductBatch records with remaining_quantity > 0 & batch unit_cost
-        tracked_batch_q = (
-            self.db.query(ProductBatch, Product)
-            .join(Product, ProductBatch.product_id == Product.id)
-            .filter(
-                ProductBatch.tenant_id == tenant_id,
-                Product.tenant_id == tenant_id,
-                Product.is_active.is_(True),
-                Product.track_batch.is_(True),
-                ProductBatch.is_active.is_(True),
-                ProductBatch.remaining_quantity > 0,
-            )
+        inventory_value, expired_products = self.get_operational_stock_valuation(
+            tenant_id=tenant_id,
+            store_id=store_id,
         )
-        if store_id is not None:
-            tracked_batch_q = tracked_batch_q.filter(ProductBatch.store_id == store_id)
-
-        for batch, prod in tracked_batch_q.all():
-            b_exp = self._coerce_date(batch.expiry_date)
-            is_expired = b_exp is not None and b_exp < today
-            if is_expired:
-                expired_product_ids.add(batch.product_id)
-                continue
-
-            unit_val = self._resolve_positive_decimal(getattr(batch, "unit_cost", None))
-            inventory_value += Decimal(str(batch.remaining_quantity)) * unit_val
-
-        expired_products = len(expired_product_ids)
 
         transfer_query = (
             self.db.query(func.count(StoreTransfer.id))
@@ -2611,16 +2677,15 @@ class InventoryService:
             )
         pending_transfers = transfer_query.scalar() or 0
 
-        po_query = (
-            self.db.query(func.count(PurchaseOrder.id))
-            .filter(
-                PurchaseOrder.tenant_id == tenant_id,
-                PurchaseOrder.status.in_(["pending", "draft", "ordered"]),
-            )
+        po_counts = PurchaseOrderRepository(self.db).get_counts(
+            tenant_id=tenant_id,
+            store_id=store_id,
         )
-        if store_id is not None:
-            po_query = po_query.filter(PurchaseOrder.store_id == store_id)
-        pending_purchase_orders = po_query.scalar() or 0
+        pending_purchase_orders = (
+            po_counts["draft"]
+            + po_counts["approved"]
+            + po_counts["partially_received"]
+        )
 
         return {
             "total_products": total_products,

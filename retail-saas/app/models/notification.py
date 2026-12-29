@@ -125,7 +125,11 @@ class Notification(Base, TimestampMixin):
 
     __tablename__ = "notifications"
     __table_args__ = (
-        UniqueConstraint("idempotency_key", name="uq_notifications_idempotency_key"),
+        UniqueConstraint(
+            "tenant_scope_key",
+            "idempotency_key",
+            name="uq_notifications_tenant_idempotency_key",
+        ),
         Index("ix_notifications_tenant_created", "tenant_id", "created_at"),
         Index("ix_notifications_tenant_store_cat", "tenant_id", "store_id", "category"),
         Index("ix_notifications_entity", "entity_type", "entity_id"),
@@ -138,6 +142,11 @@ class Notification(Base, TimestampMixin):
         ForeignKey("tenants.id"),
         nullable=True,
         index=True,
+    )
+    tenant_scope_key: Mapped[int] = mapped_column(
+        Integer,
+        Computed("COALESCE(tenant_id, 0)", persisted=False),
+        nullable=False,
     )
     store_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("stores.id", ondelete="SET NULL"),
@@ -168,6 +177,8 @@ class Notification(Base, TimestampMixin):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     data_payload: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    target_roles: Mapped[Optional[list[str]]] = mapped_column(JSON, nullable=True)
+    channels: Mapped[Optional[list[str]]] = mapped_column(JSON, nullable=True)
 
     entity_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     entity_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)

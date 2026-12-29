@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import (
     enforce_single_store_access,
+    get_user_assigned_store_ids,
     is_tenant_wide_authorized,
     require_permission,
     resolve_authorized_store_id,
@@ -31,11 +32,11 @@ router = APIRouter(
 
 
 def _get_authorized_target(db: Session, current_user: User, target_id: int):
-    staff_scope = (
-        None
-        if is_tenant_wide_authorized(current_user, db)
-        else current_user.store_id
-    )
+    assigned_ids = get_user_assigned_store_ids(current_user, db)
+    if is_tenant_wide_authorized(current_user, db) or len(assigned_ids) > 1:
+        staff_scope = None
+    else:
+        staff_scope = current_user.store_id
 
     target = StoreTargetService.get_target(
         db=db,
@@ -52,7 +53,12 @@ def _get_authorized_target(db: Session, current_user: User, target_id: int):
         not_found_msg="Store target not found",
     )
 
-    return target, staff_scope
+    effective_scope = (
+        None
+        if is_tenant_wide_authorized(current_user, db)
+        else target.store_id
+    )
+    return target, effective_scope
 
 
 @router.post(
@@ -84,7 +90,7 @@ def create_target(
     staff_scope = (
         None
         if is_tenant_wide_authorized(current_user, db)
-        else current_user.store_id
+        else authorized_store_id
     )
 
     return StoreTargetService.create_target(
@@ -166,7 +172,7 @@ def get_targets(
     staff_scope = (
         None
         if is_tenant_wide_authorized(current_user, db)
-        else current_user.store_id
+        else effective_store_id
     )
 
     return StoreTargetService.get_targets(

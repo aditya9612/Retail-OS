@@ -258,6 +258,56 @@ class NotificationCreate(BaseModel):
         max_length=500,
         description="Explicit list of target recipients",
     )
+    target_roles: Optional[list[str]] = Field(
+        default=None,
+        max_length=20,
+        description="Optional role names to auto-target (e.g. ['manager', 'inventory_manager'])",
+    )
+    channels: Optional[list[NotificationChannel]] = Field(
+        default=None,
+        max_length=5,
+        description="Delivery channels (defaults to ['in_app'])",
+    )
+    template_context: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Optional context dict for rendering a matching NotificationTemplate",
+    )
+
+    @field_validator("target_roles")
+    @classmethod
+    def check_target_roles(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for r in v:
+            role_name = str(r or "").strip().lower()
+            if not role_name:
+                continue
+            if len(role_name) > 50:
+                raise ValueError("Role name in target_roles cannot exceed 50 characters")
+            if role_name not in seen:
+                seen.add(role_name)
+                cleaned.append(role_name)
+        return cleaned or None
+
+    @field_validator("channels")
+    @classmethod
+    def check_channels(cls, v: Optional[list[NotificationChannel]]) -> Optional[list[NotificationChannel]]:
+        if v is None:
+            return None
+        deduped: list[NotificationChannel] = []
+        for ch in v:
+            if ch not in deduped:
+                deduped.append(ch)
+        return deduped or None
+
+    @field_validator("template_context")
+    @classmethod
+    def check_template_context(cls, v: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if v is None:
+            return None
+        return _validate_data_payload_dict(v)
 
     @field_validator("event_code")
     @classmethod
@@ -338,6 +388,38 @@ class NotificationUpdate(BaseModel):
     status: Optional[NotificationStatus] = None
     scheduled_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
+    recipients: Optional[list[NotificationRecipientInput]] = Field(default=None, max_length=500)
+    target_roles: Optional[list[str]] = Field(default=None, max_length=20)
+    channels: Optional[list[NotificationChannel]] = Field(default=None, max_length=5)
+
+    @field_validator("target_roles")
+    @classmethod
+    def check_target_roles(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for r in v:
+            role_name = str(r or "").strip().lower()
+            if not role_name:
+                continue
+            if len(role_name) > 50:
+                raise ValueError("Role name in target_roles cannot exceed 50 characters")
+            if role_name not in seen:
+                seen.add(role_name)
+                cleaned.append(role_name)
+        return cleaned or None
+
+    @field_validator("channels")
+    @classmethod
+    def check_channels(cls, v: Optional[list[NotificationChannel]]) -> Optional[list[NotificationChannel]]:
+        if v is None:
+            return None
+        deduped: list[NotificationChannel] = []
+        for ch in v:
+            if ch not in deduped:
+                deduped.append(ch)
+        return deduped or None
 
     @field_validator("title")
     @classmethod
@@ -419,6 +501,8 @@ class NotificationResponse(BaseModel):
     scheduled_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
     idempotency_key: Optional[str] = None
+    target_roles: Optional[list[str]] = None
+    channels: Optional[list[str]] = None
     recipient_count: int = 0
     read_count: int = 0
     created_at: datetime
@@ -696,6 +780,33 @@ class NotificationTemplateDeleteResponse(BaseModel):
     success: bool = True
     message: str
     deleted_id: int
+
+
+class NotificationTemplatePreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    context: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("context")
+    @classmethod
+    def check_context(cls, v: dict[str, Any]) -> dict[str, Any]:
+        validated = _validate_data_payload_dict(v)
+        return validated or {}
+
+
+class NotificationTemplatePreviewResponse(BaseModel):
+    template_id: int
+    event_code: str
+    channel: str
+    locale: str
+    rendered_subject: Optional[str] = None
+    rendered_body: str
+
+
+class BulkMarkReadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    notification_ids: list[StrictInt] = Field(..., min_length=1, max_length=200)
 
 
 # ==============================================================================

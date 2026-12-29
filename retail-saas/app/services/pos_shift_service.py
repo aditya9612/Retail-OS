@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
 from app.core.security import (
     enforce_single_store_access,
+    get_user_assigned_store_ids,
     is_tenant_wide_authorized,
     resolve_effective_store_id,
 )
@@ -52,7 +53,14 @@ class POSShiftService:
 
         is_admin_or_owner = is_tenant_wide_authorized(user, self.db)
 
-        effective_store_id = getattr(data, "store_id", None) or store_id or get_request_store_id_ctx() or user.store_id
+        assigned_ids = get_user_assigned_store_ids(user, self.db)
+        effective_store_id = (
+            getattr(data, "store_id", None)
+            or store_id
+            or get_request_store_id_ctx()
+            or user.store_id
+            or (assigned_ids[0] if assigned_ids else None)
+        )
         if effective_store_id is None and is_admin_or_owner:
             first_store = (
                 self.db.query(Store)
@@ -70,9 +78,9 @@ class POSShiftService:
             raise AppException("User must be assigned to a store to open a POS shift")
 
         if not is_admin_or_owner:
-            if user.store_id is None:
+            if not assigned_ids:
                 raise AppException("User must be assigned to a store to open a POS shift")
-            if effective_store_id != user.store_id:
+            if int(effective_store_id) not in assigned_ids:
                 raise ForbiddenException("Access denied: cannot open shift for another store")
 
         # Verify assigned store exists, is active and belongs to tenant

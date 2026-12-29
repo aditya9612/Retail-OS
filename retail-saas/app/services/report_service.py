@@ -1434,7 +1434,6 @@ class ReportService:
         )
 
         return {
-            "store_id": store_id,
             "total_customers": total_customers,
             "active_customers": active_customers,
             "repeat_customers": repeat_customers,

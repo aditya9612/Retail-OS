@@ -1005,6 +1005,16 @@ class PurchaseOrderService:
 
             self.db.commit()
             self.db.refresh(purchase_order)
+            try:
+                from app.services.notification_events import emit_purchase_order_event
+                emit_purchase_order_event(
+                    self.db,
+                    purchase_order=purchase_order,
+                    event_type="received",
+                    actor_user_id=getattr(user, "id", None) if user else None,
+                )
+            except Exception:
+                pass
             return self._enrich_po_received_batches(purchase_order)
         except Exception:
             self.db.rollback()
@@ -1132,7 +1142,19 @@ class PurchaseOrderService:
             purchase_order.approved_at = None
 
         try:
-            return self.repo.update(purchase_order)
+            updated_po = self.repo.update(purchase_order)
+            if new_status in ("approved", "cancelled"):
+                try:
+                    from app.services.notification_events import emit_purchase_order_event
+                    emit_purchase_order_event(
+                        self.db,
+                        purchase_order=updated_po,
+                        event_type=new_status,
+                        actor_user_id=effective_user_id,
+                    )
+                except Exception:
+                    pass
+            return updated_po
         except Exception:
             self.db.rollback()
             raise

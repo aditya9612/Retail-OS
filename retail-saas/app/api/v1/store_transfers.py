@@ -7,6 +7,7 @@ from app.core.database import get_db
 from app.core.security import (
     enforce_single_store_access,
     get_current_user,
+    get_user_assigned_store_ids,
     is_tenant_wide_authorized,
     require_operational_write,
     require_permission,
@@ -132,12 +133,13 @@ def list_transfers(
             cross_store_msg="Access denied: cannot view transfers for another store",
         )
         if not is_tenant_wide_authorized(current_user, db):
+            assigned_ids = get_user_assigned_store_ids(current_user, db)
             # Branch user trying to filter exclusively to unrelated source/destination stores
             if (
                 source_store_id is not None
-                and source_store_id != current_user.store_id
+                and source_store_id not in assigned_ids
                 and destination_store_id is not None
-                and destination_store_id != current_user.store_id
+                and destination_store_id not in assigned_ids
             ):
                 raise HTTPException(
                     status_code=403,

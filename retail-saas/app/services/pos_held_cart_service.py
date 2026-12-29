@@ -7,7 +7,12 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException, ConflictException, ForbiddenException, NotFoundException
-from app.core.security import enforce_single_store_access, is_tenant_wide_authorized, resolve_authorized_store_id
+from app.core.security import (
+    enforce_single_store_access,
+    get_user_assigned_store_ids,
+    is_tenant_wide_authorized,
+    resolve_authorized_store_id,
+)
 from app.models.customer import Customer
 from app.models.pos_held_cart import POSHeldCart
 from app.models.product import Product
@@ -41,7 +46,7 @@ class POSHeldCartService:
             raise AppException("Tenant context required")
 
         tenant_wide = is_tenant_wide_authorized(user, self.db)
-        if user.store_id is None and not tenant_wide:
+        if not get_user_assigned_store_ids(user, self.db) and not tenant_wide:
             raise AppException("User must be assigned to a store to hold a cart")
 
         cart_svc = CartService(self.db)
@@ -250,7 +255,7 @@ class POSHeldCartService:
             raise AppException("Tenant context required")
 
         tenant_wide = is_tenant_wide_authorized(user, self.db)
-        if user.store_id is None and not tenant_wide:
+        if not get_user_assigned_store_ids(user, self.db) and not tenant_wide:
             raise AppException("User must be assigned to a store to recall a cart")
 
         held_cart = (
@@ -267,9 +272,7 @@ class POSHeldCartService:
         if held_cart.status != "held":
             raise ConflictException(f"Cannot recall cart: cart is already {held_cart.status}")
 
-        recalled_store_id = (
-            held_cart.store_id if (tenant_wide or user.store_id is None) else user.store_id
-        )
+        recalled_store_id = held_cart.store_id
         cart_svc = CartService(self.db)
         active_cart = cart_svc.get_cart(user.tenant_id, user.id, store_id=recalled_store_id)
 

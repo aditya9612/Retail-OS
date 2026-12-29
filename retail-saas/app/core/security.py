@@ -331,20 +331,21 @@ def get_current_user(
     if not tenant:
         raise UnauthorizedException("Tenant account is disabled")
 
-    if user.store_id is not None:
+    assigned_store_ids = get_user_assigned_store_ids(user, db)
+    if assigned_store_ids:
         from app.models.store import Store
 
-        store = (
-            db.query(Store)
+        active_store = (
+            db.query(Store.id)
             .filter(
-                Store.id == user.store_id,
+                Store.id.in_(assigned_store_ids),
                 Store.tenant_id == user.tenant_id,
                 Store.is_active.is_(True),
             )
             .first()
         )
 
-        if not store:
+        if not active_store:
             raise UnauthorizedException("Store account is disabled")
 
     header_store_id = parse_store_id_header(
@@ -619,6 +620,44 @@ def is_tenant_wide_authorized(
     return False
 
 
+def get_user_assigned_store_ids(
+    user: Optional[User],
+    db: Optional[Session] = None,
+) -> list[int]:
+    """Return all deduplicated store IDs assigned to a user (primary store_id first)."""
+    if not user:
+        return []
+
+    ids: list[int] = []
+    primary_sid = getattr(user, "store_id", None)
+    if primary_sid is not None:
+        ids.append(int(primary_sid))
+
+    for ua in getattr(user, "store_assignments", None) or []:
+        sid = getattr(ua, "store_id", None)
+        if sid is not None and int(sid) not in ids:
+            ids.append(int(sid))
+
+    user_id = getattr(user, "id", None)
+    if db is not None and user_id is not None:
+        try:
+            from app.models.user_store import UserStore
+
+            rows = (
+                db.query(UserStore.store_id)
+                .filter(UserStore.user_id == user_id)
+                .order_by(UserStore.is_primary.desc(), UserStore.id.asc())
+                .all()
+            )
+            for (sid,) in rows:
+                if sid is not None and int(sid) not in ids:
+                    ids.append(int(sid))
+        except Exception:
+            pass
+
+    return ids
+
+
 def resolve_authorized_store_id(
     db: Session,
     user: Optional[User],
@@ -635,6 +674,7 @@ def resolve_authorized_store_id(
 ) -> Optional[int]:
     """
     Resolve and validate the effective store ID for the authenticated user.
+    Supports both single-store and multi-store staff assignments.
     """
     from app.models.store import Store
 
@@ -649,16 +689,34 @@ def resolve_authorized_store_id(
     tenant_wide = is_tenant_wide_authorized(user, db)
 
     if not tenant_wide:
-        if user.store_id is None:
+        assigned_ids = get_user_assigned_store_ids(user, db)
+        if not assigned_ids:
             if missing_store_is_forbidden:
                 raise ForbiddenException(missing_store_msg)
 
             raise AppException(missing_store_msg)
 
-        if effective_requested is not None and effective_requested != user.store_id:
-            raise ForbiddenException(cross_store_msg)
+        if effective_requested is not None:
+            req_sid = int(effective_requested)
+            if req_sid not in assigned_ids:
+                raise ForbiddenException(cross_store_msg)
+            if len(assigned_ids) > 1 and require_active:
+                active_ok = (
+                    db.query(Store.id)
+                    .filter(
+                        Store.id == req_sid,
+                        Store.tenant_id == user.tenant_id,
+                        Store.is_active.is_(True),
+                    )
+                    .first()
+                )
+                if not active_ok:
+                    raise NotFoundException(not_found_msg or f"Store {req_sid} not found")
+            return req_sid
 
-        return int(user.store_id)
+        if user.store_id is not None and int(user.store_id) in assigned_ids:
+            return int(user.store_id)
+        return int(assigned_ids[0])
 
     if effective_requested is not None:
         effective_store_id = effective_requested
@@ -731,6 +789,54 @@ def resolve_effective_store_id(
     )
 
 
+def resolve_effective_store_ids(
+    db: Session,
+    user: Optional[User],
+    requested_store_id: Optional[int] = None,
+    *,
+    require_active: bool = False,
+    missing_store_msg: str = "Access denied: user has no assigned store",
+    cross_store_msg: str = "Access denied: cannot access another store",
+    not_found_msg: Optional[str] = None,
+    use_header_fallback: bool = True,
+) -> Optional[list[int]]:
+    """
+    Resolve all accessible store IDs for list/multi-store endpoints.
+    Returns None for unscoped tenant-wide admins, or a list of allowed store IDs.
+    """
+    if not user or user.tenant_id is None:
+        raise ForbiddenException("Access denied: tenant context required")
+
+    effective_requested = requested_store_id
+    if effective_requested is None and use_header_fallback:
+        effective_requested = get_request_store_id_ctx()
+
+    if is_tenant_wide_authorized(user, db):
+        single = resolve_effective_store_id(
+            db,
+            user,
+            requested_store_id,
+            require_active=require_active,
+            missing_store_msg=missing_store_msg,
+            cross_store_msg=cross_store_msg,
+            not_found_msg=not_found_msg,
+            use_header_fallback=use_header_fallback,
+        )
+        return [single] if single is not None else None
+
+    assigned_ids = get_user_assigned_store_ids(user, db)
+    if not assigned_ids:
+        raise ForbiddenException(missing_store_msg)
+
+    if effective_requested is not None:
+        req_sid = int(effective_requested)
+        if req_sid not in assigned_ids:
+            raise ForbiddenException(cross_store_msg)
+        return [req_sid]
+
+    return assigned_ids
+
+
 def enforce_single_store_access(
     db: Session,
     user: Optional[User],
@@ -754,11 +860,22 @@ def enforce_single_store_access(
     }
 
     if not is_tenant_wide_authorized(user, db):
-        if user.store_id is None:
+        assigned_ids = set(get_user_assigned_store_ids(user, db))
+        if not assigned_ids:
             raise ForbiddenException("Access denied: user has no assigned store")
 
-        if not valid_ids or int(user.store_id) not in valid_ids:
+        if not valid_ids or not (assigned_ids & valid_ids):
             raise ForbiddenException(cross_store_msg)
+
+        effective_active = (
+            active_store_id if active_store_id is not None else get_request_store_id_ctx()
+        )
+        if effective_active is not None:
+            active_int = int(effective_active)
+            if active_int not in assigned_ids:
+                raise ForbiddenException(cross_store_msg)
+            if active_int not in valid_ids:
+                raise NotFoundException(not_found_msg)
 
         return
 
