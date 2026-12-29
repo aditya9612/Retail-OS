@@ -1377,6 +1377,7 @@ class ReportDesignBuilder:
             notes=[
                 "Aggregates tax snapshots persisted on invoices generated during the selected date range.",
                 "0% GST slab includes zero-rated, exempt, nil-rated, or untaxed invoice lines as recorded; verify product HSN/GST configuration independently.",
+                "Rate breakdown sums item-level taxable values; invoice-level coupon discounts (if applied) are reflected in total Taxable Amount.",
                 "Figures reflect invoiced tax totals rather than payment collection timing or statutory filing verification.",
             ],
             key_takeaways=key_takeaways,
@@ -1640,7 +1641,11 @@ class ReportDesignBuilder:
             secondary_chart_data=secondary_chart_data if vals else None,
             empty_chart_message="No eligible product records found for the selected criteria.",
             detail_table=detail_table,
-            notes=["Based on confirmed and delivered order item lines.", f"Values reported in {currency}."],
+            notes=[
+                "Revenue reflects tax-inclusive line totals (OrderItem.total_amount) across confirmed/delivered orders.",
+                "Profitability cost prioritizes FIFO/FEFO batch allocation unit_cost, then variant/product cost_price or latest PO cost (differing from pre-tax Profit & Loss COGS).",
+                f"Values reported in {currency}.",
+            ],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -2046,15 +2051,41 @@ class ReportDesignBuilder:
             "labels": [l for l, v in zip(labels, vals) if v > 0],
             "values": [v for v in vals if v > 0],
         }
-        key_takeaways = (
-            [
-                f"Benchmark covers {_format_number(store_cnt)} outlets within the tenant.",
-                f"Leading store in comparison: {labels[0]}." if labels else "No store activity recorded in this period.",
+        outlet_word = "outlet" if store_cnt == 1 else "outlets"
+        if rtype == "multi_store_profit":
+            active_stores = [
+                s for s in stores_list
+                if float(getattr(s, "net_revenue", 0) or 0) != 0
+                or float(getattr(s, "cogs", 0) or 0) != 0
+                or float(getattr(s, "operating_expenses", 0) or 0) != 0
             ]
-            if store_cnt > 0
-            else []
-        )
+            top_store = max(active_stores, key=lambda s: float(getattr(s, "net_profit", 0) or 0)) if active_stores else None
+            ms_notes = [
+                "COGS uses OrderItem.quantity * current Product.cost_price; negative profit reflects catalog cost_price + expenses exceeding net revenue.",
+                f"Values reported in {currency}.",
+            ]
+        elif rtype == "multi_store_inventory":
+            active_stores = [s for s in stores_list if float(getattr(s, "retail_valuation", 0) or 0) > 0]
+            top_store = active_stores[0] if active_stores else None
+            ms_notes = ["Multi-store benchmark across unbatched active inventory.", f"Values reported in {currency}."]
+        elif rtype == "multi_store_customer":
+            active_stores = [s for s in stores_list if int(getattr(s, "total_orders", 0) or 0) > 0 or float(getattr(s, "total_spend", 0) or 0) > 0]
+            top_store = active_stores[0] if active_stores else None
+            ms_notes = ["Multi-store benchmark across confirmed/delivered customer orders.", f"Values reported in {currency}."]
+        else:
+            active_stores = [s for s in stores_list if float(getattr(s, "net_sales", 0) or 0) > 0 or int(getattr(s, "order_count", 0) or 0) > 0]
+            top_store = active_stores[0] if active_stores else None
+            ms_notes = ["Multi-store revenue benchmark comparison across tenant stores.", f"Values reported in {currency}."]
 
+        key_takeaways = []
+        if store_cnt > 0:
+            key_takeaways.append(f"Benchmark covers {_format_number(store_cnt)} {outlet_word} within the tenant.")
+            if top_store is not None:
+                key_takeaways.append(f"Leading active store in comparison: {top_store.store_name}.")
+            else:
+                key_takeaways.append("No active store transactions or stock recorded in this comparison period.")
+
+        has_any_active = bool(active_stores)
         return ReportPresentationData(
             title=rep_title,
             subtitle="Cross-Outlet Benchmark & Store Performance Matrix",
@@ -2068,9 +2099,9 @@ class ReportDesignBuilder:
             kpi_cards=kpi_cards,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if secondary_chart_data["values"] else None,
-            empty_chart_message="No store performance records found for the selected reporting period.",
+            empty_chart_message=None if has_any_active else "No store performance records found for the selected reporting period.",
             detail_table=detail_table,
-            notes=["Multi-store benchmark comparison across tenant enterprise stores.", f"Values reported in {currency}."],
+            notes=ms_notes,
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )

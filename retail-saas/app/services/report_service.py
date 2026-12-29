@@ -2151,14 +2151,16 @@ class ReportService:
             rows = [
                 ["Date", res["date"]],
                 ["Invoice Count", res["invoice_count"]],
-                ["Total Sales", str(res["total_sales"])],
-                ["Cash Sales", str(res["cash_sales"])],
-                ["Card Sales", str(res["card_sales"])],
-                ["UPI Sales", str(res["upi_sales"])],
-                ["Wallet Sales", str(res["wallet_sales"])],
-                ["Discount Amount", str(res["discount_amount"])],
-                ["Refund Amount", str(res["refund_amount"])],
-                ["Net Collection", str(res["net_collection"])],
+                ["Gross Sales", f"{res.get('gross_sales', res['total_sales']):.2f}"],
+                ["Discount Amount", f"{res['discount_amount']:.2f}"],
+                ["Tax Amount", f"{res.get('tax_amount', 0.0):.2f}"],
+                ["Total Sales", f"{res['total_sales']:.2f}"],
+                ["Cash Sales", f"{res['cash_sales']:.2f}"],
+                ["Card Sales", f"{res['card_sales']:.2f}"],
+                ["UPI Sales", f"{res['upi_sales']:.2f}"],
+                ["Wallet Sales", f"{res['wallet_sales']:.2f}"],
+                ["Refund Amount", f"{res['refund_amount']:.2f}"],
+                ["Net Collection", f"{res['net_collection']:.2f}"],
             ]
 
         elif rtype == "payment_summary":
@@ -2496,8 +2498,10 @@ class ReportService:
                 or_(Invoice.store_id == resolved_store_id, Order.store_id == resolved_store_id)
             )
         invoices = inv_query.all()
-        total_sales = sum((i.total_amount for i in invoices), Decimal("0"))
-        discount_total = sum((i.discount_amount for i in invoices), Decimal("0"))
+        gross_sales = sum((Decimal(str(i.subtotal or "0.00")) for i in invoices), Decimal("0.00"))
+        tax_amount = sum((Decimal(str(i.tax_amount or "0.00")) for i in invoices), Decimal("0.00"))
+        total_sales = sum((Decimal(str(i.total_amount or "0.00")) for i in invoices), Decimal("0.00"))
+        discount_total = sum((Decimal(str(i.discount_amount or "0.00")) for i in invoices), Decimal("0.00"))
 
         pmt_query = (
             self.db.query(Payment)
@@ -2512,6 +2516,13 @@ class ReportService:
         if resolved_store_id is not None:
             pmt_query = pmt_query.filter(Order.store_id == resolved_store_id)
         payments = pmt_query.all()
+        payment_methods: Dict[str, Decimal] = {}
+        payment_method_counts: Dict[str, int] = {}
+        for p in payments:
+            m_key = str(p.payment_method or "OTHER").strip().lower()
+            amt = Decimal(str(p.amount or "0.00"))
+            payment_methods[m_key] = payment_methods.get(m_key, Decimal("0.00")) + amt
+            payment_method_counts[m_key] = payment_method_counts.get(m_key, 0) + 1
         cash_sales = sum(
             (p.amount for p in payments if p.payment_method == "cash"),
             Decimal("0"),
@@ -2579,11 +2590,15 @@ class ReportService:
         return {
             "date": str(target_date),
             "invoice_count": len(invoices),
+            "gross_sales": float(gross_sales),
+            "tax_amount": float(tax_amount),
             "total_sales": float(total_sales),
             "cash_sales": float(cash_sales),
             "card_sales": float(card_sales),
             "upi_sales": float(upi_sales),
             "wallet_sales": float(wallet_sales),
+            "payment_methods": payment_methods,
+            "payment_method_counts": payment_method_counts,
             "discount_amount": float(discount_total),
             "refund_amount": float(refund_amount),
             "cash_refund_amount": float(cash_refund_amount),

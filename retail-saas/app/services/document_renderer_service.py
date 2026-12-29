@@ -1481,7 +1481,7 @@ class _BarChartCard(Flowable):
         super().__init__()
         self.title = title or "Summary Chart"
         self.labels = list(labels or [])[:6]
-        self.values = [max(0.0, float(v or 0)) for v in (values or [])[:6]]
+        self.values = [float(v or 0) for v in (values or [])[:6]]
         self.is_currency = is_currency
         self.width = width
         self.height = height
@@ -1491,12 +1491,14 @@ class _BarChartCard(Flowable):
         return self.width, self.height
 
     def _fmt_short(self, val: float) -> str:
+        sign = "-" if val < 0 else ""
+        av = abs(val)
         prefix = "₹" if self.is_currency else ""
-        if self.is_currency or not float(val).is_integer():
-            if val >= 100000:
-                return f"{prefix}{val / 100000.0:.1f}L"
-            return f"{prefix}{val:,.0f}"
-        return f"{int(val):,}"
+        if self.is_currency or not float(av).is_integer():
+            if av >= 100000:
+                return f"{sign}{prefix}{av / 100000.0:.1f}L"
+            return f"{sign}{prefix}{av:,.0f}"
+        return f"{sign}{int(av):,}"
 
     def draw(self):
         canv = self.canv
@@ -1520,28 +1522,39 @@ class _BarChartCard(Flowable):
         canv.setFillColor(colors.HexColor("#0F172A"))
         canv.drawString(24.0, h - 16.5, self.title[:40])
 
-        plot_x0 = 38.0
+        plot_x0 = 42.0
         plot_x1 = w - 12.0
         plot_y0 = 24.0
         plot_y1 = h - 34.0
         plot_w = max(40.0, plot_x1 - plot_x0)
         plot_h = max(30.0, plot_y1 - plot_y0)
 
-        y_max = _nice_axis_max(max(self.values)) if (self.values and max(self.values) > 0) else 10.0
+        pos_max = max(0.0, max(self.values)) if self.values else 0.0
+        neg_min = min(0.0, min(self.values)) if self.values else 0.0
+        y_max = _nice_axis_max(pos_max) if pos_max > 0 else (10.0 if neg_min == 0 else 0.0)
+        y_min = -_nice_axis_max(abs(neg_min)) if neg_min < 0 else 0.0
+        span = max(1e-6, y_max - y_min)
+        zero_y = plot_y0 + ((0.0 - y_min) / span) * plot_h
 
         # Gridlines & Y-ticks
         steps = 4
         for i in range(steps + 1):
+            tick_v = y_min + (span * i / steps)
             gy = plot_y0 + (plot_h * i / steps)
-            canv.setStrokeColor(colors.HexColor("#E2E8F0") if i > 0 else colors.HexColor("#94A3B8"))
-            canv.setLineWidth(0.5 if i > 0 else 0.7)
+            is_zero_line = abs(tick_v) < 1e-6
+            canv.setStrokeColor(colors.HexColor("#94A3B8") if is_zero_line else colors.HexColor("#E2E8F0"))
+            canv.setLineWidth(0.75 if is_zero_line else 0.5)
             canv.line(plot_x0, gy, plot_x1, gy)
-            tick_v = y_max * i / steps
             t_str = self._fmt_short(tick_v)
             tf = _pick_report_font(t_str, bold=False, unicode_font=self.unicode_font)
             canv.setFont(tf, 6.0)
             canv.setFillColor(colors.HexColor("#64748B"))
             canv.drawRightString(plot_x0 - 4.0, gy - 2.0, t_str)
+
+        if y_min < 0 < y_max:
+            canv.setStrokeColor(colors.HexColor("#64748B"))
+            canv.setLineWidth(0.8)
+            canv.line(plot_x0, zero_y, plot_x1, zero_y)
 
         n_bars = max(len(self.values), 1)
         slot_w = plot_w / n_bars
@@ -1549,18 +1562,28 @@ class _BarChartCard(Flowable):
 
         for idx, (lbl, val) in enumerate(zip(self.labels, self.values)):
             bx = plot_x0 + (idx * slot_w) + (slot_w - bar_w) / 2.0
-            bh = (val / y_max) * plot_h if y_max > 0 else 0.0
-            bh = max(bh, 1.5 if val > 0 else 0.0)
-            bcol = colors.HexColor(self._semantic_bar_color(lbl, idx))
+            bar_top_y = plot_y0 + ((val - y_min) / span) * plot_h
+            bh = abs(bar_top_y - zero_y)
+            if val != 0 and bh < 1.5:
+                bh = 1.5
+            if val < 0:
+                bcol = colors.HexColor("#DC2626")
+                rect_y = zero_y - bh
+                val_y = rect_y - 8.5
+            else:
+                bcol = colors.HexColor(self._semantic_bar_color(lbl, idx))
+                rect_y = zero_y
+                val_y = zero_y + bh + 3.0
+
             if bh > 0:
                 canv.setFillColor(bcol)
-                canv.roundRect(bx, plot_y0, bar_w, bh, 2.0, stroke=0, fill=1)
+                canv.roundRect(bx, rect_y, bar_w, bh, 2.0, stroke=0, fill=1)
 
             val_str = self._fmt_short(val)
             vf = _pick_report_font(val_str, bold=True, unicode_font=self.unicode_font)
-            canv.setFont(vf, 6.4)
-            canv.setFillColor(colors.HexColor("#0F172A"))
-            canv.drawCentredString(bx + bar_w / 2.0, plot_y0 + bh + 3.0, val_str)
+            canv.setFont(vf, 6.2)
+            canv.setFillColor(colors.HexColor("#DC2626" if val < 0 else "#0F172A"))
+            canv.drawCentredString(bx + bar_w / 2.0, val_y, val_str)
 
             xl = str(lbl)[:14]
             xf = _pick_report_font(xl, bold=False, unicode_font=self.unicode_font)
@@ -3565,18 +3588,18 @@ class DocumentRenderer:
         # 5. REVENUE OVERVIEW / CHARTS OR COMPACT EMPTY STATE (hide empty zero charts completely)
         primary_chart_cfg = getattr(p, "chart_data", None)
         secondary_chart_cfg = getattr(p, "secondary_chart_data", None)
-        has_c1 = bool(
-            primary_chart_cfg
-            and primary_chart_cfg.get("labels")
-            and primary_chart_cfg.get("values")
-            and any(float(v or 0) > 0 for v in primary_chart_cfg["values"])
-        )
-        has_c2 = bool(
-            secondary_chart_cfg
-            and secondary_chart_cfg.get("labels")
-            and secondary_chart_cfg.get("values")
-            and any(float(v or 0) > 0 for v in secondary_chart_cfg["values"])
-        )
+
+        def _chart_has_data(cfg: Optional[Dict[str, Any]]) -> bool:
+            if not cfg or not cfg.get("labels") or not cfg.get("values"):
+                return False
+            ctype = str(cfg.get("type") or "bar").lower()
+            vals_list = [float(v or 0) for v in cfg["values"]]
+            if ctype == "donut":
+                return any(v > 0 for v in vals_list)
+            return any(v != 0 for v in vals_list)
+
+        has_c1 = _chart_has_data(primary_chart_cfg)
+        has_c2 = _chart_has_data(secondary_chart_cfg)
 
         if has_c1 and has_c2:
             chart_gap = 10.0
