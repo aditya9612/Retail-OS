@@ -16,15 +16,38 @@ from app.schemas.report import ReportExportRequest
 logger = logging.getLogger(__name__)
 
 
-def _format_currency(val: Any) -> str:
-    """Format decimal/float as Indian Rupee formatted string ₹XX,XXX.XX."""
+def _format_currency(val: Any, branding: Optional[BrandingContext] = None) -> str:
+    """Format decimal/float with Indian grouping for INR (₹1,15,000.00) or configured currency symbol."""
+    curr_code = str(getattr(branding, "currency", None) or "INR").strip().upper() or "INR"
+    curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
     if val is None or val == "":
-        return "₹0.00"
+        return f"{curr_sym}0.00"
     try:
-        f = float(val)
-        return f"₹{f:,.2f}"
-    except (ValueError, TypeError):
-        return f"₹{val}"
+        from app.services.document_renderer_service import _format_number_grouped
+
+        dec = Decimal(str(val))
+        sign = "-" if dec < 0 else ""
+        return f"{sign}{curr_sym}{_format_number_grouped(abs(dec), currency_code=curr_code, decimals=2)}"
+    except Exception:
+        return f"{curr_sym}{val}"
+
+
+def _format_grouped_num(val: Any, branding: Optional[BrandingContext] = None) -> str:
+    curr_code = str(getattr(branding, "currency", None) or "INR").strip().upper() or "INR"
+    try:
+        from app.services.document_renderer_service import _format_number_grouped
+
+        return _format_number_grouped(val, currency_code=curr_code, decimals=2)
+    except Exception:
+        return str(val or "0.00")
+
+
+def _format_date_cfg(val: Any, branding: Optional[BrandingContext] = None) -> str:
+    if val is None or str(val).strip() == "":
+        return "N/A"
+    from app.services.document_renderer_service import _format_doc_datetime
+
+    return _format_doc_datetime(val, branding, include_time=False)
 
 
 def _format_number(val: Any) -> str:
@@ -38,6 +61,78 @@ def _format_number(val: Any) -> str:
         return f"{f:,.2f}"
     except (ValueError, TypeError):
         return str(val)
+
+
+_PDF_CURRENCY_HEADERS = {
+    "gross sales",
+    "net sales",
+    "total sales",
+    "aov",
+    "net revenue",
+    "gross profit",
+    "net profit",
+    "cost valuation",
+    "retail valuation",
+    "total spend",
+    "total amount",
+    "revenue",
+    "taxable amount",
+    "taxable value",
+    "tax amount",
+    "amount collected",
+    "operating expenses",
+    "cogs",
+}
+
+
+def _sanitize_pdf_detail_table(
+    headers: Optional[List[str]],
+    rows: Optional[List[List[Any]]],
+    branding: Optional[BrandingContext],
+    replace_store_id_with_index: bool = False,
+) -> Tuple[List[str], List[List[Any]]]:
+    """Hide internal Store ID columns and format monetary cells for visible PDF tables without mutating raw export rows."""
+    src_headers = list(headers or [])
+    src_rows = [list(r) for r in (rows or [])]
+    if not src_headers:
+        return src_headers, src_rows
+
+    keep_indices: List[int] = []
+    out_headers: List[str] = []
+    replace_idx_pos: Optional[int] = None
+    currency_cols: set[int] = set()
+
+    for idx, h in enumerate(src_headers):
+        hl = str(h or "").strip().lower()
+        if hl == "store id":
+            if replace_store_id_with_index and replace_idx_pos is None:
+                replace_idx_pos = len(out_headers)
+                keep_indices.append(idx)
+                out_headers.append("#")
+            continue
+        out_col = len(out_headers)
+        keep_indices.append(idx)
+        out_headers.append(str(h))
+        if hl in _PDF_CURRENCY_HEADERS:
+            currency_cols.add(out_col)
+
+    out_rows: List[List[Any]] = []
+    curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
+    for r_num, row in enumerate(src_rows, start=1):
+        new_row: List[Any] = []
+        for out_col, src_idx in enumerate(keep_indices):
+            if replace_idx_pos is not None and out_col == replace_idx_pos:
+                new_row.append(r_num)
+                continue
+            val = row[src_idx] if src_idx < len(row) else ""
+            if out_col in currency_cols and val not in (None, "", "—", "-", "N/A"):
+                s_val = str(val).strip()
+                if not any(s_val.startswith(sym) for sym in (curr_sym, "₹", "$", "€", "£")):
+                    val = _format_currency(val, branding=branding)
+            new_row.append(val)
+        out_rows.append(new_row)
+
+    return out_headers, out_rows
 
 
 @dataclass
@@ -61,6 +156,9 @@ class ReportPresentationData:
     subtitle: str = ""
     secondary_chart_data: Optional[Dict[str, Any]] = None
     key_takeaways: List[str] = field(default_factory=list)
+    period_label: str = "Report Period :"
+    empty_chart_message: Optional[str] = None
+    detail_first: bool = False
 
 
 class ReportDesignBuilder:
@@ -88,38 +186,16 @@ class ReportDesignBuilder:
         tenant_id = getattr(user, "tenant_id", None) or 1
         resolved_store_id = data.store_id or get_request_store_id_ctx() or getattr(user, "store_id", None)
 
-        # 1. Resolve Store Name
-        store_info = "All Stores"
-        if resolved_store_id:
-            store_obj = (
-                self.db.query(Store)
-                .filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id)
-                .first()
-            )
-            if store_obj:
-                store_info = f"{store_obj.name} (ID: {store_obj.id})"
-            else:
-                store_info = f"Store ID: {resolved_store_id}"
-
-        # 2. Resolve Period String
-        period_str = self._resolve_period_str(data)
-
-        # 3. Resolve Metadata
-        generated_on = datetime.now().strftime("%d %b %Y %I:%M %p")
-        generated_by = (
-            getattr(user, "full_name", None)
-            or getattr(user, "email", "Admin")
-            or "Administrator"
-        )
-        currency = "INR (₹)"
-
-        # Resolve branding dynamically or use neutral generic placeholders
+        # 1. Resolve Branding first so store fallback, currency, date_format, and timezone apply consistently
         if not branding:
             try:
                 from app.services.document_settings_service import DocumentSettingsService
+                branding_store_id = resolved_store_id
+                if branding_store_id is None and getattr(data, "store_ids", None) and len(data.store_ids) == 1:
+                    branding_store_id = data.store_ids[0]
                 branding = DocumentSettingsService(self.db).resolve_branding(
                     tenant_id=tenant_id,
-                    store_id=resolved_store_id,
+                    store_id=branding_store_id,
                 )
             except Exception:
                 branding = None
@@ -133,6 +209,34 @@ class ReportDesignBuilder:
                 gstin="",
                 footer_text="Generated by Retail-OS.",
             )
+
+        # 2. Resolve Store Name without exposing internal DB IDs
+        store_info = "All Stores"
+        if resolved_store_id:
+            store_obj = (
+                self.db.query(Store)
+                .filter(Store.id == resolved_store_id, Store.tenant_id == tenant_id)
+                .first()
+            )
+            if store_obj and store_obj.name:
+                store_info = store_obj.name.strip()
+            else:
+                store_info = str(getattr(branding, "business_name", None) or "Selected Store")
+
+        # 3. Resolve Period & Metadata using configured date_format, time_format, timezone, and currency
+        period_str = self._resolve_period_str(data, branding=branding, rtype=rtype)
+
+        from datetime import timezone as _tz
+        from app.services.document_renderer_service import _format_doc_datetime
+        generated_on = _format_doc_datetime(datetime.now(_tz.utc), branding, include_time=True, include_tz=True)
+        generated_by = (
+            getattr(user, "full_name", None)
+            or getattr(user, "email", "Admin")
+            or "Administrator"
+        )
+        curr_code = str(getattr(branding, "currency", None) or "INR").strip().upper() or "INR"
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
+        currency = f"{curr_code} ({curr_sym})"
 
         # 4. Dispatch based on report type
         if rtype == "inventory_valuation":
@@ -184,11 +288,19 @@ class ReportDesignBuilder:
                 rtype, data, res, store_info, period_str, generated_on, generated_by, currency, branding, raw_headers, raw_rows
             )
 
-    def _resolve_period_str(self, data: ReportExportRequest) -> str:
+    def _resolve_period_str(
+        self,
+        data: ReportExportRequest,
+        branding: Optional[BrandingContext] = None,
+        rtype: str = "",
+    ) -> str:
+        from datetime import timezone as _tz
+        from zoneinfo import ZoneInfo
+
         if data.start_date and data.end_date:
-            return f"{data.start_date.strftime('%d %b %Y')} to {data.end_date.strftime('%d %b %Y')}"
+            return f"{_format_date_cfg(data.start_date, branding)} to {_format_date_cfg(data.end_date, branding)}"
         elif data.target_date:
-            return f"{data.target_date.strftime('%d %b %Y')}"
+            return _format_date_cfg(data.target_date, branding)
         elif data.year and data.month:
             try:
                 m_name = datetime(data.year, data.month, 1).strftime("%B")
@@ -196,9 +308,18 @@ class ReportDesignBuilder:
             except Exception:
                 return f"{data.year}-{data.month:02d}"
         elif data.year:
-            return f"01 Jan {data.year} to 31 Dec {data.year}"
+            s_d = date(data.year, 1, 1)
+            e_d = date(data.year, 12, 31)
+            return f"{_format_date_cfg(s_d, branding)} to {_format_date_cfg(e_d, branding)}"
         else:
-            return f"As of {datetime.now().strftime('%d %b %Y')}"
+            tz_name = str(getattr(branding, "timezone", None) or "Asia/Kolkata").strip()
+            try:
+                today_local = datetime.now(_tz.utc).astimezone(ZoneInfo(tz_name)).date()
+            except Exception:
+                today_local = date.today()
+            if rtype in ("sales_daily", "daily_billing", "daily_billing_closure"):
+                return _format_date_cfg(today_local, branding)
+            return f"As of {_format_date_cfg(today_local, branding)}"
 
     # -------------------------------------------------------------------------
     # 1. INVENTORY VALUATION (Exact Reference Match)
@@ -519,132 +640,163 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
-        order_count = res.get("order_count") or res.get("invoice_count") or 0
+        curr_code = str(getattr(branding, "currency", None) or "INR").strip().upper() or "INR"
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
+
+        order_count = int(res.get("order_count") or res.get("invoice_count") or 0)
         gross_sales = Decimal(str(res.get("gross_sales", res.get("total_sales", "0.00"))))
+        discounts = Decimal(str(res.get("discount_amount", "0.00")))
+        tax_amount = Decimal(str(res.get("tax_amount", "0.00")))
+        total_sales = Decimal(str(res.get("total_sales", gross_sales)))
+        refund_amount = Decimal(str(res.get("refund_amount", "0.00")))
         net_sales = Decimal(str(res.get("net_sales", res.get("net_collection", "0.00"))))
         aov = Decimal(str(res.get("average_order_value", "0.00")))
         if aov == Decimal("0.00") and order_count > 0:
-            aov = round(net_sales / Decimal(str(order_count)), 2)
+            aov = (total_sales / Decimal(str(order_count))).quantize(Decimal("0.01"))
 
         kpi_cards = [
-            {"label": "ORDER COUNT", "value": _format_number(order_count), "raw_value": order_count, "icon": "box", "tint": "blue"},
-            {"label": "GROSS SALES", "value": _format_currency(gross_sales), "raw_value": float(gross_sales), "icon": "currency", "tint": "green"},
-            {"label": "NET SALES", "value": _format_currency(net_sales), "raw_value": float(net_sales), "icon": "chart", "tint": "purple"},
-            {"label": "AVG ORDER VALUE", "value": _format_currency(aov), "raw_value": float(aov), "icon": "layers", "tint": "orange"},
+            {"label": "ORDER COUNT", "value": _format_number(order_count), "raw_value": order_count, "icon": "box"},
+            {"label": "GROSS SALES", "value": _format_currency(gross_sales, branding), "raw_value": float(gross_sales), "icon": "currency"},
+            {"label": "NET SALES", "value": _format_currency(net_sales, branding), "raw_value": float(net_sales), "icon": "chart"},
+            {"label": "AVG ORDER VALUE", "value": _format_currency(aov, branding), "raw_value": float(aov), "icon": "layers"},
         ]
 
-        # Payment Methods breakdown
-        pm = res.get("payment_methods", {})
+        # Payment Breakdown with Transaction Count, Amount Collected, and Percentage Share
+        pm = res.get("payment_methods", {}) or {}
+        pm_counts = res.get("payment_method_counts", {}) or {}
         if not pm and "cash_sales" in res:
             pm = {
-                "Cash": res.get("cash_sales", 0),
-                "Card": res.get("card_sales", 0),
-                "UPI": res.get("upi_sales", 0),
-                "Wallet": res.get("wallet_sales", 0),
+                k: res.get(fld, 0)
+                for k, fld in [("CASH", "cash_sales"), ("CARD", "card_sales"), ("UPI", "upi_sales"), ("WALLET", "wallet_sales")]
+                if Decimal(str(res.get(fld, 0) or 0)) > 0
             }
 
         pm_rows = []
         labels = []
         vals = []
         tot_pm = Decimal("0.00")
-        for idx, (m_name, amt) in enumerate(pm.items(), start=1):
+        tot_tx = 0
+        raw_pm_entries: list[tuple[str, int, Decimal]] = []
+        for m_name, amt in pm.items():
             d_amt = Decimal(str(amt or "0.00"))
-            tot_pm += d_amt
+            cnt = int(pm_counts.get(m_name, 0) or 0)
+            if d_amt > 0 or cnt > 0:
+                tot_pm += d_amt
+                tot_tx += cnt
+                raw_pm_entries.append((str(m_name).upper(), cnt, d_amt))
+
+        for disp_name, cnt, d_amt in raw_pm_entries:
+            share_pct = (d_amt / tot_pm * Decimal("100.00")) if tot_pm > Decimal("0.00") else Decimal("0.00")
             if d_amt > 0:
-                labels.append(m_name)
+                labels.append(disp_name)
                 vals.append(float(d_amt))
-            pm_rows.append([idx, m_name, f"{float(d_amt):,.2f}"])
+            pm_rows.append([
+                disp_name,
+                f"{cnt:,}" if cnt > 0 else ("-" if tot_tx == 0 else "0"),
+                _format_currency(d_amt, branding),
+                f"{float(share_pct):.2f}%",
+            ])
 
         if pm_rows:
             summary_table = {
                 "title": "Payment Breakdown",
-                "headers": ["#", "Payment Method", "Amount (₹)"],
+                "headers": ["Payment Method", "Transaction Count", "Amount Collected", "Percentage Share"],
                 "rows": pm_rows,
-                "total_row": ["", "Total", f"₹{float(tot_pm):,.2f}"],
+                "total_row": ["Total Collection", f"{tot_tx:,}" if tot_tx > 0 else "-", _format_currency(tot_pm, branding), "100.00%" if tot_pm > 0 else "0.00%"],
             }
         else:
             summary_table = {
                 "title": "Payment Breakdown",
-                "headers": ["#", "Payment Method", "Amount (₹)"],
+                "headers": ["Payment Method", "Transaction Count", "Amount Collected", "Percentage Share"],
                 "rows": [],
                 "empty_message": "No payment transactions recorded for this period.",
                 "total_row": None,
             }
 
-        chart_data = {
-            "title": "Sales by Payment Method",
-            "type": "donut",
-            "labels": labels,
-            "values": vals,
-        }
-
-        # Format raw_rows for clean currency display
-        formatted_detail_rows = []
-        if raw_rows:
-            currency_metrics = {
-                "Gross Sales", "Discounts", "Tax Amount", "Total Sales",
-                "Refund Amount", "Net Sales", "AOV", "Cash Sales", "Card Sales",
-                "UPI Sales", "Wallet Sales", "Total Collection"
-            }
-            for r in raw_rows:
-                if len(r) >= 2:
-                    m_label = str(r[0])
-                    m_val = str(r[1])
-                    if m_label in currency_metrics:
-                        try:
-                            num = Decimal(m_val)
-                            formatted_detail_rows.append([m_label, f"₹{float(num):,.2f}"])
-                        except Exception:
-                            formatted_detail_rows.append([m_label, m_val])
-                    elif m_label in ("Order Count", "Invoice Count"):
-                        try:
-                            num = int(m_val)
-                            formatted_detail_rows.append([m_label, f"{num:,}"])
-                        except Exception:
-                            formatted_detail_rows.append([m_label, m_val])
-                    else:
-                        formatted_detail_rows.append([m_label, m_val])
-                else:
-                    formatted_detail_rows.append(r)
-        else:
-            formatted_detail_rows = [["Date", res.get("date")], ["Net Sales", f"₹{float(net_sales):,.2f}"]]
+        # Logical Financial Summary (Gross -> Discounts -> Taxable -> Tax -> Total Invoiced -> Refunds -> Net Sales)
+        taxable_sales = max(Decimal("0.00"), gross_sales - discounts)
+        fin_rows = [
+            ["Gross Sales", _format_currency(gross_sales, branding)],
+            ["Discounts", f"-{_format_currency(discounts, branding)}" if discounts > 0 else _format_currency(0, branding)],
+            ["Taxable Sales", _format_currency(taxable_sales, branding)],
+            ["Tax Amount", _format_currency(tax_amount, branding)],
+            ["Total Invoiced Sales", _format_currency(total_sales, branding)],
+            ["Refund Amount", f"-{_format_currency(refund_amount, branding)}" if refund_amount > 0 else _format_currency(0, branding)],
+            ["Net Sales", _format_currency(net_sales, branding)],
+        ]
 
         detail_table = {
-            "title": "Daily Sales Metric Summary",
-            "headers": raw_headers or ["Metric", "Value"],
-            "rows": formatted_detail_rows,
+            "title": "Financial Summary",
+            "headers": ["Component", f"Amount ({curr_code})"],
+            "rows": fin_rows,
             "total_row": None,
+            "highlight_last_row": True,
         }
+
+        # Charts: Hide empty/zero-sales chart cleanly; never mix AOV onto aggregate revenue bar chart
+        has_revenue_bars = (gross_sales > 0 or tax_amount > 0 or net_sales > 0)
+        chart_data = (
+            {
+                "title": "Sales by Payment Method",
+                "type": "donut",
+                "labels": labels,
+                "values": vals,
+            }
+            if vals
+            else None
+        )
+        secondary_chart_data = (
+            {
+                "title": "Revenue Overview",
+                "type": "col",
+                "labels": ["Gross Sales", "Tax Amount", "Net Sales"],
+                "values": [float(gross_sales), float(tax_amount), float(net_sales)],
+            }
+            if has_revenue_bars
+            else None
+        )
+
+        empty_chart_message = None
+        if not chart_data and not secondary_chart_data:
+            if order_count == 0 and refund_amount == 0:
+                empty_chart_message = "No sales recorded for the selected reporting period."
+            else:
+                empty_chart_message = f"{_format_number(order_count)} transaction(s) recorded with zero net revenue ({_format_currency(0, branding)})."
+
+        # Meaningful, non-repetitive insights (only when real activity exists)
+        key_takeaways: list[str] = []
+        if order_count > 0 or net_sales != Decimal("0.00") or refund_amount > Decimal("0.00"):
+            key_takeaways.append(
+                f"{_format_number(order_count)} completed order(s) generated {_format_currency(net_sales, branding)} net sales (AOV: {_format_currency(aov, branding)})."
+            )
+            if raw_pm_entries and tot_pm > 0:
+                top_m, _, top_amt = max(raw_pm_entries, key=lambda item: item[2])
+                top_share = float(top_amt / tot_pm * Decimal("100"))
+                key_takeaways.append(f"Top collection mode: {top_m} contributing {_format_currency(top_amt, branding)} ({top_share:.1f}%).")
+            if refund_amount > 0:
+                key_takeaways.append(f"Approved refunds deducted for the period: {_format_currency(refund_amount, branding)}.")
 
         notes = [
             "Reflects confirmed and delivered orders for the target date.",
             "Net sales equals total invoiced sales less approved refunds.",
-            "All monetary figures are in INR (₹).",
+            f"All monetary figures are reported in {curr_code} ({curr_sym}).",
         ]
 
+        target_d_disp = _format_date_cfg(res.get("date") or data.target_date, branding)
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
             {"title": "Detailed Data", "headers": raw_headers or ["Metric", "Value"], "rows": raw_rows or [], "has_total": False},
-            {"title": "Payment Breakdown", "headers": ["#", "Payment Method", "Amount (₹)"], "rows": pm_rows, "has_total": True, "total_cols": [3]},
+            {"title": "Payment Breakdown", "headers": ["Payment Method", "Transaction Count", "Amount Collected", "Percentage Share"], "rows": pm_rows, "has_total": bool(pm_rows), "total_cols": []},
         ]
 
-        secondary_chart_data = {
-            "title": "Revenue & Ticket Summary",
-            "type": "col",
-            "labels": ["Gross Sales", "Net Sales", "Avg Order"],
-            "values": [float(gross_sales), float(net_sales), float(aov)],
-        }
-        key_takeaways = [
-            f"{_format_number(order_count)} orders processed with net sales of {_format_currency(net_sales)}.",
-            f"Average order value for the period is {_format_currency(aov)}.",
-        ]
-
+        rep_title = "DAILY BILLING CLOSURE REPORT" if rtype in ("daily_billing", "daily_billing_closure") else "DAILY SALES REPORT"
         return ReportPresentationData(
-            title="DAILY SALES REPORT",
+            title=rep_title,
             subtitle="Daily Revenue, Tax & Payment Channel Summary",
             report_type=rtype,
             store_info=store_info,
-            period_str=period_str,
+            period_str=target_d_disp if target_d_disp != "N/A" else period_str,
+            period_label="Report Date :",
             generated_on=generated_on,
             generated_by=generated_by,
             currency=currency,
@@ -653,7 +805,9 @@ class ReportDesignBuilder:
             summary_table=summary_table,
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data,
+            empty_chart_message=empty_chart_message,
             detail_table=detail_table,
+            detail_first=True,
             notes=notes,
             key_takeaways=key_takeaways,
             worksheets=worksheets,
@@ -682,10 +836,11 @@ class ReportDesignBuilder:
         growth = res.get("growth_rate_pct")
         growth_str = f"{growth}%" if growth is not None else "N/A"
 
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         kpi_cards = [
             {"label": "ORDER COUNT", "value": _format_number(order_count), "raw_value": order_count, "icon": "box", "tint": "blue"},
-            {"label": "GROSS SALES", "value": _format_currency(gross_sales), "raw_value": float(gross_sales), "icon": "currency", "tint": "green"},
-            {"label": "NET SALES", "value": _format_currency(net_sales), "raw_value": float(net_sales), "icon": "chart", "tint": "purple"},
+            {"label": "GROSS SALES", "value": _format_currency(gross_sales, branding=branding), "raw_value": float(gross_sales), "icon": "currency", "tint": "green"},
+            {"label": "NET SALES", "value": _format_currency(net_sales, branding=branding), "raw_value": float(net_sales), "icon": "chart", "tint": "purple"},
             {"label": "GROWTH RATE", "value": growth_str, "raw_value": growth or 0, "icon": "layers", "tint": "orange"},
         ]
 
@@ -697,13 +852,13 @@ class ReportDesignBuilder:
             p_name = p["product_name"]
             qty = p["quantity_sold"]
             rev = Decimal(str(p["revenue"]))
-            prod_rows.append([idx, p_name, qty, f"{float(rev):,.2f}"])
+            prod_rows.append([idx, p_name, qty, _format_grouped_num(rev, branding=branding)])
             labels.append(p_name)
             vals.append(float(rev))
 
         summary_table = {
             "title": "Top Selling Products This Month",
-            "headers": ["#", "Product Name", "Quantity Sold", "Revenue (₹)"],
+            "headers": ["#", "Product Name", "Quantity Sold", f"Revenue ({curr_sym})"],
             "rows": prod_rows,
             "total_row": None,
         }
@@ -715,17 +870,22 @@ class ReportDesignBuilder:
             "values": vals,
         }
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["Metric", "Value"],
+            raw_rows or [],
+            branding=branding,
+        )
         detail_table = {
             "title": "Monthly Performance Summary",
-            "headers": raw_headers or ["Metric", "Value"],
-            "rows": raw_rows or [],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
             {"title": "Metrics Summary", "headers": raw_headers or ["Metric", "Value"], "rows": raw_rows or [], "has_total": False},
-            {"title": "Top Products", "headers": ["#", "Product Name", "Quantity Sold", "Revenue (₹)"], "rows": prod_rows, "has_total": False},
+            {"title": "Top Products", "headers": ["#", "Product Name", "Quantity Sold", f"Revenue ({curr_sym})"], "rows": prod_rows, "has_total": False},
         ]
 
         secondary_chart_data = {
@@ -734,10 +894,14 @@ class ReportDesignBuilder:
             "labels": ["Gross Sales", "Net Sales"],
             "values": [float(gross_sales), float(net_sales)],
         }
-        key_takeaways = [
-            f"{_format_number(order_count)} completed orders generated {_format_currency(net_sales)} net sales.",
-            f"Month-over-month revenue growth rate: {growth_str}.",
-        ]
+        key_takeaways = (
+            [
+                f"{_format_number(order_count)} completed orders generated {_format_currency(net_sales, branding=branding)} net sales.",
+                f"Month-over-month revenue growth rate: {growth_str}.",
+            ]
+            if order_count > 0 or net_sales > 0
+            else []
+        )
 
         return ReportPresentationData(
             title=f"MONTHLY SALES REPORT ({res.get('year', 2026)}-{res.get('month', 10):02d})",
@@ -754,7 +918,7 @@ class ReportDesignBuilder:
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data,
             detail_table=detail_table,
-            notes=["Compares against the immediately preceding calendar month.", "Values are in INR (₹)."],
+            notes=["Compares against the immediately preceding calendar month.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -781,11 +945,12 @@ class ReportDesignBuilder:
         sales = Decimal(str(res.get("total_sales", "0.00")))
         net = Decimal(str(res.get("net_sales", "0.00")))
 
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         kpi_cards = [
             {"label": "TOTAL ORDERS", "value": _format_number(tot_orders), "raw_value": tot_orders, "icon": "box", "tint": "blue"},
-            {"label": "GROSS SALES", "value": _format_currency(gross), "raw_value": float(gross), "icon": "currency", "tint": "green"},
-            {"label": "TOTAL SALES", "value": _format_currency(sales), "raw_value": float(sales), "icon": "layers", "tint": "orange"},
-            {"label": "NET SALES", "value": _format_currency(net), "raw_value": float(net), "icon": "chart", "tint": "purple"},
+            {"label": "GROSS SALES", "value": _format_currency(gross, branding=branding), "raw_value": float(gross), "icon": "currency", "tint": "green"},
+            {"label": "TOTAL SALES", "value": _format_currency(sales, branding=branding), "raw_value": float(sales), "icon": "layers", "tint": "orange"},
+            {"label": "NET SALES", "value": _format_currency(net, branding=branding), "raw_value": float(net), "icon": "chart", "tint": "purple"},
         ]
 
         mb = res.get("monthly_breakdown", [])
@@ -805,15 +970,27 @@ class ReportDesignBuilder:
             tot_m_orders += o_cnt
             tot_m_net += n_amt
 
-            m_rows.append([m_name, o_cnt, f"{float(g_amt):,.2f}", f"{float(t_amt):,.2f}", f"{float(n_amt):,.2f}"])
+            m_rows.append([
+                m_name,
+                o_cnt,
+                _format_grouped_num(g_amt, branding=branding),
+                _format_grouped_num(t_amt, branding=branding),
+                _format_grouped_num(n_amt, branding=branding),
+            ])
             labels.append(m_name[:3])
             vals.append(float(n_amt))
 
         summary_table = {
             "title": "Month-by-Month Sales Breakdown",
-            "headers": ["Month", "Orders", "Gross Sales (₹)", "Total Sales (₹)", "Net Sales (₹)"],
+            "headers": ["Month", "Orders", f"Gross Sales ({curr_sym})", f"Total Sales ({curr_sym})", f"Net Sales ({curr_sym})"],
             "rows": m_rows,
-            "total_row": ["Total", tot_m_orders, f"{float(gross):,.2f}", f"{float(sales):,.2f}", f"{float(tot_m_net):,.2f}"],
+            "total_row": [
+                "Total",
+                tot_m_orders,
+                _format_grouped_num(gross, branding=branding),
+                _format_grouped_num(sales, branding=branding),
+                _format_grouped_num(tot_m_net, branding=branding),
+            ],
         }
 
         chart_data = {
@@ -825,7 +1002,7 @@ class ReportDesignBuilder:
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Monthly Breakdown", "headers": ["Month", "Orders", "Gross Sales (₹)", "Total Sales (₹)", "Net Sales (₹)"], "rows": m_rows, "has_total": True, "total_cols": [2, 3, 4, 5]},
+            {"title": "Monthly Breakdown", "headers": ["Month", "Orders", f"Gross Sales ({curr_sym})", f"Total Sales ({curr_sym})", f"Net Sales ({curr_sym})"], "rows": m_rows, "has_total": True, "total_cols": [2, 3, 4, 5]},
         ]
 
         secondary_chart_data = {
@@ -834,10 +1011,14 @@ class ReportDesignBuilder:
             "labels": [lbl for lbl, v in zip(labels, vals) if v > 0][:6],
             "values": [v for v in vals if v > 0][:6],
         }
-        key_takeaways = [
-            f"Annual net sales reached {_format_currency(net)} across {_format_number(tot_orders)} total orders.",
-            f"Gross sales totaled {_format_currency(gross)} for {res.get('year', 2026)}.",
-        ]
+        key_takeaways = (
+            [
+                f"Annual net sales reached {_format_currency(net, branding=branding)} across {_format_number(tot_orders)} total orders.",
+                f"Gross sales totaled {_format_currency(gross, branding=branding)} for {res.get('year', 2026)}.",
+            ]
+            if tot_orders > 0 or net > 0
+            else []
+        )
 
         return ReportPresentationData(
             title=f"YEARLY SALES REPORT ({res.get('year', 2026)})",
@@ -854,7 +1035,7 @@ class ReportDesignBuilder:
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if secondary_chart_data["values"] else None,
             detail_table=summary_table,
-            notes=["Full 12-month calendar aggregation including delivered orders and approved refunds.", "Values in INR (₹)."],
+            notes=["Full 12-month calendar aggregation including delivered orders and approved refunds.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -876,6 +1057,7 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         inv_cnt = res.get("invoice_count", 0)
         if rtype == "gst_summary":
             out_tax = Decimal(str(res.get("total_output_tax", "0.00")))
@@ -883,9 +1065,9 @@ class ReportDesignBuilder:
             net_tax = Decimal(str(res.get("net_tax_liability", "0.00")))
             kpi_cards = [
                 {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
-                {"label": "OUTPUT TAX", "value": _format_currency(out_tax), "raw_value": float(out_tax), "icon": "currency", "tint": "orange"},
-                {"label": "INPUT TAX CREDIT", "value": _format_currency(itc_val), "raw_value": float(itc_val), "icon": "layers", "tint": "green"},
-                {"label": "NET TAX LIABILITY", "value": _format_currency(net_tax), "raw_value": float(net_tax), "icon": "chart", "tint": "purple"},
+                {"label": "OUTPUT TAX", "value": _format_currency(out_tax, branding=branding), "raw_value": float(out_tax), "icon": "currency", "tint": "orange"},
+                {"label": "INPUT TAX CREDIT", "value": _format_currency(itc_val, branding=branding), "raw_value": float(itc_val), "icon": "layers", "tint": "green"},
+                {"label": "NET TAX LIABILITY", "value": _format_currency(net_tax, branding=branding), "raw_value": float(net_tax), "icon": "chart", "tint": "purple"},
             ]
             taxable = Decimal(str(res.get("taxable_amount", "0.00")))
             tot_tax = out_tax
@@ -897,9 +1079,9 @@ class ReportDesignBuilder:
 
             kpi_cards = [
                 {"label": "INVOICE COUNT", "value": _format_number(inv_cnt), "raw_value": inv_cnt, "icon": "box", "tint": "blue"},
-                {"label": "TAXABLE VALUE", "value": _format_currency(taxable), "raw_value": float(taxable), "icon": "currency", "tint": "green"},
-                {"label": "TOTAL TAX", "value": _format_currency(tot_tax), "raw_value": float(tot_tax), "icon": "layers", "tint": "orange"},
-                {"label": "TOTAL INVOICED", "value": _format_currency(tot_amt), "raw_value": float(tot_amt), "icon": "chart", "tint": "purple"},
+                {"label": "TAXABLE VALUE", "value": _format_currency(taxable, branding=branding), "raw_value": float(taxable), "icon": "currency", "tint": "green"},
+                {"label": "TOTAL TAX", "value": _format_currency(tot_tax, branding=branding), "raw_value": float(tot_tax), "icon": "layers", "tint": "orange"},
+                {"label": "TOTAL INVOICED", "value": _format_currency(tot_amt, branding=branding), "raw_value": float(tot_amt), "icon": "chart", "tint": "purple"},
             ]
 
         rb = res.get("rate_breakdown", {})
@@ -909,7 +1091,7 @@ class ReportDesignBuilder:
         for idx, (rate_k, vals_d) in enumerate(rb.items(), start=1):
             t_tax = Decimal(str(vals_d.get("tax_amount", 0)))
             t_val = Decimal(str(vals_d.get("taxable_amount", 0)))
-            rb_rows.append([idx, rate_k, f"{float(t_val):,.2f}", f"{float(t_tax):,.2f}"])
+            rb_rows.append([idx, rate_k, _format_grouped_num(t_val, branding=branding), _format_grouped_num(t_tax, branding=branding)])
             if t_tax > 0:
                 labels.append(rate_k)
                 vals.append(float(t_tax))
@@ -917,9 +1099,9 @@ class ReportDesignBuilder:
         summary_table = (
             {
                 "title": "GST Rate Breakdown",
-                "headers": ["#", "GST Slab", "Taxable Value (₹)", "Tax Collected (₹)"],
+                "headers": ["#", "GST Slab", f"Taxable Value ({curr_sym})", f"Tax Collected ({curr_sym})"],
                 "rows": rb_rows,
-                "total_row": ["", "Total", f"{float(taxable):,.2f}", f"{float(tot_tax):,.2f}"],
+                "total_row": ["", "Total", _format_grouped_num(taxable, branding=branding), _format_grouped_num(tot_tax, branding=branding)],
             }
             if rb_rows
             else None
@@ -932,16 +1114,21 @@ class ReportDesignBuilder:
             "values": vals,
         }
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["Component", "Value"],
+            raw_rows or [],
+            branding=branding,
+        )
         detail_table = {
             "title": "GST Tax Statement",
-            "headers": raw_headers or ["Component", "Value"],
-            "rows": raw_rows or [],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Rate Breakdown", "headers": ["#", "GST Slab", "Taxable Value (₹)", "Tax Collected (₹)"], "rows": rb_rows, "has_total": True, "total_cols": [3, 4]},
+            {"title": "Rate Breakdown", "headers": ["#", "GST Slab", f"Taxable Value ({curr_sym})", f"Tax Collected ({curr_sym})"], "rows": rb_rows, "has_total": True, "total_cols": [3, 4]},
             {"title": "GST Register", "headers": raw_headers or ["Component", "Value"], "rows": raw_rows or [], "has_total": False},
         ]
 
@@ -952,10 +1139,14 @@ class ReportDesignBuilder:
                 "labels": ["Output Tax", "Input Credit", "Net Liability"],
                 "values": [float(out_tax), float(itc_val), float(net_tax)],
             }
-            key_takeaways = [
-                f"{_format_number(inv_cnt)} tax invoices recorded with total Output GST {_format_currency(out_tax)}.",
-                f"Input Tax Credit claimed: {_format_currency(itc_val)} | Net GST Liability: {_format_currency(net_tax)}.",
-            ]
+            key_takeaways = (
+                [
+                    f"{_format_number(inv_cnt)} tax invoices recorded with total Output GST {_format_currency(out_tax, branding=branding)}.",
+                    f"Input Tax Credit claimed: {_format_currency(itc_val, branding=branding)} | Net GST Liability: {_format_currency(net_tax, branding=branding)}.",
+                ]
+                if inv_cnt > 0 or out_tax > 0 or itc_val > 0
+                else []
+            )
         else:
             secondary_chart_data = {
                 "title": "Taxable Value vs Tax Collected",
@@ -963,10 +1154,14 @@ class ReportDesignBuilder:
                 "labels": ["Taxable Value", "Total Tax", "Total Invoiced"],
                 "values": [float(taxable), float(tot_tax), float(tot_amt)],
             }
-            key_takeaways = [
-                f"{_format_number(inv_cnt)} tax invoices included with taxable value {_format_currency(taxable)}.",
-                f"Total GST collected/computed: {_format_currency(tot_tax)} (Gross invoiced: {_format_currency(tot_amt)}).",
-            ]
+            key_takeaways = (
+                [
+                    f"{_format_number(inv_cnt)} tax invoices included with taxable value {_format_currency(taxable, branding=branding)}.",
+                    f"Total GST collected/computed: {_format_currency(tot_tax, branding=branding)} (Gross invoiced: {_format_currency(tot_amt, branding=branding)}).",
+                ]
+                if inv_cnt > 0 or tot_amt > 0
+                else []
+            )
 
         return ReportPresentationData(
             title="GST COMPLIANCE & SALES REGISTER",
@@ -1051,10 +1246,15 @@ class ReportDesignBuilder:
                     st_lbl = "In Stock"
                 r_vals.append(st_lbl)
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            detail_headers,
+            detail_rows,
+            branding=branding,
+        )
         detail_table = {
             "title": "Inventory Stock Details – Highlighted Exceptions" if rtype == "inventory_low" else "Inventory Stock Details",
-            "headers": detail_headers,
-            "rows": detail_rows,
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
@@ -1063,11 +1263,19 @@ class ReportDesignBuilder:
             {"title": "Stock Items", "headers": raw_headers or ["Product", "SKU", "Store", "Quantity", "Min Stock", "Status"], "rows": raw_rows or [], "has_total": False},
         ]
 
-        key_takeaways = [
-            f"{_format_number(low_stock_cnt)} SKUs are below minimum stock threshold.",
-            f"{_format_number(out_of_stock_cnt)} SKUs are currently out of stock.",
-            f"{_format_number(reorder_cnt)} SKUs require immediate reorder (Total Deficit: {_format_number(tot_deficit)} units).",
-        ]
+        if reorder_cnt == 0 and low_stock_cnt == 0 and out_of_stock_cnt == 0:
+            key_takeaways = (
+                [f"All {_format_number(tot_items)} audited SKUs are sufficiently stocked above minimum thresholds ({_format_number(tot_qty)} total units)."]
+                if tot_items > 0
+                else []
+            )
+        else:
+            key_takeaways = []
+            if low_stock_cnt > 0:
+                key_takeaways.append(f"{_format_number(low_stock_cnt)} SKUs are below minimum stock threshold.")
+            if out_of_stock_cnt > 0:
+                key_takeaways.append(f"{_format_number(out_of_stock_cnt)} SKUs are currently out of stock.")
+            key_takeaways.append(f"{_format_number(reorder_cnt)} SKUs require immediate reorder (Total Deficit: {_format_number(tot_deficit)} units).")
 
         return ReportPresentationData(
             title="INVENTORY STOCK MONITORING REPORT",
@@ -1115,11 +1323,12 @@ class ReportDesignBuilder:
         tot_rev = Decimal(str(sum(Decimal(str(p.get("revenue", 0))) for p in prods)))
         avg_rev = round(tot_rev / Decimal(str(prod_count)), 2) if prod_count > 0 else Decimal("0.00")
 
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         kpi_cards = [
             {"label": "PRODUCTS ANALYZED", "value": _format_number(prod_count), "raw_value": prod_count, "icon": "box", "tint": "blue"},
             {"label": "TOTAL UNITS SOLD", "value": _format_number(tot_qty), "raw_value": tot_qty, "icon": "layers", "tint": "green"},
-            {"label": "TOTAL REVENUE", "value": _format_currency(tot_rev), "raw_value": float(tot_rev), "icon": "chart", "tint": "purple"},
-            {"label": "AVG PRODUCT REVENUE", "value": _format_currency(avg_rev), "raw_value": float(avg_rev), "icon": "currency", "tint": "orange"},
+            {"label": "TOTAL REVENUE", "value": _format_currency(tot_rev, branding=branding), "raw_value": float(tot_rev), "icon": "chart", "tint": "purple"},
+            {"label": "AVG PRODUCT REVENUE", "value": _format_currency(avg_rev, branding=branding), "raw_value": float(avg_rev), "icon": "currency", "tint": "orange"},
         ]
 
         labels = [p.get("product_name", "Item")[:14] for p in prods[:6]]
@@ -1132,10 +1341,15 @@ class ReportDesignBuilder:
             "values": vals,
         }
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["Product", "SKU", "Qty Sold", "Revenue", "Orders"],
+            raw_rows or [],
+            branding=branding,
+        )
         detail_table = {
             "title": "Product Performance Rankings",
-            "headers": raw_headers or ["Product", "SKU", "Qty Sold", "Revenue", "Orders"],
-            "rows": raw_rows or [],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
@@ -1150,10 +1364,14 @@ class ReportDesignBuilder:
             "labels": labels[:5],
             "values": vals[:5],
         }
-        key_takeaways = [
-            f"{_format_number(prod_count)} products analyzed totaling {_format_number(tot_qty)} units sold.",
-            f"Combined product revenue is {_format_currency(tot_rev)} (Average per SKU: {_format_currency(avg_rev)}).",
-        ]
+        key_takeaways = (
+            [
+                f"{_format_number(prod_count)} products analyzed totaling {_format_number(tot_qty)} units sold.",
+                f"Combined product revenue is {_format_currency(tot_rev, branding=branding)} (Average per SKU: {_format_currency(avg_rev, branding=branding)}).",
+            ]
+            if prod_count > 0 or tot_rev > 0
+            else []
+        )
 
         return ReportPresentationData(
             title="PRODUCT PERFORMANCE & SALES REPORT",
@@ -1169,7 +1387,7 @@ class ReportDesignBuilder:
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if vals else None,
             detail_table=detail_table,
-            notes=["Based on confirmed invoice item lines.", "Values in INR (₹)."],
+            notes=["Based on confirmed invoice item lines.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1191,16 +1409,17 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         gross_sales = Decimal(str(res.get("gross_sales", "0.00")))
         gross_profit = Decimal(str(res.get("gross_profit", "0.00")))
         expenses = Decimal(str(res.get("operating_expenses", "0.00")))
         net_profit = Decimal(str(res.get("net_profit", "0.00")))
 
         kpi_cards = [
-            {"label": "GROSS SALES", "value": _format_currency(gross_sales), "raw_value": float(gross_sales), "icon": "box", "tint": "blue"},
-            {"label": "GROSS PROFIT", "value": _format_currency(gross_profit), "raw_value": float(gross_profit), "icon": "currency", "tint": "green"},
-            {"label": "OPERATING EXPENSES", "value": _format_currency(expenses), "raw_value": float(expenses), "icon": "layers", "tint": "orange"},
-            {"label": "NET PROFIT", "value": _format_currency(net_profit), "raw_value": float(net_profit), "icon": "chart", "tint": "purple"},
+            {"label": "GROSS SALES", "value": _format_currency(gross_sales, branding=branding), "raw_value": float(gross_sales), "icon": "box", "tint": "blue"},
+            {"label": "GROSS PROFIT", "value": _format_currency(gross_profit, branding=branding), "raw_value": float(gross_profit), "icon": "currency", "tint": "green"},
+            {"label": "OPERATING EXPENSES", "value": _format_currency(expenses, branding=branding), "raw_value": float(expenses), "icon": "layers", "tint": "orange"},
+            {"label": "NET PROFIT", "value": _format_currency(net_profit, branding=branding), "raw_value": float(net_profit), "icon": "chart", "tint": "purple"},
         ]
 
         chart_data = {
@@ -1210,16 +1429,21 @@ class ReportDesignBuilder:
             "values": [float(gross_sales), float(res.get("cogs", 0)), float(expenses), float(net_profit)],
         }
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["Financial Component", f"Amount ({curr_sym})"],
+            raw_rows or [],
+            branding=branding,
+        )
         detail_table = {
             "title": "Profit & Loss Financial Statement",
-            "headers": raw_headers or ["Financial Component", "Amount (₹)"],
-            "rows": raw_rows or [],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
         worksheets = [
             {"title": "Overview", "is_dashboard": True},
-            {"title": "Statement", "headers": raw_headers or ["Financial Component", "Amount (₹)"], "rows": raw_rows or [], "has_total": False},
+            {"title": "Statement", "headers": raw_headers or ["Financial Component", f"Amount ({curr_sym})"], "rows": raw_rows or [], "has_total": False},
         ]
 
         cogs_f = max(0.0, float(res.get("cogs", 0) or 0))
@@ -1231,10 +1455,14 @@ class ReportDesignBuilder:
             "labels": ["COGS", "Operating Expenses", "Net Profit"],
             "values": [cogs_f, exp_f, net_f],
         }
-        key_takeaways = [
-            f"Gross sales of {_format_currency(gross_sales)} yielded gross profit of {_format_currency(gross_profit)}.",
-            f"Operating expenses stood at {_format_currency(expenses)}, resulting in net profit of {_format_currency(net_profit)}.",
-        ]
+        key_takeaways = (
+            [
+                f"Gross sales of {_format_currency(gross_sales, branding=branding)} yielded gross profit of {_format_currency(gross_profit, branding=branding)}.",
+                f"Operating expenses stood at {_format_currency(expenses, branding=branding)}, resulting in net profit of {_format_currency(net_profit, branding=branding)}.",
+            ]
+            if gross_sales != 0 or expenses != 0 or net_profit != 0
+            else []
+        )
 
         return ReportPresentationData(
             title="PROFIT AND LOSS STATEMENT",
@@ -1250,7 +1478,7 @@ class ReportDesignBuilder:
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if (cogs_f + exp_f + net_f) > 0 else None,
             detail_table=detail_table,
-            notes=["Accrual basis financial reporting.", "Operating expenses include registered store overheads.", "Values in INR (₹)."],
+            notes=["Accrual basis financial reporting.", "Operating expenses include registered store overheads.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1282,13 +1510,18 @@ class ReportDesignBuilder:
             {"label": "TOTAL CUSTOMERS", "value": _format_number(tot_cust), "raw_value": tot_cust, "icon": "box", "tint": "blue"},
             {"label": "ACTIVE CUSTOMERS", "value": _format_number(act_cust), "raw_value": act_cust, "icon": "layers", "tint": "green"},
             {"label": "REPEAT CUSTOMERS", "value": _format_number(rep_cust), "raw_value": rep_cust, "icon": "layers", "tint": "orange"},
-            {"label": spend_label, "value": _format_currency(spend), "raw_value": float(spend), "icon": "chart", "tint": "purple"},
+            {"label": spend_label, "value": _format_currency(spend, branding=branding), "raw_value": float(spend), "icon": "chart", "tint": "purple"},
         ]
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["Metric", "Value"],
+            raw_rows or [],
+            branding=branding,
+        )
         detail_table = {
             "title": "Customer Relationship Analytics",
-            "headers": raw_headers or ["Metric", "Value"],
-            "rows": raw_rows or [],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
@@ -1312,10 +1545,14 @@ class ReportDesignBuilder:
             "labels": ["Total", "Active", "Repeat"],
             "values": [int(tot_cust or 0), int(act_cust or 0), int(rep_cust or 0)],
         }
-        key_takeaways = [
-            f"{_format_number(act_cust)} active customers out of {_format_number(tot_cust)} total profiles.",
-            f"{_format_number(rep_cust)} repeat buyers contributing to {_format_currency(spend)} customer spend.",
-        ]
+        key_takeaways = (
+            [
+                f"{_format_number(act_cust)} active customers out of {_format_number(tot_cust)} total profiles.",
+                f"{_format_number(rep_cust)} repeat buyers contributing to {_format_currency(spend, branding=branding)} customer spend.",
+            ]
+            if tot_cust or act_cust or spend > 0
+            else []
+        )
 
         return ReportPresentationData(
             title="CUSTOMER ANALYTICS & RETENTION REPORT",
@@ -1353,6 +1590,7 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         grand_total = Decimal(str(res.get("grand_total", "0.00")))
         pb = res.get("payment_breakdown", {})
         methods_count = len(pb)
@@ -1360,10 +1598,10 @@ class ReportDesignBuilder:
         avg_tx = round(grand_total / Decimal(str(tx_count)), 2) if tx_count > 0 else Decimal("0.00")
 
         kpi_cards = [
-            {"label": "GRAND TOTAL", "value": _format_currency(grand_total), "raw_value": float(grand_total), "icon": "currency", "tint": "green"},
+            {"label": "GRAND TOTAL", "value": _format_currency(grand_total, branding=branding), "raw_value": float(grand_total), "icon": "currency", "tint": "green"},
             {"label": "TRANSACTIONS", "value": _format_number(tx_count), "raw_value": tx_count, "icon": "box", "tint": "blue"},
             {"label": "PAYMENT MODES", "value": _format_number(methods_count), "raw_value": methods_count, "icon": "layers", "tint": "orange"},
-            {"label": "AVG TICKET SIZE", "value": _format_currency(avg_tx), "raw_value": float(avg_tx), "icon": "chart", "tint": "purple"},
+            {"label": "AVG TICKET SIZE", "value": _format_currency(avg_tx, branding=branding), "raw_value": float(avg_tx), "icon": "chart", "tint": "purple"},
         ]
 
         labels = []
@@ -1379,11 +1617,16 @@ class ReportDesignBuilder:
             "values": vals,
         }
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["Payment Method", "Transactions", "Total Amount"],
+            raw_rows or [],
+            branding=branding,
+        )
         detail_table = {
             "title": "Payment Channels Summary",
-            "headers": raw_headers or ["Payment Method", "Transactions", "Total Amount"],
-            "rows": raw_rows or [],
-            "total_row": ["Total", str(tx_count), f"{float(grand_total):,.2f}"],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
+            "total_row": ["Total", str(tx_count), _format_currency(grand_total, branding=branding)] if pdf_det_r else None,
         }
 
         worksheets = [
@@ -1398,10 +1641,14 @@ class ReportDesignBuilder:
             "labels": labels,
             "values": tx_counts,
         }
-        key_takeaways = [
-            f"Total collection of {_format_currency(grand_total)} across {_format_number(tx_count)} transactions.",
-            f"Average ticket size across {methods_count} active payment channels is {_format_currency(avg_tx)}.",
-        ]
+        key_takeaways = (
+            [
+                f"Total collection of {_format_currency(grand_total, branding=branding)} across {_format_number(tx_count)} transactions.",
+                f"Average ticket size across {methods_count} active payment channels is {_format_currency(avg_tx, branding=branding)}.",
+            ]
+            if tx_count > 0 or grand_total > 0
+            else []
+        )
 
         return ReportPresentationData(
             title="PAYMENT RECONCILIATION SUMMARY",
@@ -1417,7 +1664,7 @@ class ReportDesignBuilder:
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if labels else None,
             detail_table=detail_table,
-            notes=["Payment gateway reconciliation across Cash, Card, UPI, and Wallet.", "Values in INR (₹)."],
+            notes=["Payment gateway reconciliation across Cash, Card, UPI, and Wallet.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1439,6 +1686,7 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         store_cnt = getattr(res, "store_count", 0)
         stores_list = getattr(res, "stores", [])
 
@@ -1448,9 +1696,9 @@ class ReportDesignBuilder:
             net_p = Decimal(str(getattr(res, "total_tenant_net_profit", "0.00")))
             kpi_cards = [
                 {"label": "OUTLETS COMPARED", "value": _format_number(store_cnt), "raw_value": store_cnt, "icon": "box", "tint": "blue"},
-                {"label": "NET REVENUE", "value": _format_currency(net_rev), "raw_value": float(net_rev), "icon": "currency", "tint": "green"},
-                {"label": "GROSS PROFIT", "value": _format_currency(gross_p), "raw_value": float(gross_p), "icon": "chart", "tint": "purple"},
-                {"label": "NET PROFIT", "value": _format_currency(net_p), "raw_value": float(net_p), "icon": "layers", "tint": "orange"},
+                {"label": "NET REVENUE", "value": _format_currency(net_rev, branding=branding), "raw_value": float(net_rev), "icon": "currency", "tint": "green"},
+                {"label": "GROSS PROFIT", "value": _format_currency(gross_p, branding=branding), "raw_value": float(gross_p), "icon": "chart", "tint": "purple"},
+                {"label": "NET PROFIT", "value": _format_currency(net_p, branding=branding), "raw_value": float(net_p), "icon": "layers", "tint": "orange"},
             ]
             chart_title = "Net Profit by Store"
             labels = [s.store_name for s in stores_list[:6]]
@@ -1464,8 +1712,8 @@ class ReportDesignBuilder:
             kpi_cards = [
                 {"label": "OUTLETS COMPARED", "value": _format_number(store_cnt), "raw_value": store_cnt, "icon": "box", "tint": "blue"},
                 {"label": "TOTAL STOCK UNITS", "value": _format_number(tot_units), "raw_value": tot_units, "icon": "layers", "tint": "orange"},
-                {"label": "COST VALUATION", "value": _format_currency(cost_val), "raw_value": float(cost_val), "icon": "chart", "tint": "purple"},
-                {"label": "RETAIL VALUATION", "value": _format_currency(ret_val), "raw_value": float(ret_val), "icon": "currency", "tint": "green"},
+                {"label": "COST VALUATION", "value": _format_currency(cost_val, branding=branding), "raw_value": float(cost_val), "icon": "chart", "tint": "purple"},
+                {"label": "RETAIL VALUATION", "value": _format_currency(ret_val, branding=branding), "raw_value": float(ret_val), "icon": "currency", "tint": "green"},
             ]
             chart_title = "Retail Valuation by Store"
             labels = [s.store_name for s in stores_list[:6]]
@@ -1480,7 +1728,7 @@ class ReportDesignBuilder:
                 {"label": "OUTLETS COMPARED", "value": _format_number(store_cnt), "raw_value": store_cnt, "icon": "box", "tint": "blue"},
                 {"label": "UNIQUE CUSTOMERS", "value": _format_number(tot_cust), "raw_value": tot_cust, "icon": "layers", "tint": "orange"},
                 {"label": "TOTAL ORDERS", "value": _format_number(tot_orders), "raw_value": tot_orders, "icon": "chart", "tint": "purple"},
-                {"label": "TOTAL SPEND", "value": _format_currency(tot_spend), "raw_value": float(tot_spend), "icon": "currency", "tint": "green"},
+                {"label": "TOTAL SPEND", "value": _format_currency(tot_spend, branding=branding), "raw_value": float(tot_spend), "icon": "currency", "tint": "green"},
             ]
             chart_title = "Customer Spend by Store"
             labels = [s.store_name for s in stores_list[:6]]
@@ -1493,8 +1741,8 @@ class ReportDesignBuilder:
             tot_orders = getattr(res, "total_tenant_orders", 0)
             kpi_cards = [
                 {"label": "OUTLETS COMPARED", "value": _format_number(store_cnt), "raw_value": store_cnt, "icon": "box", "tint": "blue"},
-                {"label": "NET SALES", "value": _format_currency(tot_rev), "raw_value": float(tot_rev), "icon": "currency", "tint": "green"},
-                {"label": "GROSS SALES", "value": _format_currency(tot_gross), "raw_value": float(tot_gross), "icon": "chart", "tint": "purple"},
+                {"label": "NET SALES", "value": _format_currency(tot_rev, branding=branding), "raw_value": float(tot_rev), "icon": "currency", "tint": "green"},
+                {"label": "GROSS SALES", "value": _format_currency(tot_gross, branding=branding), "raw_value": float(tot_gross), "icon": "chart", "tint": "purple"},
                 {"label": "TOTAL ORDERS", "value": _format_number(tot_orders), "raw_value": tot_orders, "icon": "layers", "tint": "orange"},
             ]
             chart_title = "Revenue by Store"
@@ -1509,10 +1757,16 @@ class ReportDesignBuilder:
             "values": vals,
         }
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["#", "Store Name", "Orders", "Gross Sales", "Net Sales", "AOV"],
+            raw_rows or [],
+            branding=branding,
+            replace_store_id_with_index=True,
+        )
         detail_table = {
             "title": "Multi-Store Performance Matrix",
-            "headers": raw_headers or ["Store ID", "Store Name", "Orders", "Gross Sales", "Net Sales", "AOV"],
-            "rows": raw_rows or [],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
@@ -1527,10 +1781,14 @@ class ReportDesignBuilder:
             "labels": [l for l, v in zip(labels, vals) if v > 0],
             "values": [v for v in vals if v > 0],
         }
-        key_takeaways = [
-            f"Benchmark covers {_format_number(store_cnt)} outlets within the tenant.",
-            f"Leading store in comparison: {labels[0]}." if labels else "No store data recorded in this period.",
-        ]
+        key_takeaways = (
+            [
+                f"Benchmark covers {_format_number(store_cnt)} outlets within the tenant.",
+                f"Leading store in comparison: {labels[0]}." if labels else "No store activity recorded in this period.",
+            ]
+            if store_cnt > 0
+            else []
+        )
 
         return ReportPresentationData(
             title=rep_title,
@@ -1546,7 +1804,7 @@ class ReportDesignBuilder:
             chart_data=chart_data,
             secondary_chart_data=secondary_chart_data if secondary_chart_data["values"] else None,
             detail_table=detail_table,
-            notes=["Multi-store benchmark comparison across tenant enterprise stores.", "Values in INR (₹)."],
+            notes=["Multi-store benchmark comparison across tenant enterprise stores.", f"Values reported in {currency}."],
             key_takeaways=key_takeaways,
             worksheets=worksheets,
         )
@@ -1568,17 +1826,23 @@ class ReportDesignBuilder:
         raw_headers: Optional[List[str]],
         raw_rows: Optional[List[List[Any]]],
     ) -> ReportPresentationData:
+        curr_sym = str(getattr(branding, "currency_symbol", None) or "₹").strip() or "₹"
         kpi_cards = [
             {"label": "RECORD COUNT", "value": _format_number(len(raw_rows or [])), "raw_value": len(raw_rows or []), "icon": "box", "tint": "blue"},
             {"label": "GENERATED STATUS", "value": "COMPLETED", "raw_value": "COMPLETED", "icon": "layers", "tint": "green"},
-            {"label": "STORE SCOPE", "value": store_info[:15], "raw_value": store_info, "icon": "currency", "tint": "orange"},
+            {"label": "STORE SCOPE", "value": store_info[:18], "raw_value": store_info, "icon": "currency", "tint": "orange"},
             {"label": "CURRENCY", "value": currency, "raw_value": currency, "icon": "chart", "tint": "purple"},
         ]
 
+        pdf_det_h, pdf_det_r = _sanitize_pdf_detail_table(
+            raw_headers or ["Metric", "Value"],
+            raw_rows or [],
+            branding=branding,
+        )
         detail_table = {
             "title": rtype.replace("_", " ").title(),
-            "headers": raw_headers or ["Metric", "Value"],
-            "rows": raw_rows or [],
+            "headers": pdf_det_h,
+            "rows": pdf_det_r,
             "total_row": None,
         }
 
@@ -1599,7 +1863,7 @@ class ReportDesignBuilder:
             branding=branding,
             kpi_cards=kpi_cards,
             detail_table=detail_table,
-            notes=["Generated automatically by Retail-OS Enterprise.", "Values in INR (₹)."],
+            notes=["Generated automatically by Retail-OS Enterprise.", f"Values reported in {currency}."],
             key_takeaways=[
                 f"Total records exported: {_format_number(len(raw_rows or []))}.",
                 f"Scope: {store_info} ({period_str}).",

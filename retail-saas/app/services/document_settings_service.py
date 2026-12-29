@@ -330,11 +330,41 @@ class DocumentSettingsService:
             if store_id
             else None
         )
+        # When store_id is omitted (e.g. All Stores report), prepare a secondary fallback to
+        # the tenant's sole/main store ONLY for fields not set at tenant company level.
+        fallback_store = None
+        fallback_store_setting = None
+        fallback_sf = None
+        if store_id is None:
+            active_stores = (
+                self.db.query(Store)
+                .filter(Store.tenant_id == tenant_id, Store.is_active.is_(True))
+                .order_by(Store.id.asc())
+                .all()
+            )
+            if len(active_stores) == 1:
+                fallback_store = active_stores[0]
+            else:
+                main_stores = [s for s in active_stores if getattr(s, "is_main", False)]
+                if len(main_stores) == 1:
+                    fallback_store = main_stores[0]
+            if fallback_store is not None:
+                fallback_store_setting = self.get_setting(tenant_id, store_id=fallback_store.id)
+                fallback_sf = (
+                    self.db.query(StorefrontSetting)
+                    .filter(
+                        StorefrontSetting.tenant_id == tenant_id,
+                        StorefrontSetting.store_id == fallback_store.id,
+                    )
+                    .order_by(StorefrontSetting.id.asc())
+                    .first()
+                )
+
         tenant = self.db.query(Tenant).filter(Tenant.id == tenant_id).first()
         t_settings = tenant.settings if tenant and isinstance(tenant.settings, dict) else {}
 
         def _pick_str(attr: str, default: str = "") -> str:
-            for obj in (store_setting, tenant_setting):
+            for obj in (store_setting, tenant_setting, fallback_store_setting):
                 if obj is not None:
                     val = getattr(obj, attr, None)
                     if val is not None and str(val).strip() != "":
@@ -342,7 +372,7 @@ class DocumentSettingsService:
             return default
 
         def _pick_store_str(store_attr: str, setting_attr: Optional[str] = None) -> str:
-            """Store override -> exact Store model field -> Tenant DocumentSetting."""
+            """Store override -> exact Store model field -> Tenant DocumentSetting -> fallback main/single store."""
             s_attr = setting_attr or store_attr
             if store_setting is not None:
                 val = getattr(store_setting, s_attr, None)
@@ -356,26 +386,38 @@ class DocumentSettingsService:
                 t_val = getattr(tenant_setting, s_attr, None)
                 if t_val is not None and str(t_val).strip() != "":
                     return str(t_val)
+            if fallback_store_setting is not None:
+                fs_val = getattr(fallback_store_setting, s_attr, None)
+                if fs_val is not None and str(fs_val).strip() != "":
+                    return str(fs_val)
+            if fallback_store is not None:
+                fst_val = getattr(fallback_store, store_attr, None)
+                if fst_val is not None and str(fst_val).strip() != "":
+                    return str(fst_val)
             return ""
 
         branch_name = (store.name.strip() if store and store.name else "")
         branch_code = (store.code.strip() if store and getattr(store, "code", None) else "")
 
-        # Resolve Business Name (Store setting > Store name when tenant setting absent > Tenant setting > Store name > Tenant name)
+        # Resolve Business Name (Store setting > Tenant setting > Fallback main/single store setting > Store/Tenant name)
         business_name = _pick_str("business_name")
         if not business_name:
             if store and store.name:
                 business_name = store.name
             elif tenant and tenant.name:
                 business_name = tenant.name
+            elif fallback_store and fallback_store.name:
+                business_name = fallback_store.name
+            elif fallback_sf and fallback_sf.store_name and fallback_sf.store_name != "RetailOS Shop":
+                business_name = fallback_sf.store_name
             elif sf_fallback and sf_fallback.store_name and sf_fallback.store_name != "RetailOS Shop":
                 business_name = sf_fallback.store_name
 
         # Resolve Structured Address (selected store's own address fields take precedence over tenant master)
-        country = _pick_str("country") or (sf_fallback.country if sf_fallback and sf_fallback.country else "")
-        state = _pick_store_str("state") or (sf_fallback.state if sf_fallback and sf_fallback.state else "")
-        city = _pick_store_str("city") or (sf_fallback.city if sf_fallback and sf_fallback.city else "")
-        pincode = _pick_store_str("pincode") or (sf_fallback.pincode if sf_fallback and sf_fallback.pincode else "")
+        country = _pick_str("country") or (fallback_sf.country if fallback_sf and fallback_sf.country else "") or (sf_fallback.country if sf_fallback and sf_fallback.country else "")
+        state = _pick_store_str("state") or (fallback_sf.state if fallback_sf and fallback_sf.state else "") or (sf_fallback.state if sf_fallback and sf_fallback.state else "")
+        city = _pick_store_str("city") or (fallback_sf.city if fallback_sf and fallback_sf.city else "") or (sf_fallback.city if sf_fallback and sf_fallback.city else "")
+        pincode = _pick_store_str("pincode") or (fallback_sf.pincode if fallback_sf and fallback_sf.pincode else "") or (sf_fallback.pincode if sf_fallback and sf_fallback.pincode else "")
 
         address = ""
         if store_setting is not None:
@@ -387,9 +429,14 @@ class DocumentSettingsService:
             address = ", ".join(addr_parts)
         if not address:
             address = _pick_str("address")
+        if not address and fallback_store is not None and fallback_store.address and str(fallback_store.address).strip():
+            addr_parts = [p for p in [fallback_store.address, fallback_store.city, fallback_store.state, fallback_store.pincode] if p and str(p).strip()]
+            address = ", ".join(addr_parts)
         if not address:
             if t_settings.get("address"):
                 address = str(t_settings.get("address"))
+            elif fallback_sf and fallback_sf.address:
+                address = fallback_sf.address
             elif sf_fallback and sf_fallback.address:
                 address = sf_fallback.address
 
@@ -397,6 +444,8 @@ class DocumentSettingsService:
         if not phone:
             if t_settings.get("phone"):
                 phone = str(t_settings.get("phone"))
+            elif fallback_sf:
+                phone = fallback_sf.contact_phone or fallback_sf.whatsapp_number or ""
             elif sf_fallback:
                 phone = sf_fallback.contact_phone or sf_fallback.whatsapp_number or ""
 
@@ -404,6 +453,8 @@ class DocumentSettingsService:
         if not email:
             if tenant and tenant.email:
                 email = tenant.email
+            elif fallback_sf and fallback_sf.contact_email:
+                email = fallback_sf.contact_email
             elif sf_fallback and sf_fallback.contact_email:
                 email = sf_fallback.contact_email
 
@@ -416,12 +467,15 @@ class DocumentSettingsService:
         if store and getattr(store, "upi_id", None):
             upi_id = store.upi_id.strip() or None
             upi_payee_name = getattr(store, "upi_payee_name", None)
+        elif fallback_store and getattr(fallback_store, "upi_id", None):
+            upi_id = fallback_store.upi_id.strip() or None
+            upi_payee_name = getattr(fallback_store, "upi_payee_name", None)
         elif t_settings.get("upi_id"):
             upi_id = str(t_settings.get("upi_id")).strip() or None
             upi_payee_name = t_settings.get("upi_payee_name")
 
         # Resolve Display Flags
-        flag_src = store_setting if store_setting is not None else tenant_setting
+        flag_src = store_setting if store_setting is not None else (tenant_setting if tenant_setting is not None else fallback_store_setting)
         show_gstin = flag_src.show_gstin if flag_src is not None else True
         show_qr = flag_src.show_qr if flag_src is not None else True
         show_signature = flag_src.show_signature if flag_src is not None else False
@@ -436,14 +490,29 @@ class DocumentSettingsService:
         logo_url = _pick_str("logo_path") or None
         if not logo_url and store and getattr(store, "logo_url", None):
             logo_url = getattr(store, "logo_url")
+        if not logo_url and fallback_store and getattr(fallback_store, "logo_url", None):
+            logo_url = getattr(fallback_store, "logo_url")
         if not logo_url and t_settings.get("logo_url"):
             logo_url = str(t_settings.get("logo_url"))
+        if not logo_url and fallback_sf and fallback_sf.logo_url:
+            logo_url = fallback_sf.logo_url
         if not logo_url and sf_fallback and sf_fallback.logo_url:
             logo_url = sf_fallback.logo_url
 
         signature_image_url = _pick_str("signature_image_url") or None
         company_stamp_url = _pick_str("company_stamp_url") or None
-        return_policy = str(getattr(sf_fallback, "return_policy", None) or "").strip() if sf_fallback else ""
+        return_policy = (
+            (str(getattr(fallback_sf, "return_policy", None) or "").strip() if fallback_sf else "")
+            or (str(getattr(sf_fallback, "return_policy", None) or "").strip() if sf_fallback else "")
+        )
+
+        setting_src = flag_src
+        def _pick_setting_attr(attr: str, fallback: str = "") -> str:
+            if setting_src is not None:
+                v = getattr(setting_src, attr, None)
+                if v is not None and str(v).strip() != "":
+                    return str(v)
+            return _pick_str(attr, fallback)
 
         return BrandingContext(
             business_name=business_name,
@@ -477,11 +546,13 @@ class DocumentSettingsService:
             padding_length=(
                 (store_setting.padding_length if store_setting and getattr(store_setting, "padding_length", None) else None)
                 or (tenant_setting.padding_length if tenant_setting and getattr(tenant_setting, "padding_length", None) else None)
+                or (fallback_store_setting.padding_length if fallback_store_setting and getattr(fallback_store_setting, "padding_length", None) else None)
                 or 6
             ),
             invoice_start_number=(
                 (store_setting.invoice_start_number if store_setting and getattr(store_setting, "invoice_start_number", None) else None)
                 or (tenant_setting.invoice_start_number if tenant_setting and getattr(tenant_setting, "invoice_start_number", None) else None)
+                or (fallback_store_setting.invoice_start_number if fallback_store_setting and getattr(fallback_store_setting, "invoice_start_number", None) else None)
                 or 1
             ),
             sequence_reset_frequency=_pick_str("sequence_reset_frequency", "yearly") or "yearly",

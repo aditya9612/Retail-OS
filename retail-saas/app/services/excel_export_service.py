@@ -148,8 +148,16 @@ class ExcelExportService:
             if branding is not None:
                 if getattr(branding, "business_name", None):
                     info_entries.append(("Business Name", branding.business_name))
-                if getattr(branding, "address", None):
-                    info_entries.append(("Address", branding.address))
+                from app.services.document_renderer_service import _build_full_address
+                full_addr = _build_full_address(
+                    getattr(branding, "address", None),
+                    getattr(branding, "city", None),
+                    getattr(branding, "state", None),
+                    getattr(branding, "pincode", None),
+                    getattr(branding, "country", None),
+                )
+                if full_addr:
+                    info_entries.append(("Address", full_addr))
                 if getattr(branding, "phone", None):
                     info_entries.append(("Phone", branding.phone))
                 if getattr(branding, "email", None):
@@ -324,9 +332,17 @@ class ExcelExportService:
         biz_name = getattr(branding, "business_name", None) if branding else None
         if biz_name:
             brand_parts.append(str(biz_name))
-        biz_addr = getattr(branding, "address", None) if branding else None
-        if biz_addr:
-            brand_parts.append(str(biz_addr))
+        if branding:
+            from app.services.document_renderer_service import _build_full_address
+            biz_addr = _build_full_address(
+                getattr(branding, "address", None),
+                getattr(branding, "city", None),
+                getattr(branding, "state", None),
+                getattr(branding, "pincode", None),
+                getattr(branding, "country", None),
+            )
+            if biz_addr:
+                brand_parts.append(biz_addr)
         if branding:
             if getattr(branding, "phone", None):
                 brand_parts.append(f"Tel: {branding.phone}")
@@ -508,8 +524,16 @@ class ExcelExportService:
 
         # Row 3: Brand contact / GSTIN summary inside banner
         _contact_bits = []
-        if getattr(p.branding, "address", None):
-            _contact_bits.append(str(p.branding.address))
+        from app.services.document_renderer_service import _build_full_address
+        full_banner_addr = _build_full_address(
+            getattr(p.branding, "address", None),
+            getattr(p.branding, "city", None),
+            getattr(p.branding, "state", None),
+            getattr(p.branding, "pincode", None),
+            getattr(p.branding, "country", None),
+        )
+        if full_banner_addr:
+            _contact_bits.append(full_banner_addr)
         if getattr(p.branding, "phone", None):
             _contact_bits.append(f"Tel: {p.branding.phone}")
         if getattr(p.branding, "email", None):

@@ -235,11 +235,12 @@ class ReportService:
             else Decimal("0.00")
         )
 
-        # Payment breakdown
+        # Payment breakdown (sum + transaction count per method)
         payment_query = (
             self.db.query(
                 Payment.payment_method,
                 func.coalesce(func.sum(Payment.amount), Decimal("0.00")),
+                func.count(Payment.id),
             )
             .join(Order, Payment.order_id == Order.id)
             .filter(
@@ -254,6 +255,7 @@ class ReportService:
 
         payment_rows = payment_query.group_by(Payment.payment_method).all()
         payment_methods = {r[0]: Decimal(str(r[1])) for r in payment_rows}
+        payment_method_counts = {r[0]: int(r[2] or 0) for r in payment_rows}
 
         return {
             "date": str(target_date),
@@ -266,6 +268,7 @@ class ReportService:
             "net_sales": net_sales,
             "average_order_value": average_order_value,
             "payment_methods": payment_methods,
+            "payment_method_counts": payment_method_counts,
             "store_id": resolved_store_id,
         }
 
@@ -1732,17 +1735,23 @@ class ReportService:
         resolved_store_id = data.store_id
         try:
             tenant_id, resolved_store_id = self._resolve_tenant_and_store(user, data.store_id)
+            branding_store_id = resolved_store_id
+            if branding_store_id is None and getattr(data, "store_ids", None) and len(data.store_ids) == 1:
+                branding_store_id = data.store_ids[0]
             branding = DocumentSettingsService(self.db).resolve_branding(
                 tenant_id=tenant_id,
-                store_id=resolved_store_id,
+                store_id=branding_store_id,
             )
         except HTTPException:
             raise
         except Exception:
             try:
+                branding_store_id = resolved_store_id
+                if branding_store_id is None and getattr(data, "store_ids", None) and len(data.store_ids) == 1:
+                    branding_store_id = data.store_ids[0]
                 branding = DocumentSettingsService(self.db).resolve_branding(
                     tenant_id=getattr(user, "tenant_id", None) or 1,
-                    store_id=resolved_store_id,
+                    store_id=branding_store_id,
                 )
             except Exception:
                 branding = None
@@ -2275,8 +2284,7 @@ class ReportService:
 
         if isinstance(metadata, dict) and "Store" not in metadata:
             metadata["Store"] = presentation.store_info
-        if isinstance(metadata, dict) and "Store ID" not in metadata:
-            metadata["Store ID"] = str(resolved_store_id) if resolved_store_id else "All Stores"
+        metadata.pop("Store ID", None)
 
         # -------------------------------------------------------------
         # CSV FORMAT

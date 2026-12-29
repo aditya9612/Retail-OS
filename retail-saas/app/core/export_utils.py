@@ -39,8 +39,16 @@ def build_csv_bytes(
     writer = csv.writer(buf)
 
     if branding is not None:
+        from app.services.document_renderer_service import _build_full_address
+
         biz_name = getattr(branding, "business_name", None)
-        addr = getattr(branding, "address", None)
+        addr = _build_full_address(
+            getattr(branding, "address", None),
+            getattr(branding, "city", None),
+            getattr(branding, "state", None),
+            getattr(branding, "pincode", None),
+            getattr(branding, "country", None),
+        )
         phone = getattr(branding, "phone", None)
         email = getattr(branding, "email", None)
         show_gstin = getattr(branding, "show_gstin", True)
